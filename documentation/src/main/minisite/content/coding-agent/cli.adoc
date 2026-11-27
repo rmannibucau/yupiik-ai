@@ -182,3 +182,9 @@ opens a picker when the argument is omitted). The lists below are generated
 from the application.
 
 include::content/coding-agent/_partials/generated/slash-commands.adoc[]
+
+The model catalog is cached per provider.
+Use `/model refresh=true` to bypass the current session provider's cached catalog and open the model picker with fresh results.
+The option can also accompany a model selection, for example `/model my-model refresh=true` or `/model my-model fast temp=0.5 refresh=true`.
+A successful refresh replaces that provider's cached catalog; a failed refresh reports an error and retains the previous cache without applying the requested selection.
+Omitting `refresh` or using `refresh=false` preserves normal caching.

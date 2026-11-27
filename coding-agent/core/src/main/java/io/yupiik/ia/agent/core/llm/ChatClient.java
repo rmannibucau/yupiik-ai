@@ -2756,11 +2756,18 @@ public class ChatClient implements AutoCloseable {
 
     /** Non-blocking catalog lookup. Cancellation is forwarded to the provider's model-list stage. */
     public CompletableFuture<ModelsResponse> modelsAsync(final ChatSettings settings) {
+        return modelsAsync(settings, false);
+    }
+
+    /** Refresh bypasses cache reads; successful fetches replace the catalog, failures retain it. */
+    public CompletableFuture<ModelsResponse> modelsAsync(final ChatSettings settings, final boolean refresh) {
         final var provider = provider(settings);
         final var providerId = providerIdOf(provider);
-        final var cached = cachedModelsByProvider.get(providerId);
-        if (cached != null) {
-            return CompletableFuture.completedFuture(cached);
+        if (!refresh) {
+            final var cached = cachedModelsByProvider.get(providerId);
+            if (cached != null) {
+                return CompletableFuture.completedFuture(cached);
+            }
         }
         final var flavor = flavorForRouting(settings);
         try {
@@ -2789,6 +2796,7 @@ public class ChatClient implements AutoCloseable {
                     try {
                         final var fetched = LlmWire.toModelsResponse(value);
                         cachedModelsByProvider.put(providerId, fetched);
+                        modelCatalogRetryAfter.remove(providerId);
                         result.complete(fetched);
                     } catch (final RuntimeException e) {
                         result.completeExceptionally(e);

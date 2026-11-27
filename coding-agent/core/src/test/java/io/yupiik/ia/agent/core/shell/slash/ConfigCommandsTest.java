@@ -32,21 +32,26 @@ import io.yupiik.ia.agent.core.configuration.ModelVariantConfiguration;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
+import io.yupiik.ia.agent.core.llm.ModelsResponse;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
+import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellIO;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ShellSession;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -182,6 +187,223 @@ class ConfigCommandsTest {
         assertEquals(
                 "metrics: showPerTurn=true showSessionTotals=true displayMode=COMPACT\n(no turn yet)",
                 ((ShellOutcome.Status) outcome).message());
+    }
+
+    @Test
+    void modelPickerWaitsForTheAsyncCatalogAndHonorsRefresh() {
+        for (final var argument : List.of("", "refresh=false", "refresh=true")) {
+            try (final var client = new ModelClient()) {
+                final var picked = new ArrayList<String>();
+                final var result = modelCommand(client).action()
+                        .apply(
+                                argument,
+                                new ShellEnv(null, modelIO(picked), sessionWithLoop(), new ConversationTranscript()))
+                        .toCompletableFuture();
+                assertFalse(result.isDone(), "the catalog lookup must not block the slash caller");
+                assertTrue(picked.isEmpty());
+                assertEquals(List.of("refresh=true".equals(argument)), client.refreshes);
+                client.catalog.complete(
+                        new ModelsResponse(List.of(new ModelsResponse.Model("fresh-model", null, null))));
+                assertEquals(List.of("fresh-model"), picked);
+                assertTrue(result.join() instanceof ShellOutcome.Status);
+            }
+        }
+    }
+
+    @Test
+    void modelRefreshCompletesBeforeApplyingModelVariantAndSampling() {
+        try (final var client = new ModelClient()) {
+            final var session = sessionWithLoop();
+            final var initial = session.chatSettings();
+            final var result = modelCommand(client).action()
+                    .apply(
+                            "refresh=true other-model fast temp=0.5",
+                            new ShellEnv(null, modelIO(new ArrayList<>()), session, new ConversationTranscript()))
+                    .toCompletableFuture();
+            assertFalse(result.isDone());
+            assertEquals(initial, session.chatSettings());
+            client.catalog.complete(new ModelsResponse(List.of()));
+            final var message = ((ShellOutcome.Status) result.join()).message();
+            assertEquals("other-model", session.chatSettings().model());
+            assertEquals("fast", session.chatSettings().variant());
+            assertTrue(message.contains("temp=0.5"), message);
+            assertEquals(List.of(true), client.refreshes);
+        }
+    }
+
+    @Test
+    void explicitModelWithoutRefreshDoesNotListModels() {
+        for (final var argument : List.of("other-model fast temp=0.5", "other-model fast temp=0.5 refresh=false")) {
+            try (final var client = new ModelClient()) {
+                final var session = sessionWithLoop();
+                final var result = modelCommand(client).action()
+                        .apply(
+                                argument,
+                                new ShellEnv(null, modelIO(new ArrayList<>()), session, new ConversationTranscript()))
+                        .toCompletableFuture()
+                        .join();
+                assertTrue(result instanceof ShellOutcome.Status);
+                assertEquals("other-model", session.chatSettings().model());
+                assertEquals("fast", session.chatSettings().variant());
+                assertTrue(client.refreshes.isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void refreshWithSamplingOnlyPreservesTheCurrentModelAndVariant() {
+        try (final var client = new ModelClient()) {
+            final var session = sessionWithLoop();
+            session.runtime().updateChatSettings(
+                    ChatSettings.EMPTY.withModel("current-model").withVariant("fast"),
+                    modelIO(new ArrayList<>()).settingsUpdateCancellation());
+            final var result = modelCommand(client).action()
+                    .apply(
+                            "temp=0.5 refresh=true",
+                            new ShellEnv(null, modelIO(new ArrayList<>()), session, new ConversationTranscript()))
+                    .toCompletableFuture();
+            assertFalse(result.isDone());
+            assertNull(session.chatSettings().sampling());
+            client.catalog.complete(new ModelsResponse(List.of()));
+            assertTrue(result.join() instanceof ShellOutcome.Status);
+            assertEquals("current-model", session.chatSettings().model());
+            assertEquals("fast", session.chatSettings().variant());
+            assertEquals(
+                    Optional.of(0.5), session.chatSettings().sampling().get(ChatClient.SamplingField.TEMPERATURE));
+        }
+    }
+
+    @Test
+    void invalidRefreshIsRejectedWithoutFetchingOrChangingModels() {
+        try (final var client = new ModelClient()) {
+            final var session = sessionWithLoop();
+            final var initial = session.chatSettings();
+            for (final var argument : List.of("refresh=", "refresh=yes", "other-model refresh=1")) {
+                assertEquals(
+                        ShellOutcome.error("usage: /model ... [refresh=true|false]"),
+                        modelCommand(client).action()
+                                .apply(argument, new ShellEnv(null, null, session, new ConversationTranscript()))
+                                .toCompletableFuture()
+                                .join());
+            }
+            assertEquals(initial, session.chatSettings());
+            assertTrue(client.refreshes.isEmpty());
+        }
+    }
+
+    @Test
+    void failedRefreshDoesNotApplySelectionOrOpenPicker() {
+        for (final var argument : List.of("refresh=true", "other-model fast temp=0.5 refresh=true")) {
+            try (final var client = new ModelClient()) {
+                final var session = sessionWithLoop();
+                final var initial = session.chatSettings();
+                final var result = modelCommand(client).action()
+                        .apply(argument, new ShellEnv(null, null, session, new ConversationTranscript()))
+                        .toCompletableFuture();
+                client.catalog.completeExceptionally(new CompletionException(new IOException("catalog unavailable")));
+                assertEquals(ShellOutcome.error("cannot list models: catalog unavailable"), result.join());
+                assertEquals(initial, session.chatSettings());
+            }
+        }
+    }
+
+    @Test
+    void modelCompletionRecognizesRefreshWithoutFetching() {
+        final var completion = commands.commands().stream()
+                .filter(c -> c.spec().name().equals("/model"))
+                .findFirst()
+                .orElseThrow()
+                .completion();
+        final var env = new ArgCompletion.Env() {
+            @Override
+            public List<String> models() {
+                return List.of("test-model");
+            }
+
+            @Override
+            public List<String> variants(final String model) {
+                assertEquals("test-model", model);
+                return List.of("fast");
+            }
+        };
+        assertEquals(List.of("refresh=false", "refresh=true"), completion.complete("", "refresh=", env).items());
+        assertEquals(List.of("test-model"), completion.complete("refresh=true", "", env).items());
+        assertEquals(List.of("fast"), completion.complete("refresh=true test-model", "", env).items());
+    }
+
+    private SlashCommand modelCommand(final ChatClient client) {
+        final var service = new AgentSessionService(null, null, null, null, null, null, null, null, null, null, null);
+        return new ConfigCommands(service, client, null, null, null, null, null).commands().stream()
+                .filter(c -> c.spec().name().equals("/model"))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private ShellIO modelIO(final List<String> picked) {
+        return new ShellIO() {
+            @Override
+            public CompletionStage<Optional<String>> readLine(final String prompt) {
+                throw new AssertionError("no line input expected");
+            }
+
+            @Override
+            public CompletionStage<Boolean> confirm(final String question) {
+                throw new AssertionError("no confirmation expected");
+            }
+
+            @Override
+            public CompletionStage<Optional<String>> pick(final String title, final List<String> options) {
+                assertEquals("model", title);
+                picked.addAll(options);
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+
+            @Override
+            public ApprovalGate approvalGate() {
+                return request -> ApprovalGate.Result.DENY;
+            }
+
+            @Override
+            public FeedbackGate feedbackGate() {
+                throw new AssertionError("no feedback expected");
+            }
+        };
+    }
+
+    private static class ModelClient extends ChatClient {
+        private final CompletableFuture<ModelsResponse> catalog = new CompletableFuture<>();
+        private final List<Boolean> refreshes = new ArrayList<>();
+
+        @Override
+        public CompletableFuture<ModelsResponse> modelsAsync(final ChatSettings settings, final boolean refresh) {
+            refreshes.add(refresh);
+            return catalog;
+        }
+
+        @Override
+        public String model(final ChatSettings settings) {
+            return settings.model() == null ? "test-model" : settings.model();
+        }
+
+        @Override
+        public SamplingOverride sampling(final ChatSettings settings) {
+            return settings.sampling();
+        }
+
+        @Override
+        public String resolvedVariant(final ChatSettings settings) {
+            return settings.variant();
+        }
+
+        @Override
+        public ModelVariantConfiguration implicitVariant(final ChatSettings settings) {
+            return null;
+        }
+
+        @Override
+        public List<ModelVariantConfiguration> variants(final ChatSettings settings) {
+            return List.of();
+        }
     }
 
     @Test

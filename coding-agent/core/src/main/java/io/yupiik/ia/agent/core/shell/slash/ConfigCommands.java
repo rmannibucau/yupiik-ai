@@ -40,7 +40,6 @@ import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -49,6 +48,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
@@ -115,15 +115,29 @@ public class ConfigCommands implements SlashCommandSet {
                 SlashCommand.of(
                         new SlashCommandSpec(
                                 "/model",
-                                "[name] [variant] [temperature] [topK] [topP] | [temp=..] [top_k=..] [top_p=..]",
-                                "show or switch the model, optionally a named variant and in-memory sampling overrides",
+                                "[name] [variant] [temperature] [topK] [topP] | [temp=..] [top_k=..] [top_p=..]"
+                                        + " [refresh=true|false]",
+                                "show or switch the model, optionally a named variant and in-memory sampling overrides;"
+                                        + " refresh=true refreshes the provider model catalog",
                                 SlashGroup.CONFIG),
                         (arg, token, env) -> {
-                            if (arg == null || arg.isBlank()) {
+                            if (token != null && token.toLowerCase(Locale.ROOT).startsWith("refresh=")) {
+                                return ArgCompletion.fuzzyResult(
+                                        "option", List.of("refresh=true", "refresh=false"), token);
+                            }
+                            String model = null;
+                            if (arg != null && !arg.isBlank()) {
+                                for (final var part : WHITESPACE.split(arg.strip())) {
+                                    if (!part.toLowerCase(Locale.ROOT).startsWith("refresh=")) {
+                                        model = part;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (model == null) {
                                 return ArgCompletion.fuzzyResult("model", env.models(), token);
                             }
-                            return ArgCompletion.fuzzyResult(
-                                    "variant", env.variants(WHITESPACE.split(arg.strip())[0]), token);
+                            return ArgCompletion.fuzzyResult("variant", env.variants(model), token);
                         },
                         this::model),
                 SlashCommand.of(
@@ -216,22 +230,48 @@ public class ConfigCommands implements SlashCommandSet {
     }
 
     private CompletionStage<ShellOutcome> model(final String arg, final ShellEnv env) {
-        if (arg.isBlank()) {
-            return modelWizard(env);
+        var refresh = false;
+        final var arguments = new ArrayList<String>();
+        if (!arg.isBlank()) {
+            for (final var token : WHITESPACE.split(arg.strip())) {
+                if (token.toLowerCase(Locale.ROOT).startsWith("refresh=")) {
+                    final var value = token.substring("refresh=".length());
+                    if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+                        return CompletableFuture.completedStage(
+                                ShellOutcome.error("usage: /model ... [refresh=true|false]"));
+                    }
+                    refresh = Boolean.parseBoolean(value);
+                } else {
+                    arguments.add(token);
+                }
+            }
         }
-        return CompletableFuture.completedStage(applyModelArg(arg, env));
+        final var modelArg = String.join(" ", arguments);
+        if (!refresh && !arguments.isEmpty()) {
+            return CompletableFuture.completedStage(applyModelArg(modelArg, env));
+        }
+        try {
+            return chatClient.modelsAsync(env.session().chatSettings(), refresh)
+                    .handle((models, failure) -> {
+                        if (failure != null) {
+                            var cause = failure;
+                            while (cause instanceof CompletionException && cause.getCause() != null) {
+                                cause = cause.getCause();
+                            }
+                            return CompletableFuture.<ShellOutcome>completedStage(
+                                    ShellOutcome.error("cannot list models: " + cause.getMessage()));
+                        }
+                        return arguments.isEmpty()
+                                ? modelWizard(env, models.ids())
+                                : CompletableFuture.completedStage(applyModelArg(modelArg, env));
+                    })
+                    .thenCompose(stage -> stage);
+        } catch (final RuntimeException e) {
+            return CompletableFuture.completedStage(ShellOutcome.error("cannot list models: " + e.getMessage()));
+        }
     }
 
-    private CompletionStage<ShellOutcome> modelWizard(final ShellEnv env) {
-        final List<String> ids;
-        try {
-            ids = chatClient.models(env.session().chatSettings()).ids();
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return CompletableFuture.completedStage(ShellOutcome.error("cannot list models: " + e.getMessage()));
-        } catch (final IOException | RuntimeException e) {
-            return CompletableFuture.completedStage(ShellOutcome.error("cannot list models: " + e.getMessage()));
-        }
+    private CompletionStage<ShellOutcome> modelWizard(final ShellEnv env, final List<String> ids) {
         return env.io().pick("model", ids).thenCompose(selected -> {
             if (selected.isEmpty()) {
                 return CompletableFuture.completedStage(ShellOutcome.status(

@@ -55,6 +55,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -327,6 +328,47 @@ class ChatClientFlavorTest {
     @Nested
     @FusionSupport(modules = ExplicitDefaultRouteDoesNotFollowALaterProcessProviderSwitchModule.class)
     class ExplicitDefaultRouteDoesNotFollowALaterProcessProviderSwitch {
+        @Test
+        void refreshingOneProviderDoesNotReplaceAnotherProvidersCatalog() throws Exception {
+            final var externalHits = new AtomicInteger();
+            server.createContext("/forbidden/models", exchange -> {
+                externalHits.incrementAndGet();
+                respond(exchange, 200, "{\"data\":[{\"id\":\"external-model\"}]}", "application/json");
+            });
+            try {
+                final var defaults = ChatSettings.EMPTY.withProviderId("default");
+                final var external = ChatSettings.EMPTY.withProviderId("external");
+                assertEquals(
+                        List.of("catalog-model", "model-a", "model-b"),
+                        client.modelsAsync(defaults).get(5, TimeUnit.SECONDS).ids());
+                assertEquals(
+                        List.of("external-model"),
+                        client.modelsAsync(external).get(5, TimeUnit.SECONDS).ids());
+                assertEquals(1, modelsHits.get());
+                assertEquals(1, externalHits.get());
+
+                server.removeContext("/v1/models");
+                server.createContext("/v1/models", exchange -> {
+                    modelsHits.incrementAndGet();
+                    respond(exchange, 200, "{\"data\":[{\"id\":\"refreshed-model\"}]}", "application/json");
+                });
+                assertEquals(
+                        List.of("refreshed-model"),
+                        client.modelsAsync(defaults, true).get(5, TimeUnit.SECONDS).ids());
+                assertEquals(2, modelsHits.get());
+                assertEquals(
+                        List.of("external-model"),
+                        client.modelsAsync(external).get(5, TimeUnit.SECONDS).ids());
+                assertEquals(
+                        List.of("refreshed-model"),
+                        client.modelsAsync(defaults).get(5, TimeUnit.SECONDS).ids());
+                assertEquals(1, externalHits.get(), "refresh must not invalidate another provider's cache");
+                assertEquals(2, modelsHits.get(), "the refreshed provider must also reuse its cache");
+            } finally {
+                server.removeContext("/forbidden/models");
+            }
+        }
+
         @Test
         void explicitDefaultRouteDoesNotFollowALaterProcessProviderSwitch(
                 @Fusion final CodingAgentConfiguration configuration) throws Exception {
@@ -764,6 +806,58 @@ class ChatClientFlavorTest {
                     List.of("catalog-model", "model-a", "model-b"),
                     client.models().ids());
             assertEquals(2, modelsHits.get(), "changing the provider must refresh the cached model list");
+        }
+
+        @Test
+        void modelsAsyncRefreshReplacesTheCachedCatalog() throws Exception {
+            final var settings = ChatSettings.EMPTY;
+            final var original = List.of("catalog-model", "model-a", "model-b");
+            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(1, modelsHits.get());
+
+            server.removeContext("/v1/models");
+            server.createContext("/v1/models", exchange -> {
+                modelsHits.incrementAndGet();
+                respond(exchange, 200, "{\"data\":[{\"id\":\"refreshed-model\"}]}", "application/json");
+            });
+
+            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(original, client.modelsAsync(settings, false).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(1, modelsHits.get(), "ordinary lookups must keep using the cached catalog");
+
+            assertEquals(
+                    List.of("refreshed-model"),
+                    client.modelsAsync(settings, true).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(2, modelsHits.get(), "refresh must bypass the cached catalog");
+            assertEquals(
+                    List.of("refreshed-model"),
+                    client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(
+                    List.of("refreshed-model"),
+                    client.modelsAsync(settings, false).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(2, modelsHits.get(), "successful refresh must replace the cached catalog");
+        }
+
+        @Test
+        void failedModelsAsyncRefreshPreservesTheCachedCatalog() throws Exception {
+            final var settings = ChatSettings.EMPTY;
+            final var original = List.of("catalog-model", "model-a", "model-b");
+            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(1, modelsHits.get());
+
+            server.removeContext("/v1/models");
+            server.createContext("/v1/models", exchange -> {
+                modelsHits.incrementAndGet();
+                respond(exchange, 500, "{\"error\":{\"message\":\"catalog unavailable\"}}", "application/json");
+            });
+
+            assertThrows(
+                    ExecutionException.class,
+                    () -> client.modelsAsync(settings, true).get(5, TimeUnit.SECONDS));
+            assertEquals(2, modelsHits.get(), "a failed refresh must still request the catalog");
+            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(original, client.modelsAsync(settings, false).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(2, modelsHits.get(), "a failed refresh must leave the previous catalog cached");
         }
 
         @Test
