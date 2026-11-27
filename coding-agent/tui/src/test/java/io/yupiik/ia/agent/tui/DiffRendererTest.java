@@ -25,6 +25,7 @@ import dev.tamboui.style.Style;
 import dev.tamboui.text.CharWidth;
 import dev.tamboui.text.Line;
 import dev.tamboui.text.Span;
+import io.yupiik.ia.agent.core.shell.DiffLayout;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -35,6 +36,38 @@ import org.junit.jupiter.api.Test;
 
 class DiffRendererTest {
     private final DiffRenderer renderer = new DiffRenderer();
+
+    @Test
+    void generatedMultiHunkInsertionsKeepContextAndShiftedLineNumbers() {
+        final var before = "a\nb\nc\nd\ne\nf\ng\n";
+        final var diff = String.join("\n", DiffLayout.between(before, "before\n" + before + "after\n"));
+        for (final var mode : List.of(DiffViewMode.SIMPLE, DiffViewMode.SIDE_BY_SIDE)) {
+            final var rows = renderer.render(diff, 110, PaletteTest.darkPalette(), mode, null, null).stream()
+                    .map(DiffRendererTest::plain)
+                    .toList();
+            assertEquals(
+                    List.of("@@ -1,3 +1,4 @@ (+1 -0)", "@@ -5,3 +6,4 @@ (+1 -0)"),
+                    rows.stream().filter(it -> it.startsWith("@@")).toList());
+            assertTrue(
+                    rows.stream()
+                            .noneMatch(it -> it.stripTrailing().endsWith("- a")
+                                    || it.stripTrailing().endsWith("+ a")),
+                    rows.toString());
+            if (mode == DiffViewMode.SIDE_BY_SIDE) {
+                assertEquals("1    a", halves(rows.get(2)).get(0).strip());
+                assertEquals("2    a", halves(rows.get(2)).get(1).strip());
+                assertEquals("5    e", halves(rows.get(6)).get(0).strip());
+                assertEquals("6    e", halves(rows.get(6)).get(1).strip());
+                assertTrue(halves(rows.get(1)).get(0).isBlank());
+                assertEquals("1  + before", halves(rows.get(1)).get(1).strip());
+                assertTrue(halves(rows.getLast()).get(0).isBlank());
+                assertEquals("9  + after", halves(rows.getLast()).get(1).strip());
+            } else {
+                assertTrue(rows.stream().anyMatch(it -> it.stripTrailing().equals(" a")), rows.toString());
+                assertTrue(rows.stream().anyMatch(it -> it.stripTrailing().equals(" e")), rows.toString());
+            }
+        }
+    }
 
     private static String plain(final Line line) {
         final var sb = new StringBuilder();

@@ -25,6 +25,59 @@ class DiffLayoutTest {
     private static final String EOF = "\\ No newline at end of file";
 
     @Test
+    void surroundingInsertionsAndDeletionsKeepTheMiddleUnchanged() {
+        assertEquals(
+                List.of("@@ -1,3 +1,5 @@", "+before", " a", " b", " c", "+after"),
+                DiffLayout.between("a\nb\nc\n", "before\na\nb\nc\nafter\n"));
+        assertEquals(
+                List.of("@@ -1,5 +1,3 @@", "-before", " a", " b", " c", "-after"),
+                DiffLayout.between("before\na\nb\nc\nafter\n", "a\nb\nc\n"));
+        assertEquals(
+                List.of("@@ -1,4 +1,4 @@", "-old", "+new", " a", " b", "-last", "+tail"),
+                DiffLayout.between("old\na\nb\nlast\n", "new\na\nb\ntail\n"));
+    }
+
+    @Test
+    void separatedChangesHaveIndependentCoordinatesAndThreeContextLines() {
+        final var middle = "a\nb\nc\nd\ne\nf\ng\n";
+        assertEquals(
+                List.of("@@ -1,3 +1,4 @@", "+before", " a", " b", " c", "@@ -5,3 +6,4 @@", " e", " f", " g", "+after"),
+                DiffLayout.between(middle, "before\n" + middle + "after\n"));
+        assertEquals(
+                List.of("@@ -1,4 +1,3 @@", "-before", " a", " b", " c", "@@ -6,4 +5,3 @@", " e", " f", " g", "-after"),
+                DiffLayout.between("before\n" + middle + "after\n", middle));
+        assertEquals(
+                List.of("@@ -1,6 +1,8 @@", "+before", " a", " b", " c", " d", " e", " f", "+after"),
+                DiffLayout.between("a\nb\nc\nd\ne\nf\n", "before\na\nb\nc\nd\ne\nf\nafter\n"));
+    }
+
+    @Test
+    void repeatedLinesUseDeterministicDeletionFirstMatching() {
+        assertEquals(List.of("@@ -1,3 +1,3 @@", "-a", " b", " a", "+b"), DiffLayout.between("a\nb\na\n", "b\na\nb\n"));
+        assertEquals(
+                List.of("@@ -1,3 +1,5 @@", "+before", " same", " same", " same", "+after"),
+                DiffLayout.between("same\nsame\nsame\n", "before\nsame\nsame\nsame\nafter\n"));
+    }
+
+    @Test
+    void manyHunksAndMissingNewlineMarkersStayWithinTheOutputBudget() {
+        final var before = new StringBuilder();
+        final var after = new StringBuilder();
+        for (var i = 0; i < 100; i++) {
+            before.append("old\n");
+            after.append("new\n");
+            before.append("context\n".repeat(7));
+            after.append("context\n".repeat(7));
+        }
+        final var hunks = DiffLayout.between(before.toString(), after.toString());
+        assertTrue(hunks.size() <= DiffLayout.MAX_OUTPUT_LINES);
+        assertEquals("... diff truncated", hunks.getLast());
+        final var replacement = DiffLayout.between("old\n".repeat(109) + "last", "new\n".repeat(109) + "tail");
+        assertTrue(replacement.size() <= DiffLayout.MAX_OUTPUT_LINES);
+        assertEquals(2, replacement.stream().filter(EOF::equals).count());
+    }
+
+    @Test
     void creationDeletionAndUpdateUseRealLineCounts() {
         assertEquals(List.of("@@ -0,0 +1,1 @@", "+a"), DiffLayout.between(null, "a\n"));
         assertEquals(List.of("@@ -1,1 +0,0 @@", "-a"), DiffLayout.between("a\n", ""));

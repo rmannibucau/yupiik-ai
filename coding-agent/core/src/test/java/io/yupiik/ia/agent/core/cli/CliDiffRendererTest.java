@@ -33,6 +33,36 @@ import org.junit.jupiter.api.Test;
 
 class CliDiffRendererTest {
     @Test
+    void generatedMultiHunkInsertionsKeepContextOnBothSides() {
+        final var before = "a\nb\nc\nd\ne\nf\ng\n";
+        final var diff = DiffLayout.between(before, "before\n" + before + "after\n");
+        assertEquals(diff, render(diff, DiffViewMode.SIMPLE, 111, true));
+        final var rows = render(diff, DiffViewMode.SIDE_BY_SIDE, 111, true);
+        assertEquals(
+                List.of("@@ -1,3 +1,4 @@", "@@ -5,3 +6,4 @@"),
+                rows.stream().filter(it -> it.startsWith("@@")).toList());
+        assertEquals(
+                List.of("+before", "+after"),
+                rows.stream()
+                        .filter(it -> it.contains("+"))
+                        .filter(it -> !it.startsWith("@@"))
+                        .map(it -> {
+                            assertTrue(it.substring(0, 54).isBlank());
+                            return it.substring(57).stripTrailing();
+                        })
+                        .toList());
+        for (final var context : List.of("a", "b", "c", "e", "f", "g")) {
+            assertTrue(
+                    rows.stream()
+                            .anyMatch(it -> it.substring(0, Math.min(54, it.length()))
+                                            .strip()
+                                            .equals(context)
+                                    && it.substring(57).strip().equals(context)),
+                    rows.toString());
+        }
+    }
+
+    @Test
     void splitWrapsBothSourcesAndPadsTheShorterSide() {
         final var before = "a".repeat(125);
         final var after = "b".repeat(80);

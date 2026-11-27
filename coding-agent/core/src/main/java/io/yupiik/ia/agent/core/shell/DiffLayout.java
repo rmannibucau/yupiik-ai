@@ -30,8 +30,8 @@ public final class DiffLayout {
     private DiffLayout() {}
 
     /**
-     * Linear prefix/suffix diff, with three context lines. The changed middle is a replacement
-     * (not a minimal edit script), avoiding quadratic work on unrelated or repetitive files.
+     * Line-level LCS diff, with three context lines. Input limits bound the matching table to
+     * four million short cells (about 8 MB), even for unrelated or repetitive files.
      * A null old text is only appropriate for a confirmed creation.
      */
     public static List<String> between(final String oldText, final String newText) {
@@ -62,35 +62,111 @@ public final class DiffLayout {
             oldEnd--;
             newEnd--;
         }
+        return hunks(edits(oldLines, newLines, prefix, oldEnd, newEnd));
+    }
+
+    private static List<Edit> edits(
+            final List<Line> before, final List<Line> after, final int prefix, final int oldEnd, final int newEnd) {
+        final var oldSize = oldEnd - prefix;
+        final var newSize = newEnd - prefix;
+        // LCS lengths cannot exceed MAX_LINES, so a signed short is sufficient.
+        final var matches = new short[oldSize + 1][newSize + 1];
+        for (var old = oldSize - 1; old >= 0; old--) {
+            for (var next = newSize - 1; next >= 0; next--) {
+                matches[old][next] = (short)
+                        (before.get(prefix + old).equals(after.get(prefix + next))
+                                ? 1 + matches[old + 1][next + 1]
+                                : Math.max(matches[old + 1][next], matches[old][next + 1]));
+            }
+        }
+        final var result = new ArrayList<Edit>(before.size() + after.size());
+        for (var i = 0; i < prefix; i++) {
+            result.add(new Edit(' ', before.get(i)));
+        }
+        var old = 0;
+        var next = 0;
+        while (old < oldSize || next < newSize) {
+            if (old < oldSize && next < newSize && before.get(prefix + old).equals(after.get(prefix + next))) {
+                result.add(new Edit(' ', before.get(prefix + old)));
+                old++;
+                next++;
+            } else if (old < oldSize && (next == newSize || matches[old + 1][next] >= matches[old][next + 1])) {
+                // Prefer deletions on ties, keeping replacement runs in unified-diff order.
+                result.add(new Edit('-', before.get(prefix + old++)));
+            } else {
+                result.add(new Edit('+', after.get(prefix + next++)));
+            }
+        }
+        for (var i = oldEnd; i < before.size(); i++) {
+            result.add(new Edit(' ', before.get(i)));
+        }
+        return result;
+    }
+
+    private static List<String> hunks(final List<Edit> edits) {
         final var out = new ArrayList<String>();
-        final var start = Math.max(0, prefix - 3);
-        out.add("@@ -" + (oldLines.isEmpty() ? 0 : start + 1) + ","
-                + (Math.min(oldLines.size(), oldEnd + 3) - start)
-                + " +" + (newLines.isEmpty() ? 0 : start + 1) + ","
-                + (Math.min(newLines.size(), newEnd + 3) - start) + " @@");
-        for (var i = start; i < prefix; i++) {
-            append(out, " ", oldLines.get(i));
+        var cursor = 0;
+        var old = 0;
+        var next = 0;
+        while (cursor < edits.size()) {
+            var change = cursor;
+            while (change < edits.size() && edits.get(change).kind() == ' ') {
+                change++;
+            }
+            if (change == edits.size()) {
+                break;
+            }
+            final var start = Math.max(cursor, change - 3);
+            var lastChange = change;
+            for (var i = change + 1; i < edits.size() && i - lastChange <= 7; i++) {
+                if (edits.get(i).kind() != ' ') {
+                    lastChange = i;
+                }
+            }
+            final var end = Math.min(edits.size(), lastChange + 4);
+            while (cursor < start) {
+                final var kind = edits.get(cursor++).kind();
+                old += kind == '+' ? 0 : 1;
+                next += kind == '-' ? 0 : 1;
+            }
+            final var oldStart = old;
+            final var newStart = next;
+            for (var i = start; i < end; i++) {
+                final var kind = edits.get(i).kind();
+                old += kind == '+' ? 0 : 1;
+                next += kind == '-' ? 0 : 1;
+            }
+            final var oldCount = old - oldStart;
+            final var newCount = next - newStart;
+            out.add("@@ -" + (oldCount == 0 ? oldStart : oldStart + 1) + "," + oldCount + " +"
+                    + (newCount == 0 ? newStart : newStart + 1) + "," + newCount + " @@");
+            var run = 0;
+            char previous = ' ';
+            for (var i = start; i < end; i++) {
+                final var edit = edits.get(i);
+                run = edit.kind() == previous ? run + 1 : 1;
+                previous = edit.kind();
+                if (edit.kind() == ' ' || run <= 110) {
+                    append(out, String.valueOf(edit.kind()), edit.line());
+                } else if (run == 111) {
+                    out.add(edit.kind() == '-' ? "... deletions truncated" : "... additions truncated");
+                }
+            }
+            cursor = end;
         }
-        for (var i = prefix; i < oldEnd && i - prefix < 110; i++) {
-            append(out, "-", oldLines.get(i));
-        }
-        if (oldEnd - prefix > 110) {
-            out.add("... deletions truncated");
-        }
-        for (var i = prefix; i < newEnd && i - prefix < 110; i++) {
-            append(out, "+", newLines.get(i));
-        }
-        if (newEnd - prefix > 110) {
-            out.add("... additions truncated");
-        }
-        for (var i = newEnd; i < Math.min(newLines.size(), newEnd + 3) && out.size() < MAX_OUTPUT_LINES; i++) {
-            append(out, " ", newLines.get(i));
-        }
-        if (out.size() >= MAX_OUTPUT_LINES) {
+        if (out.size() > MAX_OUTPUT_LINES) {
+            var keep = MAX_OUTPUT_LINES - 1;
+            // Never separate an unterminated source line from its EOF annotation.
+            if (out.get(keep).equals("\\ No newline at end of file")) {
+                keep--;
+            }
+            out.subList(keep, out.size()).clear();
             out.add("... diff truncated");
         }
         return List.copyOf(out);
     }
+
+    private record Edit(char kind, Line line) {}
 
     private static void append(final List<String> out, final String prefix, final Line line) {
         out.add(prefix + line.text());
