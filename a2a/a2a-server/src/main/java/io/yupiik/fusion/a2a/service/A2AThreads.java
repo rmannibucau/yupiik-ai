@@ -17,6 +17,7 @@ package io.yupiik.fusion.a2a.service;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
+import io.yupiik.fusion.framework.build.api.lifecycle.Init;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
@@ -50,9 +51,10 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 @ApplicationScoped
 public class A2AThreads {
-    private final ExecutorService executor;
+    private ExecutorService executor;
 
-    public A2AThreads() {
+    @Init
+    public void init() {
         final var counter = new AtomicLong();
         final ThreadFactory factory = task -> Thread.ofVirtual()
                 .name("fusion-a2a-" + counter.incrementAndGet())
@@ -79,6 +81,8 @@ public class A2AThreads {
 
     @Destroy
     public void close() {
-        executor.close();
+        if (executor != null) {
+            executor.close();
+        }
     }
 }

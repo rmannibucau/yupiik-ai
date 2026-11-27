@@ -176,6 +176,7 @@ class PushNotifierTest {
     @Test
     void aTaskWithoutAnyWebhookCostsNothing(@Fusion final JsonMapper jsons) {
         final var threads = new A2AThreads();
+        threads.init();
         final var notifier = new PushNotifier(jsons, Configurations.defaults(), threads);
         try {
             final var task = new A2ATask("t-1", "c-1", null, null, Clock.systemUTC());
@@ -202,6 +203,7 @@ class PushNotifierTest {
      */
     private Void deliver(final JsonMapper jsons, final TaskPushNotificationConfig config) {
         final var threads = new A2AThreads();
+        threads.init();
         final var notifier = new PushNotifier(
                 jsons, Configurations.configuration().pushTimeout("PT1S").build(), threads);
         try {
