@@ -171,17 +171,22 @@ describe('mounted external-store chat integration', () => {
   });
 
   it('renders captured server speaker labels once per feedback and keeps them through completion and replay', async () => {
-    const user = event('user', 'question');
+    const render = () => act(() => root.render(<MemoryRouter><ChatPage activeSession="test" openSession={() => {}} windowBlocks={4} /></MemoryRouter>));
+    const user = event('user', 'question', { speakerLabel: '[10:00:00] Mixed User' });
     state.events = [user,
       event('feedback-started', 'thinking', { startedAt: 1000, speakerLabel: '[10:00:01] model' }),
       event('thinking-delta', 'reason'),
       event('feedback-started', 'text', { startedAt: 2000, speakerLabel: '[10:00:02] model' }),
       event('text-delta', 'answer')];
     render(); await settle();
-    const heading = [...host.querySelectorAll('div')].find(entry => entry.textContent === '[10:00:02] model')!;
-    expect(heading).toBeDefined();
-    expect(heading.classList.contains('opacity-60')).toBe(true);
-    expect(host.textContent).toContain('[10:00:01] model');
+    const heading = host.querySelector('.yca-turn-assistant .yca-speaker-label')!;
+    expect(heading.textContent).toBe('[10:00:02] model');
+    expect(heading.classList.contains('opacity-60')).toBe(false);
+    const labels = [...host.querySelectorAll('.yca-speaker-label')];
+    expect(labels.map(label => label.textContent)).toEqual(['[10:00:00] Mixed User', '[10:00:01] model', '[10:00:02] model']);
+    expect(labels.every(label => label.className === 'yca-speaker-label')).toBe(true);
+    expect(labels[0].closest('.yca-turn-user')).not.toBeNull();
+    expect(heading.closest('.yca-turn-assistant')).not.toBeNull();
     state.events = [...state.events, event('text-delta', ' complete'), event('turn-done', 'answer complete')];
     render(); await settle();
     expect([...host.querySelectorAll('div')].find(entry => entry.textContent === '[10:00:02] model')).toBe(heading);
@@ -315,6 +320,32 @@ describe('mounted external-store chat integration', () => {
     act(() => earlier.click()); await settle();
     expect(host.textContent).toContain('first answer');
     expect(JSON.stringify(state.events)).toBe(before);
+  });
+  it('navigates into locally windowed prompts and pauses Follow without mutating history', async () => {
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      return { width: 1024, top: this.dataset.ycaKind === 'user' && this.textContent?.includes('first') ? -100 : 0, bottom: 100 } as DOMRect;
+    });
+    state.events = [event('user', 'first'), event('text-delta', 'first answer'), event('turn-done', ''), event('user', 'last'), event('text-delta', 'last answer')];
+    render(); await settle();
+    const before = JSON.stringify(state.events);
+    expect(host.textContent).not.toContain('first answer');
+    const previous = host.querySelector<HTMLButtonElement>('[aria-label="Previous user message"]')!;
+    expect(previous.disabled).toBe(false);
+    act(() => previous.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    expect(host.textContent).toContain('first answer');
+    expect(button('○ Follow')).toBeDefined();
+    expect(host.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(JSON.stringify(state.events)).toBe(before);
+  });
+  it('contains absolutely positioned accessible todo status inside the sidebar scroll pane', async () => {
+    state.todos = [{ content: 'Sidebar todo', status: 'pending' }];
+    render(); await settle();
+    const pane = host.querySelector('.overflow-y-auto.border-l')!;
+    expect(pane.querySelector('.sr-only')).not.toBeNull();
+    // Chrome layout coverage includes this absolute descendant: without a positioned scroll
+    // container its overflow escapes to the document even though the sidebar itself scrolls.
+    expect(pane.classList.contains('relative')).toBe(true);
   });
   it('selects a slash completion with Tab without dispatching it', async () => {
     render(); await settle(); type('/he');

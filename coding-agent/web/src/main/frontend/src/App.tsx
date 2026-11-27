@@ -188,7 +188,7 @@ export function App() {
   }, [navigate]);
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="yca-app-shell">
       <TabBar
         tabs={tabs}
         active={activeSession}
@@ -196,7 +196,7 @@ export function App() {
         onClose={closeTab}
         onCreate={createSession}
       />
-      <div className="flex-1 overflow-hidden">
+      <div className="yca-app-content">
         <Routes>
           <Route path="/" element={<SessionsPage openSession={openSession} />} />
           <Route
@@ -278,8 +278,8 @@ function TabBar({
   };
 
   return (
-    <div className="relative flex items-center gap-1 border-b px-2 py-1" style={{ borderColor: 'var(--yca-border)' }}>
-      <div ref={menuRef} className="relative">
+    <div className="relative flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1" style={{ borderColor: 'var(--yca-border)' }}>
+      <div ref={menuRef} className="relative shrink-0">
         <div
           className="flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-sm hover:bg-white/5"
           onMouseMove={(e) => setTooltip({ id: '__sessions', title: 'Sessions', x: e.clientX, y: e.clientY + 16 })}
@@ -314,46 +314,48 @@ function TabBar({
           </div>
         )}
       </div>
-      <div className="mx-1 h-4 w-px" style={{ background: 'var(--yca-border)' }} />
-      {tabs.map((tab) => (
-        <div
-          key={tab.id}
-          className={`flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-sm ${
-            active === tab.id ? 'bg-white/10' : ''
-          }`}
-          onMouseMove={(e) => setTooltip({ id: tab.id, title: tab.title, x: e.clientX, y: e.clientY + 16 })}
-          onMouseLeave={() => setTooltip(null)}
-          onClick={() => {
-            onSelect(tab.id);
-            setTooltip(null);
-          }}
-          title={tab.title}
-        >
-          <span
-            className="text-xs font-bold"
-            style={{
-              color: tab.mode === 'build' ? 'var(--yca-build)' : 'var(--yca-plan)',
+      <div className="mx-1 h-4 w-px shrink-0" style={{ background: 'var(--yca-border)' }} />
+      <div className="yca-session-tabs" role="group" aria-label="Open sessions">
+        {tabs.map((tab) => (
+          <div
+            key={tab.id}
+            className={`flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-sm ${
+              active === tab.id ? 'bg-white/10' : ''
+            }`}
+            onMouseMove={(e) => setTooltip({ id: tab.id, title: tab.title, x: e.clientX, y: e.clientY + 16 })}
+            onMouseLeave={() => setTooltip(null)}
+            onClick={() => {
+              onSelect(tab.id);
+              setTooltip(null);
             }}
+            title={tab.title}
           >
-            {tab.mode === 'build' ? '◆' : '▪'}
-          </span>
-          <span className="max-w-40 truncate">{tab.title}</span>
-          {active === tab.id && (
-            <button
-              className="ml-1 text-muted hover:text-[var(--yca-error)]"
-              onClick={(e) => {
-                e.stopPropagation();
-                onClose(tab.id);
+            <span
+              className="text-xs font-bold"
+              style={{
+                color: tab.mode === 'build' ? 'var(--yca-build)' : 'var(--yca-plan)',
               }}
             >
-              ×
-            </button>
-          )}
-        </div>
-      ))}
+              {tab.mode === 'build' ? '◆' : '▪'}
+            </span>
+            <span className="max-w-40 truncate">{tab.title}</span>
+            {active === tab.id && (
+              <button
+                className="ml-1 text-muted hover:text-[var(--yca-error)]"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClose(tab.id);
+                }}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
       <button
         onClick={onCreate}
-        className="ml-1 rounded border px-2 py-0.5 text-sm hover:bg-white/5"
+        className="ml-1 shrink-0 whitespace-nowrap rounded border px-2 py-0.5 text-sm hover:bg-white/5"
         style={{ borderColor: 'var(--yca-border)', color: 'var(--yca-primary)' }}
         title="Open a new session"
       >
@@ -361,10 +363,14 @@ function TabBar({
       </button>
       {tooltip && (
         <div
-          className="pointer-events-none absolute z-50 rounded border px-2 py-1 text-xs shadow-lg"
+          className="pointer-events-none fixed z-50 rounded border px-2 py-1 text-xs shadow-lg"
           style={{
-            left: tooltip.x,
-            top: tooltip.y,
+            left: Math.max(8, Math.min(tooltip.x, window.innerWidth - 256)),
+            top: Math.max(8, Math.min(tooltip.y, window.innerHeight - 80)),
+            maxWidth: 'min(240px, calc(100vw - 16px))',
+            maxHeight: `calc(100dvh - ${Math.max(8, Math.min(tooltip.y, window.innerHeight - 80)) + 8}px)`,
+            overflow: 'auto',
+            overflowWrap: 'anywhere',
             background: 'var(--yca-panel)',
             borderColor: 'var(--yca-border)',
             color: 'var(--yca-text)',

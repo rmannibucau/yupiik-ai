@@ -129,7 +129,38 @@ html,
 body,
 #root {
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   margin: 0;
+}
+
+/* Size the shell to the visible viewport; scrolling belongs to the routed panes. */
+#root {
+  height: 100vh;
+  height: 100dvh;
+}
+.yca-app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.yca-app-content {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.yca-session-tabs {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  gap: 0.25rem;
+  overflow-x: auto;
+}
+.yca-session-tabs > * {
+  flex-shrink: 0;
 }
 
 body {
@@ -154,6 +185,18 @@ body {
 }
 .yca-turn-assistant {
   --yca-turn-tone: var(--yca-accent);
+}
+
+.yca-speaker-label {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1.5;
+  letter-spacing: normal;
+  text-transform: none;
+  overflow-wrap: anywhere;
+  color: var(--yca-turn-tone, var(--yca-accent));
 }
 
 /* A fixed label column keeps metadata dense without squeezing long values out of the sidebar. */

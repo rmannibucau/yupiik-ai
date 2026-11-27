@@ -6,6 +6,7 @@ import type { DiffMode } from '../assistant/tools/DiffViewer';
 import { VisibilityMenu, type Visibility } from '../components/VisibilityMenu';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { SessionMetadata } from '../components/SessionMetadata';
+import { UserMessageNavigation } from '../components/UserMessageNavigation';
 import { call } from '../api/rpc';
 import { SessionRequests, useInteractiveRequests, type RequestState } from '../assistant/actions';
 import { useSessionStream, type WebEvent, type SessionStatus } from '../api/useSessionStream';
@@ -882,6 +883,14 @@ export function ChatPage({
         >
           {follow ? '● Follow' : '○ Follow'}
         </button>
+        <UserMessageNavigation key={sessionId} viewportRef={scrollRef} historyRef={eventLogRef}
+          disabled={initializing} revision={`${events.length}:${moreReplayExists}`}
+          onNavigate={() => {
+            window.clearTimeout(loadEarlierTimer.current);
+            userScrollIntentRef.current = false;
+            followRef.current = false;
+            setFollow(false);
+          }} />
         <VisibilityMenu label="Tools" key={`tools-${sessionId}`} value={toolVisibility} onChange={value => {
           const command = { hidden: 'hide', collapsed: 'collapse', shown: 'show' }[value];
           void call('session.slash', { id: sessionId, text: `/tool-output ${command}` }).catch(() => undefined);
@@ -996,7 +1005,7 @@ export function ChatPage({
               title="Drag to resize sidebar"
             />
             <div
-              className="w-full overflow-y-auto border-l p-3 text-sm"
+              className="relative w-full overflow-y-auto border-l p-3 text-sm"
               style={{ borderColor: 'var(--yca-border)', background: 'var(--yca-panel)' }}
             >
               <Sidebar
@@ -1622,7 +1631,7 @@ export function latestTranscriptMessage(events: ReadonlyArray<{ type: string; me
   return null;
 }
 
-export type EventLogHandle = { loadEarlier: () => void; canLoadEarlier: () => boolean };
+export type EventLogHandle = { loadEarlier: () => Promise<void>; canLoadEarlier: () => boolean; cancelAnchor: () => void };
 const GlobalToolCollapse = createContext(true);
 const GlobalDiffMode = createContext<DiffMode>('auto');
 const GlobalThoughtCollapse = createContext(true);
@@ -1747,6 +1756,7 @@ export const EventLog = memo(
         () => ({
           loadEarlier,
           canLoadEarlier: () => extended || hasServerHistory,
+          cancelAnchor: () => { anchorRef.current = null; },
         }),
         [loadEarlier, extended, hasServerHistory],
       );
@@ -1839,7 +1849,7 @@ const BlockView = memo(function BlockView({ block, globalCollapsed }: { block: B
   if (block.kind === 'thought') {
     return (
       <div>
-        {block.speakerLabel && <div className="mb-1 text-xs opacity-60">{block.speakerLabel}</div>}
+        {block.speakerLabel && <div className="yca-speaker-label">{block.speakerLabel}</div>}
         <Reasoning streaming={block.writing === true} manualOpen={userOverride === null ? !thoughtsCollapsed : userOverride === 'expanded'} onManualOpenChange={changeOverride}>
           <Markdown content={block.content} writing={block.writing} variant="thought" />
         </Reasoning>
@@ -1851,7 +1861,7 @@ const BlockView = memo(function BlockView({ block, globalCollapsed }: { block: B
       <div
         className="yca-turn yca-turn-user px-3 py-1.5 text-[15px]"
       >
-        <span className="mb-0.5 block text-xs font-bold uppercase tracking-wide" style={{ color: 'var(--yca-primary)' }}>
+        <span className="yca-speaker-label">
           {block.speakerLabel ?? 'You'}
         </span>
         <Markdown content={block.content} writing={block.writing} variant="user" />
@@ -1882,7 +1892,7 @@ const BlockView = memo(function BlockView({ block, globalCollapsed }: { block: B
     <div
       className="yca-turn yca-turn-assistant px-4 py-2.5 text-[15px]"
     >
-      {block.speakerLabel && <div className="mb-1 text-xs opacity-60">{block.speakerLabel}</div>}
+      {block.speakerLabel && <div className="yca-speaker-label">{block.speakerLabel}</div>}
       <Markdown content={block.content} writing={block.writing} />
     </div>
   );
