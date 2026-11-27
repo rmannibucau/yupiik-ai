@@ -374,7 +374,7 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     }
 
     /**
-     * Binds a fresh per-stream tool-call coalescing map to {@link #mapEvent(SseParser.Event, Map)}:
+     * Binds fresh per-stream tool-call and reasoning state to the event mapper:
      * the map is created ONCE and captured by the returned mapper, so every event of THIS stream (and only
      * this stream) shares the same bookkeeping while concurrently-streaming calls on the shared dialect can
      * never observe each other's state.
@@ -383,7 +383,8 @@ public class OpenAIResponsesDialect extends AbstractDialect {
      */
     private Function<SseParser.Event, List<LlmStreamEvent>> mapEventCapture() {
         final var streamArgState = new LinkedHashMap<Integer, MutableToolCallState>();
-        return event -> mapEvent(event, streamArgState);
+        final var reasoningState = new MutableReasoningState();
+        return event -> mapEvent(event, streamArgState, reasoningState);
     }
 
     /**
@@ -839,7 +840,9 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     }
 
     private List<LlmStreamEvent> mapEvent(
-            final SseParser.Event event, final Map<Integer, MutableToolCallState> streamArgState) {
+            final SseParser.Event event,
+            final Map<Integer, MutableToolCallState> streamArgState,
+            final MutableReasoningState reasoningState) {
         try {
             final var type = event.event() == null ? "" : event.event();
             if (event.data() == null) {
@@ -854,11 +857,16 @@ public class OpenAIResponsesDialect extends AbstractDialect {
                         result.add(new LlmStreamEvent.TextDelta(text));
                     }
                 }
+                case "response.reasoning_summary_part.added" -> reasoningState.observePart(root);
                 case "response.reasoning_text.delta", "response.reasoning_summary_text.delta" -> {
                     // reasoning models stream either the full reasoning text or (more
                     // commonly on gateways) only its summary: both are the model thinking
                     final var text = str(root.get("delta"));
                     if (text != null && !text.isEmpty()) {
+                        reasoningState.observePart(root);
+                        if (reasoningState.startText()) {
+                            result.add(new LlmStreamEvent.ReasoningDelta("\n\n"));
+                        }
                         result.add(new LlmStreamEvent.ReasoningDelta(text));
                     }
                 }
@@ -971,6 +979,37 @@ public class OpenAIResponsesDialect extends AbstractDialect {
         }
     }
 
+    /** Retains structural boundaries without inserting whitespace between chunks of the same part. */
+    private static final class MutableReasoningState {
+        private Object item;
+        private Integer part;
+        private boolean textSeen;
+        private boolean separatorPending;
+
+        private void observePart(final Map<String, Object> root) {
+            final var nextItem = root.get("item_id") != null ? root.get("item_id") : root.get("output_index");
+            final var index = root.get("summary_index") instanceof Number summary ? summary : root.get("content_index");
+            final var nextPart = index instanceof Number number ? number.intValue() : null;
+            final var itemChanged = nextItem != null && item != null && !nextItem.equals(item);
+            if (textSeen && (itemChanged || (nextPart != null && part != null && !nextPart.equals(part)))) {
+                separatorPending = true;
+            }
+            if (nextItem != null) {
+                item = nextItem;
+            }
+            if (itemChanged || nextPart != null) {
+                part = nextPart;
+            }
+        }
+
+        private boolean startText() {
+            textSeen = true;
+            final var separate = separatorPending;
+            separatorPending = false;
+            return separate;
+        }
+    }
+
     private static String streamErrorMessage(final Map<String, Object> root) {
         final var source = root.get("response") instanceof Map<?, ?> response ? response : root;
         final var error = source.get("error") instanceof Map<?, ?> details ? details : root;
@@ -984,7 +1023,7 @@ public class OpenAIResponsesDialect extends AbstractDialect {
 
     /**
      * Per-output-index coalescing state for a streaming Responses tool call, keyed by output index in
-     * {@link #mapEvent(SseParser.Event, Map)}. Tracks the best known neutral tool-call id (an
+     * the event mapper. Tracks the best known neutral tool-call id (an
      * authoritative {@code call_id} from a function_call item wins over the provisional {@code item_id}
      * carried by argument-delta events) and whether nonempty argument content has already been delivered,
      * so the completion events only emit assembled arguments as a fallback and never double-append.

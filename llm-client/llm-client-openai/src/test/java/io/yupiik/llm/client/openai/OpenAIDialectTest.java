@@ -1533,4 +1533,72 @@ class OpenAIDialectTest {
         assertEquals("openai-completions", completions.name());
         assertEquals("openai-responses", responses.name());
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"summary", "summary-with-boundaries", "output-index", "full"})
+    void responsesDialectSeparatesReasoningParts(final String variant, final JsonMapper mapper) throws Exception {
+        final var summary = !"full".equals(variant);
+        final var deltaType = summary ? "response.reasoning_summary_text.delta" : "response.reasoning_text.delta";
+        final var indexKey = summary ? "summary_index" : "content_index";
+        final var itemKey = "output-index".equals(variant) ? "output_index" : "item_id";
+        final var wireEvents = new ArrayList<Map<String, Object>>();
+        final var texts =
+                List.of("Choosing gateway ", "Awaiter", "Refining delivery bus", "Refining JsonOnlyModule tests");
+        for (var i = 0; i < texts.size(); i++) {
+            final var part = i < 2 ? 0 : 1;
+            final var output = i < 3 ? 0 : 1;
+            final Object item = "output-index".equals(variant) ? output : "rs_" + output;
+            if ("summary-with-boundaries".equals(variant) && i != 1) {
+                wireEvents.add(Map.of(
+                        "type",
+                        "response.reasoning_summary_part.added",
+                        itemKey,
+                        item,
+                        indexKey,
+                        part,
+                        "part",
+                        Map.of("type", "summary_text", "text", "")));
+            }
+            // An empty fragment must not consume the boundary or emit a separator on its own.
+            wireEvents.add(Map.of("type", deltaType, itemKey, item, indexKey, part, "delta", ""));
+            wireEvents.add(Map.of("type", deltaType, itemKey, item, indexKey, part, "delta", texts.get(i)));
+            wireEvents.add(Map.of(
+                    "type",
+                    summary ? "response.reasoning_summary_text.done" : "response.reasoning_text.done",
+                    itemKey,
+                    item,
+                    indexKey,
+                    part,
+                    "text",
+                    texts.get(i)));
+        }
+        wireEvents.add(Map.of("type", "response.completed", "response", Map.of("output", List.of())));
+        final var sse = new StringBuilder();
+        for (final var event : wireEvents) {
+            sse.append("event: ").append(event.get("type")).append('\n');
+            sse.append("data: ").append(mapper.toString(event)).append("\n\n");
+        }
+        server.createContext("/v1/responses", exchange -> respond(exchange, 200, "text/event-stream", sse.toString()));
+        server.start();
+        final var dialect = new OpenAIResponsesDialect(
+                mapper,
+                client,
+                ProviderSpec.of("http://localhost:" + server.getAddress().getPort() + "/v1/responses", "sk-test"));
+        // Reusing the dialect must not carry the final part of one request into the next stream.
+        for (var attempt = 0; attempt < 2; attempt++) {
+            final var publisher = dialect.stream(request(true), () -> false)
+                    .toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+            assertEquals(
+                    List.of(
+                            new LlmStreamEvent.ReasoningDelta("Choosing gateway "),
+                            new LlmStreamEvent.ReasoningDelta("Awaiter"),
+                            new LlmStreamEvent.ReasoningDelta("\n\n"),
+                            new LlmStreamEvent.ReasoningDelta("Refining delivery bus"),
+                            new LlmStreamEvent.ReasoningDelta("\n\n"),
+                            new LlmStreamEvent.ReasoningDelta("Refining JsonOnlyModule tests"),
+                            new LlmStreamEvent.End("stop", Usage.EMPTY)),
+                    collect(publisher));
+        }
+    }
 }
