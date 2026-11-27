@@ -25,16 +25,24 @@ import io.yupiik.ia.agent.core.codegraph.GraphModel;
 import io.yupiik.ia.agent.core.codegraph.JavaGraphParser;
 import io.yupiik.ia.agent.core.testutil.JavacWarmup;
 import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -76,6 +84,110 @@ class SpawnedJvmGraphParserTest {
         final var f = SpawnedJvmGraphParser.class.getDeclaredField(field);
         f.setAccessible(true);
         f.set(target, value);
+    }
+
+    @Test
+    void timeoutReapsNoisyChildBeforeDeletingOutput() throws Exception {
+        assertChildCleanup(false);
+    }
+
+    @Test
+    void failedAssemblyRemovesPartialJar() throws Exception {
+        final var scratch = tempDir.resolve("failed-assembly");
+        final var parser = configured(
+                new JdkLocator(),
+                scratch,
+                ParserClassSet::resourceStream,
+                60,
+                List.of("missing-parser-class.class"),
+                false);
+
+        assertFalse(parser.available());
+        assertFalse(Files.exists(scratch.resolve("parser.jar.tmp")));
+        assertFalse(Files.exists(scratch.resolve("parser.jar")));
+    }
+
+    @Test
+    void interruptionReapsChildBeforeDeletingOutputAndPreservesInterrupt() throws Exception {
+        assertChildCleanup(true);
+    }
+
+    private void assertChildCleanup(final boolean interrupt) throws Exception {
+        final var scratch = Files.createDirectory(tempDir.resolve("lifecycle"));
+        final var fixture = SpawnedParserLifecycleMain.class;
+        final var resource = fixture.getName().replace('.', '/') + ".class";
+        try (final var jar = new JarOutputStream(Files.newOutputStream(scratch.resolve("parser.jar")));
+                final var in = fixture.getResourceAsStream("/" + resource)) {
+            assertNotNull(in);
+            jar.putNextEntry(new JarEntry(resource));
+            in.transferTo(jar);
+            jar.closeEntry();
+        }
+        final var parser = configured(
+                new JdkLocator() {
+                    @Override
+                    public Path locate() {
+                        return Path.of(System.getProperty("java.home"), "bin", "java");
+                    }
+                },
+                scratch,
+                p -> null,
+                interrupt ? 60L : 2L,
+                List.of(resource),
+                false);
+        set(parser, "mainClass", fixture.getName());
+        set(parser, "javacOptions", List.of());
+        set(parser, "availabilityResolved", true);
+        set(parser, "availableValue", true);
+
+        try (final var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(5_000);
+            final var src = tempDir.resolve(Integer.toString(server.getLocalPort()));
+            final var result = new CompletableFuture<GraphModel>();
+            final var interrupted = new AtomicBoolean();
+            final var caller = Thread.ofPlatform().unstarted(() -> {
+                try {
+                    final var model = parser.parse(src);
+                    interrupted.set(Thread.currentThread().isInterrupted());
+                    result.complete(model);
+                } catch (final Throwable error) {
+                    result.completeExceptionally(error);
+                }
+            });
+            ProcessHandle child = null;
+            caller.start();
+            try {
+                final Path output;
+                try (final var socket = server.accept();
+                        final var in = new DataInputStream(socket.getInputStream())) {
+                    socket.setSoTimeout(5_000);
+                    child = ProcessHandle.of(in.readLong()).orElseThrow();
+                    output = Path.of(in.readUTF());
+                    socket.getOutputStream().write(interrupt ? 0 : 1);
+                    assertTrue(in.readBoolean(), "child must get past more than a pipe buffer of stdout and stderr");
+                    assertTrue(child.isAlive());
+                    if (interrupt) {
+                        caller.interrupt();
+                    }
+                    // Keep the socket open: EOF would let the fixture exit instead of exercising cleanup.
+                    assertTrue(result.get(5, TimeUnit.SECONDS).symbols().isEmpty());
+                    assertEquals(interrupt, interrupted.get());
+                    assertFalse(child.isAlive(), "parse must reap the child before returning");
+                    assertFalse(Files.exists(output), "the result must be deleted only after the child is dead");
+                }
+                try (final var entries = Files.list(scratch)) {
+                    assertFalse(entries.anyMatch(p -> p.getFileName().toString().startsWith("scg-")));
+                }
+            } finally {
+                caller.interrupt();
+                if (child != null && child.isAlive()) {
+                    child.destroyForcibly();
+                    child.onExit().get(5, TimeUnit.SECONDS);
+                }
+                caller.join(5_000);
+                assertFalse(caller.isAlive(), "parser call must not remain blocked on child stderr");
+            }
+        }
     }
 
     @Test

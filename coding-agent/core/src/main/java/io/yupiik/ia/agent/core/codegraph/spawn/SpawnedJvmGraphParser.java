@@ -28,11 +28,13 @@ import io.yupiik.ia.agent.core.configuration.StructuralCodeGraphConfiguration;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -40,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.jar.Attributes;
@@ -234,21 +237,53 @@ public class SpawnedJvmGraphParser implements GraphParser {
             for (final var file : files) {
                 command.add(file.toAbsolutePath().toString());
             }
-            final var process = new ProcessBuilder(command).start();
-            final boolean done = process.waitFor(spawnTimeoutSeconds, TimeUnit.SECONDS);
-            final String err = new String(process.getErrorStream().readAllBytes(), UTF_8);
-            if (!done) {
-                process.destroyForcibly();
-                warnSkipped("timed out after " + spawnTimeoutSeconds + "s" + suffix(err));
-                return empty(files);
+            final var process = new ProcessBuilder(command)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            try {
+                // Drain concurrently so a full stderr pipe cannot stall the child. Retain only a bounded prefix.
+                final var error = new AtomicReference<>("");
+                final var drain = Thread.ofVirtual().unstarted(() -> {
+                    try (final var stream = process.getErrorStream()) {
+                        error.set(new String(stream.readNBytes(16 * 1024), UTF_8));
+                        stream.transferTo(OutputStream.nullOutputStream());
+                    } catch (final IOException ignored) {
+                        // Diagnostics are best effort; cleanup can close the pipe.
+                    }
+                });
+                drain.start();
+                final boolean done;
+                try {
+                    done = process.waitFor(spawnTimeoutSeconds, TimeUnit.SECONDS);
+                } finally {
+                    // Reap before touching the result or deleting it: a live child can recreate the file.
+                    terminate(process);
+                }
+                // Do not let inherited pipe handles extend the parser's timeout indefinitely.
+                drain.join(Duration.ofSeconds(1));
+                final var err = error.get();
+                if (!done) {
+                    warnSkipped("timed out after " + spawnTimeoutSeconds + "s" + suffix(err));
+                    return empty(files);
+                }
+                if (process.exitValue() != 0) {
+                    throw new IOException("the parser JVM exited with " + process.exitValue() + suffix(err));
+                }
+                if (!Files.isRegularFile(tmpOut) || Files.size(tmpOut) == 0) {
+                    throw new IOException("the parser JVM produced no output" + suffix(err));
+                }
+                return readOutput(tmpOut);
+            } finally {
+                terminate(process);
+                final var stdin = process.getOutputStream();
+                final var stdout = process.getInputStream();
+                final var stderr = process.getErrorStream();
+                try (stdin;
+                        stdout;
+                        stderr) {
+                    // All three streams belong to this invocation, including on interruption or startup failure.
+                }
             }
-            if (process.exitValue() != 0) {
-                throw new IOException("the parser JVM exited with " + process.exitValue() + suffix(err));
-            }
-            if (!Files.isRegularFile(tmpOut) || Files.size(tmpOut) == 0) {
-                throw new IOException("the parser JVM produced no output" + suffix(err));
-            }
-            return readOutput(tmpOut);
         } finally {
             Files.deleteIfExists(tmpOut);
         }
@@ -257,6 +292,28 @@ public class SpawnedJvmGraphParser implements GraphParser {
     private static String suffix(final String err) {
         final var t = err == null ? "" : err.strip();
         return t.isEmpty() ? "" : "; child stderr: " + t;
+    }
+
+    private static void terminate(final Process process) {
+        boolean interrupted = false;
+        try {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
+            while (true) {
+                try {
+                    process.waitFor();
+                    return;
+                } catch (final InterruptedException e) {
+                    // Cleanup must finish before the caller can remove the child's output file.
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     private void warnSkipped(final String reason) {
@@ -297,20 +354,24 @@ public class SpawnedJvmGraphParser implements GraphParser {
             final var manifest = new Manifest();
             manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
             manifest.getMainAttributes().putValue(FINGERPRINT_ATTRIBUTE, current);
-            try (final var out = new JarOutputStream(Files.newOutputStream(tmp), manifest)) {
-                for (final var piece : classPieces) {
-                    try (final var from = classResource.apply(piece)) {
-                        if (from == null) {
-                            throw new IOException("Missing bundled parser class resource: '" + piece + "'");
+            try {
+                try (final var out = new JarOutputStream(Files.newOutputStream(tmp), manifest)) {
+                    for (final var piece : classPieces) {
+                        try (final var from = classResource.apply(piece)) {
+                            if (from == null) {
+                                throw new IOException("Missing bundled parser class resource: '" + piece + "'");
+                            }
+                            final var data = from.readAllBytes();
+                            out.putNextEntry(new JarEntry(piece));
+                            out.write(data);
+                            out.closeEntry();
                         }
-                        final var data = from.readAllBytes();
-                        out.putNextEntry(new JarEntry(piece));
-                        out.write(data);
-                        out.closeEntry();
                     }
                 }
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
             }
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         }
     }
 

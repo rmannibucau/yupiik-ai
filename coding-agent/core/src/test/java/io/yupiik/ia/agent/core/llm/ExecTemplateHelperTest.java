@@ -22,10 +22,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.framework.handlebars.HandlebarsCompiler;
 import io.yupiik.fusion.framework.handlebars.helper.HelperContext;
 import io.yupiik.fusion.framework.handlebars.spi.Template;
-import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Unit tests for the {@code {{exec}}} handlebars helper (core-side, used by provider
@@ -53,23 +55,23 @@ class ExecTemplateHelperTest {
     }
 
     @Test
-    void ttlCachesAcrossRenders() throws Exception {
+    void ttlCachesAcrossRenders(@TempDir final Path tempDir) throws Exception {
         final var marker = "exec-ttl-" + System.nanoTime() + ".tmp";
-        final var tf = File.createTempFile(marker, ".txt");
+        final var tf = Files.createTempFile(tempDir, marker, ".txt").toFile();
         try {
             final var cmd = "printf x >> " + tf.getAbsolutePath() + " && wc -c < " + tf.getAbsolutePath();
             final var template = compile("{{exec \"exec_options=ttl=60\" \"sh\" \"-c\" \"" + cmd + "\"}}");
             assertEquals("1", template.render(Map.of()).strip());
             assertEquals("1", template.render(Map.of()).strip(), "the second render must hit the TTL cache");
         } finally {
-            tf.delete();
+            Files.deleteIfExists(tf.toPath());
         }
     }
 
     @Test
-    void ttlExpiryReSpawns() throws Exception {
+    void ttlExpiryReSpawns(@TempDir final Path tempDir) throws Exception {
         final var marker = "exec-ttl-exp-" + System.nanoTime() + ".tmp";
-        final var tf = File.createTempFile(marker, ".txt");
+        final var tf = Files.createTempFile(tempDir, marker, ".txt").toFile();
         try {
             final var cmd = "printf x >> " + tf.getAbsolutePath() + " && wc -c < " + tf.getAbsolutePath();
             final var helper = new ExecTemplateHelper();
@@ -92,21 +94,21 @@ class ExecTemplateHelperTest {
             assertEquals("2", template.render(Map.of()).strip(), "after expiry the command must re-run");
             assertEquals("2", template.render(Map.of()).strip(), "the refreshed entry must be cached again");
         } finally {
-            tf.delete();
+            Files.deleteIfExists(tf.toPath());
         }
     }
 
     @Test
-    void ttlZeroDisablesCaching() throws Exception {
+    void ttlZeroDisablesCaching(@TempDir final Path tempDir) throws Exception {
         final var marker = "exec-ttl-0-" + System.nanoTime() + ".tmp";
-        final var tf = File.createTempFile(marker, ".txt");
+        final var tf = Files.createTempFile(tempDir, marker, ".txt").toFile();
         try {
             final var cmd = "printf x >> " + tf.getAbsolutePath() + " && wc -c < " + tf.getAbsolutePath();
             final var template = compile("{{exec \"sh\" \"-c\" \"" + cmd + "\"}}");
             assertEquals("1", template.render(Map.of()).strip());
             assertEquals("2", template.render(Map.of()).strip(), "no ttl means every render re-executes");
         } finally {
-            tf.delete();
+            Files.deleteIfExists(tf.toPath());
         }
     }
 

@@ -256,13 +256,21 @@ public class JdkLocator {
                     try {
                         Files.createDirectories(cache.getParent());
                         final var tmp = Files.createTempFile(cache.getParent(), "jvm-probe-", ".tmp");
-                        try (final var out = Files.newOutputStream(tmp)) {
-                            probeCache.store(out, "JDK probe cache");
-                        }
                         try {
-                            Files.move(tmp, cache, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                        } catch (final IOException e) {
-                            Files.move(tmp, cache, StandardCopyOption.REPLACE_EXISTING);
+                            try (final var out = Files.newOutputStream(tmp)) {
+                                probeCache.store(out, "JDK probe cache");
+                            }
+                            try {
+                                Files.move(
+                                        tmp,
+                                        cache,
+                                        StandardCopyOption.ATOMIC_MOVE,
+                                        StandardCopyOption.REPLACE_EXISTING);
+                            } catch (final IOException e) {
+                                Files.move(tmp, cache, StandardCopyOption.REPLACE_EXISTING);
+                            }
+                        } finally {
+                            Files.deleteIfExists(tmp);
                         }
                     } catch (final IOException e) {
                         LOGGER.fine("Cannot write JDK probe cache: " + e.getMessage());

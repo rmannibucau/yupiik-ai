@@ -118,6 +118,21 @@ class JdkLocatorTest {
         assertEquals(2, probes.get(), "changed JDK release metadata must invalidate the cached probe");
     }
 
+    @Test
+    void failedCacheReplacementRemovesStagingFile() throws Exception {
+        final var project = Files.createDirectory(tempDir.resolve("blocked-cache-project"));
+        final var cache = Files.createDirectories(project.resolve(".yca/generated/jvm.probe.cache"));
+        final var sentinel = Files.writeString(cache.resolve("sentinel"), "preserve");
+        final var roots = Files.createDirectory(tempDir.resolve("cache-jdks"));
+        final var locator = locatorWith(new JdkLocator.Settings(null, null, project), roots, Map.of("jdk-25", 25));
+
+        assertNotNull(locator.locateJarJdk(), "A cache persistence failure must not prevent JDK selection");
+        assertEquals("preserve", Files.readString(sentinel));
+        try (final var entries = Files.list(cache.getParent())) {
+            assertEquals(List.of(cache), entries.toList(), "Failed persistence must remove its staging file");
+        }
+    }
+
     // --- two-role selection ------------------------------------------------------
 
     @Test
