@@ -28,9 +28,12 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record SummarizerConfiguration(
         @Property(
                 defaultValue = "0",
-                documentation = "Character cap of a single summarizer input chunk (0 = auto: a quarter of the compact "
-                        + "model's usable window, floored at minChunkChars). One chunk is one LLM call, "
-                        + "so large windows compact in a single call; when a summarizer call fails "
+                documentation = "Character cap of a single summarizer input chunk (0 = auto: first combine the "
+                        + "rendered history into one request if its estimated tokens, instructions, prior digest and "
+                        + "focus fit the compact model's usable window with a 20% safety margin and the request's "
+                        + "completion budget reserved as well; otherwise use quarter-window chunks, floored at "
+                        + "minChunkChars). An explicit character cap is never enlarged. A combined request rejected "
+                        + "as too large falls back to the original chunks; when a chunk fails "
                         + "because the input is too large, the cap is halved (down to the floor) and "
                         + "compaction retried.")
         int chunkChars,

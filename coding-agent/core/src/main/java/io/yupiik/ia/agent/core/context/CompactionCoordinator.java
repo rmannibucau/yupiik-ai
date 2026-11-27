@@ -308,6 +308,7 @@ public class CompactionCoordinator {
                     template,
                     chunkCap,
                     effectiveDigestCap(model),
+                    singleRequestInputBudget(template),
                     Math.max(1, summarizerMinChunkChars()),
                     usageTracker == null ? 0 : usageTracker.estimateContext(messages, extraToolTokens)));
         } catch (final IllegalArgumentException e) {
@@ -386,7 +387,7 @@ public class CompactionCoordinator {
         final var input = summaryInput(source.prefix().subList(source.leadingSystemCount(), source.cutoff()));
         while (!cancelled.getAsBoolean()) {
             final var chunks = chunkCompact(input.events(), chunkCap);
-            final var outcome = summarizeReducing(
+            final var outcome = summarizeWithSingleRequest(
                     "speculative compaction",
                     configSystemPrompt(),
                     chunks,
@@ -396,7 +397,8 @@ public class CompactionCoordinator {
                     source.settings(),
                     true,
                     source.requestTemplate(),
-                    source.digestCap());
+                    source.digestCap(),
+                    chunkCap == source.chunkCap() ? source.singleRequestInputBudget() : 0);
             calls += outcome.calls();
             if (cancelled.getAsBoolean()) {
                 return null;
@@ -774,7 +776,7 @@ public class CompactionCoordinator {
                     chunks,
                     summaryInput.priorState(),
                     focus,
-                    chunkCap,
+                    halvings == 0,
                     cancelled,
                     settings,
                     false);
@@ -1226,10 +1228,9 @@ public class CompactionCoordinator {
     }
 
     /**
-     * Summarizes chunked history with a rolling digest, retrying each call with backoff.
-     * When multiple chunks must be summarized, each chunk (including the running digest) is passed
-     * separately (the digest never exceeds {@code digestCap}) so no single call ever exceeds the
-     * compact model's input window. A single chunk is a single LLM call: the common large-window case.
+     * First tries one token-budgeted request when automatic chunks can be combined safely.
+     * Otherwise summarizes the same history with a rolling digest, retrying each call with backoff.
+     * Size rejections fall back to the original chunks, then to the caller's halving recovery.
      */
     private Outcome summarizeReducing(
             final String label,
@@ -1237,11 +1238,13 @@ public class CompactionCoordinator {
             final List<String> chunks,
             final String priorSummary,
             final String focus,
-            final int chunkCap,
+            final boolean allowSingleRequest,
             final BooleanSupplier cancelled,
             final ChatSettings settings,
             final boolean quiet) {
-        return summarizeReducing(
+        final var model = compactModelReference(settings);
+        final var template = summaryRequest(model, systemPrompt, "", settings);
+        return summarizeWithSingleRequest(
                 label,
                 systemPrompt,
                 chunks,
@@ -1250,8 +1253,81 @@ public class CompactionCoordinator {
                 cancelled,
                 settings,
                 quiet,
-                summaryRequest(compactModelReference(settings), systemPrompt, "", settings),
-                effectiveDigestCap(compactModelReference(settings)));
+                template,
+                effectiveDigestCap(model),
+                allowSingleRequest ? singleRequestInputBudget(template) : 0);
+    }
+
+    /**
+     * Keep the existing model-specific output reserve and another 20% uncertainty margin, then
+     * reserve the actual request's completion budget as well. This deliberately conservative bound
+     * is only used to combine automatic chunks, never to enlarge an explicit character cap.
+     */
+    private int singleRequestInputBudget(final ChatCompletionRequest template) {
+        if (usageTracker == null || summarizerChunkChars() > 0) {
+            return 0;
+        }
+        final var output = template.maxTokens() == null ? DEFAULT_SUMMARIZER_MAX_TOKENS : template.maxTokens();
+        final var usable = usageTracker.usableWindowForModel(template.model());
+        return (int) Math.max(0L, usable * 80L / 100L - Math.max(0, output));
+    }
+
+    /** Try the exact same rendered prefix in one request, without weakening the chunked recovery. */
+    private Outcome summarizeWithSingleRequest(
+            final String label,
+            final String systemPrompt,
+            final List<String> chunks,
+            final String priorSummary,
+            final String focus,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final boolean quiet,
+            final ChatCompletionRequest template,
+            final int digestCap,
+            final int inputBudget) {
+        if (inputBudget > 0 && chunks.size() > 1) {
+            final var combined = List.of(String.join("", chunks));
+            final var prompt = chunkPrompt(combined, 0, new StringBuilder(), priorSummary, focus, digestCap);
+            // Include both messages, the prior digest/focus already in the prompt, and wire framing.
+            final var inputTokens = (long) TokenEstimator.estimate(systemPrompt) + TokenEstimator.estimate(prompt) + 64;
+            if (inputTokens <= inputBudget) {
+                final var single = summarizeReducing(
+                        label,
+                        systemPrompt,
+                        combined,
+                        priorSummary,
+                        focus,
+                        cancelled,
+                        settings,
+                        quiet,
+                        template,
+                        digestCap);
+                if (!single.sizeError() || cancelled.getAsBoolean()) {
+                    return single;
+                }
+                // Only a sizing rejection falls back. A transient failure or cancellation keeps the
+                // normal keep-raw contract, rather than silently multiplying paid attempts.
+                final var fallback = summarizeReducing(
+                        label,
+                        systemPrompt,
+                        chunks,
+                        priorSummary,
+                        focus,
+                        cancelled,
+                        settings,
+                        quiet,
+                        template,
+                        digestCap);
+                return new Outcome(
+                        fallback.summary(),
+                        fallback.error(),
+                        single.calls() + fallback.calls(),
+                        fallback.sizeError(),
+                        fallback.transientFailure());
+            }
+        }
+        return summarizeReducing(
+                label, systemPrompt, chunks, priorSummary, focus, cancelled, settings, quiet, template, digestCap);
     }
 
     private ChatCompletionRequest summaryRequest(
