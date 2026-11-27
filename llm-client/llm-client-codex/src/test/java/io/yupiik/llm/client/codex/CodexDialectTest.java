@@ -213,6 +213,63 @@ class CodexDialectTest {
     }
 
     @Test
+    void listsModelsWithMixedClientVersionFormats(final JsonMapper mapper) throws Exception {
+        server.createContext("/codex/models", exchange -> {
+            reqPath.set(exchange.getRequestURI().toString());
+            respond(exchange, 200, """
+                    {"models":[
+                      {"slug":"string-version","visibility":"list","minimal_client_version":"0.98.0"},
+                      {"slug":"array-version","visibility":"list","minimal_client_version":[0,98,0]},
+                      {"slug":"missing-version","visibility":"list"},
+                      {"slug":"null-version","visibility":"list","minimal_client_version":null},
+                      {"slug":"empty-array","visibility":"list","minimal_client_version":[]},
+                      {"slug":"short-array","visibility":"list","minimal_client_version":[0]},
+                      {"slug":"null-components","visibility":"list","minimal_client_version":[null,null,0]},
+                      {"slug":"older-string","visibility":"list","minimal_client_version":"0.97.2"},
+                      {"slug":"patch-string","visibility":"list","minimal_client_version":"0.98.2"},
+                      {"slug":"patch-array","visibility":"list","minimal_client_version":[0,98,2]},
+                      {"slug":"newer-string","visibility":"list","minimal_client_version":"0.99.0"},
+                      {"slug":"newer-array","visibility":"list","minimal_client_version":[0,99,0]},
+                      {"slug":"future-major","visibility":"list","minimal_client_version":"1.0.0"},
+                      {"slug":"invalid-string","visibility":"list","minimal_client_version":"unknown"},
+                      {"slug":"empty-string","visibility":"list","minimal_client_version":""},
+                      {"slug":"short-string","visibility":"list","minimal_client_version":"0.98"},
+                      {"slug":"overflow","visibility":"list","minimal_client_version":"0.999999999999.0"},
+                      {"slug":"fractional","visibility":"list","minimal_client_version":[0,1.5,0]},
+                      {"slug":"negative","visibility":"list","minimal_client_version":[0,-1,0]},
+                      {"slug":"invalid-patch","visibility":"list","minimal_client_version":[0,98,false]},
+                      {"slug":"long-array","visibility":"list","minimal_client_version":[0,98,0,1]},
+                      {"slug":"wrong-type","visibility":"list","minimal_client_version":true},
+                      {"slug":"object-version","visibility":"list","minimal_client_version":{}},
+                      {"slug":"hidden","visibility":"hide","minimal_client_version":"0.1.0"},
+                      {"slug":"not-api","visibility":"list","supported_in_api":false,
+                       "minimal_client_version":"0.1.0"}
+                    ]}
+                    """);
+        });
+
+        final var dialect = new CodexDialect(
+                mapper, client, new ProviderSpec(base + "/codex/responses", "key", null, null, null), 98);
+
+        final var models = dialect.models().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertEquals(
+                List.of(
+                        "string-version",
+                        "array-version",
+                        "missing-version",
+                        "null-version",
+                        "empty-array",
+                        "short-array",
+                        "null-components",
+                        "older-string",
+                        "patch-string",
+                        "patch-array"),
+                models.data().stream().map(model -> model.id()).toList());
+        assertEquals("/codex/models?client_version=0.98.0", reqPath.get());
+    }
+
+    @Test
     void streamsSseWithoutEventStreamContentType(final JsonMapper mapper) throws Exception {
         // the Codex backend streams SSE but does NOT set a text/event-stream content-type header,
         // which used to make the 2xx body be buffered as an error ("LLM request failed (200)").
