@@ -107,6 +107,7 @@ public final class LinuxTray implements NativeTray {
     private MemorySegment dismissStub = MemorySegment.NULL;
     private MemorySegment responseStub = MemorySegment.NULL;
     private MemorySegment dialog = MemorySegment.NULL;
+    private MemorySegment quitDialog = MemorySegment.NULL;
     private final Map<Long, Notice> menuNotices = new HashMap<>();
     private final List<MemorySegment> noticeItems = new ArrayList<>();
     private final List<Notice> dismissed = new ArrayList<>();
@@ -159,7 +160,7 @@ public final class LinuxTray implements NativeTray {
             }
             if (gioIndicator) {
                 gioMenu = new GioNotificationMenu(
-                        notice -> requested = notice, dismissed::add, () -> acknowledged = true, () -> closed = true);
+                        notice -> requested = notice, dismissed::add, () -> acknowledged = true, this::requestQuit);
                 call(indicatorLibrary, "app_indicator_set_menu", VOID_POINTER_POINTER, indicator, gioMenu.menu());
                 call(indicatorLibrary, "app_indicator_set_actions", VOID_POINTER_POINTER, indicator, gioMenu.actions());
             } else {
@@ -422,6 +423,61 @@ public final class LinuxTray implements NativeTray {
         }
     }
 
+    private void requestQuit() {
+        if (closed) {
+            return;
+        }
+        if (quitDialog.address() != 0) {
+            call(gtk, "gtk_window_present", VOID_POINTER, quitDialog);
+            return;
+        }
+        quitDialog = (MemorySegment) call(gtk, "gtk_dialog_new", POINTER);
+        try (final var strings = Arena.ofConfined()) {
+            call(
+                    gtk,
+                    "gtk_window_set_title",
+                    VOID_POINTER_POINTER,
+                    quitDialog,
+                    strings.allocateFrom("Quit notifications service?"));
+            call(gtk, "gtk_window_set_modal", VOID_POINTER_INT, quitDialog, 1);
+            call(
+                    gtk,
+                    "gtk_dialog_add_button",
+                    POINTER_POINTER_POINTER_INT,
+                    quitDialog,
+                    strings.allocateFrom("Cancel"),
+                    -6);
+            call(
+                    gtk,
+                    "gtk_dialog_add_button",
+                    POINTER_POINTER_POINTER_INT,
+                    quitDialog,
+                    strings.allocateFrom("Quit"),
+                    -3);
+            call(gtk, "gtk_dialog_set_default_response", VOID_POINTER_INT, quitDialog, -6);
+            final var content = (MemorySegment) call(gtk, "gtk_dialog_get_content_area", POINTER_POINTER, quitDialog);
+            final var label = (MemorySegment) call(
+                    gtk,
+                    "gtk_label_new",
+                    POINTER_POINTER,
+                    strings.allocateFrom("Quit the notifications service? Desktop reminders will stop."));
+            call(gtk, "gtk_container_set_border_width", VOID_POINTER_INT, content, 16);
+            call(gtk, "gtk_container_add", VOID_POINTER_POINTER, content, label);
+            connect(quitDialog, "response", responseStub, strings);
+            call(gtk, "gtk_widget_show_all", VOID_POINTER, quitDialog);
+            call(gtk, "gtk_window_present", VOID_POINTER, quitDialog);
+        } catch (final RuntimeException | Error failure) {
+            rethrow(cleanup(failure, this::closeQuitDialog));
+        }
+    }
+
+    private void closeQuitDialog() {
+        if (quitDialog.address() != 0) {
+            call(gtk, "gtk_widget_destroy", VOID_POINTER, quitDialog);
+            quitDialog = MemorySegment.NULL;
+        }
+    }
+
     private void checkCallback() {
         rethrow(callbackFailure);
         if (gioMenu != null) {
@@ -520,6 +576,7 @@ public final class LinuxTray implements NativeTray {
             closed = true;
             Throwable failure = cleanupTimeoutSource(null);
             failure = cleanup(failure, this::closeDialog);
+            failure = cleanup(failure, this::closeQuitDialog);
             if (indicator.address() != 0) {
                 failure = cleanup(
                         failure,
@@ -554,7 +611,8 @@ public final class LinuxTray implements NativeTray {
                     && menu.address() == 0
                     && gioMenu == null
                     && timeoutSource.address() == 0
-                    && dialog.address() == 0) {
+                    && dialog.address() == 0
+                    && quitDialog.address() == 0) {
                 if (indicatorArena != null) {
                     failure = cleanup(failure, () -> {
                         indicatorArena.close();
@@ -651,6 +709,13 @@ public final class LinuxTray implements NativeTray {
     private static void response(final MemorySegment widget, final int response, final MemorySegment data) {
         if (active != null) {
             try {
+                if (widget.address() == active.quitDialog.address()) {
+                    active.closeQuitDialog();
+                    if (response == -3) { // GTK_RESPONSE_ACCEPT; all other responses cancel.
+                        active.closed = true;
+                    }
+                    return;
+                }
                 if (response == 1 && active.viewed != null) {
                     active.dismissed.add(active.viewed);
                 }
@@ -676,7 +741,11 @@ public final class LinuxTray implements NativeTray {
 
     private static void quit(final MemorySegment widget, final MemorySegment data) {
         if (active != null) {
-            active.closed = true;
+            try {
+                active.requestQuit();
+            } catch (final RuntimeException | Error failure) {
+                active.callbackFailure = failure;
+            }
         }
     }
 

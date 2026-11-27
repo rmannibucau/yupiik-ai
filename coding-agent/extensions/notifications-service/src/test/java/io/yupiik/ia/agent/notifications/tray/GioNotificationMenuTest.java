@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.notifications.tray;
 
 import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -22,6 +23,7 @@ import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
+import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,6 +34,23 @@ import org.junit.jupiter.api.condition.OS;
 /** Tests the exported native model/actions directly, without requiring a desktop or AppIndicator. */
 @EnabledOnOs(OS.LINUX)
 class GioNotificationMenuTest {
+    private static final FunctionDescriptor ITEMS_CHANGED =
+            FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS);
+    private static final FunctionDescriptor CONNECT =
+            FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT);
+    private static final FunctionDescriptor VOID_POINTER_LONG = FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG);
+    private static final FunctionDescriptor VOID_POINTER = FunctionDescriptor.ofVoid(ADDRESS);
+    private static final FunctionDescriptor VOID_POINTER_POINTER_POINTER =
+            FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, ADDRESS);
+    private static final FunctionDescriptor POINTER_POINTER = FunctionDescriptor.of(ADDRESS, ADDRESS);
+    private static final FunctionDescriptor POINTER_POINTER_POINTER = FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS);
+    private static final FunctionDescriptor POINTER_POINTER_INT_POINTER =
+            FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT, ADDRESS);
+    private static final FunctionDescriptor POINTER_POINTER_INT_POINTER_POINTER =
+            FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS);
+    private static final FunctionDescriptor INT_POINTER = FunctionDescriptor.of(JAVA_INT, ADDRESS);
+    private static final FunctionDescriptor INT_POINTER_POINTER = FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS);
+
     @Test
     void exportsPairedRowsIconsAndExactSnapshotActions() {
         try (final var gio = new NativeGio()) {
@@ -88,6 +107,61 @@ class GioNotificationMenuTest {
     }
 
     @Test
+    @SuppressWarnings("restricted") // Observe actual GMenuModel changes at the native boundary.
+    void updatesNeverRemoveOrReinsertRootControls() throws Exception {
+        try (final var gio = new NativeGio();
+                final var menu = new GioNotificationMenu(notice -> {}, notice -> {}, () -> {}, () -> {})) {
+            final var changes = new ArrayList<String>();
+            final var actions = menu.actions();
+            final var acknowledge = gio.lookupAction(menu, "acknowledge");
+            final var quit = gio.lookupAction(menu, "quit");
+            final var descriptor = ITEMS_CHANGED;
+            final var callback = MethodHandles.lookup()
+                    .findStatic(
+                            GioNotificationMenuTest.class,
+                            "changed",
+                            descriptor.toMethodType().insertParameterTypes(0, List.class))
+                    .bindTo(changes);
+            final var stub = Linker.nativeLinker().upcallStub(callback, descriptor, gio.arena);
+            final var signal = (long) gio.call(
+                    "g_signal_connect_data",
+                    CONNECT,
+                    menu.menu(),
+                    gio.arena.allocateFrom("items-changed"),
+                    stub,
+                    MemorySegment.NULL,
+                    MemorySegment.NULL,
+                    0);
+            try {
+                final var notice = new Notice(1, "one", "Approval", "approval_required", "main", 1, null);
+                menu.updateNotices(List.of(notice));
+                menu.updateSummary("YCA - 1 unread session");
+                menu.updateNotices(List.of(notice, new Notice(1, "two", "Done", "turn_end", "main", 2, null)));
+                menu.updateNotices(List.of());
+                menu.updateSummary("YCA - no unread activity");
+                assertEquals(List.of(), changes, "Live updates must not structurally change the root controls");
+                assertEquals(actions, menu.actions());
+                assertEquals(acknowledge, gio.lookupAction(menu, "acknowledge"));
+                assertEquals(quit, gio.lookupAction(menu, "quit"));
+                assertEquals("indicator.acknowledge", gio.attribute(menu, gio.count(menu) - 2, "action"));
+                assertEquals("indicator.quit", gio.attribute(menu, gio.count(menu) - 1, "action"));
+            } finally {
+                gio.call("g_signal_handler_disconnect", VOID_POINTER_LONG, menu.menu(), signal);
+            }
+        }
+    }
+
+    private static void changed(
+            final List<String> changes,
+            final MemorySegment model,
+            final int position,
+            final int removed,
+            final int added,
+            final MemorySegment data) {
+        changes.add(position + ":" + removed + ":" + added);
+    }
+
+    @Test
     void containsCallbackFailuresAtNativeBoundary() {
         try (final var gio = new NativeGio();
                 final var menu = new GioNotificationMenu(
@@ -112,19 +186,19 @@ class GioNotificationMenuTest {
             final var menu =
                     new GioNotificationMenu(notice -> {}, notice -> {}, () -> acknowledged.set(true), () -> {});
             final var actions = menu.actions();
-            gio.call("g_object_ref", FunctionDescriptor.of(ADDRESS, ADDRESS), actions);
+            gio.call("g_object_ref", POINTER_POINTER, actions);
             try {
                 menu.close();
                 gio.call(
                         "g_action_group_activate_action",
-                        FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, ADDRESS),
+                        VOID_POINTER_POINTER_POINTER,
                         actions,
                         gio.arena.allocateFrom("acknowledge"),
                         MemorySegment.NULL);
                 assertFalse(acknowledged.get());
             } finally {
                 menu.close();
-                gio.call("g_object_unref", FunctionDescriptor.ofVoid(ADDRESS), actions);
+                gio.call("g_object_unref", VOID_POINTER, actions);
             }
         }
     }
@@ -147,15 +221,42 @@ class GioNotificationMenuTest {
         }
 
         private int count(final GioNotificationMenu menu) {
-            return (int) call("g_menu_model_get_n_items", FunctionDescriptor.of(JAVA_INT, ADDRESS), menu.menu());
+            return rows(menu.menu()).size();
         }
 
+        private List<Row> rows(final MemorySegment model) {
+            final var result = new ArrayList<Row>();
+            final var size = (int) call("g_menu_model_get_n_items", INT_POINTER, model);
+            for (int i = 0; i < size; i++) {
+                final var section = (MemorySegment) call(
+                        "g_menu_model_get_item_link",
+                        POINTER_POINTER_INT_POINTER,
+                        model,
+                        i,
+                        arena.allocateFrom("section"));
+                if (section.address() == 0) {
+                    result.add(new Row(model, i));
+                } else {
+                    try {
+                        result.addAll(rows(section));
+                    } finally {
+                        call("g_object_unref", VOID_POINTER, section);
+                    }
+                }
+            }
+            // The root retains all linked sections throughout each test operation.
+            return result;
+        }
+
+        private record Row(MemorySegment model, int index) {}
+
         private MemorySegment value(final GioNotificationMenu menu, final int index, final String name) {
+            final var row = rows(menu.menu()).get(index);
             return (MemorySegment) call(
                     "g_menu_model_get_item_attribute_value",
-                    FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS),
-                    menu.menu(),
-                    index,
+                    POINTER_POINTER_INT_POINTER_POINTER,
+                    row.model(),
+                    row.index(),
                     arena.allocateFrom(name),
                     MemorySegment.NULL);
         }
@@ -164,14 +265,11 @@ class GioNotificationMenuTest {
             final var value = value(menu, index, name);
             assertNotEquals(0, value.address());
             try {
-                final var text = (MemorySegment) call(
-                        "g_variant_get_string",
-                        FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS),
-                        value,
-                        MemorySegment.NULL);
+                final var text = (MemorySegment)
+                        call("g_variant_get_string", POINTER_POINTER_POINTER, value, MemorySegment.NULL);
                 return text.reinterpret(4096).getString(0);
             } finally {
-                call("g_variant_unref", FunctionDescriptor.ofVoid(ADDRESS), value);
+                call("g_variant_unref", VOID_POINTER, value);
             }
         }
 
@@ -180,23 +278,28 @@ class GioNotificationMenuTest {
             if (value.address() == 0) {
                 return false;
             }
-            call("g_variant_unref", FunctionDescriptor.ofVoid(ADDRESS), value);
+            call("g_variant_unref", VOID_POINTER, value);
             return true;
         }
 
         private void activate(final GioNotificationMenu menu, final String action) {
             call(
                     "g_action_group_activate_action",
-                    FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, ADDRESS),
+                    VOID_POINTER_POINTER_POINTER,
                     menu.actions(),
                     arena.allocateFrom(action.substring("indicator.".length())),
                     MemorySegment.NULL);
         }
 
+        private MemorySegment lookupAction(final GioNotificationMenu menu, final String name) {
+            return (MemorySegment) call(
+                    "g_action_map_lookup_action", POINTER_POINTER_POINTER, menu.actions(), arena.allocateFrom(name));
+        }
+
         private boolean hasAction(final GioNotificationMenu menu, final String action) {
             return (int) call(
                             "g_action_group_has_action",
-                            FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS),
+                            INT_POINTER_POINTER,
                             menu.actions(),
                             arena.allocateFrom(action.substring("indicator.".length())))
                     != 0;

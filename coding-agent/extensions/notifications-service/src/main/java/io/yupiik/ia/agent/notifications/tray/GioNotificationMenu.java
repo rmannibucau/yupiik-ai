@@ -31,6 +31,7 @@ public final class GioNotificationMenu implements AutoCloseable {
     private static final FunctionDescriptor POINTER_POINTER = FunctionDescriptor.of(ADDRESS, ADDRESS);
     private static final FunctionDescriptor POINTER_POINTER_POINTER = FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS);
     private static final FunctionDescriptor VOID_POINTER = FunctionDescriptor.ofVoid(ADDRESS);
+    private static final FunctionDescriptor VOID_POINTER_LONG = FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG);
     private static final FunctionDescriptor VOID_POINTER_POINTER = FunctionDescriptor.ofVoid(ADDRESS, ADDRESS);
     private static final FunctionDescriptor VOID_POINTER_INT = FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT);
     private static final FunctionDescriptor VOID_POINTER_INT_POINTER =
@@ -57,8 +58,10 @@ public final class GioNotificationMenu implements AutoCloseable {
     private final Consumer<Notice> open;
     private final Consumer<Notice> dismiss;
     private final SymbolLookup gio;
-    private MemorySegment menu;
-    private MemorySegment actions;
+    private MemorySegment menu = MemorySegment.NULL;
+    private MemorySegment summaryMenu = MemorySegment.NULL;
+    private MemorySegment noticesMenu = MemorySegment.NULL;
+    private MemorySegment actions = MemorySegment.NULL;
     private final MemorySegment stub;
     private String summary = "YCA - no unread activity";
     private long sequence;
@@ -79,13 +82,18 @@ public final class GioNotificationMenu implements AutoCloseable {
             gio = SymbolLookup.libraryLookup("libgio-2.0.so.0", arena);
             stub = linker.upcallStub(ACTIVATE, ACTION, arena);
             menu = (MemorySegment) call("g_menu_new", POINTER);
+            summaryMenu = (MemorySegment) call("g_menu_new", POINTER);
+            noticesMenu = (MemorySegment) call("g_menu_new", POINTER);
             actions = (MemorySegment) call("g_simple_action_group_new", POINTER);
+            // Only these sections change. Never remove/reinsert the exported root controls.
+            call("g_menu_append_section", ACTION, menu, MemorySegment.NULL, summaryMenu);
+            call("g_menu_append_section", ACTION, menu, MemorySegment.NULL, noticesMenu);
             try (final var strings = Arena.ofConfined()) {
-                append(summary, null, null, strings);
+                append(summaryMenu, summary, null, null, strings);
                 addAction("acknowledge", acknowledge, strings);
-                append("Acknowledge unread activity (not approval)", "acknowledge", null, strings);
+                append(menu, "Acknowledge unread activity (not approval)", "acknowledge", null, strings);
                 addAction("quit", quit, strings);
-                append("Quit notifications service", "quit", null, strings);
+                append(menu, "Quit notifications service", "quit", null, strings);
             }
         } catch (final RuntimeException | Error failure) {
             try {
@@ -122,8 +130,7 @@ public final class GioNotificationMenu implements AutoCloseable {
                 call("g_action_map_remove_action", VOID_POINTER_POINTER, actions, nativeName);
             }
             noticeActions.clear();
-            call("g_menu_remove_all", VOID_POINTER, menu);
-            append(summary, null, null, strings);
+            call("g_menu_remove_all", VOID_POINTER, noticesMenu);
             for (final var notice : notices) {
                 final var id = ++sequence;
                 final var openName = "open-" + id;
@@ -138,11 +145,9 @@ public final class GioNotificationMenu implements AutoCloseable {
                             case "input_required" -> "dialog-question";
                             default -> "emblem-ok";
                         };
-                append(NotificationPresentation.preview(notice), openName, icon, strings);
-                append("Dismiss", dismissName, "edit-clear", strings);
+                append(noticesMenu, NotificationPresentation.preview(notice), openName, icon, strings);
+                append(noticesMenu, "Dismiss", dismissName, "edit-clear", strings);
             }
-            append("Acknowledge unread activity (not approval)", "acknowledge", null, strings);
-            append("Quit notifications service", "quit", null, strings);
         }
     }
 
@@ -154,8 +159,8 @@ public final class GioNotificationMenu implements AutoCloseable {
             final var item = (MemorySegment)
                     call("g_menu_item_new", POINTER_POINTER_POINTER, strings.allocateFrom(text), MemorySegment.NULL);
             try {
-                call("g_menu_remove", VOID_POINTER_INT, menu, 0);
-                call("g_menu_insert_item", VOID_POINTER_INT_POINTER, menu, 0, item);
+                call("g_menu_remove", VOID_POINTER_INT, summaryMenu, 0);
+                call("g_menu_insert_item", VOID_POINTER_INT_POINTER, summaryMenu, 0, item);
                 summary = text;
             } finally {
                 call("g_object_unref", VOID_POINTER, item);
@@ -192,7 +197,12 @@ public final class GioNotificationMenu implements AutoCloseable {
         }
     }
 
-    private void append(final String label, final String action, final String icon, final Arena strings) {
+    private void append(
+            final MemorySegment target,
+            final String label,
+            final String action,
+            final String icon,
+            final Arena strings) {
         final var item = (MemorySegment) call(
                 "g_menu_item_new",
                 POINTER_POINTER_POINTER,
@@ -208,7 +218,7 @@ public final class GioNotificationMenu implements AutoCloseable {
                     call("g_object_unref", VOID_POINTER, image);
                 }
             }
-            call("g_menu_append_item", VOID_POINTER_POINTER, menu, item);
+            call("g_menu_append_item", VOID_POINTER_POINTER, target, item);
         } finally {
             call("g_object_unref", VOID_POINTER, item);
         }
@@ -233,6 +243,14 @@ public final class GioNotificationMenu implements AutoCloseable {
             call("g_object_unref", VOID_POINTER, menu);
             menu = MemorySegment.NULL;
         }
+        if (summaryMenu.address() != 0) {
+            call("g_object_unref", VOID_POINTER, summaryMenu);
+            summaryMenu = MemorySegment.NULL;
+        }
+        if (noticesMenu.address() != 0) {
+            call("g_object_unref", VOID_POINTER, noticesMenu);
+            noticesMenu = MemorySegment.NULL;
+        }
         callbacks.clear();
         arena.close();
         if (active == this) {
@@ -254,11 +272,7 @@ public final class GioNotificationMenu implements AutoCloseable {
     }
 
     private void disconnect(final MenuAction action) {
-        call(
-                "g_signal_handler_disconnect",
-                FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG),
-                action.pointer(),
-                action.signal());
+        call("g_signal_handler_disconnect", VOID_POINTER_LONG, action.pointer(), action.signal());
     }
 
     private record MenuAction(MemorySegment pointer, long signal, Runnable callback) {}
