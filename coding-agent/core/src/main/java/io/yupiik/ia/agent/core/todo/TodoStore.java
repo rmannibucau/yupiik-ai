@@ -21,16 +21,17 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.session.SessionStorageLayout;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 public class TodoStore {
-    private static final Pattern UNSAFE_KEY_CHARACTER = Pattern.compile("[^A-Za-z0-9._-]");
-
     private final CodingAgentConfiguration configuration;
     private final JsonMapper mapper;
     private final String key;
@@ -41,15 +42,15 @@ public class TodoStore {
     }
 
     /**
-     * A store persisting under a session key: each tab owns its own file
-     * ({@code todos-<key>.json}) so concurrent tabs do not share a list.
+     * A store persisting under a session key: generated session ids retain their
+     * session folder and other keys use a digest of the original key.
      *
      * @param key the session (tab) key or null for the legacy shared {@code todos.json}
      */
     public TodoStore(final CodingAgentConfiguration configuration, final JsonMapper mapper, final String key) {
         this.configuration = configuration;
         this.mapper = mapper;
-        this.key = sanitize(key);
+        this.key = key;
     }
 
     protected TodoStore() {
@@ -58,18 +59,20 @@ public class TodoStore {
         this.key = null;
     }
 
-    private static String sanitize(final String key) {
-        if (key == null || key.isBlank()) {
-            return null;
+    private static String digest(final String key) {
+        try {
+            return HexFormat.of()
+                    .formatHex(MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8)));
+        } catch (final NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
         }
-        return UNSAFE_KEY_CHARACTER.matcher(key).replaceAll("_");
     }
 
     /**
      * The persisted location: the shared root {@code todos.json} for the legacy
      * unkeyed store, the session folder ({@code sessions/<key>/todos.json}) for
-     * generated session ids, and the legacy root {@code todos-<key>.json} for
-     * any other key (which never becomes a session folder).
+     * generated session ids, and {@code todos-sha256-<digest>.json} for
+     * any other non-null key (which never becomes a session folder).
      */
     private Path path() {
         final var home = Path.of(configuration.resolveStorageHome());
@@ -79,12 +82,14 @@ public class TodoStore {
         if (SessionStorageLayout.isGeneratedSessionId(key)) {
             return SessionStorageLayout.sessionDir(home, key).resolve("todos.json");
         }
-        return home.resolve("todos-" + key + ".json");
+        return home.resolve("todos-sha256-" + digest(key) + ".json");
     }
 
-    /** The legacy root {@code todos-<key>.json} (read-only fallback; never migrated). */
+    /** Only generated ids have an unambiguous legacy root file (read-only fallback; never migrated). */
     private Path legacyPath() {
-        return key == null ? null : Path.of(configuration.resolveStorageHome()).resolve("todos-" + key + ".json");
+        return key != null && SessionStorageLayout.isGeneratedSessionId(key)
+                ? Path.of(configuration.resolveStorageHome()).resolve("todos-" + key + ".json")
+                : null;
     }
 
     public List<TodoItem> all() {
@@ -103,9 +108,10 @@ public class TodoStore {
      */
     public synchronized void load() {
         var path = path();
-        // backward compatibility: a session whose todos live in the legacy root file is still read
-        if (!Files.isReadable(path) && legacyPath() != null && Files.isReadable(legacyPath())) {
-            path = legacyPath();
+        // Custom keys must never read an ambiguous legacy sanitized filename.
+        final var legacy = legacyPath();
+        if (!Files.isReadable(path) && legacy != null && Files.isReadable(legacy)) {
+            path = legacy;
         }
         if (!Files.isReadable(path)) {
             return;

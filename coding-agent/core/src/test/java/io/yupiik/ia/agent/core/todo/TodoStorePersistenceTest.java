@@ -157,8 +157,76 @@ class TodoStorePersistenceTest {
         }
     }
 
+    @Nested
+    @FusionSupport(modules = CustomKeysModule.class)
+    class CustomKeys {
+        @TempDir
+        static Path home;
+
+        @Test
+        void formerlyCollidingKeysPersistAndReloadIndependently(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration configuration) {
+            final var first = List.of(new TodoItem("first custom session", "pending"));
+            final var second = List.of(new TodoItem("second custom session", "completed"));
+            store(configuration, mapper, "tab/a").replace(first);
+            store(configuration, mapper, "tab_a").replace(second);
+            final var loadedFirst = store(configuration, mapper, "tab/a");
+            final var loadedSecond = store(configuration, mapper, "tab_a");
+            loadedFirst.load();
+            loadedSecond.load();
+            assertEquals(first, loadedFirst.all());
+            assertEquals(second, loadedSecond.all());
+
+            loadedFirst.replace(List.of());
+            loadedSecond.load();
+            assertEquals(second, loadedSecond.all());
+            final var reloadedFirst = store(configuration, mapper, "tab/a");
+            reloadedFirst.load();
+            assertEquals(List.of(), reloadedFirst.all());
+            assertFalse(Files.exists(home.resolve("todos-tab_a.json")));
+            assertFalse(Files.exists(home.resolve("sessions")));
+        }
+
+        @Test
+        void doesNotReadAmbiguousLegacyCustomFiles(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration configuration) throws IOException {
+            Files.writeString(
+                    home.resolve("todos-legacy_a.json"), mapper.toString(List.of(new TodoItem("legacy", "pending"))));
+            for (final var key : List.of("legacy/a", "legacy_a")) {
+                final var loaded = store(configuration, mapper, key);
+                loaded.load();
+                assertEquals(List.of(), loaded.all(), key);
+            }
+        }
+
+        @Test
+        void blankKeysDoNotShareTheStandaloneStore(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration configuration) {
+            final var standalone = List.of(new TodoItem("standalone", "pending"));
+            final var empty = List.of(new TodoItem("empty key", "pending"));
+            final var space = List.of(new TodoItem("space key", "pending"));
+            store(configuration, mapper, null).replace(standalone);
+            store(configuration, mapper, "").replace(empty);
+            store(configuration, mapper, " ").replace(space);
+            for (final var entry : Map.of("", empty, " ", space).entrySet()) {
+                final var loaded = store(configuration, mapper, entry.getKey());
+                loaded.load();
+                assertEquals(entry.getValue(), loaded.all());
+            }
+            final var loaded = store(configuration, mapper, null);
+            loaded.load();
+            assertEquals(standalone, loaded.all());
+        }
+    }
+
     private TodoStore store(final CodingAgentConfiguration configuration, final JsonMapper mapper, final String key) {
         return new TodoStore(configuration, mapper, key);
+    }
+
+    public static class CustomKeysModule extends ConfigurationTestModule {
+        public CustomKeysModule() {
+            super(Map.of("yca.storageHome", CustomKeys.home.toString()));
+        }
     }
 
     public static class RoundTripsTheExistingArrayFormatModule extends ConfigurationTestModule {
