@@ -95,6 +95,9 @@ public class ReviewPublisher {
         if (!sha.equals(review.headSha())) {
             throw new IllegalArgumentException("Review head changed; re-analysis is required");
         }
+        // Validate the complete report before diff work, publication intent or any GitHub mutation.
+        // The staged AgentResult remains in the task store if presentation/validation fails.
+        final var reportBody = renderer.render(agentResult, true);
         final var valid = new HashSet<String>();
         next = prefix + "/files?per_page=100";
         int files = 0;
@@ -112,7 +115,7 @@ public class ReviewPublisher {
             next = page.next();
         }
         final var comments = new ArrayList<GitHubClient.ReviewFinding>();
-        final var proposed = review.comments() == null ? List.<AgentResult.Finding>of() : review.comments();
+        final var proposed = review.comments();
         if (proposed.size() > 30) {
             throw new IllegalArgumentException("At most 30 inline findings are supported per review");
         }
@@ -137,14 +140,6 @@ public class ReviewPublisher {
             }
             comments.add(new GitHubClient.ReviewFinding(path, side, line.intValue(), marker + "\n" + rendered));
         }
-        final var summary = review.body() != null ? review.body() : agentResult.summary();
-        if (summary != null && summary.length() > 30000) {
-            throw new IllegalArgumentException("Review summary too large");
-        }
-        final var body = renderer.render(agentResult, true);
-        if (body.length() > 30000) {
-            throw new IllegalArgumentException("Review summary too large");
-        }
         final var current = github.get(prefix, RestResponses.Pull.class);
         if (!sha.equals(current.head().sha())) {
             throw new IllegalArgumentException("Review head changed during validation");
@@ -156,7 +151,7 @@ public class ReviewPublisher {
         });
         final var posted = github.post(
                 prefix + "/reviews",
-                new GitHubClient.ReviewRequest(sha, "COMMENT", marker + "\n" + body, comments),
+                new GitHubClient.ReviewRequest(sha, "COMMENT", marker + "\n" + reportBody, comments),
                 RestResponses.Review.class);
         return String.valueOf(posted.html_url());
     }

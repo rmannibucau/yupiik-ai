@@ -48,6 +48,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -405,6 +406,8 @@ class WorkerDependencyCacheTest {
     }
 
     private void agent(final String id, final String outcome, final String artifact) throws Exception {
+        final var review = new LinkedHashMap<>(TaskFixtures.review("Reviewed the pinned launcher path.", List.of()));
+        review.put("headSha", SHA);
         final var result =
                 switch (outcome) {
                     case "missing" -> "";
@@ -428,7 +431,7 @@ class WorkerDependencyCacheTest {
                                                         "summary",
                                                         "Reviewed",
                                                         "review",
-                                                        Map.of("headSha", SHA, "body", "Reviewed")))
+                                                        review))
                                 + "\nRESULT\n";
                 };
         // Only exact ownership probes report absent services resources; runtime probes remain independent.

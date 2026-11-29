@@ -613,7 +613,7 @@ class WorkerTest {
                 final var task = state.task(id);
                 task.actorId("99");
                 task.state(TaskState.publishing);
-                task.result(TaskFixtures.result(Map.of("review", Map.of("headSha", "head", "body", "Review"))));
+                task.result(TaskFixtures.result(Map.of("review", TaskFixtures.review("Review", List.of()))));
                 return null;
             });
             assertThrows(IllegalStateException.class, () -> worker().run(id, workerOptions(1)));
@@ -1237,7 +1237,7 @@ class WorkerTest {
                 final var task = state.task(id);
                 task.state(TaskState.publishing);
                 task.result(TaskFixtures.result(
-                        Map.of("review", Map.of("headSha", "head", "body", "@bot review this finding"))));
+                        Map.of("review", TaskFixtures.review("@bot review this finding", List.of()))));
                 return null;
             });
             postStatus = 503;
@@ -1274,6 +1274,49 @@ class WorkerTest {
             assertFalse(requests.contains("POST /repos/owner/repo/issues/12/comments"));
             run();
             assertEquals(1, posts.size());
+            assertFalse(Files.exists(invocations));
+        }
+
+        @Test
+        void invalidReviewRetainsFindingsForDiagnosticsWithoutAnyPublicationOrExecution() {
+            enqueue("review");
+            responses.put("/repos/owner/repo/pulls/12", Map.of("head", Map.of("sha", "head")));
+            responses.put("/repos/owner/repo/pulls/12/reviews", List.of());
+            final var finding = Map.of(
+                    "path",
+                    "src/App.java",
+                    "side",
+                    "RIGHT",
+                    "line",
+                    21,
+                    "body",
+                    "Launcher invocation drops the supplied arguments.");
+            store.transaction(state -> {
+                final var task = state.task(id);
+                task.state(TaskState.publishing);
+                task.result(TaskFixtures.result(Map.of(
+                        "summary",
+                        "Migration review",
+                        "review",
+                        Map.of(
+                                "headSha",
+                                "head",
+                                "body",
+                                "Repository structure analysis: completed",
+                                "comments",
+                                List.of(finding)))));
+                return null;
+            });
+            assertThrows(IllegalArgumentException.class, WorkerTest.this::run);
+            final var retained = store.transaction(state -> state.task(id).document());
+            assertEquals(TaskState.publishing, retained.state());
+            assertEquals(
+                    "Launcher invocation drops the supplied arguments.",
+                    retained.result().review().comments().getFirst().body());
+            assertNotNull(retained.lastFailure());
+            assertNull(retained.reviewIntent());
+            assertNull(retained.publicationIntent());
+            assertTrue(posts.isEmpty());
             assertFalse(Files.exists(invocations));
         }
 

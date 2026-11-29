@@ -147,14 +147,91 @@ public record AgentResult(
             @Property(documentation = "Pull request head SHA used during analysis.")
             String headSha,
 
-            @Property(documentation = "Review summary Markdown.")
-            String body,
+            @Property(documentation = "Required substantive conclusion, qualified by the inspection scope.")
+            String conclusion,
 
-            @Property(documentation = "Proposed inline findings, each validated against the diff.")
-            List<Finding> comments) {
+            @Property(documentation = "Required nonempty static inspections with concrete conclusions and evidence.")
+            List<Inspection> inspections,
+
+            @Property(documentation = "Required structured checks; empty means no commands were executed.")
+            List<ReviewCheck> checks,
+
+            @Property(
+                    documentation =
+                            "Required explicit gaps and their unverified consequences; may be empty only when none are reported.")
+            List<String> limitations,
+
+            @Property(
+                    documentation = "Required proposed inline findings, each validated against the diff; may be empty.")
+            List<Finding> comments,
+
+            @JsonOthers @Property(documentation = "Unknown review fields are rejected, including obsolete body fields.")
+            Map<String, Object> unknown) {
         public Review {
-            comments = comments == null ? null : List.copyOf(comments);
+            inspections = reviewList(inspections);
+            checks = reviewList(checks);
+            limitations = reviewList(limitations);
+            comments = reviewList(comments);
+            unknown = snapshot(unknown);
         }
+    }
+
+    @JsonModel
+    public record Inspection(
+            @Property(documentation = "Concrete review question, not an activity label.")
+            String question,
+
+            @Property(
+                    documentation =
+                            "Required nonempty inspected repository references; these are agent-reported, not proof of access.")
+            List<ReviewReference> references,
+
+            @Property(documentation = "What the inspection established within its scope.")
+            String conclusion,
+
+            @Property(documentation = "Specific supporting code/configuration facts, not a completion status.")
+            String evidence) {
+        public Inspection {
+            references = reviewList(references);
+        }
+    }
+
+    @JsonModel
+    public record ReviewReference(
+            @Property(documentation = "Canonical repository-relative file path, without traversal or a URL.")
+            String path,
+
+            @Property(documentation = "Optional inspected symbol within that file.")
+            String symbol) {}
+
+    @JsonModel
+    public record ReviewCheck(
+            @Property(documentation = "Concrete check name.")
+            String name,
+
+            @Property(documentation = "Exact command; required for passed/failed checks.")
+            String command,
+
+            @Property(documentation = "Repository-relative working directory, or '.', required for executed checks.")
+            String workingDirectory,
+
+            @Property(
+                    documentation =
+                            "Exactly passed, failed, skipped or blocked. Blocked means execution could not start.")
+            String status,
+
+            @Property(
+                    documentation = "Observed result details; required for passed/failed, absent for skipped/blocked.")
+            String outcome,
+
+            @Property(
+                    documentation =
+                            "Specific blocker or skip reason; required for skipped/blocked, absent for passed/failed.")
+            String reason) {}
+
+    private static <T> List<T> reviewList(final List<T> values) {
+        // Preserve malformed entries for bounded host validation and task diagnostics.
+        return values == null ? null : Collections.unmodifiableList(new ArrayList<>(values));
     }
 
     @JsonModel

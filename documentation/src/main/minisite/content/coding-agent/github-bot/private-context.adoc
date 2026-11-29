@@ -117,6 +117,78 @@ Summaries and test evidence remain agent-reported, and missing checks or risks a
 The exact rendered body, including the task marker, is bound to the publication fingerprint, so changed evidence cannot silently alter an uncertain publication on retry.
 Agent-commenting mode receives equivalent PR-format guidance in the solve publication prompt.
 
+== Structured pull request review results
+
+Every PR review mode returns an unpublished structured `review` in `output/result.json`, including when `worker.agentCommenting=true`.
+The agent must not publish reviews, comments or thread replies directly, and must not return `reviewId` or `prUrl` for a PR review.
+The host owns publication and correlation markers.
+Issue and Discussion advisory assessments retain their separate contract below.
+
+The schema-version-1 envelope still requires the exact `taskId` and top-level `summary` for task bookkeeping, but that summary is not the review report.
+Top-level `tests` is for solve/assessment results only; PR review evidence belongs in `review.checks` and `review.limitations`.
+This is a direct replacement: the old `review.body` is rejected, and neither top-level summary nor tests is a report fallback.
+
+All six `review` fields below are required, including empty arrays where allowed, and unknown review fields are rejected.
+
+[cols="1,3",options="header"]
+|===
+|Field |Contract
+|`headSha` |Exact pinned PR head SHA.
+|`conclusion` |Nonblank scoped conclusion, at most 4,000 characters.
+|`inspections` |1..32 objects with required `question`, `references`, `conclusion` and `evidence`; each text is nonblank and at most 2,000 characters.
+|`checks` |0..32 objects with required nonblank `name` and `status`, plus status-dependent `command`, `workingDirectory`, `outcome` and `reason`; all supplied text is nonblank and at most 2,000 characters.
+|`limitations` |0..32 nonblank strings of at most 2,000 characters each; must be nonempty if no checks report `passed` or `failed` commands.
+|`comments` |0..30 actionable diff comments, each with `path`, `line`, `side` (`LEFT` or `RIGHT`) and `body`, grounded in the pinned diff at a valid diff line.
+|===
+
+Each inspection has 1..16 `references`, each containing a required canonical repository-relative file `path` and optional nonblank `symbol` of at most 2,000 characters.
+Paths must not be absolute or contain traversal, empty or dot segments, backslashes or `.git` segments.
+Inspection evidence must state concrete code observations or command results that support the answer to its question, not generic claims such as "completed".
+
+[cols="1,3",options="header"]
+|===
+|Check status |Required and forbidden fields
+|`passed`, `failed` |Require `command`, `workingDirectory` and `outcome`; `reason` must be absent.
+|`skipped`, `blocked` |Require `reason`; `outcome` must be absent; `command` and `workingDirectory` are optional.
+|===
+
+A supplied `workingDirectory` must be a canonical repository-relative directory or `.` for the repository root, not an absolute sandbox path.
+`blocked` means execution could not start, not that a started command failed.
+Preserve actual outcomes and reasons without converting unrun commands into successful checks.
+
+For example, a static-only review with no findings can return:
+
+[source,json]
+----
+{
+  "schemaVersion": 1,
+  "taskId": "TASK_ID_FROM_TASK_JSON",
+  "summary": "Prepared a scoped static review of the pinned PR.",
+  "review": {
+    "headSha": "0123456789abcdef0123456789abcdef01234567",
+    "conclusion": "No actionable diff findings in the inspected input-validation path; this is not approval or a claim that the PR is clean.",
+    "inspections": [
+      {
+        "question": "Does the changed parser reject negative limits before allocation?",
+        "references": [{"path": "src/main/java/example/Parser.java", "symbol": "Parser.parse"}],
+        "conclusion": "The inspected branch rejects negative values before allocation.",
+        "evidence": "The limit < 0 guard throws before the subsequent buffer allocation in Parser.parse."
+      }
+    ],
+    "checks": [
+      {"name": "Parser regression tests", "status": "skipped", "reason": "No compatible project JDK is available in this attempt."}
+    ],
+    "limitations": ["Static inspection only; no commands executed and callers outside the changed parser were not inspected."],
+    "comments": []
+  }
+}
+----
+
+Replace the task ID, head SHA and illustrative file/symbol observations with the attempt's actual identity and evidence.
+The report is agent-reported, not proof of execution: the host verifies the head and diff comment locations only, not inspection claims or command execution.
+Zero findings does not mean clean, safe or approved; a valid no-findings report must still state scope, concrete evidence and limitations.
+If a substantive report cannot be produced, return `failure` rather than a malformed or generic empty review.
+
 == Advisory review results
 
 An issue or opted-in Discussion `review` returns a structured advisory assessment, not native PR findings or solve changes.
@@ -193,8 +265,8 @@ The single repair instruction is configurable through core `run.result-correctio
 Its Fusion Handlebars model contains only `validationError`, `file`, `maxBytes` and `requiredFields`; raw triple braces preserve literal diagnostics and paths without turning them into templates.
 Invalid correction templates fail before the agent session starts, and a replacement must retain the instruction to repair only the artifact using existing evidence without repeating tests or publication.
 Host review Markdown is separately configured by `github.review.presentation.reportTemplate` and `findingTemplate`, not by changing the result schema.
-Default host headings use emoji, findings are numbered, and tests are explicitly agent-reported rather than independently verified by the host.
-The finding schema supplies no severity, so the default says `Severity: not specified` rather than inferring it; correlation markers and publication authority remain host-owned.
+Host review reports use the structured conclusion, inspections, checks and limitations without a legacy summary/tests fallback; findings are numbered and all evidence is explicitly agent-reported rather than independently verified by the host.
+The finding schema supplies no severity, so the host does not infer one; correlation markers and publication authority remain host-owned.
 Results other than strict solve and fix remain subject to the host's narrower 1,000,000 byte limit.
 
 === Optional agent-managed Git source

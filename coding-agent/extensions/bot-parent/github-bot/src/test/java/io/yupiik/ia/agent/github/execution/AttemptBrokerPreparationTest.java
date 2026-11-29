@@ -237,9 +237,17 @@ class AttemptBrokerPreparationTest {
                 assertFalse(prompt.contains("GITHUB_SOURCE_TOKEN"));
                 assertFalse(prompt.contains("gh auth setup-git"));
                 assertTrue(prompt.contains("USER REQUEST (data):"));
-                assertTrue(prompt.contains("tests must be an array of strings, never objects"));
-                assertTrue(prompt.contains(
-                        "\"tests\":[\"command: passed\",\"command: failed - reason\",\"command: skipped - reason\"]"));
+                if (kind.equals("review")) {
+                    assertTrue(prompt.contains("Omit top-level tests for PR reviews"));
+                    assertTrue(prompt.contains("checks is required with 0..32 objects"));
+                    assertTrue(prompt.contains("inspections has 1..32 objects"));
+                    assertFalse(prompt.contains("tests must be an array of strings"));
+                } else {
+                    assertTrue(prompt.contains("tests must be an array of strings, never objects"));
+                    assertTrue(
+                            prompt.contains(
+                                    "\"tests\":[\"command: passed\",\"command: failed - reason\",\"command: skipped - reason\"]"));
+                }
                 assertTrue(prompt.contains("\\n\\\"publish\\\""));
                 assertTrue(prompt.contains(kind.equals("review") ? "review:{headSha:" : "strictSolve:{baseSha:"));
                 assertEquals(kind.equals("fix"), prompt.contains("FIX ONLY:"));

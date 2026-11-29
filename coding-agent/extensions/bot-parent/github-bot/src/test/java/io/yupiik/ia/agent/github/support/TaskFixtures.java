@@ -53,6 +53,28 @@ public final class TaskFixtures {
         }
     }
 
+    public static Map<String, Object> review(final String conclusion, final List<?> comments) {
+        return Map.of(
+                "headSha",
+                "head",
+                "conclusion",
+                conclusion,
+                "inspections",
+                List.of(
+                        Map.of(
+                                "question", "Does the application preserve its entry point?",
+                                "references", List.of(Map.of("path", "src/App.java", "symbol", "App#main")),
+                                "conclusion", "The entry point delegates to the launcher after configuration loading.",
+                                "evidence",
+                                        "App#main loads configuration before calling Launcher.run; this ordering is unchanged.")),
+                "checks",
+                List.of(),
+                "limitations",
+                List.of("No build environment was supplied; compilation and runtime compatibility remain unverified."),
+                "comments",
+                comments);
+    }
+
     public static Map<String, Object> map(final Object value) {
         try (final var json = BotJsonMapper.create(ignored -> Optional.empty())) {
             return TaskStore.map(json.fromString(Object.class, json.toString(value)));

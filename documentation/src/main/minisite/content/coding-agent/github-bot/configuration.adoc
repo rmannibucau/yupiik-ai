@@ -94,7 +94,7 @@ For example, this trusted dispatcher JSON replaces only the presentation-guidanc
 {
   "github": {
     "prompts": {
-      "headings": "Use concise Summary, Findings and Tests sections. Report actionable findings with path:line and evidence. Preserve failed/skipped checks and reasons; never imply unrun tests passed."
+      "headings": "{{#if assessment}}Use concise advisory assessment sections.{{else}}{{#if review}}Return a scoped structured review with conclusion, inspections, checks, limitations and actionable diff comments; no findings does not imply approval.{{else}}Use concise Summary, Findings and Tests sections.{{/if}}{{/if}} Preserve actual outcomes and concrete evidence; never imply unrun tests passed."
     }
   }
 }
@@ -103,15 +103,25 @@ For example, this trusted dispatcher JSON replaces only the presentation-guidanc
 === Host review presentation
 
 `ReviewPresentationConfiguration` uses `github.review.presentation.reportTemplate` and `github.review.presentation.findingTemplate` for host-rendered Markdown.
-The default report has emoji-labelled Summary, Findings and Tests headings, with numbered findings or a count when native inline comments were posted.
-The default finding heading includes its number, `path:line`, side and `Severity: not specified`.
+The report presents the structured conclusion, inspected questions and file/symbol references, concrete inspection evidence, checks, limitations and findings, with numbered findings or a count when the host posted native inline comments.
+The default finding heading includes its number, `path:line` and side.
 The finding schema has no severity field; the host does not infer severity from prose, an emoji or the prompt's request for severity.
-Tests are labelled as agent-reported evidence, not independently verified by the host, and failed/skipped evidence must not be presented as passing.
+Inspections and checks are agent-reported evidence, not proof of execution or independently verified by the host, and failed, skipped or blocked checks must not be presented as passing.
+The host verifies the pinned head and diff comment locations, not whether commands ran or inspection claims are correct.
+An empty findings list does not establish a clean review or approval; the report must still state its inspected scope, evidence and limitations.
 Correlation markers and publication decisions remain host-owned outside the templates.
 
-The report model is `summary`, `findings`, `findingCount`, `nativeCommentsPosted` and `tests`.
+The report model is `conclusion`, `inspections`, `checks`, `limitations`, `findings`, `findingCount`, `nativeCommentsPosted` and boolean `executedChecks`.
+Each inspection contains `question`, `references` (each with `path` and optional `symbol`), `conclusion` and `evidence`.
+Each check contains `name`, `command`, `workingDirectory`, `status`, `outcome` and `reason`; absent optional fields are exposed as empty strings in the template model.
+`executedChecks` indicates that the agent reported at least one `passed` or `failed` command, not host-attested execution.
+There is no legacy `body`, top-level `summary` or top-level `tests` report fallback.
 Each finding, and the standalone finding-template model, contains `number`, `path`, `side`, `line` and `body`.
 These templates use the same single-pass data handling and helper restrictions as the bot prompt templates.
+All PR review prompt modes require the same unpublished structured `review`; even with agent commenting enabled, the agent must not publish a native review or return `reviewId`.
+The host alone publishes the validated review and owns correlation markers.
+The top-level result `summary` remains task bookkeeping, while top-level `tests` remains solve/assessment evidence only.
+See xref:private-context.adoc#_structured_pull_request_review_results[the complete PR review result contract] for required fields, bounds and check-status rules.
 For example, a trusted dispatcher can replace the whole native finding template without changing the report template:
 
 [source,json]

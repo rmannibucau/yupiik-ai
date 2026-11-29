@@ -33,6 +33,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -139,11 +140,12 @@ class ReviewPublisherTest {
             assertEquals("head", posted.get("commit_id"));
             assertEquals("COMMENT", posted.get("event"));
             final var body = String.valueOf(posted.get("body"));
-            assertTrue(body.startsWith(marker() + "\n## \uD83D\uDCCB Summary\n\nFindings\n"));
+            assertTrue(body.startsWith(marker() + "\n## \uD83D\uDCCB Conclusion\n\nFindings\n"));
             assertEquals(1, occurrences(body, marker()));
             assertEquals(1, occurrences(body, "## \uD83D\uDD0E Findings"));
             assertTrue(body.contains("3 finding(s) posted as inline review comments."));
-            assertTrue(body.contains("No test evidence was reported."));
+            assertTrue(body.contains("No commands were executed."));
+            assertTrue(body.contains("App#main"));
             assertFalse(body.contains("Explain the defect"));
             final var actual = (List<?>) posted.get("comments");
             assertEquals(3, actual.size());
@@ -169,40 +171,90 @@ class ReviewPublisherTest {
 
         @Test
         void defaultReportIncludesActualTestEvidenceWithoutClaimingSuccess() {
-            final var tests = List.of("mvn test: FAILED (2 failures)", "integration tests: NOT RUN");
+            final var review = new LinkedHashMap<>(
+                    TaskFixtures.review("Scoped **conclusion** & <literal> {{notATemplate}}", List.of()));
+            review.put(
+                    "checks",
+                    List.of(
+                            Map.of(
+                                    "name",
+                                    "Unit tests",
+                                    "command",
+                                    "mvn test",
+                                    "workingDirectory",
+                                    ".",
+                                    "status",
+                                    "failed",
+                                    "outcome",
+                                    "2 assertion failures in AppTest"),
+                            Map.of(
+                                    "name",
+                                    "Integration tests",
+                                    "status",
+                                    "skipped",
+                                    "reason",
+                                    "Unit tests failed; end-to-end behavior remains unverified")));
             final var result = Map.<String, Object>of(
-                    "summary",
-                    "Summary fallback with **Markdown** & <literal> {{notATemplate}}",
-                    "review",
-                    Map.of("headSha", "head", "comments", List.of()),
-                    "tests",
-                    tests);
+                    "summary", "MUST NOT FALL BACK", "review", review, "tests", List.of("IGNORED TOP LEVEL TESTS"));
             publisher().publish(TaskFixtures.task(task), TaskFixtures.result(result));
             final var body = String.valueOf(posts.getFirst().get("body"));
             assertEquals(1, occurrences(body, marker()));
-            assertEquals(1, occurrences(body, "## \uD83D\uDCCB Summary"));
-            assertEquals(1, occurrences(body, "## \uD83E\uDDEA Tests"));
-            assertTrue(body.contains("Summary fallback with **Markdown** & <literal> {{notATemplate}}"));
-            assertTrue(body.contains("No inline findings were reported."));
-            assertTrue(body.contains("Agent-reported test evidence (not independently verified by the host):"));
-            for (final var test : tests) {
-                assertEquals(1, occurrences(body, test));
-            }
+            assertEquals(1, occurrences(body, "## \uD83D\uDCCB Conclusion"));
+            assertEquals(1, occurrences(body, "## \uD83E\uDDEA Checks"));
+            assertTrue(body.contains("Scoped **conclusion** & <literal> {{notATemplate}}"));
+            assertTrue(body.contains("No inline findings were reported within the stated inspection scope"));
+            assertTrue(body.contains("Agent-reported checks (not independently verified by the host):"));
+            assertTrue(body.contains("`mvn test` (directory: `.`) - 2 assertion failures in AppTest"), body);
+            assertTrue(body.contains("**Unit tests**: failed"), body);
+            assertTrue(body.contains("**Integration tests**: skipped"), body);
+            assertFalse(body.contains("MUST NOT FALL BACK"));
+            assertFalse(body.contains("IGNORED TOP LEVEL TESTS"));
             assertFalse(body.contains("passed"));
             assertFalse(body.contains("&amp;"));
             assertFalse(body.contains("&lt;"));
         }
 
         @Test
-        void defaultReportHonestlyHandlesMissingSummaryFindingsAndTests() {
-            publisher()
-                    .publish(TaskFixtures.task(task), TaskFixtures.result(Map.of("review", Map.of("headSha", "head"))));
-            final var body = String.valueOf(posts.getFirst().get("body"));
-            assertTrue(body.contains("No review summary was provided."));
-            assertTrue(body.contains("No inline findings were reported."));
-            assertTrue(body.contains("No test evidence was reported."));
-            assertFalse(body.contains("passed"));
-            assertFalse(body.contains("Review completed."));
+        void rejectsOldAndCompletedOnlyReportsWithoutWritingIntent() {
+            for (final var review : List.of(
+                    Map.of("headSha", "head"),
+                    Map.of("headSha", "head", "body", "BundleBee to Fusion migration review", "comments", List.of()),
+                    Map.of(
+                            "headSha",
+                            "head",
+                            "conclusion",
+                            "completed",
+                            "inspections",
+                            List.of(Map.of("question", "Repository structure analysis", "conclusion", "completed")),
+                            "checks",
+                            List.of(),
+                            "limitations",
+                            List.of(),
+                            "comments",
+                            List.of()))) {
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> publisher()
+                                .publish(
+                                        TaskFixtures.task(task),
+                                        TaskFixtures.result(Map.of(
+                                                "summary",
+                                                "BundleBee to Fusion migration review",
+                                                "tests",
+                                                List.of(
+                                                        "Repository structure analysis: completed",
+                                                        "Dependency migration check: completed"),
+                                                "review",
+                                                review))));
+            }
+            final var withObsoleteBody = new LinkedHashMap<>(TaskFixtures.review("A valid conclusion", List.of()));
+            withObsoleteBody.put("body", "Obsolete body must not be silently ignored");
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> publisher()
+                            .publish(TaskFixtures.task(task), TaskFixtures.result(Map.of("review", withObsoleteBody))));
+            assertTrue(posts.isEmpty());
+            assertFalse(store.<Boolean>transaction(state -> state.task(id()).reviewIntent() != null));
         }
 
         @Test
@@ -367,17 +419,10 @@ class ReviewPublisherTest {
         @Test
         void customTemplatesPreserveLiteralMarkdownAndHostMarkers() {
             final var literal = "**keep** & <T> {{summary}} {{{body}}} {{#if tests}}literal{{/if}}";
-            final var result = Map.<String, Object>of(
-                    "review",
-                            Map.of(
-                                    "headSha",
-                                    "head",
-                                    "body",
-                                    literal,
-                                    "comments",
-                                    List.of(Map.of(
-                                            "path", "src/App.java", "side", "RIGHT", "line", 21, "body", literal))),
-                    "tests", List.of("not run {{summary}}"));
+            final var review = new LinkedHashMap<>(TaskFixtures.review(
+                    literal, List.of(Map.of("path", "src/App.java", "side", "RIGHT", "line", 21, "body", literal))));
+            review.put("limitations", List.of("not run {{summary}}"));
+            final var result = Map.<String, Object>of("review", review);
             publisher(presentation).publish(TaskFixtures.task(task), TaskFixtures.result(result));
             final var posted = posts.getFirst();
             assertEquals(marker() + "\nReport: " + literal + "\nnot run {{summary}}", posted.get("body"));
@@ -390,7 +435,7 @@ class ReviewPublisherTest {
         public CustomModule() {
             super(Map.of(
                     "github.review.presentation.reportTemplate",
-                    "Report: {{{summary}}}\n{{#each tests}}{{{this}}}{{/each}}",
+                    "Report: {{{conclusion}}}\n{{#each limitations}}{{{this}}}{{/each}}",
                     "github.review.presentation.findingTemplate",
                     "Finding {{number}}: {{{body}}}"));
         }
@@ -406,7 +451,7 @@ class ReviewPublisherTest {
     }
 
     private Map<String, Object> result(final List<Map<String, Object>> comments) {
-        return Map.of("review", Map.of("headSha", "head", "body", "Findings", "comments", comments));
+        return Map.of("review", TaskFixtures.review("Findings", comments));
     }
 
     private String id() {

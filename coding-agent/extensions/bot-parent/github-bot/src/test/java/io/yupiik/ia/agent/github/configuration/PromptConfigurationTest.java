@@ -61,13 +61,14 @@ class PromptConfigurationTest {
                             }
                             final var output = preparation.prompt(task, "fork", commenting, mode);
                             assertTrue(output.contains("untrusted task data"), output);
-                            assertTrue(output.contains("Summary, Findings and Tests"), output);
+                            assertEquals(
+                                    !kind.equals("review"), output.contains("Summary, Findings and Tests"), output);
                             assertTrue(output.contains("/attempt/output/result.json"), output);
                             assertTrue(output.contains("USER REQUEST (data):"), output);
                             assertEquals(mode == SourceMode.git, output.contains("AGENT-MANAGED GIT SOURCE:"));
                             assertEquals(mode == SourceMode.broker, output.contains("BROKERED CONTEXT:"));
                             assertEquals(mode == SourceMode.export, output.contains("github-source.json"));
-                            assertEquals(commenting, output.contains("You MAY publish a single native COMMENT review"));
+                            assertFalse(output.contains("You MAY publish a single native COMMENT review"));
                             assertEquals(!commenting, output.contains("STRICT MODE:"));
                             assertEquals(kind.equals("review"), output.contains("For review: obtain current head SHA"));
                             assertEquals(
@@ -85,7 +86,7 @@ class PromptConfigurationTest {
             final var paragraphs = Map.ofEntries(
                     Map.entry("main", "You are a GitHub development assistant"),
                     Map.entry("commonPolicy", "You are a GitHub development assistant"),
-                    Map.entry("headings", "Presentation: use concise Summary"),
+                    Map.entry("headings", "Presentation:"),
                     Map.entry("exportSource", "github-source.json"),
                     Map.entry("gitSource", "AGENT-MANAGED GIT SOURCE:"),
                     Map.entry("brokerSource", "BROKERED CONTEXT:"),

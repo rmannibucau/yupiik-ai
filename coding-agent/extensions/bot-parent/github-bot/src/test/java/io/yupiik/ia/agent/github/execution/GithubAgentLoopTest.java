@@ -104,20 +104,33 @@ class GithubAgentLoopTest {
                     "Review prepared for host publication",
                     "review",
                     Map.of(
-                            "headSha", "0123456789012345678901234567890123456789",
-                            "body", "No actionable findings in the supplied fixture",
+                            "headSha",
+                            "0123456789012345678901234567890123456789",
+                            "conclusion",
+                            "No actionable findings in the supplied fixture's inspected launcher path",
+                            "inspections",
+                            List.of(Map.of(
+                                    "question", "Does the entry point delegate after configuration loading?",
+                                    "references", List.of(Map.of("path", "src/App.java", "symbol", "App#main")),
+                                    "conclusion", "Configuration is loaded before launcher invocation.",
+                                    "evidence", "App#main calls loadConfiguration before Launcher.run.")),
+                            "checks",
+                            List.of(),
+                            "limitations",
+                            List.of(
+                                    "Static fixture inspection only; no project commands executed and runtime compatibility remains unverified."),
                             "comments",
-                                    invalidFinding
-                                            ? List.of(Map.of(
-                                                    "path",
-                                                    "invented.java",
-                                                    "side",
-                                                    "RIGHT",
-                                                    "line",
-                                                    999,
-                                                    "body",
-                                                    "Invented finding"))
-                                            : List.of()),
+                            invalidFinding
+                                    ? List.of(Map.of(
+                                            "path",
+                                            "invented.java",
+                                            "side",
+                                            "RIGHT",
+                                            "line",
+                                            999,
+                                            "body",
+                                            "Invented finding"))
+                                    : List.of()),
                     "tests",
                     List.of());
             // The stub endpoint is trusted model configuration and must survive preparation.

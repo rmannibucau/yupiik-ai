@@ -383,7 +383,7 @@ class AttemptPreparationTest {
                     "USER REQUEST (data): " + json.toString(new AttemptPreparation.UserRequest(request))));
             assertTrue(prompt.contains("untrusted task data"));
             assertTrue(prompt.contains("https://github.com/owner/repo/issues/12"));
-            assertTrue(prompt.contains("<!-- yca-task:task-1:review -->"));
+            assertFalse(prompt.contains("<!-- yca-task:task-1:review -->"));
             assertTrue(prompt.contains("branch github-bot/task-1"));
             assertTrue(prompt.contains("fork owner trusted-fork"));
             assertTrue(prompt.contains("/attempt/output/result.json"));

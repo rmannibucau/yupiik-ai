@@ -69,6 +69,10 @@ class AttemptAssessmentPreparationTest {
                             final var prompt = preparation.prompt(task, null, commenting, source);
                             assertTrue(prompt.contains("For " + target + " review: assess the proposal"), prompt);
                             assertTrue(prompt.contains("summary, tests and assessment (or failure instead)"), prompt);
+                            assertTrue(prompt.contains("The tests must be an array of strings, never objects"), prompt);
+                            assertTrue(prompt.contains("use [] if no checks ran"), prompt);
+                            assertFalse(prompt.contains("All six review fields are required"), prompt);
+                            assertFalse(prompt.contains("Omit top-level tests for PR reviews"), prompt);
                             for (final var field : List.of(
                                     "recommendation",
                                     "assessment",
@@ -123,7 +127,9 @@ class AttemptAssessmentPreparationTest {
                         null,
                         false);
                 assertTrue(prompt.contains("For review: obtain current head SHA, diff and conversations."), prompt);
-                assertTrue(prompt.contains("summary, tests and review (or failure instead)"), prompt);
+                assertTrue(prompt.contains("summary, review (or failure instead)"), prompt);
+                assertTrue(prompt.contains("conclusion is nonblank and at most 4000 characters"), prompt);
+                assertTrue(prompt.contains("Omit top-level tests for PR reviews"), prompt);
                 assertTrue(prompt.contains("Return review:{headSha:"), prompt);
                 assertFalse(prompt.contains("Return assessment with recommendation"), prompt);
             }

@@ -170,6 +170,99 @@ class PromptTemplatesTest {
         private GithubExecutorConfiguration executorRoot;
 
         @Test
+        void everyPullRequestReviewModeRequiresTheSameStructuredReportAndHostPublication() {
+            try (final var json = BotJsonMapper.create(key -> Optional.empty())) {
+                final var preparation = new AttemptPreparation(json, prompts, executorRoot.shared());
+                final var task = TaskFixtures.task(
+                        Map.of("id", "task-1", "repository", "owner/repo", "number", 7, "kind", "review"));
+                for (final var mode : List.of(SourceMode.export, SourceMode.broker)) {
+                    for (final var commenting : List.of(false, true)) {
+                        if (mode == SourceMode.broker && commenting) {
+                            continue;
+                        }
+                        final var result = preparation.prompt(task, "fork", commenting, mode);
+                        for (final var instruction : List.of(
+                                "summary, review (or failure instead)",
+                                "All six review fields are required and no unknown review fields are allowed: headSha, conclusion, inspections, checks, limitations, comments",
+                                "headSha must equal the exact pinned head",
+                                "conclusion is nonblank and at most 4000 characters",
+                                "inspections has 1..32 objects with required question, references, conclusion and evidence",
+                                "question, inspection conclusion and evidence are nonblank and at most 2000 characters each",
+                                "1..16 references with required path and optional symbol",
+                                "canonical repository-relative file paths",
+                                "symbol, when present, is nonblank and at most 2000 characters",
+                                "concrete code observations or command results, not generic claims such as 'completed'",
+                                "checks is required with 0..32 objects using name, command, workingDirectory, status, outcome and reason",
+                                "name is required nonblank",
+                                "status is exactly passed, failed, skipped or blocked",
+                                "All supplied check text is nonblank and at most 2000 characters",
+                                "passed/failed require command, workingDirectory and outcome, with reason absent",
+                                "workingDirectory must be a canonical repository-relative directory or '.'",
+                                "skipped/blocked require reason, no outcome; command and workingDirectory are optional",
+                                "blocked means execution was unable to start, not a command that started and failed",
+                                "limitations is required with 0..32 nonblank strings of at most 2000 characters each",
+                                "it must be nonempty when no checks have passed/failed commands",
+                                "comments is required with 0..30 actionable diff comments",
+                                "Comments are objects {path,line,side,body}",
+                                "line must exist in the reviewed diff",
+                                "agent-reported, not proof of execution",
+                                "The host verifies the head and diff comment locations only, not inspection claims or command execution",
+                                "Empty findings do not mean clean or approved",
+                                "state scope, evidence and limitations without implying approval",
+                                "The old review.body field is rejected",
+                                "top-level summary and tests are not report fallbacks",
+                                "The top-level summary is task bookkeeping only, not the review report",
+                                "Omit top-level tests for PR reviews; use review.checks and review.limitations",
+                                "Never publish directly or return prUrl or reviewId",
+                                "the host adds the correlation marker and publishes the review in every PR review mode")) {
+                            assertTrue(result.contains(instruction), instruction + "\n" + result);
+                        }
+                        final var exampleStart = result.indexOf("Return review:") + "Return review:".length();
+                        final var exampleEnd = result.indexOf(". Use real quoted JSON keys.", exampleStart);
+                        assertEquals(
+                                "{headSha:\"<exact pinned head>\",conclusion:\"scoped review conclusion\",inspections:[{question:\"concrete review question\",references:[{path:\"src/Example.java\",symbol:\"Example.run\"}],conclusion:\"answer within inspected scope\",evidence:\"specific code observation supporting the answer\"}],checks:[],limitations:[\"No commands executed; static inspection only.\"],comments:[]}",
+                                result.substring(exampleStart, exampleEnd));
+                        for (final var obsolete : List.of(
+                                "summary, tests and review",
+                                "review:{headSha:\"...\",body:",
+                                "Either publish a native COMMENT review",
+                                "You MAY publish",
+                                "return its reviewId",
+                                "For reviews return reviewId",
+                                "The tests must be an array of strings",
+                                "Summary, Findings and Tests")) {
+                            assertFalse(result.contains(obsolete), obsolete + "\n" + result);
+                        }
+                        assertEquals(commenting, result.contains("Fetch context using gh"));
+                        assertEquals(
+                                !commenting && mode == SourceMode.export,
+                                result.contains("Interactive read-only context:"));
+                    }
+                }
+            }
+        }
+
+        @Test
+        void solvePublicationAndTestEvidenceRemainSeparateFromTheReviewContract() {
+            try (final var json = BotJsonMapper.create(key -> Optional.empty())) {
+                final var preparation = new AttemptPreparation(json, prompts, executorRoot.shared());
+                final var task = TaskFixtures.task(
+                        Map.of("id", "task-1", "repository", "owner/repo", "number", 7, "kind", "solve"));
+                for (final var commenting : List.of(false, true)) {
+                    final var result = preparation.prompt(task, "fork", commenting);
+                    assertTrue(result.contains("summary, tests and " + (commenting ? "prUrl" : "strictSolve")));
+                    assertTrue(result.contains("The tests must be an array of strings, never objects"));
+                    assertTrue(result.contains("use [] if no checks ran"));
+                    assertTrue(result.contains("Summary, Findings and Tests"));
+                    assertEquals(commenting, result.contains("gh auth setup-git"));
+                    assertEquals(commenting, result.contains("For solve return prUrl only for a real PR"));
+                    assertFalse(result.contains("All six review fields"));
+                    assertFalse(result.contains("Omit top-level tests"));
+                }
+            }
+        }
+
+        @Test
         void disabledDownloadsHaveNoDownloadGuidance() {
             try (final var json = BotJsonMapper.create(key -> Optional.empty())) {
                 final var disabled = new AttemptPreparation(json, prompts, executorRoot.shared())

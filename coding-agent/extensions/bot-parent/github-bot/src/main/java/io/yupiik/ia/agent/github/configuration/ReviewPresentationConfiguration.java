@@ -22,21 +22,33 @@ import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
 @RootConfiguration("github.review.presentation")
 public record ReviewPresentationConfiguration(
         @Property(
-                defaultValue = "\"## \\uD83D\\uDCCB Summary\\n\\n"
-                        + "{{#if summary}}{{{summary}}}{{else}}No review summary was provided.{{/if}}\\n\\n"
-                        + "## \\uD83D\\uDD0E Findings\\n\\n"
-                        + "{{#if findings}}{{#if nativeCommentsPosted}}"
-                        + "{{findingCount}} finding(s) posted as inline review comments.\\n"
-                        + "{{else}}{{#each findings}}"
-                        + "### {{number}}. `{{{path}}}:{{line}}` ({{side}})\\n\\n"
-                        + "{{{body}}}{{newline}}{{/each}}{{/if}}\\n"
-                        + "{{else}}No inline findings were reported.\\n{{/if}}\\n"
-                        + "## \\uD83E\\uDDEA Tests\\n\\n"
-                        + "{{#if tests}}Agent-reported test evidence (not independently verified by the host):\\n\\n"
-                        + "{{#each tests}}- {{{this}}}{{/each}}"
-                        + "{{else}}No test evidence was reported.{{/if}}\"",
+                defaultValue =
+                        "\"## \\uD83D\\uDCCB Conclusion\\n\\n{{{conclusion}}}\\n\\n"
+                                + "## Scope and evidence\\n\\n"
+                                + "Agent-reported inspections (not independently verified by the host):\\n\\n"
+                                + "{{#each inspections}}### {{{question}}}\\n\\n"
+                                + "{{{conclusion}}}\\n\\nEvidence: {{{evidence}}}\\n\\n"
+                                + "References:\\n{{#each references}}- `{{{path}}}`{{#if symbol}}: `{{{symbol}}}`{{/if}}{{/each}}{{newline}}{{/each}}\\n"
+                                + "## \\uD83D\\uDD0E Findings\\n\\n"
+                                + "{{#if findings}}{{#if nativeCommentsPosted}}"
+                                + "{{findingCount}} finding(s) posted as inline review comments.\\n"
+                                + "{{else}}{{#each findings}}"
+                                + "### {{number}}. `{{{path}}}:{{line}}` ({{side}})\\n\\n"
+                                + "{{{body}}}{{newline}}{{/each}}{{/if}}\\n"
+                                + "{{else}}No inline findings were reported within the stated inspection scope; this is not an approval or proof that the change is defect-free.\\n{{/if}}\\n"
+                                + "## \\uD83E\\uDDEA Checks\\n\\n"
+                                + "Agent-reported checks (not independently verified by the host):\\n\\n"
+                                + "{{#unless executedChecks}}No commands were executed.\\n\\n{{/unless}}"
+                                + "{{#each checks}}- **{{{name}}}**: {{status}}"
+                                + "{{#if command}} - command: `{{{command}}}`{{/if}}"
+                                + "{{#if workingDirectory}} (directory: `{{{workingDirectory}}}`){{/if}}"
+                                + "{{#if outcome}} - {{{outcome}}}{{/if}}{{#if reason}} - {{{reason}}}{{/if}}{{/each}}\\n\\n"
+                                + "## Limitations\\n\\n"
+                                + "{{#if limitations}}{{#each limitations}}- {{{this}}}{{/each}}"
+                                + "{{else}}No additional limitations were reported by the agent.{{/if}}\\n\\n"
+                                + "Host publication validates the head SHA and inline diff locations, not inspection coverage or command execution.\"",
                 documentation =
-                        "Review report Markdown template. Model: summary, findings (number, path, side, line, body), findingCount, nativeCommentsPosted, tests. Use triple braces for literal Markdown data. The pure {{newline}} helper preserves an explicit line break at block boundaries; Fusion each joins iterations with a newline.")
+                        "Review report Markdown template. Model: conclusion, inspections (question, references (path, symbol), conclusion, evidence), checks (name, command, workingDirectory, status, outcome, reason), executedChecks, limitations, findings (number, path, side, line, body), findingCount, nativeCommentsPosted. No summary/tests fallback. Use triple braces for literal Markdown data. The pure {{newline}} helper preserves an explicit line break at block boundaries; Fusion each joins iterations with a newline.")
         String reportTemplate,
 
         @Property(
