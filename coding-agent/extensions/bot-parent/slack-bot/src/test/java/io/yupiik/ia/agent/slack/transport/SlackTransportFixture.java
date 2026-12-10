@@ -290,6 +290,7 @@ final class SlackTransportFixture implements AutoCloseable {
     final class Session {
         final BlockingQueue<String> messages = new LinkedBlockingQueue<>();
         final BlockingQueue<String> pongs = new LinkedBlockingQueue<>();
+        final BlockingQueue<byte[]> pings = new LinkedBlockingQueue<>();
         final CompletableFuture<Void> closed = new CompletableFuture<>();
         private final Socket socket;
 
@@ -341,6 +342,9 @@ final class SlackTransportFixture implements AutoCloseable {
                 if ((opcode & 0xf) == 1) {
                     messages.add(new String(payload, StandardCharsets.UTF_8));
                 }
+                if ((opcode & 0xf) == 9) {
+                    pings.add(payload);
+                }
                 if ((opcode & 0xf) == 10) {
                     pongs.add(new String(payload, StandardCharsets.UTF_8));
                 }
@@ -354,6 +358,7 @@ final class SlackTransportFixture implements AutoCloseable {
     /** The test explicitly releases scheduled work; no clock races or background timer threads. */
     static final class ManualScheduler extends ScheduledThreadPoolExecutor {
         final BlockingQueue<Task> tasks = new LinkedBlockingQueue<>();
+        final BlockingQueue<Task> heartbeats = new LinkedBlockingQueue<>();
 
         private ManualScheduler() {
             super(1);
@@ -365,7 +370,12 @@ final class SlackTransportFixture implements AutoCloseable {
                 throw new RejectedExecutionException();
             }
             final var task = new Task(command, unit.toNanos(delay));
-            tasks.add(task);
+            if (task.delay == SlackSocketMode.PING_INTERVAL.toNanos()
+                    || task.delay == SlackSocketMode.PONG_TIMEOUT.toNanos()) {
+                heartbeats.add(task);
+            } else {
+                tasks.add(task);
+            }
             return task;
         }
 
@@ -377,6 +387,11 @@ final class SlackTransportFixture implements AutoCloseable {
                 pending.add(task);
             });
             tasks.clear();
+            heartbeats.forEach(task -> {
+                task.cancel(false);
+                pending.add(task);
+            });
+            heartbeats.clear();
             super.shutdownNow();
             return pending;
         }

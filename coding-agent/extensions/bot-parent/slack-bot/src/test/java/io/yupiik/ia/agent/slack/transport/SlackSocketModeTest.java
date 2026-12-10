@@ -430,6 +430,58 @@ class SlackSocketModeTest {
         }
     }
 
+    @Test
+    void silentSocketReconnectsEvenAfterAnUnrelatedPong() throws Exception {
+        try (final var fixture = new SlackTransportFixture()) {
+            fixture.socketDiscovery();
+            try (final var transport = fixture.socket(1024, ignored -> Optional.empty())) {
+                final var peer = start(fixture, transport);
+                final var ping = fixture.take(fixture.scheduler.heartbeats);
+                assertEquals(SlackSocketMode.PING_INTERVAL.toNanos(), ping.delay);
+                ping.run();
+                final var payload = fixture.take(peer.pings);
+                final var deadline = fixture.take(fixture.scheduler.heartbeats);
+                assertEquals(SlackSocketMode.PONG_TIMEOUT.toNanos(), deadline.delay);
+                payload[0] ^= 1;
+                peer.frame(0x8a, payload);
+                // The ACK proves the listener processed the preceding unrelated pong before the deadline.
+                peer.text("{\"envelope_id\":\"after-unrelated-pong\"}", true, false);
+                fixture.take(peer.messages);
+                assertFalse(deadline.isCancelled());
+                deadline.run();
+                final var reconnect = fixture.take(fixture.scheduler.tasks);
+                assertEquals(Duration.ofMillis(10).toNanos(), reconnect.delay);
+                assertEquals(SlackSocketMode.State.RECONNECTING, transport.state());
+                peer.closed.get(200, TimeUnit.MILLISECONDS);
+                reconnect.run();
+                assertNotSame(peer, fixture.take(fixture.sessions));
+            }
+        }
+    }
+
+    @Test
+    void matchingPongCancelsDeadlineAndCloseCancelsNextPing() throws Exception {
+        try (final var fixture = new SlackTransportFixture()) {
+            fixture.socketDiscovery();
+            try (final var transport = fixture.socket(1024, ignored -> Optional.empty())) {
+                final var peer = start(fixture, transport);
+                fixture.take(fixture.scheduler.heartbeats).run();
+                final var payload = fixture.take(peer.pings);
+                final var deadline = fixture.take(fixture.scheduler.heartbeats);
+                peer.frame(0x8a, payload);
+                final var nextPing = fixture.take(fixture.scheduler.heartbeats);
+                assertTrue(deadline.isCancelled());
+                deadline.run();
+                assertEquals(SlackSocketMode.State.CONNECTED, transport.state());
+                assertTrue(fixture.scheduler.tasks.isEmpty());
+                Assertions.assertDoesNotThrow(transport::close);
+                assertTrue(nextPing.isCancelled());
+                nextPing.run();
+                assertTrue(fixture.scheduler.tasks.isEmpty());
+            }
+        }
+    }
+
     private SlackTransportFixture.Session start(final SlackTransportFixture fixture, final SlackSocketMode transport)
             throws Exception {
         transport.start();

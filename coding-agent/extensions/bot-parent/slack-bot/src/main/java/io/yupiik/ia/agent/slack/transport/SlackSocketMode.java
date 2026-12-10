@@ -41,6 +41,7 @@ import java.util.logging.Logger;
  * Close this transport before closing its dependencies. The WebSocket client must be redirect-never,
  * authenticator-free and cookie-free; each reconnect discovers a fresh URL and attaches no API token to the handshake.
  * Text messages and ACKs are bounded by {@link Settings#maxMessageBytes()} in UTF-8 bytes.
+ * A periodic WebSocket ping detects connections that stop delivering frames without closing.
  *
  * <p>Refresh/disconnect, malformed/oversized messages, callback/ACK failures and socket errors reconnect using
  * the supplied scheduler and bounded exponential jitter (supplier in {@code [0,1)}), without sleeps or a dedicated
@@ -50,6 +51,8 @@ import java.util.logging.Logger;
  */
 public final class SlackSocketMode implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(SlackSocketMode.class.getName());
+    static final Duration PING_INTERVAL = Duration.ofSeconds(30);
+    static final Duration PONG_TIMEOUT = Duration.ofSeconds(15);
     private static final Set<String> TERMINAL_ERRORS = Set.of(
             "invalid_token",
             "invalid_auth",
@@ -73,6 +76,9 @@ public final class SlackSocketMode implements AutoCloseable {
     private long generation;
     private int failures;
     private ScheduledFuture<?> reconnect;
+    private ScheduledFuture<?> heartbeat;
+    private long pingSequence;
+    private boolean awaitingPong;
     private CompletableFuture<?> discovery;
     private CompletableFuture<WebSocket> connecting;
     private WebSocket socket;
@@ -288,7 +294,62 @@ public final class SlackSocketMode implements AutoCloseable {
         return Duration.ofNanos(floor + (long) ((cap - floor) * sample));
     }
 
+    // Heartbeat state is guarded by the lifecycle lock, just like the socket and its generation.
+    private void scheduleHeartbeat(final long attempt, final Duration delay, final Runnable task) {
+        try {
+            heartbeat = scheduler.schedule(task, delay.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (final RuntimeException rejected) {
+            retire(attempt, false, Duration.ZERO);
+        }
+    }
+
+    private void ping(final long attempt) {
+        lock.lock();
+        try {
+            if (!active(attempt)) {
+                return;
+            }
+            final long sequence = ++pingSequence;
+            awaitingPong = true;
+            scheduleHeartbeat(attempt, PONG_TIMEOUT, () -> expirePing(attempt, sequence));
+            if (!active(attempt)) {
+                return;
+            }
+            try {
+                socket.sendPing(ByteBuffer.allocate(Long.BYTES)
+                                .putLong(sequence)
+                                .flip())
+                        .whenComplete((sent, failure) -> {
+                            if (failure != null) {
+                                retire(attempt, false, Duration.ZERO);
+                            }
+                        });
+            } catch (final RuntimeException sendFailure) {
+                retire(attempt, false, Duration.ZERO);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void expirePing(final long attempt, final long sequence) {
+        lock.lock();
+        try {
+            if (active(attempt) && awaitingPong && pingSequence == sequence) {
+                LOGGER.warning("Slack Socket Mode heartbeat timed out");
+                retire(attempt, false, Duration.ZERO);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private void release() {
+        if (heartbeat != null) {
+            heartbeat.cancel(false);
+            heartbeat = null;
+        }
+        awaitingPong = false;
         if (reconnect != null) {
             reconnect.cancel(false);
             reconnect = null;
@@ -350,6 +411,7 @@ public final class SlackSocketMode implements AutoCloseable {
                 state = State.CONNECTED;
                 LOGGER.info("Slack Socket Mode connection open");
                 webSocket.request(1);
+                scheduleHeartbeat(attempt, PING_INTERVAL, () -> ping(attempt));
             } finally {
                 lock.unlock();
             }
@@ -464,19 +526,31 @@ public final class SlackSocketMode implements AutoCloseable {
 
         @Override
         public CompletionStage<?> onPing(final WebSocket webSocket, final ByteBuffer message) {
-            return webSocket.sendPong(message).whenComplete((sent, failure) -> {
-                if (failure != null) {
-                    retire(attempt, false, Duration.ZERO);
-                } else if (current()) {
-                    webSocket.request(1);
-                }
-            });
+            // The JDK automatically sends the reciprocal pong; only replenish receive demand here.
+            if (current()) {
+                webSocket.request(1);
+            }
+            return CompletableFuture.completedFuture(null);
         }
 
         @Override
         public CompletionStage<?> onPong(final WebSocket webSocket, final ByteBuffer message) {
-            if (current()) {
-                webSocket.request(1);
+            lock.lock();
+            try {
+                if (active(attempt)) {
+                    if (awaitingPong
+                            && message.remaining() == Long.BYTES
+                            && message.getLong(message.position()) == pingSequence) {
+                        awaitingPong = false;
+                        heartbeat.cancel(false);
+                        scheduleHeartbeat(attempt, PING_INTERVAL, () -> ping(attempt));
+                    }
+                    if (active(attempt)) {
+                        webSocket.request(1);
+                    }
+                }
+            } finally {
+                lock.unlock();
             }
             return CompletableFuture.completedFuture(null);
         }
