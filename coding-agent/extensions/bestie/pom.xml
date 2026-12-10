@@ -246,6 +246,9 @@
                   <pattern>io/yupiik/ia/agent/core/codegraph/helper/.*\.class</pattern>
                 </resource>
                 <resource>
+                  <pattern>io/yupiik/ia/agent/core/io/(StandardStreamsProducer|Stdout|Stderr)\.class</pattern>
+                </resource>
+                <resource>
                   <pattern>io/yupiik/codegraph/index/.*\.class</pattern>
                 </resource>
               </resources>

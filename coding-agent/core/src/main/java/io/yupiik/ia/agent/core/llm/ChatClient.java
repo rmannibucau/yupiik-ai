@@ -1861,8 +1861,8 @@ public class ChatClient implements AutoCloseable {
     }
 
     /**
-     * One-shot INFO line per (flavor, provider, model) exposing the resolved output budget and where
-     * it comes from, so a misconfigured budget can be diagnosed without tracing requests.
+     * Logs non-request budgets once at INFO per (flavor, provider, model).
+     * Explicit request budgets are logged at FINE without consuming that slot.
      */
     private void logBudgetOnce(
             final ApiFlavor flavor,
@@ -1870,11 +1870,13 @@ public class ChatClient implements AutoCloseable {
             final String model,
             final OutputBudgetResolver.Decision decision,
             final String sessionId) {
-        if (budgetLogged.add(flavor.name() + '|' + providerId + '|' + model)) {
+        final var level = decision.source().startsWith("request") ? Level.FINE : Level.INFO;
+        if (LOGGER.isLoggable(level)
+                && (level != Level.INFO || budgetLogged.add(flavor.name() + '|' + providerId + '|' + model))) {
             LOGGER.log(SessionAwareLogRecord.of(
                     LOGGER,
                     sessionId,
-                    Level.INFO,
+                    level,
                     "Output budget for " + providerId + '/' + model + " ["
                             + flavor.name().toLowerCase(Locale.ROOT) + "]: " + decision.budget()
                             + " tokens (source: " + decision.source() + ")"));

@@ -53,23 +53,24 @@ public final class ParserClassSet {
      * mismatch instead of reusing a stale jar forever). A SHA-256 of the concatenated class bytes plus their path,
      * read through the same {@code classResource} seam the assembly uses so it always matches what the jar would hold.
      */
-    public static String fingerprint(final Function<String, InputStream> classResource) {
+    public static String fingerprint(final Function<String, InputStream> classResource) throws IOException {
+        final MessageDigest digest;
         try {
-            final var digest = MessageDigest.getInstance("SHA-256");
-            for (final var piece : CLASSES) {
-                try (final var in = classResource.apply(piece)) {
-                    if (in == null) {
-                        throw new IOException("Missing bundled parser class resource: '" + piece + "'");
-                    }
-                    digest.update(piece.getBytes(StandardCharsets.UTF_8));
-                    digest.update((byte) 0);
-                    digest.update(in.readAllBytes());
-                }
-            }
-            return HexFormat.of().formatHex(digest.digest());
-        } catch (final IOException | NoSuchAlgorithmException e) {
-            throw new IllegalStateException("Cannot fingerprint the parser class resources", e);
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (final NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
         }
+        for (final var piece : CLASSES) {
+            try (final var in = classResource.apply(piece)) {
+                if (in == null) {
+                    throw new IOException("Missing bundled parser class resource: '" + piece + "'");
+                }
+                digest.update(piece.getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(in.readAllBytes());
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     /**

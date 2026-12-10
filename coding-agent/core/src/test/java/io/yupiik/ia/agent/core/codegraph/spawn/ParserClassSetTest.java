@@ -16,11 +16,23 @@
 package io.yupiik.ia.agent.core.codegraph.spawn;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import org.junit.jupiter.api.Test;
 
 class ParserClassSetTest {
+
+    @Test
+    void fingerprintReportsTheMissingResource() {
+        final var missing = "io/yupiik/ia/agent/core/io/StandardStreamsProducer.class";
+        final var failure = assertThrows(
+                IOException.class,
+                () -> ParserClassSet.fingerprint(
+                        path -> missing.equals(path) ? null : ParserClassSet.resourceStream(path)));
+        assertEquals("Missing bundled parser class resource: '" + missing + "'", failure.getMessage());
+    }
 
     @Test
     void derivesClassFileMajorFromBundledBytesWithoutHardcoding() {
