@@ -65,27 +65,30 @@ class GioNotificationMenuTest {
                 final var third = new Notice(1, "two", "Complete", "turn_end", "main", 3, null);
                 final var notices = List.of(first, second, third);
                 menu.updateNotices(notices);
-                assertEquals(9, gio.count(menu));
+                assertEquals(4, gio.count(menu));
+                assertEquals("Unread notifications", gio.attribute(menu, 1, "label"));
+                final var submenu = gio.submenu(menu);
+                assertEquals(6, gio.rows(submenu).size());
                 for (int i = 0; i < notices.size(); i++) {
                     assertEquals(
-                            NotificationPresentation.preview(notices.get(i)), gio.attribute(menu, 1 + 2 * i, "label"));
-                    assertEquals("Dismiss", gio.attribute(menu, 2 + 2 * i, "label"));
-                    assertTrue(gio.hasAttribute(menu, 1 + 2 * i, "icon"));
-                    assertTrue(gio.hasAttribute(menu, 2 + 2 * i, "icon"));
+                            NotificationPresentation.preview(notices.get(i)), gio.attribute(submenu, 2 * i, "label"));
+                    assertEquals("Dismiss", gio.attribute(submenu, 1 + 2 * i, "label"));
+                    assertTrue(gio.hasAttribute(submenu, 2 * i, "icon"));
+                    assertTrue(gio.hasAttribute(submenu, 1 + 2 * i, "icon"));
                 }
-                final var oldAction = gio.attribute(menu, 4, "action");
+                final var oldAction = gio.attribute(submenu, 3, "action");
                 gio.activate(menu, oldAction);
                 assertTrue(opened.isEmpty());
                 final var replacement = new Notice(1, "one", "Newer question", "input_required", "btw", 4, null);
                 menu.updateNotices(List.of(first, replacement, third));
                 assertEquals(List.of(second), dismissed);
                 assertFalse(gio.hasAction(menu, oldAction));
-                assertNotEquals(oldAction, gio.attribute(menu, 4, "action"));
-                gio.activate(menu, gio.attribute(menu, 3, "action"));
+                assertNotEquals(oldAction, gio.attribute(submenu, 3, "action"));
+                gio.activate(menu, gio.attribute(submenu, 2, "action"));
                 assertEquals(List.of(replacement), opened);
                 assertEquals(List.of(second), dismissed);
-                gio.activate(menu, gio.attribute(menu, 7, "action"));
-                gio.activate(menu, gio.attribute(menu, 8, "action"));
+                gio.activate(menu, gio.attribute(menu, 2, "action"));
+                gio.activate(menu, gio.attribute(menu, 3, "action"));
                 assertTrue(acknowledged.get());
                 assertTrue(quit.get());
                 menu.checkCallback();
@@ -96,12 +99,15 @@ class GioNotificationMenuTest {
                 menu.updateSummary("YCA - 2 unread sessions");
                 assertEquals("YCA - 2 unread sessions", gio.attribute(menu, 0, "label"));
                 menu.updateNotices(List.of());
-                assertEquals(3, gio.count(menu));
+                assertEquals(4, gio.count(menu));
+                assertEquals(1, gio.rows(submenu).size());
+                assertEquals("No unread notifications", gio.attribute(submenu, 0, "label"));
+                assertFalse(gio.hasAttribute(submenu, 0, "action"));
                 assertEquals("YCA - 2 unread sessions", gio.attribute(menu, 0, "label"));
             }
             // Releasing native action owners also releases the callback singleton.
             try (final var menu = new GioNotificationMenu(opened::add, dismissed::add, () -> {}, () -> {})) {
-                assertEquals(3, gio.count(menu));
+                assertEquals(4, gio.count(menu));
             }
         }
     }
@@ -115,6 +121,7 @@ class GioNotificationMenuTest {
             final var actions = menu.actions();
             final var acknowledge = gio.lookupAction(menu, "acknowledge");
             final var quit = gio.lookupAction(menu, "quit");
+            final var submenu = gio.submenu(menu);
             final var descriptor = ITEMS_CHANGED;
             final var callback = MethodHandles.lookup()
                     .findStatic(
@@ -143,6 +150,7 @@ class GioNotificationMenuTest {
                 assertEquals(actions, menu.actions());
                 assertEquals(acknowledge, gio.lookupAction(menu, "acknowledge"));
                 assertEquals(quit, gio.lookupAction(menu, "quit"));
+                assertEquals(submenu.address(), gio.submenu(menu).address());
                 assertEquals("indicator.acknowledge", gio.attribute(menu, gio.count(menu) - 2, "action"));
                 assertEquals("indicator.quit", gio.attribute(menu, gio.count(menu) - 1, "action"));
             } finally {
@@ -250,8 +258,21 @@ class GioNotificationMenuTest {
 
         private record Row(MemorySegment model, int index) {}
 
-        private MemorySegment value(final GioNotificationMenu menu, final int index, final String name) {
-            final var row = rows(menu.menu()).get(index);
+        private MemorySegment submenu(final GioNotificationMenu menu) {
+            final var row = rows(menu.menu()).get(1);
+            final var submenu = (MemorySegment) call(
+                    "g_menu_model_get_item_link",
+                    POINTER_POINTER_INT_POINTER,
+                    row.model(),
+                    row.index(),
+                    arena.allocateFrom("submenu"));
+            assertNotEquals(0, submenu.address());
+            call("g_object_unref", VOID_POINTER, submenu);
+            return submenu; // Borrowed from the root model.
+        }
+
+        private MemorySegment value(final MemorySegment model, final int index, final String name) {
+            final var row = rows(model).get(index);
             return (MemorySegment) call(
                     "g_menu_model_get_item_attribute_value",
                     POINTER_POINTER_INT_POINTER_POINTER,
@@ -262,7 +283,11 @@ class GioNotificationMenuTest {
         }
 
         private String attribute(final GioNotificationMenu menu, final int index, final String name) {
-            final var value = value(menu, index, name);
+            return attribute(menu.menu(), index, name);
+        }
+
+        private String attribute(final MemorySegment model, final int index, final String name) {
+            final var value = value(model, index, name);
             assertNotEquals(0, value.address());
             try {
                 final var text = (MemorySegment)
@@ -273,8 +298,8 @@ class GioNotificationMenuTest {
             }
         }
 
-        private boolean hasAttribute(final GioNotificationMenu menu, final int index, final String name) {
-            final var value = value(menu, index, name);
+        private boolean hasAttribute(final MemorySegment model, final int index, final String name) {
+            final var value = value(model, index, name);
             if (value.address() == 0) {
                 return false;
             }

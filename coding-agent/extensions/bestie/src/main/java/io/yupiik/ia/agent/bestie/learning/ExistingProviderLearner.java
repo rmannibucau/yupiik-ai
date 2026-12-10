@@ -6,6 +6,8 @@
  */
 package io.yupiik.ia.agent.bestie.learning;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieLearningLimitsConfiguration.RESERVED_INPUT_TOKENS;
+
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.runtime.BestieWorkerSessionFactory;
@@ -75,7 +77,7 @@ public final class ExistingProviderLearner implements BestieLearningService.Prov
                             && settings.variant() == null
                             && settings.sampling() == null,
                     "Exact literal learning route required");
-            guard(input.maxOutputTokens() > 0 && input.maxOutputTokens() <= 4096, "Invalid learning output cap");
+            guard(input.maxOutputTokens() > 0, "Invalid learning output cap");
             Objects.requireNonNull(dispatch);
             final var budget = new Budget(input, dispatch, progress);
             // Do not use context measurement/listeners as authority or share an ordinary transport.
@@ -303,6 +305,10 @@ public final class ExistingProviderLearner implements BestieLearningService.Prov
             guard(!reserved && bounds == null, "No implicit learning retry authorized");
             guard(body.length <= inputLimit(), "Learning wire byte ceiling exceeded");
             guard(
+                    output <= provider.outputTokens()
+                            && (long) output + RESERVED_INPUT_TOKENS <= provider.contextWindow(),
+                    "Learning output exceeds provider capacity");
+            guard(
                     flavor == ChatRoutes.taskFlavor(provider.api(), provider.baseUrl())
                             && settings.providerId().equals(provider.id())
                             && settings.model().equals(request.model())
@@ -319,7 +325,7 @@ public final class ExistingProviderLearner implements BestieLearningService.Prov
             if (input.accountingPolicy() == null) {
                 bounds = Objects.requireNonNull(qualification.qualify(provider, request.model(), flavor, body));
                 guard(
-                        bounds.inputTokens() <= 6000 && bounds.outputTokens() <= output,
+                        bounds.inputTokens() <= RESERVED_INPUT_TOKENS && bounds.outputTokens() <= output,
                         "Runtime qualification exceeds durable learning reservation");
             } else {
                 input.accountingPolicy().checkRoute(provider, request.model());

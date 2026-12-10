@@ -40,8 +40,6 @@ public final class LinuxTray implements NativeTray {
     private static final FunctionDescriptor VOID_POINTER_INT = FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT);
     private static final FunctionDescriptor VOID_POINTER_POINTER = FunctionDescriptor.ofVoid(ADDRESS, ADDRESS);
     private static final FunctionDescriptor VOID_POINTER = FunctionDescriptor.ofVoid(ADDRESS);
-    private static final FunctionDescriptor VOID_POINTER_POINTER_INT =
-            FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, JAVA_INT);
     private static final FunctionDescriptor VOID_POINTER_INT_INT =
             FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT, JAVA_INT);
     private static final FunctionDescriptor VOID_POINTER_INT_POINTER =
@@ -108,6 +106,7 @@ public final class LinuxTray implements NativeTray {
     private MemorySegment responseStub = MemorySegment.NULL;
     private MemorySegment dialog = MemorySegment.NULL;
     private MemorySegment quitDialog = MemorySegment.NULL;
+    private MemorySegment noticesMenu = MemorySegment.NULL; // Owned by the submenu item.
     private final Map<Long, Notice> menuNotices = new HashMap<>();
     private final List<MemorySegment> noticeItems = new ArrayList<>();
     private final List<Notice> dismissed = new ArrayList<>();
@@ -168,6 +167,10 @@ public final class LinuxTray implements NativeTray {
                 call(gtk, "g_object_ref_sink", POINTER_POINTER, menu);
                 heading = item("YCA - no unread activity", null);
                 call(gtk, "gtk_widget_set_sensitive", VOID_POINTER_INT, heading, 0);
+                final var unread = item("Unread notifications", null);
+                noticesMenu = (MemorySegment) call(gtk, "gtk_menu_new", POINTER);
+                call(gtk, "gtk_menu_item_set_submenu", VOID_POINTER_POINTER, unread, noticesMenu);
+                updateNotices(List.of());
                 item("Acknowledge unread activity (not approval)", ACKNOWLEDGE);
                 item("Quit notifications service", QUIT);
                 call(gtk, "gtk_widget_show_all", VOID_POINTER, menu);
@@ -288,7 +291,16 @@ public final class LinuxTray implements NativeTray {
         noticeItems.clear();
         menuNotices.clear();
         try (final var strings = Arena.ofConfined()) {
-            int position = 1;
+            if (notices.isEmpty()) {
+                final var empty = (MemorySegment) call(
+                        gtk,
+                        "gtk_menu_item_new_with_label",
+                        POINTER_POINTER,
+                        strings.allocateFrom("No unread notifications"));
+                call(gtk, "gtk_widget_set_sensitive", VOID_POINTER_INT, empty, 0);
+                call(gtk, "gtk_menu_shell_append", VOID_POINTER_POINTER, noticesMenu, empty);
+                noticeItems.add(empty);
+            }
             for (final var notice : notices) {
                 final var icon =
                         switch (notice.type()) {
@@ -296,11 +308,11 @@ public final class LinuxTray implements NativeTray {
                             case "input_required" -> "dialog-question";
                             default -> "emblem-ok";
                         };
-                noticeItem(notice, NotificationPresentation.preview(notice), icon, openStub, position++, strings);
-                noticeItem(notice, "Dismiss", "edit-clear", dismissStub, position++, strings);
+                noticeItem(notice, NotificationPresentation.preview(notice), icon, openStub, strings);
+                noticeItem(notice, "Dismiss", "edit-clear", dismissStub, strings);
             }
         }
-        call(gtk, "gtk_widget_show_all", VOID_POINTER, menu);
+        call(gtk, "gtk_widget_show_all", VOID_POINTER, noticesMenu);
     }
 
     @Override
@@ -315,7 +327,6 @@ public final class LinuxTray implements NativeTray {
             final String text,
             final String icon,
             final MemorySegment callback,
-            final int position,
             final Arena strings) {
         // GTK3 exports these icons through AppIndicator; the tray host can still hide them.
         final var widget = (MemorySegment)
@@ -324,7 +335,7 @@ public final class LinuxTray implements NativeTray {
                 call(gtk, "gtk_image_new_from_icon_name", POINTER_POINTER_INT, strings.allocateFrom(icon), 1);
         call(gtk, "gtk_image_menu_item_set_image", VOID_POINTER_POINTER, widget, image);
         call(gtk, "gtk_image_menu_item_set_always_show_image", VOID_POINTER_INT, widget, 1);
-        call(gtk, "gtk_menu_shell_insert", VOID_POINTER_POINTER_INT, menu, widget, position);
+        call(gtk, "gtk_menu_shell_append", VOID_POINTER_POINTER, noticesMenu, widget);
         noticeItems.add(widget);
         menuNotices.put(widget.address(), notice);
         connect(widget, "activate", callback, strings);

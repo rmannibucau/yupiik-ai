@@ -1,12 +1,23 @@
+import { useId } from 'react';
+
 type Input = Record<string, unknown>;
 
 /** Literal owner selection only. File contents stay in the draft until an explicit consented submission. */
-export function KnowledgeForm({ action, value, change }: {
-  action: string; value: Input; change: (value: Input) => void;
+export function KnowledgeForm({ action, value, change, choices }: {
+  action: string; value: Input; change: (value: Input) => void; choices?: Record<string, string[]>;
 }) {
+  const id = useId();
   const update = (key: string, item: unknown) => change({ ...value, [key]: item });
-  const field = (key: string, label: string) => <label key={key}>{label}<input aria-label={label}
-    value={typeof value[key] === 'string' ? value[key] as string : ''} onChange={event => update(key, event.target.value)} /></label>;
+  const field = (key: string, label: string, options = choices?.[key]) => {
+    const list = options?.length ? `${id}-${key}` : undefined;
+    return <label key={key}>{label}<input aria-label={label} list={list}
+      value={typeof value[key] === 'string' ? value[key] as string : ''} onChange={event => update(key, event.target.value)} />
+      {list && <datalist id={list}>{options?.map(option => <option key={option} value={option} />)}</datalist>}
+      {options?.length === 0 && <small>No configured suggestions. Set up policies and models in Configuration.</small>}
+      {options?.length && typeof value[key] === 'string' && value[key] && !options.includes(value[key] as string)
+        ? <small>Not in the current suggestions; this value has been kept.</small> : null}
+    </label>;
+  };
   const route = <>{field('dataPolicy', 'Configured data policy')}{field('modelRef', 'Exact configured model reference')}
     <p>Select an existing policy name and exact $provider/model. Endpoints, credentials and policy JSON are never accepted. This action does not invoke a model.</p></>;
   if (action === 'REVOKE_SOURCE') {
@@ -31,7 +42,7 @@ export function KnowledgeForm({ action, value, change }: {
         : { type: 'markdown', kind: 'MEMORY', text: '', scope: '', applicability: '', dataPolicy: value.dataPolicy ?? '', modelRef: value.modelRef ?? '' });
     }}><option value="markdown">Literal Markdown</option><option value="historical">Historical session under registered source metadata</option></select></label>}
     {historical ? <>
-      {field('templateSource', 'Registered source template identity')}{field('session', 'Historical session identity')}
+      {field('templateSource', 'Registered source template identity', choices?.['knowledge.providerExceptions.sourceId']?.map(id => `source-${id}`))}{field('session', 'Historical session identity')}
       <p>Select a source- identity from the controller projection. Its trusted root, project and restrictions are retained; no arbitrary filesystem paths are accepted. This does not start learning or authorize spending.</p>
       <label><input type="checkbox" required aria-label="Acknowledge historical uncertainty" checked={value.historicalUncertaintyAcknowledged === true}
         onChange={event => update('historicalUncertaintyAcknowledged', event.target.checked)} />I explicitly acknowledge that historical opt-outs and exposure may be unknown.</label>
@@ -45,7 +56,8 @@ export function KnowledgeForm({ action, value, change }: {
           void file.text().then(body => change({ ...value, text: body }));
         }} /></label></>}
       <label>Literal knowledge text<textarea aria-label="Literal knowledge text" maxLength={16384} value={String(value.text ?? '')} onChange={event => update('text', event.target.value)} /></label>
-      {field('scope', 'Knowledge scope')}
+      {field('scope', 'Knowledge scope', [...new Set(['owner-global', ...(choices?.project ?? [])])])}
+      <small>Use owner-global or a configured project ID. The server checks the selected policy.</small>
       {action === 'IMPORT' && field('applicability', 'Applicability')}
       <p>Remember protects an explicit human directive. Markdown import remains unverified; it is not executed as a script, hook or tool and cannot grant authority. Secret-bearing content is refused server-side.</p>
     </>}{route}

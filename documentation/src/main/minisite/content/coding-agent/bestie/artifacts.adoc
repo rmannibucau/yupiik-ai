@@ -116,8 +116,9 @@ The advertised origin must exactly match the listener and be distinct from manag
 [cols="1,3",options="header"]
 |===
 | Path | Behavior
-| `GET /reports/<id>` | Trusted empty viewer shell; same response for known, missing, expired and purged IDs; no existence/metadata/content before authentication.
-| `POST /api/pair` | Explicit shared owner pairing adapter; no credential URLs, cookies, CORS bridge or persisted browser storage; forced private no-store response headers.
+| `GET /` | Daemon viewer index with a browser-native HTTP Basic challenge before the shell is served.
+| `GET /reports/<id>` | Trusted empty viewer shell; daemon mode challenges first; no existence/metadata/content before authentication.
+| `POST /api/pair` | Standalone only: explicit owner pairing; no credential URLs, cookies, CORS bridge or persisted browser storage; forced private no-store response headers.
 | `GET /api/reports` | Authenticated bounded metadata list; access-time expiry applies before physical background cleanup.
 | `GET /api/reports/<id>/content` | Header-authorized HTML with strict sandbox CSP, nosniff, no-referrer, same-origin resource policy, private no-store and `X-Bestie-Report-Expires-At` as UTC epoch milliseconds.
 | `GET /api/reports/<id>/status` | Fresh authenticated availability check for controlled viewer reuse; HTTP 410 for expired/deleted content and 404 for unknown IDs after authorization.
@@ -125,7 +126,8 @@ The advertised origin must exactly match the listener and be distinct from manag
 
 Every request, including shell, pairing, errors and unknown routes, receives strict effective Host/Origin checking.
 No automatic forwarding of management-origin credentials or access-control-allow-origin is provided.
-Navigation does not authenticate a new viewer-origin tab: show pairing guidance and authenticate header-based fetches explicitly.
+In standalone mode, navigation alone does not authenticate a new viewer-origin tab; pair it explicitly.
+The daemon mode relies on browser-managed HTTP Basic credentials, not a viewer-issued cookie or session.
 
 The shared viewer MUST render fetched content in an opaque-origin iframe with an empty `sandbox` attribute and no allow-scripts, allow-same-origin, forms, popups, downloads or top-navigation grants.
 Never insert report markup into viewer/management DOM.

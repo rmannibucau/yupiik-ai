@@ -117,18 +117,23 @@ public final class RunBudgetLedger {
      * Existing undated reservations are conservatively charged every day, including settled usage.
      */
     public void pinDailyLimits(final String requestId, final DailyLimits limits) {
+        pinDailyLimits(requestId, ignored -> limits, false);
+    }
+
+    /** Resolves defaults against the policy in the same journal snapshot used for pinning. */
+    public DailyLimits resolveDailyLimits(final String requestId, final UnaryOperator<DailyLimits> policy) {
+        return pinDailyLimits(requestId, policy, true);
+    }
+
+    private DailyLimits pinDailyLimits(
+            final String requestId, final UnaryOperator<DailyLimits> policy, final boolean reusePinned) {
         id(requestId);
-        if (limits == null || limits.maxRequests() < 0 || limits.maxInputTokens() < 0 || limits.maxOutputTokens() < 0) {
-            throw failure("invalid-definition", "A nonnegative daily budget is required");
-        }
-        try {
-            ZoneId.of(limits.timezone());
-        } catch (final DateTimeException | NullPointerException invalid) {
-            throw failure("invalid-definition", "An explicit budget timezone is required");
-        }
-        final var bytes = encodeDaily(limits);
         for (int attempt = 0; attempt < 32; attempt++) {
             final var snapshot = journal.snapshot();
+            final var previous = dailyLimits(snapshot);
+            final var limits = policy.apply(previous);
+            validateDailyLimits(limits);
+            final var bytes = encodeDaily(limits);
             final var receipt = snapshot.entries().stream()
                     .filter(entry -> entry.transactionId().equals(requestId))
                     .findFirst()
@@ -140,15 +145,19 @@ public final class RunBudgetLedger {
                                 bytes, journal.readBlob(receipt.digests().getFirst()))) {
                     throw failure("invalid-definition", "Daily policy identity was reused");
                 }
-                return;
+                return limits;
             }
-            final var previous = dailyLimits(snapshot);
-            if (previous != null && !previous.equals(limits)) {
-                throw failure("invalid-definition", "The pinned daily budget cannot be replaced");
+            if (previous != null) {
+                if (!previous.equals(limits)) {
+                    throw failure("invalid-definition", "The pinned daily budget cannot be replaced");
+                }
+                if (reusePinned) {
+                    return previous;
+                }
             }
             try {
                 journal.commit(requestId, snapshot.revision(), DAILY_KIND, "tasks", bytes);
-                return;
+                return limits;
             } catch (final BestieJournal.JournalException exception) {
                 if (!exception.code().equals("stale-revision")) {
                     throw exception;
@@ -156,6 +165,17 @@ public final class RunBudgetLedger {
             }
         }
         throw failure("not-ready", "Concurrent state writers prevented daily policy pinning");
+    }
+
+    private void validateDailyLimits(final DailyLimits limits) {
+        if (limits == null || limits.maxRequests() < 0 || limits.maxInputTokens() < 0 || limits.maxOutputTokens() < 0) {
+            throw failure("invalid-definition", "A nonnegative daily budget is required");
+        }
+        try {
+            ZoneId.of(limits.timezone());
+        } catch (final DateTimeException | NullPointerException invalid) {
+            throw failure("invalid-definition", "An explicit budget timezone is required");
+        }
     }
 
     /** Called only after admission has resolved a finite envelope; does not launch anything. */

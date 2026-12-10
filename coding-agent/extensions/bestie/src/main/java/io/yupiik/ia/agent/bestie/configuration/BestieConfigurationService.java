@@ -259,6 +259,22 @@ public class BestieConfigurationService {
             var editedOverlay = originalOverlay;
             BestieGuidedConfiguration.Edit policyEdit = null;
             for (final var operation : edits) {
+                if (BestieGuidedDefinitions.accepts(operation.get("op"))) {
+                    final var definition = BestieGuidedDefinitions.Operation.parse(operation);
+                    if (definition.base()) {
+                        if (!files.ownsBase()) {
+                            throw new IllegalArgumentException("Inherited base configuration is read-only");
+                        }
+                        editedBase = definition.apply(editedBase, merged);
+                        effectiveBase = definition.apply(effectiveBase, merged);
+                    } else {
+                        editedOverlay = definition.apply(editedOverlay, merged);
+                    }
+                    merged = merger.merge(effectiveBase, editedOverlay);
+                    definition.requireEffectiveCreation(definition.base() ? editedBase : editedOverlay, merged);
+                    fields = BestieGuidedConfiguration.fields(editedBase, editedOverlay, merged);
+                    continue;
+                }
                 final var edit = isGuidedSetup(operation.get("op"))
                         ? BestieGuidedConfiguration.parseSetup(operation, merged, fields)
                         : BestieGuidedConfiguration.parseEdit(operation, fields);
@@ -298,7 +314,7 @@ public class BestieConfigurationService {
                                     "maxDailyAttempts",
                                     16L,
                                     "maxOutputTokens",
-                                    1024L)
+                                    BestieLearningLimitsConfiguration.DEFAULT_OUTPUT_TOKENS)
                             .entrySet()) {
                         final var learning = object(object(merged.get("bestie")).get("learning"));
                         if (!object(learning.getOrDefault("limits", Map.of())).containsKey(limit.getKey())) {
@@ -332,7 +348,7 @@ public class BestieConfigurationService {
     }
 
     private static boolean isGuidedSetup(final Object op) {
-        return "create".equals(op) || "configure".equals(op);
+        return "create".equals(op) || "configure".equals(op) || BestieGuidedDefinitions.accepts(op);
     }
 
     private void validateGuidedRequestPolicy(final Map<String, Object> merged) {
@@ -432,6 +448,7 @@ public class BestieConfigurationService {
                             Map.of(
                                     "fields", BestieGuidedConfiguration.fields(base, overlay, projection.document()),
                                     "creation", BestieGuidedConfiguration.creation(projection.document()),
+                                    "definitions", BestieGuidedDefinitions.metadata(base, overlay),
                                     "learning", learningDiagnostic(projection.settings(), revision, source)));
         } catch (final RuntimeException invalid) {
             throw new IllegalArgumentException("Invalid Bestie configuration documents");

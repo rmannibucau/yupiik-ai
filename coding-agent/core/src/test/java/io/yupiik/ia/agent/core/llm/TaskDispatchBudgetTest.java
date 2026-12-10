@@ -117,6 +117,65 @@ class TaskDispatchBudgetTest {
     }
 
     @Test
+    void typedTaskDefaultsStayOnRouteAndWithinDispatchBounds() throws Exception {
+        for (final var sharedDialect : List.of(false, true)) {
+            for (final var configured : List.of(3, 70, 0, -1)) {
+                provider = provider(
+                        "completions",
+                        "/chat/completions",
+                        ",\"tuning\":{\"reasoningEffort\":\"high\",\"outputTokens\":" + configured + "}");
+                try (final var client = ordinary.forTask(new Budget() {
+                    @Override
+                    public boolean sharedDialect() {
+                        return sharedDialect;
+                    }
+                })) {
+                    for (final var requested : new Integer[] {null, 2, 100}) {
+                        events.clear();
+                        bodies.clear();
+                        assertEquals(
+                                "ok", client.chat(request(requested)).message().content());
+                        final var body = bodies.getFirst();
+                        final var expected =
+                                Math.min(7, requested != null ? requested : configured > 0 ? configured : 7);
+                        assertEquals(expected, ((Number) body.get("max_tokens")).intValue());
+                        assertEquals("high", body.get("reasoning_effort"));
+                        assertEquals("test", body.get("model"));
+                        assertFalse(Boolean.TRUE.equals(body.get("stream")));
+                        assertEquals(List.of("reserve", "POST /chat/completions", "settle"), events);
+                    }
+                    events.clear();
+                    bodies.clear();
+                    assertThrows(IllegalArgumentException.class, () -> client.chat(request(0)));
+                    assertThrows(IllegalArgumentException.class, () -> client.chat(request(-1)));
+                    assertTrue(events.isEmpty());
+                }
+            }
+        }
+    }
+
+    @Test
+    void taskResponsesApplyTypedReasoningFormatWithoutChangingUsage() throws Exception {
+        provider = provider(
+                "completions",
+                "/chat/completions",
+                ",\"tuning\":{\"reasoningFormat\":\"DEEPSEEK_R1\",\"inBandToolCalls\":\"DISABLED\"}");
+        response =
+                "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"private reasoning responseanswer\"},\"finish_reason\":\"stop\"}]"
+                        + usage + "}";
+        for (final var sharedDialect : List.of(false, true)) {
+            try (final var client = ordinary.forTask(new Budget() {
+                @Override
+                public boolean sharedDialect() {
+                    return sharedDialect;
+                }
+            })) {
+                assertEquals("answer", client.chat(request(null)).message().content());
+            }
+        }
+    }
+
+    @Test
     void ownerExecHeaderDoesNotDisableQualifiedSettlement() throws Exception {
         provider = provider(
                 "completions",
@@ -183,7 +242,8 @@ class TaskDispatchBudgetTest {
         provider = provider(
                 "auto",
                 "/codex/responses",
-                ",\"dynamicHeaders\":{\"X-Owner-Test\":\"{{exec '/usr/bin/printf' 'owner-configured'}}\"}");
+                ",\"tuning\":{\"reasoningEffort\":\"high\",\"outputTokens\":3},"
+                        + "\"dynamicHeaders\":{\"X-Owner-Test\":\"{{exec '/usr/bin/printf' 'owner-configured'}}\"}");
         chunked = true;
         response = "event: response.output_text.delta\n"
                 + "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\",\"output_index\":0}\n\n"
@@ -215,6 +275,8 @@ class TaskDispatchBudgetTest {
             assertEquals("ok", shared.chat(request(null)).message().content());
         }
         assertEquals(List.of("reserve", "POST /codex/responses", "observe"), events);
+        assertEquals("high", ((Map<?, ?>) bodies.getFirst().get("reasoning")).get("effort"));
+        assertEquals("test", bodies.getFirst().get("model"));
         assertEquals("owner-configured", ownerHeader);
     }
 

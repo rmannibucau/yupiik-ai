@@ -221,3 +221,69 @@ it('connects a provider and selects it for learning in one draft without reveali
   expect(container.textContent).not.toContain('private-test-key');
   expect(calls.some(call => call.path.endsWith('/save'))).toBe(false);
 });
+
+const definitionForm = (section: string) => [...container.querySelectorAll('details')]
+  .find(item => item.firstElementChild?.textContent === section)?.querySelector('form');
+
+async function applyDefinition(section: string, values: Record<string, string | boolean>) {
+  const form = definitionForm(section)!;
+  for (const [name, value] of Object.entries(values)) {
+    const field = form.elements.namedItem(name) as HTMLInputElement;
+    if (typeof value === 'boolean') { field.checked = value; } else { field.value = value; }
+  }
+  await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+}
+
+it('stages agent, project, and policy forms in the same revisioned JSON draft', async () => {
+  const overlay = { ...initial.overlay, agents: [{ name: 'reviewer', prompt: 'Review the proposed changes.', description: 'Reviews changes' }],
+    bestie: { ...initial.overlay.bestie as object, projects: { work: { path: '/private/work', foreground: true } },
+      executionPolicies: { limited: { tools: ['read', 'search'] } }, dataPolicies: { local: { allowedModelRefs: ['$local/model'] } } } };
+  const redactedOverlay = { ...overlay, agents: '<redacted>', bestie: { ...overlay.bestie,
+    projects: { work: { path: '<redacted>', foreground: true } } } };
+  await render(path => Response.json(path === '/configuration' ? initial : { ...initial, overlay: redactedOverlay }));
+  await applyDefinition('Agents', { id: 'reviewer', prompt: 'Review the proposed changes.', description: 'Reviews changes' });
+  await applyDefinition('Projects', { id: 'work', path: '/private/work', foreground: true });
+  await applyDefinition('Execution policies', { id: 'limited', items: 'read\nsearch\nread' });
+  await applyDefinition('Data policies', { id: 'local', items: 'not-an-exact-route' });
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain('exact $provider/model');
+  await applyDefinition('Data policies', { id: 'local', items: '$local/model' });
+  expect(calls).toHaveLength(1);
+  await click('JSON');
+  expect(JSON.parse(textarea().value)).toEqual(overlay);
+  await click('Guided');
+  await click('Preview changes');
+  const change = { revision: 'r1', base: initial.base, overlay };
+  expect(calls.at(-1)).toMatchObject({ path: '/configuration/preview', body: change });
+  const review = container.querySelector('[aria-label="Configuration preview"]')!;
+  expect(review.textContent).toContain('Bestie settings: Agents');
+  expect(review.textContent).toContain('Bestie settings: Projects');
+  expect(review.textContent).toContain('Bestie settings: Execution policies');
+  expect(review.textContent).toContain('Bestie settings: Data policies');
+  expect(review.textContent).not.toContain('/private/work');
+  await click('Confirm and save configuration');
+  expect(calls.at(-1)).toMatchObject({ path: '/configuration/save', body: { ...change, confirm: true } });
+});
+
+it('keeps hidden values in place, protects inherited agents, and invalidates preview when a definition is applied', async () => {
+  const stored = { ...initial, baseWritable: false, base: { ...initial.base, agents: '<redacted>' },
+    overlay: { bestie: { projects: { work: { path: '<redacted>' } },
+      executionPolicies: { limited: { tools: '<redacted>', requestPolicy: { model: '<redacted>' } } } } } };
+  await render(() => Response.json(stored));
+  expect(definitionForm('Agents')).toBeNull();
+  expect(container.textContent).toContain('inherits an agent list');
+  await choose('Document', 'base');
+  expect(definitionForm('Projects')?.closest('fieldset')?.disabled).toBe(true);
+  expect(container.textContent).toContain('stored agent list is hidden');
+  await choose('Document', 'overlay');
+  await choose('Projects in this file', 'work');
+  await click('Preview changes');
+  await applyDefinition('Projects', { foreground: true });
+  expect(button('Confirm and save configuration')).toBeUndefined();
+  await choose('Execution policies in this file', 'limited');
+  await applyDefinition('Execution policies', { items: '', clear: true });
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toEqual({ revision: 'r1', base: stored.base, overlay: { bestie: {
+    projects: { work: { path: '<redacted>', foreground: true } },
+    executionPolicies: { limited: { tools: [], requestPolicy: { model: '<redacted>' } } },
+  } } });
+});

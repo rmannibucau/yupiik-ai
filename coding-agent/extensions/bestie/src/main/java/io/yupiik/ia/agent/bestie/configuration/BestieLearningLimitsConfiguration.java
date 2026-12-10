@@ -23,8 +23,10 @@ public record BestieLearningLimitsConfiguration(
         Long maxInputTokens,
 
         @Property(
-                documentation = "Requested output-token limit per request, from 1 to 4,096. Required; no default. In"
-                        + " request-count modes this is a request to the provider, not a guaranteed limit.")
+                defaultValue = "4096L",
+                documentation =
+                        "Requested output-token limit per request, defaulting to 4,096. Must fit the provider. In"
+                                + " request-count modes this is a request to the provider, not a guaranteed limit.")
         Long maxOutputTokens,
 
         @Property(documentation = "Maximum learning provider attempts per UTC day. Required; no default.")
@@ -73,8 +75,12 @@ public record BestieLearningLimitsConfiguration(
                                 + " all billable tokens and fees. No default; required in the default token-limited"
                                 + " mode and must be omitted in request-count modes. It does not authorize spending.")
         PriceUpperBound priceUpperBound) {
+    public static final long DEFAULT_OUTPUT_TOKENS = 4096L;
+    public static final int RESERVED_INPUT_TOKENS = 6000;
+
     public BestieLearningLimitsConfiguration {
         maxAttempts = maxAttempts == null ? 16L : maxAttempts;
+        maxOutputTokens = maxOutputTokens == null ? DEFAULT_OUTPUT_TOKENS : maxOutputTokens;
     }
 
     @JsonModel

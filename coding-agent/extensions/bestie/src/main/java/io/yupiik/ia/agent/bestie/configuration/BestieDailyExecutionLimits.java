@@ -9,17 +9,32 @@ package io.yupiik.ia.agent.bestie.configuration;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 
-/** Explicit home-wide task ceilings; neither configuration nor pinning authorizes paid execution. */
+/** Home-wide task ceilings; neither configuration nor pinning authorizes paid execution. */
 @JsonModel
 public record BestieDailyExecutionLimits(
-        @Property(documentation = "Time zone that decides when the daily limits reset, such as UTC or Europe/Paris.")
+        @Property(defaultValue = "\"UTC\"", documentation = "Time zone for the daily reset. Defaults to UTC.")
         String timezone,
 
-        @Property(documentation = "Positive maximum number of model requests all Bestie tasks may make in one day.")
-        long maxRequests,
+        @Property(defaultValue = "480L", documentation = "Positive daily request limit. Defaults to 480.")
+        Long maxRequests,
 
-        @Property(documentation = "Positive daily limit on tokens (pieces of text) sent to models by all Bestie tasks.")
-        long maxInputTokens,
+        @Property(
+                defaultValue = "500000000L",
+                documentation = "Positive daily input-token limit. Defaults to 500 million.")
+        Long maxInputTokens,
 
-        @Property(documentation = "Positive daily limit on tokens returned by models to all Bestie tasks.")
-        long maxOutputTokens) {}
+        @Property(
+                defaultValue = "10000000L",
+                documentation = "Positive daily output-token limit. Defaults to 10 million.")
+        Long maxOutputTokens) {
+    public BestieDailyExecutionLimits {
+        timezone = timezone == null ? "UTC" : timezone;
+        maxRequests = maxRequests == null ? 480L : maxRequests;
+        maxInputTokens = maxInputTokens == null ? 500_000_000L : maxInputTokens;
+        maxOutputTokens = maxOutputTokens == null ? 10_000_000L : maxOutputTokens;
+    }
+
+    public BestieDailyExecutionLimits(final String timezone, final long requests, final long input, final long output) {
+        this(timezone, Long.valueOf(requests), Long.valueOf(input), Long.valueOf(output));
+    }
+}

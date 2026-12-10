@@ -560,7 +560,7 @@ class BestieConfigurationServiceTest {
         assertFalse(policy.allowHttp());
         final var limits = service.resolve().settings().learning().limits();
         assertEquals(16L, limits.maxDailyAttempts());
-        assertEquals(1024L, limits.maxOutputTokens());
+        assertEquals(4096L, limits.maxOutputTokens());
         assertEquals(Long.MAX_VALUE, limits.maxInputTokens());
         final var free = guidedSetup(
                 "configure",

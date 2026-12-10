@@ -1,6 +1,6 @@
 import { webFetch, configureWebTransport } from '@shared/api/transport';
 
-export const pages = ['tasks', 'automations', 'runs', 'inbox', 'knowledge', 'settings', 'configuration', 'reports', 'diagnostics', 'activity', 'custom-tools', 'secrets'] as const;
+export const pages = ['tasks', 'automations', 'runs', 'inbox', 'knowledge', 'settings', 'configuration', 'reports', 'diagnostics', 'activity', 'custom-tools', 'secrets', 'report-users'] as const;
 export type Page = typeof pages[number];
 export type Action = { id: string; paid: boolean; destructive: boolean; input: boolean };
 export type Row = { id: string; revision: string; title: string; fields: Record<string, unknown>; actions: Action[] };
@@ -48,12 +48,25 @@ async function checked<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return response.json() as Promise<T>;
 }
-export function read(page: Page, target = '', signal?: AbortSignal) {
+export function read(page: Page | 'task-choices', target = '', signal?: AbortSignal) {
   return checked<View>(page + (target ? `/${encodeURIComponent(target)}` : ''), { signal });
 }
-export function mutate(page: Page, action: Action, command: Command) {
+export function readTaskChoices(policy: string, agent: string, signal?: AbortSignal) {
+  return checked<View>(`task-choices${policy ? `/${encodeURIComponent(policy)}` : ''}${agent ? `?agent=${encodeURIComponent(agent)}` : ''}`, { signal });
+}
+export function mutate(page: Page, action: Action, command: Command, runInputJson?: string) {
+  let body: string;
+  if (action.id === 'RUN' && runInputJson !== undefined) {
+    // Validate the fragment but preserve its number tokens (task integers are signed 64-bit).
+    const parsed: unknown = JSON.parse(runInputJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { throw new Error('Run input must be a JSON object'); }
+    const { input: _input, ...envelope } = command;
+    body = `${JSON.stringify(envelope).slice(0, -1)},"input":${runInputJson}}`;
+  } else {
+    body = JSON.stringify(command);
+  }
   return checked<Result>(`${page}/actions/${action.id}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(command),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body,
   });
 }
 export async function logout() {
@@ -66,7 +79,7 @@ export function reportLink(value: unknown): string | undefined {
   if (typeof value !== 'string') { return undefined; }
   try {
     const url = new URL(value);
-    if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname)
+    if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
         || url.origin === window.location.origin || url.username || url.password || url.search || url.hash
         || !/^\/reports\/[A-Za-z0-9_-]+$/.test(url.pathname)) { return undefined; }
     return url.href;

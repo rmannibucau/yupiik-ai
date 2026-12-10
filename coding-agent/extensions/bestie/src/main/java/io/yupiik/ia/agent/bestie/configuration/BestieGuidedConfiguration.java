@@ -83,7 +83,7 @@ final class BestieGuidedConfiguration {
                     List.of(choice("off", "Off"), choice("review", "Review"), choice("automatic", "Automatic"))),
             limit("maxAttempts", "Maximum attempts per learning batch", 1, 32),
             limit("maxInputTokens", "Maximum input tokens per learning request", 6000, Long.MAX_VALUE),
-            limit("maxOutputTokens", "Maximum output tokens per learning request", 1, 4096),
+            limit("maxOutputTokens", "Maximum output tokens per learning request", 1, Integer.MAX_VALUE),
             limit("maxDailyAttempts", "Maximum daily learning attempts", 1, Integer.MAX_VALUE),
             limit("maxDailyInputTokens", "Maximum daily learning input tokens", 1, Long.MAX_VALUE),
             limit("maxDailyOutputTokens", "Maximum daily learning output tokens", 1, Long.MAX_VALUE),

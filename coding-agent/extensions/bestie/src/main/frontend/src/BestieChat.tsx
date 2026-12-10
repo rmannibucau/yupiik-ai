@@ -10,7 +10,24 @@ export type BestieChatRequest = BestieChatInput & { requestId: string };
 export type BestieChatReceipt = {
   requestId: string; status: 'complete' | 'not-sent' | 'rejected' | 'uncertain' | 'absent';
   sessionId: string; assistantTexts: string[];
+  rejectionReason?: string;
 };
+function rejectionMessage(receipt: BestieChatReceipt) {
+  switch (receipt.rejectionReason) {
+    case 'admission-denied': return 'Check the project, session, and routing options before sending again.';
+    case 'authorization-lost': return 'Restore your Bestie access before sending again.';
+    case 'foreground-busy': return 'Bestie is at its foreground turn limit. Wait for other turns to finish before sending again.';
+    case 'side-target-unavailable': return 'The active turn is unavailable for this BTW action.';
+    default: return 'Review the request before sending again.';
+  }
+}
+const receiptRecovery = 'Keep the request ID and exact input. Inspect the receipt or retry only with that same ID and input. Do not start a replacement request.';
+class RequestInputMismatch extends Error {}
+function receiptFailure(action: string, failure: unknown, inspect: boolean) {
+  return failure instanceof RequestInputMismatch
+    ? `${action}: request ID is bound to different input. Keep the ID and recover the original input; do not start a replacement request.`
+    : `${action}: ${inspect ? 'receipt inspection failed; the outcome could not be verified' : 'outcome unknown; no usable receipt was received'}. ${receiptRecovery}`;
+}
 type TaskChallenge = { challengeId: string; prompt: string; expiresAt: number; used: boolean };
 type ChatChoices = {
   providers?: { id: string; models: string[] }[];
@@ -73,12 +90,15 @@ export async function sendBestieChat(command: BestieChatRequest, inspect = false
   });
   const value: unknown = await response.json();
   if (typeof value !== 'object' || value === null) { throw new Error('Receipt unavailable'); }
+  if (response.status === 409 && 'error' in value && value.error === 'request-input-mismatch') {
+    throw new RequestInputMismatch();
+  }
   const receipt = value as BestieChatReceipt;
   if (receipt.requestId !== command.requestId || !['complete', 'not-sent', 'rejected', 'uncertain', 'absent'].includes(receipt.status)
       || typeof receipt.sessionId !== 'string' || !Array.isArray(receipt.assistantTexts)
-      || !receipt.assistantTexts.every(text => typeof text === 'string') || (!response.ok && receipt.status !== 'rejected')) {
-    throw new Error(response.status === 409 ? 'Request ID/input mismatch. Do not create a replacement request.'
-      : 'Receipt unavailable. Check the identical request only; do not create a replacement request.');
+      || !receipt.assistantTexts.every(text => typeof text === 'string') || (!response.ok && !(response.status === 400 && receipt.status === 'rejected'))
+      || (receipt.status === 'rejected' && (receipt.sessionId !== '' || receipt.assistantTexts.length !== 0))) {
+    throw new Error('Receipt unavailable');
   }
   return receipt;
 }
@@ -128,7 +148,7 @@ export function BestieChat() {
   const [sideError, setSideError] = useState('');
   const [cancelPending, setCancelPending] = useState<BestieChatRequest>();
   const [cancelBusy, setCancelBusy] = useState(false);
-  const [cancelStatus, setCancelStatus] = useState('');
+  const [cancelStatus, setCancelStatus] = useState<{ text: string; error: boolean }>();
   const [challenge, setChallenge] = useState<TaskChallenge>();
   const [feedbackStatus, setFeedbackStatus] = useState('');
   const feedback = useRef<{ stop: () => void; answer: (challengeId: string, answer: 'Confirm' | 'Cancel') => Promise<void> } | undefined>(undefined);
@@ -163,7 +183,7 @@ export function BestieChat() {
     ownership.current.attempts = {};
     setBusy(false); setSideBusy(false); setCancelBusy(false);
     setSidePending(undefined); setSideReceipt(undefined); setSideQuestion(''); setSideConsent(false); setSideError('');
-    setCancelPending(undefined); setCancelStatus('');
+    setCancelPending(undefined); setCancelStatus(undefined);
   };
   const startFeedback = (requestId: string, owns: () => boolean) => {
     feedback.current?.stop();
@@ -267,12 +287,15 @@ export function BestieChat() {
   const cancelSide = async (command: BestieChatRequest, inspect = false) => {
     const attempt = beginAttempt('cancel');
     if (!attempt) { return; }
-    setCancelBusy(true); setCancelPending(command); setCancelStatus('');
+    setCancelBusy(true); setCancelPending(command); setCancelStatus(undefined);
     try {
       const value = await sendBestieChat(command, inspect);
-      if (attempt.owns()) { setCancelStatus(`Cancellation receipt: ${value.status}. Resources may still be draining.`); }
-    } catch {
-      if (attempt.owns()) { setCancelStatus('Cancellation outcome unknown. Inspect or retry the identical cancellation ID only.'); }
+      if (attempt.owns()) {
+        setCancelStatus(value.status === 'rejected' ? { text: `Cancellation rejected. ${rejectionMessage(value)}`, error: true }
+          : { text: `Cancellation receipt: ${value.status}. Resources may still be draining.`, error: false });
+      }
+    } catch (failure) {
+      if (attempt.owns()) { setCancelStatus({ text: receiptFailure('Cancellation', failure, inspect), error: true }); }
     } finally {
       if (attempt.owns()) { attempt.release(); setCancelBusy(false); }
     }
@@ -280,12 +303,15 @@ export function BestieChat() {
   const sendSide = async (command: BestieChatRequest, inspect = false) => {
     const attempt = beginAttempt('btw');
     if (!attempt) { return; }
-    setSideBusy(true); setSidePending(command); setSideError('');
+    setSideBusy(true); setSidePending(command); setSideError(''); setSideReceipt(undefined);
     try {
       const value = await sendBestieChat(command, inspect);
-      if (attempt.owns()) { setSideReceipt(value); }
+      if (attempt.owns()) {
+        if (value.status === 'rejected') { setSideError(`BTW request rejected. ${rejectionMessage(value)}`); }
+        else { setSideReceipt(value); }
+      }
     } catch (failure) {
-      if (attempt.owns()) { setSideError(failure instanceof Error ? failure.message : 'BTW outcome unknown; keep this request ID.'); }
+      if (attempt.owns()) { setSideError(receiptFailure('BTW request', failure, inspect)); }
     } finally {
       if (attempt.owns()) { attempt.release(); setSideBusy(false); }
     }
@@ -333,14 +359,14 @@ export function BestieChat() {
     if (!inspect && !pending) { replaceTurn(); }
     const attempt = beginAttempt('foreground');
     if (!attempt) { return; }
-    setBusy(true); setError(''); setPending(command);
+    setBusy(true); setError(''); setPending(command); setReceipt(undefined);
     const stopFeedback = inspect || command.prompt === '/btw-cancel' || command.prompt.startsWith('/btw ')
       ? undefined : startFeedback(command.requestId, attempt.owns);
     try {
       const value = await sendBestieChat(command, inspect);
       if (attempt.owns()) { setReceipt(value); }
     } catch (failure) {
-      if (attempt.owns()) { setError(failure instanceof Error ? failure.message : 'Outcome unknown. Keep this request ID.'); }
+      if (attempt.owns()) { setError(receiptFailure('Foreground turn', failure, inspect)); }
     } finally {
       stopFeedback?.();
       if (attempt.owns()) { attempt.release(); setBusy(false); }
@@ -405,11 +431,12 @@ export function BestieChat() {
         <button type="submit" disabled={!scopeReady || !consent || !prompt.trim()}>Send explicit human turn</button>
       </fieldset>
     </form>
-    {pending && <details className="bestie-chat-recovery" aria-label="Turn recovery"><summary>Request and recovery details</summary><p>Request ID: <code>{pending.requestId}</code></p>
-      <p>Keep this ID and exact input before leaving the page. Uncertain outcomes are not replayed automatically.</p>
+    {pending && <details open={error ? true : undefined} className="bestie-chat-recovery" aria-label="Turn recovery"><summary>Request and recovery details</summary><p>Request ID: <code>{pending.requestId}</code></p>
+      {receipt?.status !== 'rejected' && <><p>Keep this ID and exact input before leaving the page. Uncertain outcomes are not replayed automatically.</p>
       <div className="bestie-actions">
       <button disabled={busy} onClick={() => { void send(pending, true); }}>Inspect receipt (no model)</button>
-      <button disabled={busy} onClick={() => { void send(pending); }}>Retry explicit human send (same ID)</button></div></details>}
+      <button disabled={busy} onClick={() => { void send(pending); }}>Retry explicit human send (same ID)</button></div></>}
+    </details>}
     {challenge && <section className="bestie-card" aria-label="Task confirmation">
       <h2>Task confirmation</h2>
       <pre>{challenge.prompt}</pre>
@@ -441,16 +468,22 @@ export function BestieChat() {
     {cancelPending && <div><p>Cancellation ID: <code>{cancelPending.requestId}</code></p>
       <button disabled={cancelBusy} onClick={() => { void cancelSide(cancelPending, true); }}>Inspect cancellation receipt</button>
       <button disabled={cancelBusy} onClick={() => { void cancelSide(cancelPending); }}>Retry cancellation (same ID)</button>
-      <p>{cancelStatus}</p>
+      {cancelStatus && <p role={cancelStatus.error ? 'alert' : 'status'}>{cancelStatus.text}</p>}
     </div>}
     {sideError && <p role="alert">{sideError}</p>}
     {sideReceipt && <div aria-label="BTW answer"><p>BTW outcome: {sideReceipt.status}</p>
       {sideReceipt.assistantTexts.map((text, index) => <MarkdownContent key={index} content={text} variant="assistant" />)}</div>}
     {error && <p role="alert">{error}</p>}
-    {receipt && <div className="bestie-card" role="status"><p>Outcome: {receipt.status}</p><p>Session: <code>{receipt.sessionId}</code></p>
+    {receipt?.status === 'rejected' && <div className="bestie-card"><p role="alert">Foreground turn rejected. No model turn was sent. {rejectionMessage(receipt)}</p>
+      <button type="button" onClick={() => {
+        replaceTurn();
+        setConsent(false); setPending(undefined); setReceipt(undefined); setError('');
+      }}>Return to draft</button>
+    </div>}
+    {receipt && receipt.status !== 'rejected' && <div className="bestie-card" role="status"><p>Outcome: {receipt.status}</p><p>Session: <code>{receipt.sessionId}</code></p>
       {receipt.status === 'uncertain' && <p>The provider may have billed this turn. No replay will be attempted.</p>}
       {receipt.status === 'absent' && <p>No claim exists yet. Only an explicit retry with the same ID may send this turn.</p>}
-      {['complete', 'not-sent', 'rejected'].includes(receipt.status) && <button disabled={busy} onClick={() => prepare(true)}>Prepare another explicit turn</button>}
+      {['complete', 'not-sent'].includes(receipt.status) && <button disabled={busy} onClick={() => prepare(true)}>Prepare another explicit turn</button>}
     </div>}
   </main>;
 }

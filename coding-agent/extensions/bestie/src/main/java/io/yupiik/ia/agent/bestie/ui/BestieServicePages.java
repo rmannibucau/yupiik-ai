@@ -426,21 +426,27 @@ public final class BestieServicePages {
                         bestie.put("inheritance", inheritance);
                         bestie.put(page, definitions);
                         overlay.put("bestie", bestie);
-                        importOverlay(
+                        final var saved = importOverlay(
                                 service, command.requestId(), command.expectedRevision(), mapper.toString(overlay));
+                        if (page.equals("tasks") && command.action() == BestieManagement.Action.SAVE) {
+                            return new BestieManagement.Result(
+                                    "applied",
+                                    "Configuration saved. Existing runtime/session unchanged; no paid action or activation.",
+                                    Map.of("revision", saved.revision()));
+                        }
                     }
                     return done(
                             "Configuration saved. Existing runtime/session unchanged; no paid action or activation.");
                 });
     }
 
-    private void importOverlay(
+    private BestieConfigurationService.Snapshot importOverlay(
             final BestieConfigurationService service,
             final String requestId,
             final String expectedRevision,
             final String candidate) {
         try {
-            service.importOverlay(requestId, expectedRevision, candidate);
+            return service.importOverlay(requestId, expectedRevision, candidate);
         } catch (final IllegalStateException failure) {
             // The existing file service predates typed conflict errors. Translate only its known
             // pre-commit conflicts; never label an I/O/unknown commit outcome as a safe rejection.

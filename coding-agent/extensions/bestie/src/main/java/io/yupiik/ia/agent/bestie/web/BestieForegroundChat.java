@@ -6,6 +6,12 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
+import static io.yupiik.ia.agent.bestie.web.BestieForegroundReceipts.RejectionReason.ADMISSION_DENIED;
+import static io.yupiik.ia.agent.bestie.web.BestieForegroundReceipts.RejectionReason.AUTHORIZATION_LOST;
+import static io.yupiik.ia.agent.bestie.web.BestieForegroundReceipts.RejectionReason.FOREGROUND_BUSY;
+import static io.yupiik.ia.agent.bestie.web.BestieForegroundReceipts.RejectionReason.SIDE_TARGET_UNAVAILABLE;
+import static io.yupiik.ia.agent.bestie.web.BestieForegroundReceipts.Result.rejected;
+
 import io.yupiik.ia.agent.bestie.cli.BestieForegroundCommand;
 import io.yupiik.ia.agent.bestie.cli.BestieForegroundFrontend;
 import java.util.List;
@@ -73,7 +79,7 @@ public final class BestieForegroundChat {
         Objects.requireNonNull(authorized);
         return receipts.execute(requestId, input, () -> {
             if (!authorized.getAsBoolean()) {
-                return new BestieForegroundReceipts.Result(requestId, "rejected", "", List.of());
+                return rejected(requestId, AUTHORIZATION_LOST);
             }
             if (input.prompt() != null
                     && (input.prompt().equals("/btw")
@@ -82,7 +88,7 @@ public final class BestieForegroundChat {
                 return side(requestId, input, owner, authorized);
             }
             if (!turns.tryAcquire()) {
-                return new BestieForegroundReceipts.Result(requestId, "rejected", "", List.of());
+                return rejected(requestId, FOREGROUND_BUSY);
             }
             try {
                 return turn(requestId, input, owner, authorized);
@@ -130,7 +136,7 @@ public final class BestieForegroundChat {
                 || !Objects.equals(input.provider(), retained.input().provider())
                 || !Objects.equals(input.model(), retained.input().model())
                 || !Objects.equals(input.profile(), retained.input().profile())) {
-            return new BestieForegroundReceipts.Result(requestId, "rejected", "", List.of());
+            return rejected(requestId, SIDE_TARGET_UNAVAILABLE);
         }
         try {
             if (input.prompt().equals("/btw-cancel")) {
@@ -174,10 +180,10 @@ public final class BestieForegroundChat {
         try {
             trusted = Objects.requireNonNull(backend.entry().resolve(input));
         } catch (final IllegalArgumentException | SecurityException invalid) {
-            return new BestieForegroundReceipts.Result(requestId, "rejected", "", List.of());
+            return rejected(requestId, ADMISSION_DENIED);
         }
         if (!authorized.getAsBoolean()) {
-            return new BestieForegroundReceipts.Result(requestId, "rejected", "", List.of());
+            return rejected(requestId, AUTHORIZATION_LOST);
         }
         final var turnThread = Thread.currentThread();
         final var shell = new BestieForegroundShell(

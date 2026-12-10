@@ -41,16 +41,23 @@ class BestieManagementEndpointsTest {
         final var home = Files.createDirectory(directory.resolve("bestie"));
         final var baseFile = shared.resolve("configuration.json");
         final var overlay = home.resolve("configuration.json");
-        Files.writeString(baseFile, "{}");
+        final var baseline = """
+                {"agents":[{"name":"reader","tools":["read_file","agent_only"]}],
+                 "bestie":{"executionPolicies":{"local-policy":{"tools":["read_file","policy_only"]}},
+                 "tasks":{"weekly-digest":{}}}}
+                """;
+        Files.writeString(baseFile, baseline);
         try (final var support = new UiTestSupport(home);
                 final var configuration = new BestieConfigurationTestSupport();
                 final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage", "configure"));
                 final var client = HttpClient.newHttpClient()) {
             final var service = configuration.service(new BestieProductProfile(shared, baseFile, home, overlay));
+            final var owner = new BestieManagement.Owner("owner");
             final var adapter = new BestieManagementEndpoints(
-                    new BestieManagement(Map.of()),
+                    new BestieManagement(
+                            Map.of(BestieTaskChoices.PAGE, new BestieTaskChoices(owner, service::resolve))),
                     capabilities,
-                    new BestieManagement.Owner("owner"),
+                    owner,
                     support.mapper(),
                     () -> service);
             final var security = new BestieWebSecurity(capabilities, adapter.endpoints(), support.mapper());
@@ -64,6 +71,61 @@ class BestieManagementEndpointsTest {
                 final var origin = "http://127.0.0.1:" + server.port();
                 final var path = "/api/bestie/configuration";
                 final var paired = capabilities.exchange(capabilities.createConfigurationPairing());
+                final var choices = "/api/bestie/task-choices";
+                final var access = paired.accessCapability();
+                assertEquals(
+                        401, send(client, origin, choices, null, null, origin).statusCode());
+                assertEquals(
+                        403,
+                        send(client, origin, choices, access, null, "http://other.test")
+                                .statusCode());
+                final var unscoped = send(client, origin, choices, access, null, origin);
+                assertEquals(200, unscoped.statusCode(), unscoped.body());
+                assertFalse(unscoped.body().contains("read_file"));
+                assertTrue(unscoped.body().contains("weekly-digest"));
+                final var scoped = send(client, origin, choices + "/local-policy", access, null, origin);
+                assertEquals(200, scoped.statusCode(), scoped.body());
+                assertTrue(scoped.body().contains("read_file"));
+                assertTrue(scoped.body().contains("policy_only"));
+                assertEquals(
+                        scoped.body(),
+                        send(client, origin, choices + "?target=local-policy", access, null, origin)
+                                .body());
+                final var narrowed =
+                        send(client, origin, choices + "?target=local-policy&agent=reader", access, null, origin);
+                assertEquals(200, narrowed.statusCode(), narrowed.body());
+                assertTrue(narrowed.body().contains("read_file"));
+                assertFalse(narrowed.body().contains("policy_only"));
+                assertFalse(narrowed.body().contains("agent_only"));
+                assertEquals(
+                        narrowed.body(),
+                        send(client, origin, choices + "/local-policy?agent=reader", access, null, origin)
+                                .body());
+                for (final var query : List.of("?target=local-policy&agent=unknown", "?agent=reader")) {
+                    final var noMatch = send(client, origin, choices + query, access, null, origin);
+                    assertEquals(200, noMatch.statusCode(), noMatch.body());
+                    assertFalse(noMatch.body().contains("read_file"));
+                    assertFalse(noMatch.body().contains("policy_only"));
+                }
+                for (final var query :
+                        List.of("?agent=", "?agent=reader&agent=other", "?target=local-policy&owner=other")) {
+                    assertEquals(
+                            400,
+                            send(client, origin, choices + query, access, null, origin)
+                                    .statusCode());
+                }
+                assertEquals(
+                        400,
+                        send(client, origin, choices + "?target=local-policy&target=other", access, null, origin)
+                                .statusCode());
+                assertEquals(
+                        400,
+                        send(client, origin, choices + "/actions/SAVE", access, """
+                        {"target":"local-policy","expectedRevision":"r","targetRevision":"r",
+                        "requestId":"choice-write","consent":true,"input":{}}
+                        """, origin)
+                                .statusCode());
+                assertFalse(Files.exists(overlay));
                 final var token = paired.configurationCapability();
                 final var draft = send(client, origin, path, token, null, origin);
                 assertEquals(200, draft.statusCode());
@@ -105,7 +167,7 @@ class BestieManagementEndpointsTest {
                 assertEquals(200, save.statusCode(), save.body());
                 assertFalse(save.body().contains("private-demo-key"));
                 assertTrue(Files.readString(overlay).contains("private-demo-key"));
-                assertEquals("{}", Files.readString(baseFile));
+                assertEquals(baseline, Files.readString(baseFile));
             }
         }
     }

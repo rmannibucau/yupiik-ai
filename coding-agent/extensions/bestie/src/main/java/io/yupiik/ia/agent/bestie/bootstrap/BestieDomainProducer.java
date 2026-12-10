@@ -40,7 +40,9 @@ import io.yupiik.ia.agent.bestie.ui.BestieCustomToolChoices;
 import io.yupiik.ia.agent.bestie.ui.BestieKnowledgePage;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieReportPage;
+import io.yupiik.ia.agent.bestie.ui.BestieReportUsersPage;
 import io.yupiik.ia.agent.bestie.ui.BestieSecretsPage;
+import io.yupiik.ia.agent.bestie.ui.BestieTaskChoices;
 import io.yupiik.ia.agent.bestie.ui.BestieUiComposition;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
 import io.yupiik.ia.agent.bestie.web.BestieAccessCapabilities;
@@ -259,7 +261,10 @@ public class BestieDomainProducer {
             final BestieActivityOwners owners,
             final BestieManagement.Owner owner,
             final BestieSecretsPage secrets,
+            final BestieReportUsersPage reportUsers,
             final CustomToolCatalog customTools) {
+        final var knowledgePage =
+                new BestieKnowledgePage(knowledge, knowledgeRecords, clock, rememberAuthority, knowledgeManagement);
         return BestieUiComposition.managed(
                         mapper,
                         journal,
@@ -306,9 +311,10 @@ public class BestieDomainProducer {
                                 }),
                         new BestieCoordinatorPages(coordinator, mapper),
                         new BestieReportPage(owner, journal, reports, reportPrivacy, viewerLocations::location),
-                        new BestieKnowledgePage(
-                                knowledge, knowledgeRecords, clock, rememberAuthority, knowledgeManagement))
+                        knowledgePage)
                 .withPort("secrets", secrets)
+                .withPort("report-users", reportUsers)
+                .withPort(BestieTaskChoices.PAGE, new BestieTaskChoices(owner, configuration::resolve, knowledgePage))
                 .withPort(
                         BestieCustomToolChoices.PAGE,
                         new BestieCustomToolChoices(

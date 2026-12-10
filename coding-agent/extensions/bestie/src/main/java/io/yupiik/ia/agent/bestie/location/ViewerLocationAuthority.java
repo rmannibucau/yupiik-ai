@@ -65,6 +65,10 @@ public final class ViewerLocationAuthority {
 
     /** Called only AFTER the explicitly requested listener is ready. Replaces the previous generation. */
     public Registration publish(final URI origin) {
+        return publish(origin, false);
+    }
+
+    public Registration publish(final URI origin, final boolean localhostBrowser) {
         validateOrigin(origin);
         try {
             privatePath(home, true);
@@ -73,7 +77,7 @@ public final class ViewerLocationAuthority {
                         directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             }
             privatePath(directory, true);
-            final var registration = new Registration(random(), random(), origin);
+            final var registration = new Registration(random(), random(), origin, localhostBrowser);
             withPublicationLock(() -> {
                 if (Files.exists(source, LinkOption.NOFOLLOW_LINKS)) {
                     snapshot(); // Never overwrite an unsafe source.
@@ -109,9 +113,21 @@ public final class ViewerLocationAuthority {
             final var before = snapshot();
             final var nonce = random();
             final var proof = exchange(before, nonce, reportId);
-            if (equal(proof, mac(before.secret, "reply", before.instance, nonce, reportId, before.origin))
+            if (equal(
+                            proof,
+                            mac(
+                                    before.secret,
+                                    "reply",
+                                    before.instance,
+                                    nonce,
+                                    reportId,
+                                    before.origin,
+                                    before.localhostBrowser))
                     && before.equals(snapshot())) {
-                return new ReportHttpService.Location(reportId, before.origin + "/reports/" + reportId, "ready", true);
+                final var browser = before.localhostBrowser
+                        ? "http://localhost:" + before.origin.getPort()
+                        : before.origin.toString();
+                return new ReportHttpService.Location(reportId, browser + "/reports/" + reportId, "ready", true);
             }
         } catch (final IOException | RuntimeException unavailable) {
             // No exception detail, metadata or credentials enter owner snapshots or diagnostics.
@@ -123,14 +139,17 @@ public final class ViewerLocationAuthority {
         private final String instance;
         private final String secret;
         private final URI origin;
+        private final boolean localhostBrowser;
         private final ReentrantLock lifecycle = new ReentrantLock();
         private Snapshot published;
         private boolean closed;
 
-        private Registration(final String instance, final String secret, final URI origin) {
+        private Registration(
+                final String instance, final String secret, final URI origin, final boolean localhostBrowser) {
             this.instance = instance;
             this.secret = secret;
             this.origin = origin;
+            this.localhostBrowser = localhostBrowser;
         }
 
         /** Location proof only; no report store, credential issuer or mutation authority is reachable. */
@@ -150,14 +169,14 @@ public final class ViewerLocationAuthority {
                     PrivateArtifacts.identifier(reportId);
                     if (equal(
                             request.header("x-bestie-location-proof"),
-                            mac(secret, "request", instance, nonce, reportId, origin))) {
+                            mac(secret, "request", instance, nonce, reportId, origin, localhostBrowser))) {
                         return Response.of()
                                 .status(200)
                                 .header("Cache-Control", "no-store")
                                 .header("content-type", "text/plain")
                                 .header(
                                         "X-Bestie-Location-Proof",
-                                        mac(secret, "reply", instance, nonce, reportId, origin))
+                                        mac(secret, "reply", instance, nonce, reportId, origin, localhostBrowser))
                                 .body("")
                                 .build();
                     }
@@ -176,7 +195,8 @@ public final class ViewerLocationAuthority {
         }
 
         private String document() {
-            return "bestie-viewer-location-v1\n" + instance + "\n" + secret + "\n" + origin + "\n";
+            return (localhostBrowser ? "bestie-viewer-location-v2\n" : "bestie-viewer-location-v1\n") + instance + "\n"
+                    + secret + "\n" + origin + "\n";
         }
 
         @Override
@@ -221,7 +241,7 @@ public final class ViewerLocationAuthority {
         }
         final var parts = new String(bytes, StandardCharsets.US_ASCII).split("\n", -1);
         if (parts.length != 5
-                || !parts[0].equals("bestie-viewer-location-v1")
+                || !(parts[0].equals("bestie-viewer-location-v1") || parts[0].equals("bestie-viewer-location-v2"))
                 || !HEX.matcher(parts[1]).matches()
                 || !HEX.matcher(parts[2]).matches()
                 || !parts[4].isEmpty()) {
@@ -229,7 +249,14 @@ public final class ViewerLocationAuthority {
         }
         final var origin = URI.create(parts[3]);
         validateOrigin(origin);
-        return new Snapshot(homeKey, directoryKey, before.fileKey(), parts[1], parts[2], origin);
+        return new Snapshot(
+                homeKey,
+                directoryKey,
+                before.fileKey(),
+                parts[1],
+                parts[2],
+                origin,
+                parts[0].equals("bestie-viewer-location-v2"));
     }
 
     private PosixFileAttributes privatePath(final Path path, final boolean isDirectory) throws IOException {
@@ -282,7 +309,14 @@ public final class ViewerLocationAuthority {
                     + "\r\nConnection: close\r\nContent-Length: 0\r\nX-Bestie-Location-Instance: " + source.instance
                     + "\r\nX-Bestie-Location-Nonce: " + nonce + "\r\nX-Bestie-Location-Report: " + reportId
                     + "\r\nX-Bestie-Location-Proof: "
-                    + mac(source.secret, "request", source.instance, nonce, reportId, source.origin)
+                    + mac(
+                            source.secret,
+                            "request",
+                            source.instance,
+                            nonce,
+                            reportId,
+                            source.origin,
+                            source.localhostBrowser)
                     + "\r\n\r\n";
             socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
             final var input = new BufferedInputStream(socket.getInputStream(), 4096);
@@ -342,12 +376,14 @@ public final class ViewerLocationAuthority {
             final String instance,
             final String nonce,
             final String reportId,
-            final URI origin) {
+            final URI origin,
+            final boolean localhostBrowser) {
         try {
             final var mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(HexFormat.of().parseHex(secret), "HmacSHA256"));
             return HexFormat.of()
-                    .formatHex(mac.doFinal(("bestie-location-v1\n" + purpose + "\n" + instance + "\n" + nonce + "\n"
+                    .formatHex(mac.doFinal(((localhostBrowser ? "bestie-location-v2\n" : "bestie-location-v1\n")
+                                    + purpose + "\n" + instance + "\n" + nonce + "\n"
                                     + reportId + "\n" + origin)
                             .getBytes(StandardCharsets.US_ASCII)));
         } catch (final GeneralSecurityException impossible) {
@@ -363,7 +399,13 @@ public final class ViewerLocationAuthority {
     }
 
     private record Snapshot(
-            Object homeKey, Object directoryKey, Object fileKey, String instance, String secret, URI origin) {
+            Object homeKey,
+            Object directoryKey,
+            Object fileKey,
+            String instance,
+            String secret,
+            URI origin,
+            boolean localhostBrowser) {
         @Override
         public String toString() {
             return "ViewerLocationSnapshot[private]";

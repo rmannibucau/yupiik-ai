@@ -473,6 +473,83 @@ it('supports CLI resume arguments and sends no credentials in URLs; never retrie
   expect(JSON.parse(transport.mock.calls[0][1]?.body as string)).toEqual({ ...command, resume: 'owned' });
 });
 
+it.each([
+  ['admission-denied', 'Check the project, session, and routing options'],
+  ['foreground-busy', 'foreground turn limit'],
+  ['authorization-lost', 'Restore your Bestie access'],
+  ['private server detail', 'Review the request'],
+  [undefined, 'Review the request'],
+])('announces a definitive rejection (%s) and returns to an editable draft without sending', async (rejectionReason, guidance) => {
+  vi.useFakeTimers();
+  const calls = deferredTransport(catalog);
+  await act(async () => root.render(<BestieChat />));
+  await choose('id:one');
+  await type('Provider', 'invalid-provider');
+  await startMain();
+  await respond(calls[0], { requestId: calls[0].body.requestId, status: 'rejected', sessionId: '', assistantTexts: [], rejectionReason }, 400);
+  const alert = container.querySelector('[role="alert"]')!.textContent;
+  expect(alert).toContain('Foreground turn rejected. No model turn was sent.');
+  expect(alert).toContain(guidance);
+  expect(alert).not.toContain('private server detail');
+  expect(container.textContent).not.toContain('Retry explicit human send (same ID)');
+  await click('Return to draft');
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(picker().value).toBe('id:one');
+  expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Prompt"]')!.value).toBe('Main');
+  expect(container.querySelector<HTMLInputElement>('[aria-label="Provider"]')!.value).toBe('invalid-provider');
+  expect(container.querySelector<HTMLInputElement>('input[type=checkbox]')!.checked).toBe(false);
+  await click('Send explicit human turn');
+  await advance(2000);
+  expect(calls).toHaveLength(1);
+  await type('Provider', 'corrected-provider');
+  await startMain();
+  expect(calls[1].body).toMatchObject({ provider: 'corrected-provider', project: 'one', prompt: 'Main' });
+  expect(calls[1].body.requestId).not.toBe(calls[0].body.requestId);
+  await finish(calls[1], 'Accepted');
+});
+
+it.each(['network', 'non-json', 'wrong-id', 'untrusted-http-rejection'])('announces %s as unknown and recovers only the identical request', async kind => {
+  vi.useFakeTimers();
+  const calls = deferredTransport();
+  await act(async () => root.render(<BestieChat />));
+  await startMain();
+  const rejection = { requestId: calls[0].body.requestId, status: 'rejected', sessionId: '', assistantTexts: [] };
+  if (kind === 'network') { await act(async () => calls[0].reject(new Error('private transport detail'))); }
+  else if (kind === 'non-json') { await act(async () => calls[0].resolve(new Response('private transport detail', { status: 503 }))); }
+  else if (kind === 'wrong-id') { await respond(calls[0], { ...rejection, requestId: 'other-id' }, 400); }
+  else { await respond(calls[0], rejection, 503); }
+  const alert = () => container.querySelector('[role="alert"]')?.textContent;
+  expect(alert()).toContain('outcome unknown');
+  expect(alert()).toContain('same ID and input');
+  expect(alert()).not.toContain('private transport detail');
+  expect(container.textContent).not.toContain('Return to draft');
+  expect(container.querySelector<HTMLDetailsElement>('[aria-label="Turn recovery"]')!.open).toBe(true);
+  await advance(2000);
+  expect(calls).toHaveLength(1);
+  await click('Inspect receipt (no model)');
+  expect(calls[1].path).toBe('/api/bestie/foreground/receipt');
+  expect(calls[1].body).toEqual(calls[0].body);
+  await respond(calls[1], { error: 'private inspection detail' }, 503);
+  expect(alert()).toContain('receipt inspection failed; the outcome could not be verified');
+  expect(alert()).not.toContain('private inspection detail');
+  await click('Retry explicit human send (same ID)');
+  expect(calls[2].body).toEqual(calls[0].body);
+  expect(calls[2].path).toBe(calls[0].path);
+  await finish(calls[2], 'Recovered');
+  expect(alert()).toBeUndefined();
+});
+
+it('gives specific safe guidance for a request binding conflict without opening the draft', async () => {
+  const calls = deferredTransport();
+  await act(async () => root.render(<BestieChat />));
+  await startMain();
+  await respond(calls[0], { error: 'request-input-mismatch', detail: 'private binding detail' }, 409);
+  expect(container.querySelector('[role="alert"]')!.textContent).toContain('recover the original input');
+  expect(container.textContent).not.toContain('private binding detail');
+  expect(container.textContent).not.toContain('Return to draft');
+  expect(calls).toHaveLength(1);
+});
+
 it('does not offer a new request identity for an uncertain outcome', async () => {
   configureWebTransport((async (_path, init) => {
     const body = JSON.parse(init?.body as string) as BestieChatRequest;

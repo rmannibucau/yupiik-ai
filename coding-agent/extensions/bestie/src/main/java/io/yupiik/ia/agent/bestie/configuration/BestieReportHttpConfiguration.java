@@ -12,11 +12,15 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 @JsonModel
 public record BestieReportHttpConfiguration(
         @Property(
-                documentation = "Allows the reports serve command to start a local viewer. Off by default."
-                        + " Turning this on does not start the viewer or give anyone access to reports.")
+                documentation =
+                        "Starts the local report viewer with bestie serve and allows reports serve. Off by default."
+                                + " The daemon uses vault report users; standalone serving requires pairing."
+                                + " Configuration inspection alone never starts a listener.")
         Boolean enabled,
 
-        @Property(documentation = "Loopback address for the local viewer. Defaults to 127.0.0.1.")
+        @Property(
+                documentation = "Literal loopback bind address for the local viewer. Defaults to 127.0.0.1."
+                        + " The daemon also accepts the exact localhost browser alias on the actual port.")
         String host,
 
         @Property(documentation = "Port for the local viewer. Defaults to 6062; use 0 to choose an available port.")

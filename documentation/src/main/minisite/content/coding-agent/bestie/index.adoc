@@ -171,18 +171,24 @@ Pins, evidence-backed catalog items, source exposure registrations and learner r
 Independent billing and safety receipts are not content-deletion targets, and this lineage does not qualify unregistered projections or product-wide erasure.
 The shared service also provides explicit import, review and permanent source-revocation APIs; their complete frontend setup and product-wide invalidation remain integration work.
 Report and diagnostic observations use the shared services; an unconnected authenticated report viewer remains unavailable rather than being represented as operational.
-An explicitly started standalone viewer publishes only disposable private registration metadata; the owner page requires a fresh authenticated transport proof before exposing its exact report URL, as described in xref:viewer-location.adoc[viewer discovery].
-`bestie reports serve --management-origin http://127.0.0.1:6061` explicitly starts the separate report listener only when `yca.bestie.reports.http.enabled` is true.
-Supply the actual management origin, including its port and without a path; the viewer refuses to share that origin.
-Report serving uses the same canonical report store but separate, read-only `reports.read` capabilities; a management bearer does not authenticate the viewer.
-The viewer prints its own five-minute, single-use pairing credential to the local control terminal, never in a report URL.
-Pairing attempts are bounded, closing the listener revokes its in-memory capabilities, and stored HTTP enablement alone never binds a listener.
+With `yca.bestie.reports.http.enabled=true`, the existing `bestie serve` daemon starts a separate read-only report listener from the same home and configuration, including when started by systemd.
+Set `yca.bestie.reports.http.port` to the local port you want to open in your browser and restart the daemon after changing listener settings.
+Configure the existing unattended vault unlock through `yca.bestie.vault.credentialFile`, using an owner-only file readable by the service, and open Management with the same Bestie home to create an account under *Report users*.
+Open `http://localhost:<port>/` on the machine running Bestie and enter that report username and password in the browser's login prompt.
+The listener binds only to a literal loopback address, not the network, and is not intended for proxying or forwarding to other machines.
+Report users see only published, unexpired reports and cannot sign in to Management; the management login likewise cannot be used on the viewer.
+The browser can remember HTTP Basic credentials; there is no reliable in-app logout, so use a private browser window if you want to discard its credentials when you close it.
+Removing an account in Management rejects its credentials on subsequent requests even if the browser remembers them.
+An unavailable vault or listener keeps report access closed without stopping the coordinator.
+The owner page requires a fresh authenticated transport proof before exposing a viewer URL, as described in xref:viewer-location.adoc[viewer discovery].
+For standalone operation without the daemon viewer, `bestie reports serve --management-origin http://127.0.0.1:6061` still uses a separate five-minute, single-use pairing code printed only to the local terminal.
+Supply the actual management origin for standalone mode, including its port and without a path.
 Real HTTP tests verify shared publications, origin/authentication separation, response media types and access-time expiry.
 The focused headless Linux Firefox qualification passes production pairing, absent ordinary endpoints, opaque report rendering, the separate raw sandbox challenge, expiry/purge removal and volatile-authorization reload checks.
 Its controlled clocks and web-storage observations do not qualify other browsers/platforms, forensic disk erasure, externally saved copies or full worker report-output integration.
 The visible viewer polls availability metadata serially every two seconds without redownloading HTML and discards its controlled copy on deletion, authorization loss or a five-second unavailable poll.
 These component tests do not establish browser-wide deletion of copies already saved outside the application.
-SIGTERM closes the listener without activating a controller, learner or worker.
+The report listener closes with its owning process; the standalone command does not start a coordinator, learner or worker.
 
 The packaged UI and viewer use their own `META-INF/bestie/ui` classpath prefix.
 The frontend build writes only `target/bestie-ui`, which Maven includes before shading; `-Dskip.frontend=true` skips frontend generation, not inclusion of already generated files.

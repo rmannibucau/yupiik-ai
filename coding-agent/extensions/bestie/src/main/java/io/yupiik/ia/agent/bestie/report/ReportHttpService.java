@@ -26,8 +26,8 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Controller-owned, opt-in isolated listener using the shared Fusion HTTP stack. No launcher/loop.
- * OwnerAccess MUST be the SAME owner pairing/session/capability authority used by management, with
- * viewer-origin scoped, in-memory credentials. Viewer is supplied by the shared UI contribution.
+ * Authentication is scoped to this viewer: browser Basic for the daemon, explicit pairing for
+ * standalone use. Neither mode accepts management credentials.
  */
 public final class ReportHttpService implements AutoCloseable {
     private final Configuration configuration;
@@ -53,7 +53,7 @@ public final class ReportHttpService implements AutoCloseable {
         validate(configuration);
     }
 
-    /** Explicit controller command only. Disabled configuration never binds. Conflicts propagate. */
+    /** Disabled configuration never binds. Conflicts propagate to the controller. */
     public void start() {
         lock.lock();
         try {
@@ -66,13 +66,19 @@ public final class ReportHttpService implements AutoCloseable {
                     List.of(new Handler()));
             try {
                 listener.start();
-                final var actual = origin(configuration.host(), listener.port());
-                if (effectivePort(URI.create(configuration.managementOrigin())) == listener.port()) {
+                final var actual =
+                        origin(configuration.localhostBrowser() ? "localhost" : configuration.host(), listener.port());
+                if (configuration.managementOrigin() != null
+                        && effectivePort(URI.create(configuration.managementOrigin())) == listener.port()) {
                     throw new IllegalArgumentException(
                             "Effective report listener must remain separate from management");
                 }
                 if (configuration.advertisedBase() != null
-                        && !configuration.advertisedBase().equals(actual.toString())) {
+                        && !configuration.advertisedBase().equals(actual.toString())
+                        && !configuration
+                                .advertisedBase()
+                                .equals(origin(configuration.host(), listener.port())
+                                        .toString())) {
                     throw new IllegalArgumentException(
                             "Advertised report URL differs from the effective listener origin");
                 }
@@ -100,6 +106,11 @@ public final class ReportHttpService implements AutoCloseable {
 
     public boolean ready() {
         return readyOrigin != null;
+    }
+
+    public URI probeOrigin() {
+        final var current = readyOrigin;
+        return current == null ? null : origin(configuration.host(), current.getPort());
     }
 
     @Override
@@ -132,13 +143,17 @@ public final class ReportHttpService implements AutoCloseable {
             }
             final var expected = origin(conf.host(), conf.port());
             if (conf.advertisedBase() != null
-                    && !URI.create(conf.advertisedBase()).equals(expected)) {
+                    && !conf.advertisedBase().equals(expected.toString())
+                    && !(conf.localhostBrowser()
+                            && conf.advertisedBase()
+                                    .equals(origin("localhost", conf.port()).toString()))) {
                 throw new IllegalArgumentException(
                         "Report advertised base must exactly match its loopback listener origin");
             }
             if (conf.managementOrigin() == null
-                    || URI.create(conf.managementOrigin()).getHost() == null
-                    || effectivePort(URI.create(conf.managementOrigin())) == conf.port() && conf.port() != 0) {
+                    ? !conf.localhostBrowser()
+                    : URI.create(conf.managementOrigin()).getHost() == null
+                            || effectivePort(URI.create(conf.managementOrigin())) == conf.port() && conf.port() != 0) {
                 throw new IllegalArgumentException("Report origin must be separate from the management origin");
             }
         } catch (final java.net.UnknownHostException error) {
@@ -155,7 +170,7 @@ public final class ReportHttpService implements AutoCloseable {
     }
 
     private Response response(final int status, final String type, final String body, final boolean raw) {
-        return Response.of()
+        final var builder = Response.of()
                 .status(status)
                 .header("content-type", type)
                 .header("Cache-Control", "private, no-store, max-age=0")
@@ -164,9 +179,14 @@ public final class ReportHttpService implements AutoCloseable {
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Referrer-Policy", "no-referrer")
                 .header("Cross-Origin-Resource-Policy", "same-origin")
-                .header("Content-Security-Policy", raw ? StaticReportSanitizer.CSP : viewer.contentSecurityPolicy())
-                .body(body)
-                .build();
+                .header("Content-Security-Policy", raw ? StaticReportSanitizer.CSP : viewer.contentSecurityPolicy());
+        if (configuration.localhostBrowser() && status == 401) {
+            builder.header("WWW-Authenticate", "Basic realm=\"Bestie reports\", charset=\"UTF-8\"");
+        }
+        if (status == 429) {
+            builder.header("Retry-After", "60");
+        }
+        return builder.body(body).build();
     }
 
     private final class Handler implements Endpoint {
@@ -184,8 +204,22 @@ public final class ReportHttpService implements AutoCloseable {
             // Guard ALL requests, including pairing, unknown paths, the empty shell and errors.
             final var host = request.header("host");
             final var browserOrigin = request.header("origin");
-            if (!Objects.equals(host, current.getRawAuthority())
-                    || browserOrigin != null && !browserOrigin.equals(current.toString())) {
+            final var probe = origin(configuration.host(), current.getPort());
+            final var literalProof = request.path().equals("/api/viewer-location")
+                    && browserOrigin == null
+                    && Objects.equals(host, probe.getRawAuthority());
+            final var fetchSite = request.header("sec-fetch-site");
+            if ((!literalProof && !Objects.equals(host, current.getRawAuthority()))
+                    || browserOrigin != null && !browserOrigin.equals(current.toString())
+                    || configuration.localhostBrowser()
+                            && fetchSite != null
+                            && !fetchSite.equals("same-origin")
+                            && !fetchSite.equals("none")
+                            // A deliberate link click may open the trusted shell, never a report API resource.
+                            && !(shellRequest(request)
+                                    && "navigate".equals(request.header("sec-fetch-mode"))
+                                    && "document".equals(request.header("sec-fetch-dest"))
+                                    && "?1".equals(request.header("sec-fetch-user")))) {
                 return CompletableFuture.completedFuture(response(403, "text/plain", "forbidden", false));
             }
             try {
@@ -203,6 +237,14 @@ public final class ReportHttpService implements AutoCloseable {
             } catch (final RuntimeException error) {
                 return CompletableFuture.completedFuture(response(503, "text/plain", "report-unavailable", false));
             }
+        }
+
+        private boolean shellRequest(final Request request) {
+            final var path = request.path();
+            return request.method().equals("GET")
+                    && (configuration.localhostBrowser() && path.equals("/")
+                            || path.startsWith("/reports/")
+                                    && !path.substring(9).contains("/"));
         }
 
         private Response dispatch(final Request request) {
@@ -225,12 +267,14 @@ public final class ReportHttpService implements AutoCloseable {
                 return result.build();
             }
             // Never put report metadata/content in the shell, including for an unknown/expired ID.
-            if (request.method().equals("GET")
-                    && path.startsWith("/reports/")
-                    && !path.substring(9).contains("/")) {
+            final var shell = shellRequest(request);
+            if (shell && !configuration.localhostBrowser()) {
                 return response(200, "text/html; charset=utf-8", viewer.emptyShell(), false);
             }
             if (path.equals("/api/pair")) {
+                if (configuration.localhostBrowser()) {
+                    return response(404, "text/plain", "not-found", false);
+                }
                 if (!request.method().equals("POST")) {
                     return response(405, "text/plain", "method-not-allowed", false);
                 }
@@ -248,14 +292,31 @@ public final class ReportHttpService implements AutoCloseable {
             }
             final var rejection = access.reject(request, "reports.read");
             if (rejection != null) {
-                return response(
-                        rejection.status() == 403 ? 403 : 401, "text/plain", "owner-authentication-required", false);
+                return switch (rejection.status()) {
+                    case 429 -> response(429, "text/plain", "report-authentication-rate-limited", false);
+                    case 503 -> response(503, "text/plain", "report-authentication-unavailable", false);
+                    case 403 -> response(403, "text/plain", "forbidden", false);
+                    default -> response(401, "text/plain", "report-authentication-required", false);
+                };
             }
             if (!request.method().equals("GET")) {
                 return response(405, "text/plain", "method-not-allowed", false);
             }
+            if (shell) {
+                return response(200, "text/html; charset=utf-8", viewer.basicShell(), false);
+            }
             if (path.equals("/api/reports")) {
-                return response(200, "application/json", mapper.toString(reports.list()), false);
+                final var metadata = reports.list();
+                return response(
+                        200,
+                        "application/json",
+                        mapper.toString(
+                                configuration.localhostBrowser()
+                                        ? metadata.stream()
+                                                .filter(r -> r.status().equals("published"))
+                                                .toList()
+                                        : metadata),
+                        false);
             }
             final var prefix = "/api/reports/";
             final var suffix = "/content";
@@ -284,6 +345,9 @@ public final class ReportHttpService implements AutoCloseable {
                         .filter(r -> r.reportId().equals(id))
                         .findFirst()
                         .orElseThrow(() -> new JournalException("not-found", "Report not found"));
+                if (configuration.localhostBrowser() && !metadata.status().equals("published")) {
+                    return response(410, "text/plain", "report-unavailable", false);
+                }
                 return response(
                         metadata.status().equals("published") ? 200 : 410,
                         "application/json",
@@ -305,6 +369,10 @@ public final class ReportHttpService implements AutoCloseable {
         /** Trusted empty shared viewer. Must use header-auth fetch and sandbox iframe without any allow flags. */
         String emptyShell();
 
+        default String basicShell() {
+            return emptyShell().replaceFirst("(?i)<html(?=[\\s>])", "<html data-bestie-report-auth=\"basic\"");
+        }
+
         String contentSecurityPolicy();
 
         /** Optional location-only challenge protocol, never report authentication. */
@@ -315,7 +383,21 @@ public final class ReportHttpService implements AutoCloseable {
 
     @JsonModel
     public record Configuration(
-            boolean enabled, String host, int port, String advertisedBase, String managementOrigin) {}
+            boolean enabled,
+            String host,
+            int port,
+            String advertisedBase,
+            String managementOrigin,
+            boolean localhostBrowser) {
+        public Configuration(
+                final boolean enabled,
+                final String host,
+                final int port,
+                final String advertisedBase,
+                final String managementOrigin) {
+            this(enabled, host, port, advertisedBase, managementOrigin, false);
+        }
+    }
 
     @JsonModel
     public record Location(String reportId, String viewerUrl, String servingStatus, boolean localOnly) {}

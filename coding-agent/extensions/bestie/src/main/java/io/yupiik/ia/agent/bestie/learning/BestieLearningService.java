@@ -1515,8 +1515,7 @@ public final class BestieLearningService {
                             && maximumMicrosPerToken >= 0
                             && maxRequestsPerTick > 0
                             && maxRequestsPerTick <= 32
-                            && maxOutputTokens > 0
-                            && maxOutputTokens <= 4096,
+                            && maxOutputTokens > 0,
                     "Invalid learning authorization/budget");
             Objects.requireNonNull(mode);
             Objects.requireNonNull(destination);

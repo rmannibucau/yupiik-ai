@@ -82,18 +82,26 @@ public final class BestieManagementEndpoints {
         if (!capabilities.permits(request.header("authorization"), "manage")) {
             return completedFuture(error(401, "unauthorized"));
         }
-        if (request.query() != null && !request.query().isEmpty()) {
-            return completedFuture(error(400, "query-not-supported"));
-        }
+        final var query = request.query();
         final var path = request.path().substring(PREFIX.length()).split("/", -1);
-        if (path.length == 1 && path[0].equals("logout") && request.method().equals("POST")) {
-            capabilities.revoke(request.header("authorization"));
-            return completedFuture(response(200, Map.of("status", "revoked")));
-        }
-        if (!BestieManagement.PAGES.contains(path[0])) {
-            return completedFuture(error(404, "not-found"));
-        }
         try {
+            if (query != null && !query.isEmpty()) {
+                if (!request.method().equals("GET")
+                        || !BestieTaskChoices.PAGE.equals(path[0])
+                        || path.length > 2
+                        || (path.length == 2 && path[1].isEmpty())) {
+                    return completedFuture(error(400, "query-not-supported"));
+                }
+                return taskChoices(path.length == 2 ? path[1] : "", query)
+                        .handle((view, failure) -> failure == null ? response(200, view.json()) : failure(failure));
+            }
+            if (path.length == 1 && path[0].equals("logout") && request.method().equals("POST")) {
+                capabilities.revoke(request.header("authorization"));
+                return completedFuture(response(200, Map.of("status", "revoked")));
+            }
+            if (!BestieManagement.PAGES.contains(path[0])) {
+                return completedFuture(error(404, "not-found"));
+            }
             if ((path.length == 1 || path.length == 2) && request.method().equals("GET")) {
                 return management
                         .read(owner, path[0], path.length == 2 ? path[1] : "")
@@ -137,6 +145,25 @@ public final class BestieManagementEndpoints {
         } catch (final RuntimeException failure) {
             return completedFuture(failure(failure));
         }
+    }
+
+    private CompletionStage<BestieManagement.View> taskChoices(final String pathPolicy, final String query) {
+        var policy = pathPolicy;
+        var agent = "";
+        for (final var part : query.split("&", 3)) {
+            final var parameter = part.split("=", 2);
+            if (parameter.length != 2 || parameter[1].isEmpty()) {
+                throw new IllegalArgumentException("Invalid task choice query");
+            }
+            if (parameter[0].equals("target") && policy.isEmpty()) {
+                policy = parameter[1];
+            } else if (parameter[0].equals("agent") && agent.isEmpty()) {
+                agent = parameter[1];
+            } else {
+                throw new IllegalArgumentException("Invalid task choice query");
+            }
+        }
+        return management.readTaskChoices(owner, policy, agent);
     }
 
     private CompletionStage<Response> configuration(final Request request) {

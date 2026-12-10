@@ -188,6 +188,33 @@ public final class BestieKnowledgePage implements BestieUiComposition.Knowledge 
         }
     }
 
+    /** Same owner-visible catalog as the knowledge page; project only IDs, never bodies or provenance. */
+    BestieTaskChoices.KnowledgeChoices taskChoices() {
+        final var revision = records.revision();
+        final var now = clock.instant();
+        final var entries = knowledge.current().values().stream()
+                .filter(document -> document.state() == BestieKnowledgeService.State.ACTIVE)
+                .filter(document -> now.isBefore(document.policy().retainUntil()))
+                .map(BestieKnowledgeService.Document::id)
+                .toList();
+        final var revoked = management == null
+                ? Set.<String>of()
+                : records.entries("learning-source-revocation").stream()
+                        .map(entry -> entry.entityId())
+                        .collect(toSet());
+        final var sourceIds = management == null
+                ? List.<String>of()
+                : sources().values().stream()
+                        .filter(source -> source.eligible() && !revoked.contains(source.id()))
+                        .filter(source -> now.isBefore(source.policy().retainUntil()))
+                        .map(LearningSources.Registration::id)
+                        .toList();
+        // Never offer a mix of metadata across an intervening forget or source revocation.
+        return records.revision() == revision
+                ? new BestieTaskChoices.KnowledgeChoices(entries, sourceIds)
+                : new BestieTaskChoices.KnowledgeChoices(List.of(), List.of());
+    }
+
     private Map<String, LearningSources.Registration> sources() {
         final var entries = records.entries("learning-source");
         // Decode all live history as before, but with no per-record recovery. Excluded

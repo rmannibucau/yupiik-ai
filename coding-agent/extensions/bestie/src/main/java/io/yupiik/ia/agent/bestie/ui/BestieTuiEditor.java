@@ -11,6 +11,7 @@ import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocumen
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
 import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
 import io.yupiik.ia.agent.bestie.schedule.ScheduleCalculator;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
@@ -40,109 +41,26 @@ public final class BestieTuiEditor {
     private static final String REMOVE = "Remove field (inherit/default)";
     private static final String EDIT = "Set/edit field";
     private static final Pattern KEY = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}");
+    private static final Pattern FORM_INDEX = Pattern.compile("\\[\\d+]");
+    private static final Pattern INPUT_ENTRY = Pattern.compile("^inputs\\.[^.]+(?=\\.)");
     private static final Pattern SECRET_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
     private static final Pattern SECRET_REFERENCE = Pattern.compile("\\$\\{secrets\\.[A-Za-z_][A-Za-z0-9_]{0,127}\\}");
     private static final Node TEXT = new Node(Kind.TEXT, Map.of(), List.of(), null);
+    private static final Node TIMEZONE = new Node(Kind.TIMEZONE, Map.of(), List.of(), null);
     private static final Node INTEGER = new Node(Kind.INTEGER, Map.of(), List.of(), null);
     private static final Node BOOLEAN = choices("true", "false");
     private static final Node STRINGS = list(TEXT);
     private static final Node DELIVERY = fields("type", choices("agent-inbox"));
+    private static final Map<String, Node> OWNER_DEFINITIONS = Map.of(
+            "agents", fields("prompt", TEXT, "description", TEXT),
+            "projects", fields("path", TEXT, "foreground", BOOLEAN),
+            "executionPolicies", fields("tools", STRINGS),
+            "dataPolicies", fields("allowedModelRefs", STRINGS));
+    private static final Object KEEP_REFERENCE = new Object();
     private static final Node VALUE = union(
             "string", fields("stringValue", TEXT),
             "integer", fields("integerValue", INTEGER),
             "boolean", fields("booleanValue", BOOLEAN));
-    private static final Node LIMITS = fields(
-            "maxDuration",
-            TEXT,
-            "maxInvocationDuration",
-            TEXT,
-            "maxModelRoundsPerInvocation",
-            INTEGER,
-            "maxRequests",
-            INTEGER,
-            "maxInputTokens",
-            INTEGER,
-            "maxOutputTokens",
-            INTEGER,
-            "maxToolCalls",
-            INTEGER,
-            "maxResultBytes",
-            INTEGER,
-            "maxArtifactBytes",
-            INTEGER);
-    private static final Node REPORTS =
-            fields("enabled", BOOLEAN, "required", BOOLEAN, "maxReportBytes", INTEGER, "retention", TEXT);
-    private static final Node RESTRICTIONS = fields(
-            "environment",
-            dictionary(new Node(Kind.SECRET_REFERENCE, Map.of(), List.of(), null)),
-            "tools",
-            STRINGS,
-            "integrations",
-            STRINGS,
-            "credentials",
-            STRINGS,
-            "filesystem",
-            fields("allowRead", STRINGS, "allowWrite", STRINGS, "denyRead", STRINGS, "denyWrite", STRINGS),
-            "network",
-            fields("allowedDomains", STRINGS));
-    private static final Node KNOWLEDGE = fields(
-            "scopes", list(fields("kind", choices("owner-global", "project"), "id", TEXT)),
-            "references",
-                    list(fields("kind", choices("skill", "instruction", "memory"), "id", TEXT, "required", BOOLEAN)),
-            "providerExceptions",
-                    list(fields(
-                            "sourceId", TEXT, "policyId", TEXT, "policyRevision", TEXT, "allowedModelRefs", STRINGS)));
-    private static final Node TASK = fields(
-            "name",
-            TEXT,
-            "agent",
-            TEXT,
-            "skills",
-            STRINGS,
-            "instructions",
-            STRINGS,
-            "project",
-            TEXT,
-            "workspace",
-            fields("path", TEXT),
-            "prompt",
-            TEXT,
-            "executionPolicy",
-            TEXT,
-            "mode",
-            choices("PLAN", "BUILD"),
-            "inputs",
-            dictionary(fields(
-                    "type",
-                    choices("string", "integer", "boolean"),
-                    "required",
-                    BOOLEAN,
-                    "defaultValue",
-                    VALUE,
-                    "maxBytes",
-                    INTEGER,
-                    "minimum",
-                    INTEGER,
-                    "maximum",
-                    INTEGER)),
-            "restrictions",
-            RESTRICTIONS,
-            "modelRef",
-            TEXT,
-            "fallbackModelRefs",
-            STRINGS,
-            "knowledge",
-            KNOWLEDGE,
-            "limits",
-            LIMITS,
-            "continuation",
-            fields("maxInvocations", INTEGER, "minDelay", TEXT, "defaultDelay", TEXT),
-            "reports",
-            REPORTS,
-            "conflicts",
-            STRINGS,
-            "delivery",
-            DELIVERY);
     // Manual is deliberately NOT a trigger: a saved task is invoked only by a separate explicit RUN.
     private static final Node TRIGGER = union(
             "once", fields("instant", TEXT),
@@ -152,17 +70,10 @@ public final class BestieTuiEditor {
                             "time",
                             TEXT,
                             "timezone",
-                            TEXT,
+                            TIMEZONE,
                             "weekdays",
                             list(choices("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"))),
-            "cron", fields("expression", TEXT, "timezone", TEXT));
-    private static final Node INLINE_TASK = inlineTask();
-    private static final Node ACTION = union(
-            "reminder", fields("text", TEXT),
-            "learn", fields(),
-            "agent-task", fields("task", TEXT, "inputs", dictionary(VALUE), "inline", INLINE_TASK));
-    private static final Node AUTOMATION =
-            fields("enabled", BOOLEAN, "trigger", TRIGGER, "action", ACTION, "delivery", DELIVERY);
+            "cron", fields("expression", TEXT, "timezone", TIMEZONE));
     private static final Node RESOURCE_RETENTION = fields("maxAge", TEXT, "maxCount", INTEGER, "maxBytes", INTEGER);
     private static final Node SETTINGS = fields(
             "schemaVersion", INTEGER,
@@ -174,7 +85,7 @@ public final class BestieTuiEditor {
                             "dailyLimits",
                             fields(
                                     "timezone",
-                                    TEXT,
+                                    TIMEZONE,
                                     "maxRequests",
                                     INTEGER,
                                     "maxInputTokens",
@@ -253,7 +164,7 @@ public final class BestieTuiEditor {
                             "idleGrace",
                             TEXT,
                             "budgetTimezone",
-                            TEXT,
+                            TIMEZONE,
                             "limits",
                             fields(
                                     "maxAttempts",
@@ -292,10 +203,23 @@ public final class BestieTuiEditor {
 
     private final JsonMapper mapper;
     private final Map<BestieManagement.Page, BestieFormSpec> forms;
+    private final Node task;
+    private final Node inlineTask;
+    private final Node automation;
 
     public BestieTuiEditor(final JsonMapper mapper) {
         this.mapper = mapper;
         this.forms = BestieFormSpec.load(mapper);
+        this.task = formNode(forms.get(BestieManagement.Page.TASKS).fields(), "");
+        final var inlineFields = new LinkedHashMap<>(task.fields());
+        inlineFields.remove("name");
+        inlineFields.remove("inputs");
+        this.inlineTask = new Node(Kind.OBJECT, Collections.unmodifiableMap(inlineFields), List.of(), null);
+        final var action = union(
+                "reminder", fields("text", TEXT),
+                "learn", fields(),
+                "agent-task", fields("task", TEXT, "inputs", dictionary(VALUE), "inline", inlineTask));
+        this.automation = fields("enabled", BOOLEAN, "trigger", TRIGGER, "action", action, "delivery", DELIVERY);
     }
 
     /** Only SAVE definitions/settings use this form; other commands retain their existing input contract. */
@@ -324,12 +248,34 @@ public final class BestieTuiEditor {
             final Map<String, Object> existing,
             final Supplier<CompletionStage<List<String>>> secretNames,
             final Function<String, CompletionStage<BestieManagement.View>> toolChoices) {
+        return edit(env, page, existing, secretNames, toolChoices, null);
+    }
+
+    public CompletionStage<Optional<Map<String, Object>>> edit(
+            final ShellEnv env,
+            final String page,
+            final Map<String, Object> existing,
+            final Supplier<CompletionStage<List<String>>> secretNames,
+            final Function<String, CompletionStage<BestieManagement.View>> toolChoices,
+            final Function<String, CompletionStage<BestieManagement.View>> taskChoices) {
+        return edit(env, page, existing, secretNames, toolChoices, taskChoices, null, null);
+    }
+
+    CompletionStage<Optional<Map<String, Object>>> edit(
+            final ShellEnv env,
+            final String page,
+            final Map<String, Object> existing,
+            final Supplier<CompletionStage<List<String>>> secretNames,
+            final Function<String, CompletionStage<BestieManagement.View>> toolChoices,
+            final Function<String, CompletionStage<BestieManagement.View>> taskChoices,
+            final Function<String, CompletionStage<Optional<String>>> createReference,
+            final BestieSavedTaskPicker savedTasks) {
         final var destination = BestieManagement.Page.fromId(page);
         final var form = forms.get(destination);
         if (form == null) {
             throw new IllegalArgumentException("Not a definition/settings page");
         }
-        final var io = new FormIO(env, secretNames, toolChoices, "");
+        final var io = new FormIO(env, secretNames, toolChoices, taskChoices, createReference, "", savedTasks);
         final var modes = List.of("Structured fields (model-free)", "Advanced JSON import");
         return io.pick(
                         destination == BestieManagement.Page.SETTINGS
@@ -353,8 +299,8 @@ public final class BestieTuiEditor {
                     }
                     final var schema =
                             switch (destination) {
-                                case TASKS -> TASK;
-                                case AUTOMATIONS -> AUTOMATION;
+                                case TASKS -> task;
+                                case AUTOMATIONS -> automation;
                                 case SETTINGS -> SETTINGS;
                                 default -> throw new IllegalArgumentException("Not a definition/settings page");
                             };
@@ -375,6 +321,83 @@ public final class BestieTuiEditor {
                 });
     }
 
+    CompletionStage<Optional<Map<String, Object>>> ownerDefinition(
+            final ShellEnv env, final String kind, final boolean create) {
+        final var io = new FormIO(env, null, null, null, null, "");
+        final var seed = new LinkedHashMap<String, Object>();
+        if (create && "executionPolicies".equals(kind)) {
+            seed.put("tools", List.of());
+        } else if (create && "dataPolicies".equals(kind)) {
+            seed.put("allowedModelRefs", List.of());
+        }
+        return editFields(io, "configuration." + kind, OWNER_DEFINITIONS.get(kind), seed)
+                .thenApply(result -> result.map(BestieConfigurationDocument::object));
+    }
+
+    CompletionStage<Optional<Map<String, Object>>> knowledge(
+            final ShellEnv env,
+            final BestieManagement.Action action,
+            final Function<String, CompletionStage<BestieManagement.View>> taskChoices) {
+        final var markdown = fields(
+                "text",
+                TEXT,
+                "kind",
+                choices("MEMORY", "SKILL"),
+                "scope",
+                TEXT,
+                "applicability",
+                TEXT,
+                "dataPolicy",
+                TEXT,
+                "modelRef",
+                TEXT);
+        final var schema =
+                switch (action) {
+                    case REMEMBER -> fields("text", TEXT, "scope", TEXT, "dataPolicy", TEXT, "modelRef", TEXT);
+                    case IMPORT ->
+                        union(
+                                "markdown",
+                                markdown,
+                                "historical",
+                                fields(
+                                        "templateSource",
+                                        TEXT,
+                                        "session",
+                                        TEXT,
+                                        "historicalUncertaintyAcknowledged",
+                                        BOOLEAN,
+                                        "dataPolicy",
+                                        TEXT,
+                                        "modelRef",
+                                        TEXT));
+                    case ACCEPT, REJECT -> fields("dataPolicy", TEXT, "modelRef", TEXT);
+                    case REVOKE_SOURCE -> fields("purgeControlledCopies", BOOLEAN);
+                    default -> throw new IllegalArgumentException("Not a guided knowledge action");
+                };
+        final var io = new FormIO(
+                env, () -> completedFuture(List.of()), ignored -> completedFuture(null), taskChoices, null, "");
+        return editNode(io, "knowledge." + action.name(), schema, Map.of())
+                .thenApply(result -> result.map(BestieTuiEditor::copy));
+    }
+
+    CompletionStage<Optional<Map<String, Object>>> run(final ShellEnv env, final Map<?, ?> declared) {
+        final var fields = new LinkedHashMap<String, Node>();
+        declared.forEach((key, declaration) -> {
+            if (key instanceof String name && declaration instanceof Map<?, ?> description) {
+                final var type = String.valueOf(description.get("type"));
+                final var value = VALUE.fields().get(type);
+                if (value != null) {
+                    fields.put(name, union(type, value));
+                }
+            }
+        });
+        final var schema = new Node(Kind.OBJECT, fields, List.of(), null);
+        final var io =
+                new FormIO(env, () -> completedFuture(List.of()), ignored -> completedFuture(null), null, null, "");
+        return editNode(io, "Run values (unset inputs use task defaults)", schema, Map.of())
+                .thenApply(draft -> draft.map(values -> Map.of("values", values)));
+    }
+
     /** Pure prospective calendar preview, not admission/activation. The caller binds it to the exact draft and base revisions. */
     public String schedulePreview(final String target, final String revision, final Map<String, Object> input) {
         final var definition = object(input.get("definition"));
@@ -389,10 +412,34 @@ public final class BestieTuiEditor {
 
     private CompletionStage<Optional<Object>> editNode(
             final FormIO io, final String path, final Node node, final Object current) {
+        if (io.savedTasks() != null && "automations.action.task".equals(path)) {
+            return io.savedTasks().edit(io, current);
+        }
+        if (io.taskChoices() != null
+                && node.kind() == Kind.TEXT
+                && (path.startsWith("tasks.") || path.startsWith("automations.action.inline."))) {
+            final var field = path.substring(path.lastIndexOf('.') + 1);
+            if (List.of("agent", "project", "executionPolicy", "modelRef").contains(field)) {
+                return editReference(io, field, current);
+            }
+        }
+        if (io.taskChoices() != null && node.kind() == Kind.TEXT && path.startsWith("knowledge.")) {
+            final var field = path.substring(path.lastIndexOf('.') + 1);
+            if (List.of("dataPolicy", "modelRef").contains(field)) {
+                return editReference(io, field, current);
+            }
+        }
         if (node.kind() == Kind.TEXT && path.contains(".restrictions.tools[")) {
             return editTool(io, path);
         }
+        if (io.taskChoices() != null && node.kind() == Kind.TEXT) {
+            final var spec = field(path);
+            if (spec != null && spec.choiceKey() != null) {
+                return editReference(io, spec.choiceKey(), current, false);
+            }
+        }
         return switch (node.kind()) {
+            case TIMEZONE -> BestieTimezoneChooser.edit(io, path).thenApply(value -> value.map(text -> (Object) text));
             case SECRET_REFERENCE -> editSecretReference(io, path);
             case OBJECT -> editFields(io, path, node, copy(current));
             case DICTIONARY -> editDictionary(io, path, node, copy(current));
@@ -416,6 +463,15 @@ public final class BestieTuiEditor {
                             final var seed = type.get().equals(previous.remove("type"))
                                     ? previous
                                     : new LinkedHashMap<String, Object>();
+                            if (node == TRIGGER
+                                    && seed != previous
+                                    && branch.fields().containsKey("timezone")) {
+                                seed.put(
+                                        "timezone",
+                                        previous.containsKey("timezone")
+                                                ? previous.get("timezone")
+                                                : BestieTimezoneChooser.systemZone());
+                            }
                             if (path.endsWith(".action") && "agent-task".equals(type.get())) {
                                 inflateAction(seed);
                             }
@@ -458,8 +514,10 @@ public final class BestieTuiEditor {
         });
         return io.pick(
                         path
-                                + " fields (Esc discards entire draft). Redacted values must be re-entered or"
-                                + " explicitly removed; no hidden value is copied.",
+                                + (path.startsWith("configuration.")
+                                        ? " changes (only set fields are updated; stored values stay hidden)."
+                                        : " fields (Esc discards entire draft). Redacted values must be re-entered or"
+                                                + " explicitly removed; no hidden value is copied."),
                         options)
                 .thenCompose(selected -> {
                     if (selected.isEmpty()) {
@@ -483,11 +541,13 @@ public final class BestieTuiEditor {
                         throw new IllegalArgumentException("Invalid field selection");
                     }
                     final var key = keys.get(index - 1);
-                    final var scoped = node == TASK || node == INLINE_TASK
+                    final var scoped = node == task || node == inlineTask
                             ? new FormIO(
                                     io.env(),
                                     io.secretNames(),
                                     io.toolChoices(),
+                                    io.taskChoices(),
+                                    io.createReference(),
                                     draft.get("executionPolicy") instanceof String policy ? policy : "")
                             : io;
                     return editEntry(scoped, path, key, node.fields().get(key), draft)
@@ -513,11 +573,27 @@ public final class BestieTuiEditor {
                     if (!EDIT.equals(operation.get())) {
                         throw new IllegalArgumentException("Invalid field operation");
                     }
-                    return editNode(io, path + "." + BestieTuiContribution.escape(key), child, draft.get(key))
-                            .thenApply(value -> {
-                                value.ifPresent(item -> draft.put(key, item));
-                                return value.isPresent();
-                            });
+                    final var fieldPath = path + "." + BestieTuiContribution.escape(key);
+                    final var spec = "automations.trigger".equals(path) ? field(fieldPath) : null;
+                    final var schedule = spec == null ? null : BestieAutomationScheduleField.forType(spec.type());
+                    final var editing = schedule == null
+                            ? editNode(io, fieldPath, child, draft.get(key))
+                            : schedule.edit(io, fieldPath + fieldHelp(fieldPath), draft.get("timezone"), Instant::now);
+                    return editing.thenApply(value -> {
+                        value.ifPresent(item -> {
+                            if (item == KEEP_REFERENCE || item == BestieSavedTaskPicker.KEEP_REFERENCE) {
+                                return;
+                            }
+                            if ("automations.trigger.weekdays".equals(fieldPath)
+                                    && item instanceof List<?> days
+                                    && days.isEmpty()) {
+                                draft.remove(key);
+                            } else {
+                                draft.put(key, item);
+                            }
+                        });
+                        return value.isPresent();
+                    });
                 });
     }
 
@@ -616,15 +692,29 @@ public final class BestieTuiEditor {
     }
 
     private BestieFormSpec.Field field(final String path) {
+        if (path.startsWith("configuration.")) {
+            return null;
+        }
         final var separator = path.indexOf('.');
         if (separator < 0) {
             return null;
         }
         final var form = forms.get(BestieManagement.Page.fromId(path.substring(0, separator)));
-        final var index = path.indexOf('[', separator);
-        return form == null
-                ? null
-                : form.fields().get(path.substring(separator + 1, index < 0 ? path.length() : index));
+        if (form == null) {
+            return null;
+        }
+        final var relative = path.substring(separator + 1);
+        final var inlinePrefix = "action.inline.";
+        if (path.startsWith("automations.") && relative.startsWith(inlinePrefix)) {
+            return field("tasks." + relative.substring(inlinePrefix.length()));
+        }
+        final var normalized = INPUT_ENTRY
+                .matcher(FORM_INDEX.matcher(relative).replaceAll("[]"))
+                .replaceFirst("inputs.*");
+        final var exact = form.fields().get(normalized);
+        return exact != null || !normalized.endsWith("[]")
+                ? exact
+                : form.fields().get(normalized.substring(0, normalized.length() - 2));
     }
 
     private List<String> pickOptions(final String path, final List<String> fallback) {
@@ -638,6 +728,9 @@ public final class BestieTuiEditor {
     }
 
     private List<String> orderedFields(final String path, final Node node) {
+        if (path.startsWith("configuration.")) {
+            return List.copyOf(node.fields().keySet());
+        }
         final var separator = path.indexOf('.');
         final var page = separator < 0 ? path : path.substring(0, separator);
         final var prefix = separator < 0 ? "" : path.substring(separator + 1) + ".";
@@ -670,16 +763,40 @@ public final class BestieTuiEditor {
         return new LinkedHashMap<>(value instanceof Map<?, ?> ? object(value) : Map.of());
     }
 
-    private static Node inlineTask() {
-        final var fields = new LinkedHashMap<>(TASK.fields());
-        fields.remove("name");
-        fields.remove("inputs");
-        return new Node(Kind.OBJECT, Collections.unmodifiableMap(fields), List.of(), null);
+    private static Node formNode(final Map<String, BestieFormSpec.Field> fields, final String path) {
+        final var field = fields.get(path);
+        if (field != null && field.type() != BestieFormSpec.Type.OBJECT) {
+            return switch (field.type()) {
+                case TEXT, MULTILINE, FUTURE_INSTANT, ANCHOR_INSTANT, LOCAL_TIME -> TEXT;
+                case TEXT_LIST -> STRINGS;
+                case BOOLEAN -> BOOLEAN;
+                case INTEGER -> INTEGER;
+                case TIMEZONE -> TIMEZONE;
+                case CHOICE -> choices(field.options().toArray(String[]::new));
+                case CHOICE_LIST -> list(choices(field.options().toArray(String[]::new)));
+                case DICTIONARY -> dictionary(formNode(fields, path + ".*"));
+                case LIST -> list(formNode(fields, path + "[]"));
+                case TYPED_VALUE -> VALUE;
+                case SECRET_REFERENCE -> new Node(Kind.SECRET_REFERENCE, Map.of(), List.of(), null);
+                case OBJECT -> throw new IllegalStateException("Expected a leaf form field: " + path);
+            };
+        }
+        final var prefix = path.isEmpty() ? "" : path + ".";
+        final var children = new LinkedHashMap<String, Node>();
+        fields.keySet().stream().filter(id -> id.startsWith(prefix)).forEach(id -> {
+            final var relative = id.substring(prefix.length());
+            final var dot = relative.indexOf('.');
+            final var list = relative.indexOf('[');
+            final var end = dot < 0 ? relative.length() : dot;
+            final var key = relative.substring(0, list >= 0 && list < end ? list : end);
+            children.computeIfAbsent(key, name -> formNode(fields, prefix + name));
+        });
+        return new Node(Kind.OBJECT, Collections.unmodifiableMap(children), List.of(), null);
     }
 
-    private static void inflateAction(final Map<String, Object> action) {
+    private void inflateAction(final Map<String, Object> action) {
         final var inline = new LinkedHashMap<String, Object>();
-        INLINE_TASK.fields().keySet().forEach(key -> {
+        inlineTask.fields().keySet().forEach(key -> {
             if (action.containsKey(key)) {
                 inline.put(key, action.remove(key));
             }
@@ -828,12 +945,92 @@ public final class BestieTuiEditor {
         });
     }
 
+    private CompletionStage<Optional<Object>> editReference(final FormIO io, final String field, final Object current) {
+        return editReference(io, field, current, true);
+    }
+
+    private CompletionStage<Optional<Object>> editReference(
+            final FormIO io, final String field, final Object current, final boolean canCreate) {
+        final var manual = "Enter exact reference manually";
+        final var kind =
+                switch (field) {
+                    case "agent" -> "agents";
+                    case "project" -> "projects";
+                    case "executionPolicy" -> "executionPolicies";
+                    default -> "";
+                };
+        final var create = "Create " + field + " in owner configuration";
+        return io.taskChoices()
+                .apply(io.policy())
+                .exceptionally(failure -> null)
+                .thenCompose(view -> {
+                    final var options = new ArrayList<String>();
+                    options.add(manual);
+                    if (view != null && "available".equals(view.status())) {
+                        view.rows().stream()
+                                .filter(row -> field.equals(row.id()))
+                                .findFirst()
+                                .ifPresent(row -> {
+                                    if (row.fields().get("values") instanceof List<?> values) {
+                                        values.stream()
+                                                .filter(String.class::isInstance)
+                                                .map(String.class::cast)
+                                                .forEach(options::add);
+                                    }
+                                });
+                    }
+                    final var hint = view == null || !"available".equals(view.status())
+                            ? "choices unavailable or denied"
+                            : options.size() == 1 ? "no configured choices" : "configured choices are advisory";
+                    if (canCreate && io.createReference() != null && !kind.isEmpty()) {
+                        options.add(create);
+                    }
+                    return io.env()
+                            .io()
+                            .pick(
+                                    field + " (" + hint + "; current="
+                                            + BestieTuiContribution.escape(String.valueOf(current))
+                                            + "; Esc discards draft)",
+                                    options,
+                                    12)
+                            .thenCompose(selected -> {
+                                if (canCreate
+                                        && io.createReference() != null
+                                        && !kind.isEmpty()
+                                        && selected.filter(create::equals).isPresent()) {
+                                    return io.createReference()
+                                            .apply(kind)
+                                            .thenApply(result -> Optional.of(result.<Object>map(value -> value)
+                                                    .orElse(KEEP_REFERENCE)));
+                                }
+                                final var value =
+                                        selected.filter(manual::equals).isPresent()
+                                                ? io.readLine("Exact " + field + " (literal; Esc discards draft): ")
+                                                : completedFuture(selected.filter(options::contains));
+                                return value.thenApply(answer -> answer.map(text -> (Object) text));
+                            });
+                });
+    }
+
     private record FormIO(
             ShellEnv env,
             Supplier<CompletionStage<List<String>>> secretNames,
             Function<String, CompletionStage<BestieManagement.View>> toolChoices,
-            String policy)
+            Function<String, CompletionStage<BestieManagement.View>> taskChoices,
+            Function<String, CompletionStage<Optional<String>>> createReference,
+            String policy,
+            BestieSavedTaskPicker savedTasks)
             implements ShellIO {
+        private FormIO(
+                final ShellEnv env,
+                final Supplier<CompletionStage<List<String>>> secretNames,
+                final Function<String, CompletionStage<BestieManagement.View>> toolChoices,
+                final Function<String, CompletionStage<BestieManagement.View>> taskChoices,
+                final Function<String, CompletionStage<Optional<String>>> createReference,
+                final String policy) {
+            this(env, secretNames, toolChoices, taskChoices, createReference, policy, null);
+        }
+
         @Override
         public CompletionStage<Optional<String>> readLine(final String text) {
             return prompt(env, text);
@@ -842,6 +1039,12 @@ public final class BestieTuiEditor {
         @Override
         public CompletionStage<Optional<String>> pick(final String title, final List<String> options) {
             return env.io().pick(title, options);
+        }
+
+        @Override
+        public CompletionStage<Optional<String>> pick(
+                final String title, final List<String> options, final int pageSize) {
+            return env.io().pick(title, options, pageSize);
         }
 
         @Override
@@ -861,6 +1064,7 @@ public final class BestieTuiEditor {
     }
 
     private enum Kind {
+        TIMEZONE,
         SECRET_REFERENCE,
         TEXT,
         INTEGER,

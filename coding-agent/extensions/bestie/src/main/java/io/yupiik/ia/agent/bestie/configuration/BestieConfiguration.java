@@ -134,6 +134,7 @@ public record BestieConfiguration(
 
     public BestieConfiguration {
         schemaVersion = schemaVersion == null ? 1 : schemaVersion;
+        execution = execution == null ? BestieExecutionConfiguration.scratchOnly(null) : execution;
         dataPolicies = dataPolicies == null ? Map.of() : Map.copyOf(dataPolicies);
         projects = projects == null ? Map.of() : Map.copyOf(projects);
         providerOverrides = providerOverrides == null ? Map.of() : Map.copyOf(providerOverrides);

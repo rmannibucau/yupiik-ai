@@ -1,14 +1,18 @@
-import { useState } from 'react';
-import type { Page } from './management';
+import { useEffect, useId, useState } from 'react';
+import { read, readTaskChoices, type Page, type Row } from './management';
 import { KnowledgeForm } from './KnowledgeForm';
-import { TaskEnvironmentFields } from './TaskEnvironmentFields';
-import { CustomToolFields } from './CustomToolFields';
+import { TaskDetailFields } from './TaskDetailFields';
+import { AutomationScheduleField, changeAutomationTrigger } from './AutomationScheduleField';
+import { AutomationActionFields, hasUnsafeAutomationNumber } from './AutomationActionFields';
+import { TimezoneChooser } from './TimezoneChooser';
+import { RunInputForm } from './RunInputForm';
+import { definitionLabels, type DefinitionKind } from './ConfigurationDefinitions';
 import specs from '../../resources/META-INF/bestie/form-spec.json';
 
-enum FieldType { TEXT = 'TEXT', MULTILINE = 'MULTILINE', CHOICE = 'CHOICE', BOOLEAN = 'BOOLEAN', TEXT_LIST = 'TEXT_LIST', CHOICE_LIST = 'CHOICE_LIST' }
+enum FieldType { TEXT = 'TEXT', MULTILINE = 'MULTILINE', CHOICE = 'CHOICE', BOOLEAN = 'BOOLEAN', TEXT_LIST = 'TEXT_LIST', CHOICE_LIST = 'CHOICE_LIST', TIMEZONE = 'TIMEZONE' }
 type FieldSpec = {
   id: string; label: string; type: string;
-  options?: string[]; when?: string[]; help?: string;
+  options?: string[]; when?: string[]; help?: string; choiceKey?: string;
 };
 const taskFields: FieldSpec[] = specs.tasks.fields;
 const automationFields: FieldSpec[] = specs.automations.fields;
@@ -26,49 +30,99 @@ export function containsRedaction(value: unknown): boolean {
 }
 
 const isObject = (value: unknown): value is ObjectValue => !!value && typeof value === 'object' && !Array.isArray(value);
+export type PickerKind = DefinitionKind | 'savedTask';
+export const pickerLabel = (kind: PickerKind) => kind === 'savedTask' ? 'saved task' : definitionLabels[kind];
+export type CreateFromPicker = (kind: PickerKind, select: (id: string) => void) => void;
 
 /** Structured fields and advanced JSON share one draft; never reconstruct an effective redacted document. */
-export function ManagementForm({ page, action, text, setText }: {
-  page: Page; action: string; text: string; setText: (value: string) => void;
+export function ManagementForm({ page, action, text, setText, rowFields, discoverChoices = false, createFromPicker, choiceRefresh }: {
+  page: Page; action: string; text: string; setText: (value: string) => void; rowFields?: Record<string, unknown>; discoverChoices?: boolean;
+  createFromPicker?: CreateFromPicker; choiceRefresh?: string;
 }) {
   let parsed: ObjectValue | undefined;
   try { parsed = objectInput(text); } catch { /* Leave invalid JSON editable without rebuilding the draft. */ }
   const envelope = parsed ?? {};
   const definition = isObject(envelope.definition) ? envelope.definition : {};
   const definitionEditor = action === 'SAVE' && (page === 'tasks' || page === 'automations');
-  const structured = !!parsed && (parsed.definition === undefined || isObject(parsed.definition));
+  const structured = !!parsed && !hasUnsafeAutomationNumber(parsed) && (parsed.definition === undefined || isObject(parsed.definition));
+  const choicePage = !discoverChoices ? undefined : definitionEditor ? (page === 'tasks' ? 'task-choices' : 'tasks')
+    : page === 'knowledge' && ['REMEMBER', 'IMPORT', 'ACCEPT', 'REJECT'].includes(action) ? 'task-choices' : undefined;
+  const policy = choicePage === 'task-choices' && typeof definition.executionPolicy === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(definition.executionPolicy) ? definition.executionPolicy : '';
+  const agent = choicePage === 'task-choices' && typeof definition.agent === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(definition.agent) ? definition.agent : '';
+  const choiceKey = choicePage ? `${choicePage}/${policy}/${agent}/${choiceRefresh ?? ''}` : '';
+  const [discovery, setDiscovery] = useState<{ key: string; values: Record<string, string[]>; status: string; tasks?: Row[]; canCreateTask?: boolean }>();
+  const [jsonRevision, setJsonRevision] = useState(0);
+  useEffect(() => {
+    if (!choicePage) { return; }
+    const controller = new AbortController();
+    const observation = choicePage === 'task-choices' ? readTaskChoices(policy, agent, controller.signal)
+      : read(choicePage, '', controller.signal);
+    void observation.then(view => {
+      if (controller.signal.aborted) { return; }
+      const values = choicePage === 'tasks' ? { 'action.task': view.rows.map(row => row.id) }
+        : Object.fromEntries(view.rows.filter(row => Array.isArray(row.fields.values))
+          .map(row => [row.id, (row.fields.values as unknown[]).filter((value): value is string => typeof value === 'string')]));
+      setDiscovery({ key: choiceKey, values: view.status === 'available' ? values : {}, status: view.status,
+        tasks: choicePage === 'tasks' && view.status === 'available' ? view.rows : undefined,
+        canCreateTask: choicePage === 'tasks' && view.status === 'available' && view.actions.some(item => item.id === 'SAVE' && item.input && !item.paid) });
+    }).catch(() => {
+      if (!controller.signal.aborted) { setDiscovery({ key: choiceKey, values: {}, status: 'unavailable or denied' }); }
+    });
+    return () => controller.abort();
+  }, [choiceKey, choicePage, policy, agent]);
+  if (action === 'RUN') { return <RunInputForm text={text} setText={setText} draft={parsed} declarations={rowFields?.inputs} />; }
+  const choices = discovery?.key === choiceKey && discovery.status === 'available' ? discovery.values : {};
   const update = (key: string, value: unknown) => setText(JSON.stringify({ ...envelope, definition: { ...definition, [key]: value } }, null, 2));
   const trigger = objectFields(definition.trigger);
-  const taskField = (field: FieldSpec) => <StructuredField key={field.id} field={field} value={readField(definition, field.id)}
-    change={value => setText(JSON.stringify({ ...envelope, definition: writeField(definition, field.id, value) }, null, 2))} />;
+  const taskField = (field: FieldSpec) => {
+    const change = (value: unknown) => setText(JSON.stringify({ ...envelope, definition: writeField(definition, field.id, value === '' ? undefined : value) }, null, 2));
+    const kind = field.id;
+    return <div key={kind}><StructuredField field={field} value={readField(definition, kind)} suggestions={choices[field.choiceKey ?? kind]} change={change} />
+      {createFromPicker && (kind === 'agent' || kind === 'project' || kind === 'executionPolicy') &&
+        <button type="button" onClick={() => createFromPicker(kind, change)}>Create {pickerLabel(kind)}</button>}</div>;
+  };
   const overlay = objectFields(envelope.overlay);
   const bestie = objectFields(overlay.bestie);
   const editableOverlay = isObject(envelope.overlay) && (overlay.bestie === undefined || isObject(overlay.bestie));
   const settingsEditor = action === 'SAVE' && page === 'settings';
   return <>
-    {page === 'knowledge' && <KnowledgeForm action={action} value={envelope} change={value => setText(JSON.stringify(value, null, 2))} />}
+    {page === 'knowledge' && parsed && <KnowledgeForm action={action} value={parsed} choices={choices} change={value => setText(JSON.stringify(value, null, 2))} />}
+    {choicePage && (discovery?.key !== choiceKey || discovery.status !== 'available') && <p role="status">{discovery?.key === choiceKey
+      ? 'Configured choices are unavailable or denied. Enter an exact reference if you know it.' : 'Loading configured choices...'}</p>}
     {structured && definitionEditor && page === 'tasks' && <fieldset><legend>{specs.tasks.title}</legend>
       <div className="bestie-management-fields">{taskFields.filter(field => field.type !== FieldType.MULTILINE).map(taskField)}</div>
       {taskFields.filter(field => field.type === FieldType.MULTILINE).map(taskField)}
       <p>An omitted workspace uses the task-specific Bestie workspace. Reusable folders are never automatically cleaned. Policy, sandbox qualification, credential visibility and enforced limits remain server-owned; no audit/no-write guarantee is inferred from a prompt or mode.</p>
-      <details><summary>Advanced task fields and policy references</summary>
-      <p>Use the complete definition JSON for fields not shown here, including instruction references, fallback models and conflicts. This form does not grant authority or budgets.</p>
-      <TaskEnvironmentFields value={(definition.restrictions as ObjectValue | undefined)?.environment} change={environment => update('restrictions', { ...(definition.restrictions as ObjectValue | undefined), environment })} />
-      {['inputs', 'restrictions', 'knowledge', 'limits', 'continuation', 'reports', 'delivery'].map(key => <JsonSection key={key} name={key} value={definition[key]} update={value => update(key, value)} />)}
-      <CustomToolFields key={String(definition.executionPolicy ?? '')} policy={definition.executionPolicy} value={(definition.restrictions as ObjectValue | undefined)?.tools} change={tools => update('restrictions', { ...(definition.restrictions as ObjectValue | undefined), tools })} />
+      <TaskDetailFields definition={definition} change={update} choices={choices} invalidate={() => setText(text)}
+        createDataPolicy={createFromPicker && (select => createFromPicker('dataPolicy', select))} />
+      <details><summary>Advanced task JSON sections</summary>
+        <p>Use these section editors or the complete definition JSON for fields not supported by the form. All editors share the same draft.</p>
+        {['inputs', 'restrictions', 'knowledge', 'limits', 'continuation', 'reports', 'delivery'].map(key => <JsonSection key={key} name={key} value={definition[key]} update={value => update(key, value)} />)}
       </details>
     </fieldset>}
     {structured && definitionEditor && page === 'automations' && <fieldset><legend>{specs.automations.title}</legend>
       <div className="bestie-management-fields">
-      {automationFields.filter(field => (!field.when || field.when.includes(String(trigger.type)))
-        && (field.id !== 'action.task' || canEditTaskReference(definition.action))).map(field => <StructuredField key={field.id}
-        field={field} value={readField(definition, field.id)} change={value => {
-          if (field.id === 'trigger.type') { update('trigger', changedTrigger(trigger, String(value))); }
-          else if (field.id === 'action.task') { update('action', { ...objectFields(definition.action), type: 'agent-task', task: value }); }
+      {automationFields.filter(field => !field.id.startsWith('action.') && (!field.when || field.when.includes(String(trigger.type)))).map(field => {
+        const change = (value: unknown) => {
+          if (field.id === 'trigger.type') { update('trigger', changeAutomationTrigger(trigger, String(value))); }
+          else if (field.id === 'trigger.weekdays' && Array.isArray(value) && !value.length) {
+            setText(JSON.stringify({ ...envelope, definition: writeField(definition, field.id, undefined) }, null, 2));
+          }
           else { setText(JSON.stringify({ ...envelope, definition: writeField(definition, field.id, value) }, null, 2)); }
-        }} />)}
+        };
+        const value = readField(definition, field.id);
+        return <AutomationScheduleField key={field.id} field={field} value={value} timezone={trigger.timezone} change={change}>
+          <StructuredField field={field} value={value} change={change} suggestions={choices[field.id]} />
+        </AutomationScheduleField>;
+      })}
       </div>
-      {!canEditTaskReference(definition.action) && <p>This action is not a simple task reference. Edit it in the complete definition JSON to preserve its fields.</p>}
+      <AutomationActionFields value={definition.action} change={value => update('action', value)}
+        tasks={discovery?.key === choiceKey ? discovery.tasks : undefined} jsonRevision={jsonRevision}
+        invalidate={() => setText(text)} createTask={createFromPicker && discovery?.key === choiceKey && discovery.canCreateTask
+          ? select => createFromPicker('savedTask', select) : undefined} />
+      {trigger.type === 'daily' && <p>Leave weekdays unselected for every day.</p>}
       {trigger.type === 'cron' && <p>Restricted day-of-month and day-of-week use OR, not AND. Occurrences, DST and catch-up require a connected server preview; this form does not invent them.</p>}
       <p>Pausing or removing a schedule affects future occurrences, not existing waiting runs. Cancel those separately in Runs.</p>
       <details><summary>Advanced automation fields</summary>
@@ -94,27 +148,15 @@ export function ManagementForm({ page, action, text, setText }: {
         catch { setText(value); }
       });
     }} /></label>}
-    {action === 'RUN' && <p>Typed task inputs use {'{ "values": { "inputName": { "type": "string", "stringValue": "value" } } }'}. Admission is not execution or delivery. No audit guarantee is added by this action.</p>}
     {action === 'RECONCILE' && <p>Supply the exact evidence required by the connected owner. A browser assertion is not proof of worker termination or remote-effect certainty.</p>}
-    {definitionEditor ? <details open={!structured || undefined}><summary>Complete definition JSON</summary>
+    {definitionEditor || page === 'knowledge' ? <details open={!structured || undefined}><summary>{definitionEditor ? 'Complete definition JSON' : 'Advanced JSON'}</summary>
       {!structured && <p role="alert">Restore a valid JSON object with a definition object to use structured fields.</p>}
-      <label>JSON input<textarea aria-label="JSON input" value={text} onChange={event => setText(event.target.value)} /></label>
+      <label>JSON input<textarea aria-label="JSON input" value={text} onChange={event => { setJsonRevision(revision => revision + 1); setText(event.target.value); }} /></label>
     </details> : <label>{page === 'settings' ? 'Overlay JSON input' : 'JSON input'}<textarea aria-label="JSON input" value={text} onChange={event => setText(event.target.value)} /></label>}
   </>;
 }
 
 const objectFields = (value: unknown) => isObject(value) ? value : {};
-
-function canEditTaskReference(value: unknown): boolean {
-  return value === undefined || (isObject(value) && (value.type === undefined || value.type === 'agent-task')
-    && Object.keys(value).every(key => ['type', 'task', 'inputs'].includes(key)));
-}
-
-function changedTrigger(trigger: ObjectValue, type: string): ObjectValue {
-  const obsolete = automationFields.filter(field => field.when?.includes(String(trigger.type)) && !field.when.includes(type))
-    .map(field => field.id.substring('trigger.'.length));
-  return { ...Object.fromEntries(Object.entries(trigger).filter(([key]) => !obsolete.includes(key))), type };
-}
 
 function readField(value: ObjectValue, id: string): unknown {
   return id.split('.').reduce<unknown>((parent, key) => objectFields(parent)[key], value);
@@ -132,10 +174,12 @@ function writeField(value: ObjectValue, id: string, next: unknown): ObjectValue 
   return result;
 }
 
-function StructuredField({ field, value, change }: { field: FieldSpec; value: unknown; change: (item: unknown) => void }) {
+function StructuredField({ field, value, change, suggestions }: { field: FieldSpec; value: unknown; change: (item: unknown) => void; suggestions?: string[] }) {
+  const listId = useId();
   const text = typeof value === 'string' ? value : '';
   const help = field.help && <small>{field.help}</small>;
   switch (field.type) {
+    case FieldType.TIMEZONE: return <TimezoneChooser label={field.label} value={text} help={field.help} change={change} />;
     case FieldType.BOOLEAN: return <label><input type="checkbox" aria-label={field.label} checked={value === true}
       onChange={event => change(event.target.checked)} />{field.label}{help}</label>;
     case FieldType.TEXT_LIST: return <CommaList label={field.label} value={value} change={change} />;
@@ -150,7 +194,11 @@ function StructuredField({ field, value, change }: { field: FieldSpec; value: un
     </select>{help}</label>;
     case FieldType.MULTILINE: return <label>{field.label}<textarea className="bestie-management-prompt" aria-label={field.label} value={text}
       onChange={event => change(event.target.value)} />{help}</label>;
-    case FieldType.TEXT: return <label>{field.label}<input aria-label={field.label} value={text} onChange={event => change(event.target.value)} />{help}</label>;
+    case FieldType.TEXT: return <label>{field.label}<input aria-label={field.label} value={text} list={suggestions?.length ? listId : undefined}
+      onChange={event => change(event.target.value)} />
+      {suggestions?.length ? <datalist id={listId}>{suggestions.map(option => <option key={option} value={option} />)}</datalist> : undefined}
+      {suggestions && (text && !suggestions.includes(text) ? <small>Not in the current choices; this value has been kept.</small>
+        : suggestions.length === 0 && <small>No configured choices in this observation.</small>)}{help}</label>;
     default: throw new Error(`Unknown Bestie field type: ${field.type}`);
   }
 }

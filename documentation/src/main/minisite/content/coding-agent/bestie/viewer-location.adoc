@@ -1,16 +1,17 @@
-= Standalone report viewer location discovery
+= Report viewer location discovery
 
-The owner report page discovers the actual standalone report viewer through private-home location authority, not a configured URL or a fixed port.
-Configuration and opening the report page never start a listener.
-The owner must explicitly enable report HTTP and run `bestie reports serve` with the actual separate management origin.
-The existing standalone command remains responsible for the listener lifetime and its separately issued report-viewer pairing credential.
+The owner report page discovers the actual report viewer through private-home location authority, not a configured URL or a fixed port.
+Opening the report page never starts a listener.
+Enable report HTTP to start the viewer with `bestie serve`, or use the standalone `bestie reports serve` command with the actual separate management origin.
+The standalone command retains its separately issued report-viewer pairing credential.
 
 == Readiness and identity
 
 Only after the explicitly requested listener has started successfully does the command publish `viewer-control/location` beneath the Bestie home.
 The home and control directory must be owned by the current user and inaccessible to group and other users.
 Control files must also be owner-only regular files with one hard link; symlink paths and unsafe permissions fail closed.
-The bounded registration contains a random instance identity, a location-only secret and the actual literal loopback listener origin.
+The bounded registration identifies the listener by a random instance identity, a location-only secret and the actual literal loopback listener origin.
+For the daemon, the verified link uses the exact `localhost` browser origin on the same port, while the probe still connects to the literal address.
 The secret is not a report-read capability, a management credential or a viewer pairing credential.
 The stable publication lock coordinates replacement and conditional removal; publication uses atomic replacement.
 
@@ -34,7 +35,8 @@ The production owner report adapter maps `reportId`, `servingStatus` and `viewer
 Only an exactly bound, ready location for a currently published report can produce a link, and the URL path must identify that same report.
 Deleted and expired reports never link even if the viewer is currently ready.
 Discovery cannot read reports, list report metadata, mutate Bestie state or admit work.
-The viewer still requires separate explicit owner pairing, memory-only report credentials, reauthentication after reload and an opaque sandboxed report iframe.
+The daemon viewer requires a report username and password through HTTP Basic; standalone still requires explicit owner pairing and memory-only report credentials.
+Both viewers render report content in an opaque sandboxed iframe.
 The existing report authorization, exact-origin checks, content security policy and access-time expiry remain in force.
 Location discovery does not imply execution completion, privacy erasure or termination.
 Report owner deletion and purge retain their existing exact request identity, CAS and durable receipt semantics; missing purge participants still produce an incomplete result.

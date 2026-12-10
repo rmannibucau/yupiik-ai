@@ -335,19 +335,29 @@ public class BestieWorkerProducer {
             require(
                     policyId != null && resolved.settings().dataPolicies().containsKey(policyId),
                     "explicit runtime data policy required");
-            final var execution = resolved.settings().execution();
-            final var daily = execution == null ? null : execution.dailyLimits();
-            require(daily != null, "explicit home-wide daily task limits required");
+            final RunBudgetLedger.DailyLimits daily;
             try (final var journal = container.lookup(BestieJournal.class);
                     final var clock = container.lookup(Clock.class)) {
-                new RunBudgetLedger(journal.instance(), clock.instance())
-                        .pinDailyLimits(
+                final var bestie = object(resolved.effective().getOrDefault("bestie", Map.of()));
+                final var execution = object(bestie.getOrDefault("execution", Map.of()));
+                final var overrides = object(execution.getOrDefault("dailyLimits", Map.of()));
+                final var configured = resolved.settings().execution().dailyLimits();
+                daily = new RunBudgetLedger(journal.instance(), clock.instance())
+                        .resolveDailyLimits(
                                 "task-daily-policy-v1",
-                                new RunBudgetLedger.DailyLimits(
-                                        daily.timezone(),
-                                        daily.maxRequests(),
-                                        daily.maxInputTokens(),
-                                        daily.maxOutputTokens()));
+                                pinned -> new RunBudgetLedger.DailyLimits(
+                                        pinned == null || overrides.containsKey("timezone")
+                                                ? configured.timezone()
+                                                : pinned.timezone(),
+                                        pinned == null || overrides.containsKey("maxRequests")
+                                                ? configured.maxRequests()
+                                                : pinned.maxRequests(),
+                                        pinned == null || overrides.containsKey("maxInputTokens")
+                                                ? configured.maxInputTokens()
+                                                : pinned.maxInputTokens(),
+                                        pinned == null || overrides.containsKey("maxOutputTokens")
+                                                ? configured.maxOutputTokens()
+                                                : pinned.maxOutputTokens()));
             }
             try (final var providers = container.lookup(ProviderManager.class);
                     final var knowledge = container.lookup(BestieKnowledgeService.class);
@@ -361,11 +371,7 @@ public class BestieWorkerProducer {
                 final var authority = new BestieAdmissionAuthority(
                         catalog.instance(),
                         () -> trusted(
-                                configuration.instance().resolve(),
-                                runtime.instance(),
-                                profile.instance(),
-                                providers.instance(),
-                                mapper),
+                                resolved, runtime.instance(), profile.instance(), providers.instance(), mapper, daily),
                         runtime.instance(),
                         providers.instance(),
                         knowledge.instance(),
@@ -384,7 +390,8 @@ public class BestieWorkerProducer {
             final CodingAgentConfiguration runtime,
             final BestieProductProfile profile,
             final ProviderManager providers,
-            final JsonMapper mapper) {
+            final JsonMapper mapper,
+            final RunBudgetLedger.DailyLimits daily) {
         final var definitions = definitions(resolved, mapper);
         final var projects = new HashMap<String, Path>();
         definitions.projects().forEach((id, project) -> {
@@ -409,12 +416,9 @@ public class BestieWorkerProducer {
             if (policy.requestPolicy() != null && policy.requestPolicy().countOnly()) {
                 final var execution = resolved.settings().execution();
                 require(
-                        execution != null && execution.dailyLimits() != null && execution.money() != null,
+                        execution.money() != null,
                         "free/count mode requires daily count policy and exact-route zero-price contract");
-                policy.requestPolicy()
-                        .checkTokenPolicy(
-                                execution.dailyLimits().maxInputTokens(),
-                                execution.dailyLimits().maxOutputTokens());
+                policy.requestPolicy().checkTokenPolicy(daily.maxInputTokens(), daily.maxOutputTokens());
             }
         });
         final var agents = new HashMap<String, AgentConfiguration>();

@@ -6,10 +6,12 @@
  */
 package io.yupiik.ia.agent.bestie.ui;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.tui.TuiUiContribution;
@@ -19,11 +21,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
@@ -37,6 +41,22 @@ public final class BestieTuiContribution implements TuiUiContribution {
     private final Executor executor;
     private final JsonMapper mapper;
     private final BiConsumer<Long, Runnable> schedule;
+    private final BestieConfigurationService configuration;
+
+    private enum Definition {
+        AGENT("agents", "Agent"),
+        PROJECT("projects", "Project"),
+        EXECUTION_POLICY("executionPolicies", "Execution policy"),
+        DATA_POLICY("dataPolicies", "Data policy");
+
+        private final String key;
+        private final String label;
+
+        Definition(final String key, final String label) {
+            this.key = key;
+            this.label = label;
+        }
+    }
 
     /** authenticate must revalidate local instance ownership/capabilities on each read and mutation. */
     public BestieTuiContribution(
@@ -45,11 +65,22 @@ public final class BestieTuiContribution implements TuiUiContribution {
             final Executor executor,
             final JsonMapper mapper,
             final BiConsumer<Long, Runnable> schedule) {
+        this(management, authenticate, executor, mapper, schedule, null);
+    }
+
+    public BestieTuiContribution(
+            final BestieManagement management,
+            final Supplier<BestieManagement.Owner> authenticate,
+            final Executor executor,
+            final JsonMapper mapper,
+            final BiConsumer<Long, Runnable> schedule,
+            final BestieConfigurationService configuration) {
         this.mapper = mapper;
         this.management = management;
         this.authenticate = authenticate;
         this.executor = executor;
         this.schedule = schedule;
+        this.configuration = configuration;
     }
 
     @Override
@@ -64,10 +95,190 @@ public final class BestieTuiContribution implements TuiUiContribution {
 
     @Override
     public List<Page> pages() {
-        return BestieManagement.PAGES.stream()
+        final var pages = new ArrayList<>(BestieManagement.PAGES.stream()
                 .map(page -> new Page(page, label(page), env -> open(env, page)))
-                .toList();
+                .toList());
+        if (configuration != null) {
+            pages.add(new Page("configuration", "Owner configuration", this::openConfiguration));
+        }
+        return List.copyOf(pages);
     }
+
+    private CompletionStage<ShellOutcome> openConfiguration(final ShellEnv env) {
+        final var options =
+                java.util.Arrays.stream(Definition.values()).map(it -> it.label).toList();
+        return env.io()
+                .pick("Owner configuration (model-free; does not activate work)", options)
+                .thenCompose(selected -> {
+                    final var index = selected.map(options::indexOf).orElse(-1);
+                    if (index < 0) {
+                        return completedFuture(ShellOutcome.none());
+                    }
+                    return configure(env, Definition.values()[index], null)
+                            .thenApply(result -> result.<ShellOutcome>map(saved -> ShellOutcome.status(
+                                            "Saved " + escape(saved.id()) + " at " + escape(saved.revision())
+                                                    + ". No work was activated. " + escape(saved.notice())))
+                                    .orElseGet(ShellOutcome::none));
+                })
+                .exceptionally(BestieTuiContribution::configurationFailure);
+    }
+
+    private CompletionStage<Optional<SavedDefinition>> configure(
+            final ShellEnv env, final Definition kind, final String parentRevision) {
+        return configurationCall(configuration::configurationDraft).thenCompose(draft -> {
+            final var revision = (String) draft.get("revision");
+            if (parentRevision != null && !parentRevision.equals(revision)) {
+                throw new IllegalStateException("Stale Bestie configuration revision");
+            }
+            final var definitions = object(object(draft.get("guided")).get("definitions"));
+            final var overlay = "Bestie override";
+            final var base = "Owner base configuration";
+            final var layers =
+                    Boolean.TRUE.equals(draft.get("baseEditable")) ? List.of(overlay, base) : List.of(overlay);
+            return env.io()
+                    .pick(kind.label + " - select the file to change", layers)
+                    .thenCompose(selected -> {
+                        if (selected.isEmpty() || !layers.contains(selected.get())) {
+                            return completedFuture(Optional.empty());
+                        }
+                        final var layer = base.equals(selected.get()) ? "base" : "overlay";
+                        final var inherited = kind == Definition.AGENT
+                                && "overlay".equals(layer)
+                                && Boolean.TRUE.equals(definitions.get("overlayInheritsAgents"));
+                        if (inherited) {
+                            final var message =
+                                    "This file inherits the base agent list. Edit the defining file; adding an "
+                                            + "overlay list would replace the inherited agents.";
+                            return env.io().pick(message, List.of("Back")).thenApply(ignored -> Optional.empty());
+                        }
+                        final var create = "Create " + kind.label;
+                        final var options = new ArrayList<>(List.of(create));
+                        if (parentRevision == null) {
+                            ((List<?>) object(definitions.get(layer)).get(kind.key))
+                                    .forEach(id -> options.add("Edit " + id));
+                        }
+                        return env.io()
+                                .pick(kind.label + " definitions in " + selected.get(), options, 12)
+                                .thenCompose(action -> {
+                                    if (action.isEmpty() || !options.contains(action.get())) {
+                                        return completedFuture(Optional.empty());
+                                    }
+                                    final var creating = create.equals(action.get());
+                                    final var id = creating
+                                            ? BestieTuiEditor.prompt(
+                                                    env, kind.label + " ID (letters, digits, _ or -; Esc cancels): ")
+                                            : completedFuture(
+                                                    Optional.of(action.get().substring("Edit ".length())));
+                                    return id.thenCompose(name -> {
+                                        if (name.isEmpty() || name.get().isBlank()) {
+                                            return completedFuture(Optional.empty());
+                                        }
+                                        if (!ID.matcher(name.get()).matches()
+                                                || name.get().length() > 64) {
+                                            throw new IllegalArgumentException("Invalid definition ID");
+                                        }
+                                        return new BestieTuiEditor(mapper)
+                                                .ownerDefinition(env, kind.key, creating)
+                                                .thenCompose(value -> value.filter(it -> !it.isEmpty())
+                                                        .map(patch -> approveDefinition(
+                                                                env,
+                                                                revision,
+                                                                kind,
+                                                                layer,
+                                                                name.get(),
+                                                                creating,
+                                                                patch,
+                                                                parentRevision != null))
+                                                        .orElseGet(() -> completedFuture(Optional.empty())));
+                                    });
+                                });
+                    });
+        });
+    }
+
+    private CompletionStage<Optional<SavedDefinition>> approveDefinition(
+            final ShellEnv env,
+            final String revision,
+            final Definition kind,
+            final String layer,
+            final String id,
+            final boolean create,
+            final Map<String, Object> patch,
+            final boolean nested) {
+        final var edit = Map.<String, Object>of(
+                "op",
+                create ? "create-definition" : "edit-definition",
+                "layer",
+                layer,
+                "kind",
+                kind.key,
+                "id",
+                id,
+                "value",
+                patch);
+        return configurationCall(() -> configuration.previewGuidedConfiguration(revision, null, null, edit))
+                .thenCompose(preview -> {
+                    final var title = (create ? "Create " : "Edit ") + kind.label + " " + escape(id);
+                    final var review = title + " in " + layer + " at revision " + escape(revision)
+                            + "\nProposed field changes: " + escape(mapper.toString(patch))
+                            + "\n" + escape((String) preview.get("restartNotice"))
+                            + " No work is activated and no running session is changed."
+                            + (nested
+                                    ? " This save is separate from the enclosing draft and persists if it is canceled."
+                                    : "");
+                    final var pane =
+                            env.frontend() instanceof TuiUiContribution.ManagementFrontend frontend ? frontend : null;
+                    if (pane != null) {
+                        pane.management(review);
+                    }
+                    final var approve = "Confirm " + title;
+                    return env.io()
+                            .pick(
+                                    pane == null ? review : title + "? Explicit confirmation required.",
+                                    List.of("Cancel - no changes", approve))
+                            .whenComplete((selected, failure) -> {
+                                if (pane != null) {
+                                    pane.management(null);
+                                }
+                            })
+                            .thenCompose(selected ->
+                                    selected.filter(approve::equals).isEmpty()
+                                            ? completedFuture(Optional.empty())
+                                            : configurationCall(() -> configuration.saveConfiguration(
+                                                            revision, null, null, List.of(edit)))
+                                                    .thenApply(saved -> Optional.of(new SavedDefinition(
+                                                            id, (String) saved.get("revision"), (String)
+                                                                    saved.get("restartNotice")))));
+                });
+    }
+
+    private <T> CompletionStage<T> configurationCall(final Supplier<T> action) {
+        return CompletableFuture.supplyAsync(
+                () -> {
+                    Objects.requireNonNull(authenticate.get(), "Owner authentication required");
+                    return action.get();
+                },
+                executor);
+    }
+
+    private static ShellOutcome configurationFailure(final Throwable cause) {
+        final var failure = cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null
+                ? cause.getCause()
+                : cause;
+        if (failure instanceof IllegalStateException
+                && "Stale Bestie configuration revision".equals(failure.getMessage())) {
+            return ShellOutcome.error(
+                    "Configuration changed. Reopen the editor to review the current revision; nothing was retried.");
+        }
+        if (failure instanceof IllegalArgumentException) {
+            return ShellOutcome.error(
+                    "Invalid configuration draft. Check required fields, unique IDs and policy values.");
+        }
+        return ShellOutcome.error(
+                "Configuration unavailable or save status unknown. Reload before trying again; nothing was retried.");
+    }
+
+    private record SavedDefinition(String id, String revision, String notice) {}
 
     private CompletionStage<ShellOutcome> open(final ShellEnv env, final String page) {
         final CompletionStage<java.util.Optional<String>> target =
@@ -87,9 +298,10 @@ public final class BestieTuiContribution implements TuiUiContribution {
                             .thenComposeAsync(owner -> management.read(owner, page, selected.get()), executor)
                             .thenCompose(view -> show(env, view, selected.get(), ""));
                 })
-                .exceptionally(failure -> ShellOutcome.error(
-                        "Management unavailable or command status unknown. Reload and inspect receipts before"
-                                + " a new action; nothing was automatically retried."));
+                .exceptionally(failure -> failure.getCause() instanceof NestedConfigurationFailure nested
+                        ? configurationFailure(nested.getCause())
+                        : ShellOutcome.error("Management unavailable or command status unknown. Reload and inspect"
+                                + " receipts before a new action; nothing was automatically retried."));
     }
 
     private CompletionStage<ShellOutcome> inspect(final ShellEnv env, final String page, final String target) {
@@ -179,7 +391,8 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     case DIAGNOSTICS -> List.of("status", "runId", "generation");
                     case KNOWLEDGE -> List.of("kind", "scope", "status");
                     case CUSTOM_TOOLS -> List.of("description", "enabled", "readonly");
-                    case SETTINGS, SECRETS -> List.<String>of();
+                    case TASK_CHOICES -> List.of("values");
+                    case SETTINGS, SECRETS, REPORT_USERS -> List.<String>of();
                 };
         for (final var key : labels) {
             final var value = fields.get(key);
@@ -215,10 +428,13 @@ public final class BestieTuiContribution implements TuiUiContribution {
             pane.management(legacyUnlock ? render(view, search) : paneText(view, search));
         }
         final var choices = new ArrayList<Choice>();
-        view.actions().forEach(action -> choices.add(new Choice("", view.revision(), action)));
-        view.rows()
-                .forEach(row ->
-                        row.actions().forEach(action -> choices.add(new Choice(row.id(), row.revision(), action))));
+        // Report account passwords must never pass through the generic JSON editor/transcript.
+        if (!view.page().equals("report-users")) {
+            view.actions().forEach(action -> choices.add(new Choice("", view.revision(), action)));
+            view.rows()
+                    .forEach(row ->
+                            row.actions().forEach(action -> choices.add(new Choice(row.id(), row.revision(), action))));
+        }
         final var labels = new ArrayList<>(choices.stream()
                 .map(choice -> actionLabel(view, choice)
                         + (choice.action().paid() ? " [PAID - explicit consent]" : "")
@@ -408,13 +624,28 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                                 .map(row -> new Choice(row.id(), row.revision(), choice.action()))
                                                 .orElse(choice)
                                         : choice;
-                                return input(env, view, boundChoice, target.get())
+                                final var revision = new AtomicReference<>(view.revision());
+                                return input(env, view, boundChoice, target.get(), revision)
                                         .thenCompose(input -> {
                                             if (input.isEmpty()) {
                                                 return completedFuture(ShellOutcome.none());
                                             }
                                             final var data = parse(mapper, mapper.toString(input.get()));
-                                            return confirmPreview(env, view, boundChoice, target.get(), data)
+                                            final var expectedRevision = revision.get();
+                                            final var targetRevision =
+                                                    boundChoice.revision().equals(view.revision())
+                                                            ? expectedRevision
+                                                            : boundChoice.revision();
+                                            return confirmPreview(
+                                                            env,
+                                                            view.page(),
+                                                            expectedRevision,
+                                                            new Choice(
+                                                                    boundChoice.target(),
+                                                                    targetRevision,
+                                                                    boundChoice.action()),
+                                                            target.get(),
+                                                            data)
                                                     .thenCompose(consent -> {
                                                         if (!consent) {
                                                             return completedFuture(ShellOutcome.none());
@@ -423,8 +654,8 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                                                 view.page(),
                                                                 choice.action(),
                                                                 target.get(),
-                                                                view.revision(),
-                                                                boundChoice.revision(),
+                                                                expectedRevision,
+                                                                targetRevision,
                                                                 UUID.randomUUID()
                                                                         .toString(),
                                                                 true,
@@ -436,12 +667,22 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                                                 .thenComposeAsync(
                                                                         owner -> management.mutate(owner, command),
                                                                         executor)
-                                                                .thenApply(result -> ShellOutcome.status(
-                                                                        escape("Request " + command.requestId() + "\n"
-                                                                                + result.status() + ": "
-                                                                                + result.message()
-                                                                                + "\n"
-                                                                                + mapper.toString(result.data()))))
+                                                                .thenCompose(result -> {
+                                                                    if (view.page()
+                                                                                    .equals("tasks")
+                                                                            && choice.action()
+                                                                                    == BestieManagement.Action.SAVE
+                                                                            && result.status()
+                                                                                    .equals("applied")) {
+                                                                        return savedTask(env, command, result);
+                                                                    }
+                                                                    return completedFuture(ShellOutcome.status(escape(
+                                                                            "Request " + command.requestId() + "\n"
+                                                                                    + result.status() + ": "
+                                                                                    + result.message()
+                                                                                    + "\n"
+                                                                                    + mapper.toString(result.data()))));
+                                                                })
                                                                 .exceptionally(failure -> ShellOutcome.error(
                                                                         "Request " + command.requestId()
                                                                                 + ": management unavailable or"
@@ -456,8 +697,51 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 });
     }
 
+    private CompletionStage<ShellOutcome> savedTask(
+            final ShellEnv env, final BestieManagement.Command command, final BestieManagement.Result result) {
+        final var definition = command.input().get("definition");
+        final var name = definition instanceof Map<?, ?> fields && fields.get("name") instanceof String title
+                ? title
+                : command.target();
+        final var saved = "Saved task definition " + escape(name) + " (" + escape(command.target())
+                + "). This did not run the task. Request " + command.requestId() + ": " + escape(result.message());
+        final var open = "Open saved task " + escape(command.target());
+        return env.io()
+                .pick(saved, List.of(open, "Back to task list", "Close"))
+                .thenCompose(answer -> {
+                    if (answer.filter(open::equals).isPresent()) {
+                        env.frontend().transcript(saved);
+                        return inspect(env, "tasks", command.target());
+                    }
+                    if (answer.filter("Back to task list"::equals).isPresent()) {
+                        env.frontend().transcript(saved);
+                        return inspect(env, "tasks", "");
+                    }
+                    return completedFuture(ShellOutcome.status(saved));
+                })
+                .exceptionally(failure -> ShellOutcome.status(saved + " Current observation could not be opened."));
+    }
+
     private CompletionStage<java.util.Optional<Map<String, Object>>> input(
-            final ShellEnv env, final BestieManagement.View view, final Choice choice, final String target) {
+            final ShellEnv env,
+            final BestieManagement.View view,
+            final Choice choice,
+            final String target,
+            final AtomicReference<String> revision) {
+        if (view.page().equals("tasks") && choice.action() == BestieManagement.Action.RUN) {
+            final var declaration = view.rows().stream()
+                    .filter(row -> row.id().equals(target))
+                    .findFirst()
+                    .map(row -> row.fields().get("inputs"));
+            return new BestieTuiRunInputs(mapper, env).edit(declaration.orElse(null));
+        }
+        if (view.page().equals("knowledge")
+                && switch (choice.action()) {
+                    case REMEMBER, IMPORT, ACCEPT, REJECT, REVOKE_SOURCE -> true;
+                    default -> false;
+                }) {
+            return new BestieTuiEditor(mapper).knowledge(env, choice.action(), this::taskChoices);
+        }
         if (choice.action() == BestieManagement.Action.SAVE
                 && List.of("tasks", "automations", "settings").contains(view.page())) {
             final var existing = view.rows().stream()
@@ -480,37 +764,153 @@ public final class BestieTuiContribution implements TuiUiContribution {
                             policy -> CompletableFuture.supplyAsync(authenticate, executor)
                                     .thenComposeAsync(
                                             owner -> management.read(owner, BestieCustomToolChoices.PAGE, policy),
-                                            executor));
+                                            executor),
+                            this::taskChoices,
+                            configuration == null || "settings".equals(view.page())
+                                    ? null
+                                    : kind -> createReference(env, kind, revision),
+                            "automations".equals(view.page())
+                                    ? new BestieSavedTaskPicker(
+                                            () -> savedTasks(""), () -> createSavedTask(env, revision))
+                                    : null);
         }
         return choice.action().input()
                 ? env.io()
-                        .readLine("Explicit JSON input (RUN: values; Esc cancels): ")
+                        .readLine("Explicit JSON input (Esc cancels): ")
                         .thenApply(value -> value.map(text -> parse(mapper, text)))
-                : completedFuture(java.util.Optional.of(Map.of()));
+                : completedFuture(Optional.of(Map.of()));
+    }
+
+    private CompletionStage<BestieManagement.View> savedTasks(final String target) {
+        return CompletableFuture.supplyAsync(authenticate, executor)
+                .thenComposeAsync(owner -> management.read(owner, "tasks", target), executor);
+    }
+
+    private CompletionStage<Optional<String>> createSavedTask(
+            final ShellEnv env, final AtomicReference<String> revision) {
+        return BestieTuiEditor.prompt(env, "New saved task identity (Esc returns to automation): ")
+                .thenCompose(answer -> {
+                    if (answer.isEmpty()) {
+                        return completedFuture(Optional.empty());
+                    }
+                    final var id = answer.get();
+                    if (!ID.matcher(id).matches()) {
+                        env.frontend().transcript("Invalid saved task identity. No task was created.");
+                        return completedFuture(Optional.empty());
+                    }
+                    return savedTasks(id).thenCompose(view -> {
+                        if (!"available".equals(view.status())
+                                || !view.actions().contains(BestieManagement.Action.SAVE)
+                                || !revision.get().equals(view.revision())) {
+                            throw new IllegalStateException(
+                                    "Task definitions unavailable or automation draft is stale");
+                        }
+                        if (!view.rows().isEmpty()) {
+                            env.frontend()
+                                    .transcript("That task identity is already defined or removed by the overlay."
+                                            + " No task was overwritten.");
+                            return completedFuture(Optional.empty());
+                        }
+                        final var choice = new Choice(id, view.revision(), BestieManagement.Action.SAVE);
+                        return input(env, view, choice, id, revision).thenCompose(draft -> {
+                            if (draft.isEmpty()) {
+                                return completedFuture(Optional.empty());
+                            }
+                            // Nested owner-definition creation may have advanced the same draft's CAS fence.
+                            final var expected = revision.get();
+                            final var save = new Choice(id, expected, BestieManagement.Action.SAVE);
+                            return confirmPreview(env, "tasks", expected, save, id, draft.get())
+                                    .thenCompose(confirmed -> {
+                                        if (!confirmed) {
+                                            return completedFuture(Optional.empty());
+                                        }
+                                        final var command = new BestieManagement.Command(
+                                                "tasks",
+                                                save.action(),
+                                                id,
+                                                expected,
+                                                expected,
+                                                UUID.randomUUID().toString(),
+                                                true,
+                                                draft.get());
+                                        env.frontend().transcript("Request " + command.requestId());
+                                        return CompletableFuture.supplyAsync(authenticate, executor)
+                                                .thenComposeAsync(owner -> management.mutate(owner, command), executor)
+                                                .thenApply(result -> {
+                                                    if (!"applied".equals(result.status())
+                                                            || !(result.data().get("revision")
+                                                                    instanceof String saved)) {
+                                                        throw new IllegalStateException(
+                                                                "Saved task revision unavailable");
+                                                    }
+                                                    // Never rebase from a fresh read: it could include an unrelated
+                                                    // edit.
+                                                    revision.set(saved);
+                                                    env.frontend()
+                                                            .transcript("Saved task " + escape(id)
+                                                                    + " separately. This did not run the task.");
+                                                    return Optional.of(id);
+                                                });
+                                    });
+                        });
+                    });
+                });
+    }
+
+    private CompletionStage<Optional<String>> createReference(
+            final ShellEnv env, final String kind, final AtomicReference<String> revision) {
+        final var definition = java.util.Arrays.stream(Definition.values())
+                .filter(it -> kind.equals(it.key))
+                .findFirst()
+                .orElseThrow();
+        // Move the draft's CAS fence only across our own confirmed write. Any unrelated revision stays stale.
+        return configure(env, definition, revision.get())
+                .thenApply(saved -> saved.map(record -> {
+                    revision.set(record.revision());
+                    env.frontend()
+                            .transcript("Saved " + escape(definition.label) + " " + escape(record.id())
+                                    + " separately. No work was activated.");
+                    return record.id();
+                }))
+                .exceptionally(failure -> {
+                    throw new NestedConfigurationFailure(failure);
+                });
+    }
+
+    private static final class NestedConfigurationFailure extends RuntimeException {
+        private NestedConfigurationFailure(final Throwable cause) {
+            super(cause);
+        }
+    }
+
+    private CompletionStage<BestieManagement.View> taskChoices(final String policy) {
+        return CompletableFuture.supplyAsync(authenticate, executor)
+                .thenComposeAsync(owner -> management.read(owner, BestieTaskChoices.PAGE, policy), executor);
     }
 
     private CompletionStage<Boolean> confirmPreview(
             final ShellEnv env,
-            final BestieManagement.View view,
+            final String page,
+            final String revision,
             final Choice choice,
             final String target,
             final Map<String, Object> data) {
         final var preview = new StringBuilder("Exact proposed command (not yet applied)\nPage: ")
-                .append(view.page())
+                .append(page)
                 .append("\nAction: ")
                 .append(choice.action().name())
                 .append("\nTarget: ")
                 .append(target.isEmpty() ? "complete settings overlay" : target)
                 .append("\nConfiguration/observation revision: ")
-                .append(view.revision())
+                .append(revision)
                 .append("\nTarget revision: ")
                 .append(choice.revision())
                 .append("\nInput: ")
                 .append(mapper.toString(data));
-        if (choice.action() == BestieManagement.Action.SAVE && view.page().equals("automations")) {
+        if (choice.action() == BestieManagement.Action.SAVE && page.equals("automations")) {
             preview.append('\n').append(new BestieTuiEditor(mapper).schedulePreview(target, choice.revision(), data));
         }
-        if (choice.action() == BestieManagement.Action.SAVE && view.page().equals("settings")) {
+        if (choice.action() == BestieManagement.Action.SAVE && page.equals("settings")) {
             preview.append("\n"
                     + "Replaces the COMPLETE partial overlay; omitted overrides are reset. Redacted effective"
                     + " settings were not copied.");
@@ -520,12 +920,26 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     + "DELETE hides this exact definition; RESET restores inheritance/removes its override."
                     + " Neither proves active work stopped.");
         }
+        final var consequence =
+                switch (choice.action()) {
+                    case RUN -> "Admission is not execution or delivery. No audit guarantee is added by this action.";
+                    case CANCEL -> "Cancellation does not prove remote effects stopped.";
+                    case RESUME ->
+                        "Requests continuation of this recorded run, not a new task run. It does not prove execution started.";
+                    case ACKNOWLEDGE -> "Marking an item read does not resolve attention or outcomes.";
+                    case PURGE -> "Purge does not delete external copies.";
+                    default -> "";
+                };
+        if (!consequence.isEmpty()) {
+            preview.append('\n').append(consequence);
+        }
         preview.append(
                 choice.action().paid()
                         ? "\nPAID: this explicit action may call models/use tools; admission must still authorize it."
-                        : "\n"
-                                + "No paid model action or activation. SAVE does not RUN or activate a schedule."
-                                + " Existing runtime/session unchanged.");
+                        : choice.action() == BestieManagement.Action.SAVE
+                                ? "\nNo paid model action or activation. SAVE does not RUN or activate a schedule."
+                                        + " Existing runtime/session unchanged."
+                                : "\nThis action does not request a paid model call.");
         final var pane = env.frontend() instanceof TuiUiContribution.ManagementFrontend frontend ? frontend : null;
         if (pane == null) {
             env.frontend().transcript(escape(preview.toString()));
@@ -534,18 +948,18 @@ public final class BestieTuiContribution implements TuiUiContribution {
         }
         final var question = "Apply " + choice.action().name() + " to "
                 + escape(target.isEmpty() ? "complete settings overlay" : target)
-                + " at configuration/observation revision " + escape(view.revision())
+                + " at configuration/observation revision " + escape(revision)
                 + " and target revision " + escape(choice.revision())
                 + "? Explicit confirmation required; cancel/No makes no changes. "
-                + (choice.action().paid() ? "This may call paid models/use tools. " : "No paid action or activation. ")
-                + "Cancellation/acknowledgment never proves remote effects stopped; purge excludes external copies.";
+                + (choice.action().paid() ? "This may call paid models/use tools. " : "No paid model call requested. ")
+                + consequence;
         final CompletionStage<Boolean> confirmation;
-        if (List.of("tasks", "automations", "settings").contains(view.page())
+        if (List.of("tasks", "automations", "settings").contains(page)
                 && List.of(BestieManagement.Action.SAVE, BestieManagement.Action.DELETE, BestieManagement.Action.RESET)
                         .contains(choice.action())) {
             final var explicit = "Confirm " + choice.action().name() + " "
                     + escape(target.isEmpty() ? "complete settings overlay" : target)
-                    + " at " + escape(view.revision()) + " / " + escape(choice.revision());
+                    + " at " + escape(revision) + " / " + escape(choice.revision());
             confirmation = env.io()
                     .pick(question, List.of("Cancel - no changes", explicit))
                     .thenApply(answer -> answer.filter(explicit::equals).isPresent());
@@ -596,7 +1010,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
             case DIAGNOSTICS -> "Inspect the diagnostic evidence recorded for a run.";
             case ACTIVITY -> "Review recent activity and freshness of observations.";
             case CUSTOM_TOOLS -> "Inspect the tools exposed by the selected execution policy.";
+            case TASK_CHOICES -> "Inspect configured task references and restrictions.";
             case SECRETS -> "";
+            case REPORT_USERS -> "Manage read-only report accounts in the web management UI.";
         };
     }
 
@@ -614,9 +1030,15 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         default -> "Save" + target;
                     };
                 case RUN -> (page == BestieManagement.Page.AUTOMATIONS ? "Run automation" : "Run task") + target;
+                case CANCEL -> "Cancel run" + target;
+                case RESUME -> "Resume run" + target;
+                case RECONCILE -> "Reconcile run" + target;
                 case RESET -> "Reset overrides" + target;
                 case PREVIEW -> "Preview schedule" + target;
-                case ACKNOWLEDGE -> "Acknowledge item" + target;
+                case ACKNOWLEDGE -> "Mark as read" + target;
+                case PURGE ->
+                    (page == BestieManagement.Page.REPORTS ? "Privacy purge report" : "Purge controlled content")
+                            + target;
                 case REVOKE_SOURCE -> "Revoke source" + target;
                 default -> {
                     final var name = choice.action().name().toLowerCase(Locale.ROOT);
@@ -645,7 +1067,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
         try {
             final var url = URI.create(value);
             return "http".equals(url.getScheme())
-                            && Set.of("127.0.0.1", "[::1]", "::1").contains(url.getHost())
+                            && Set.of("127.0.0.1", "[::1]", "::1", "localhost").contains(url.getHost())
                             && url.getPort() > 0
                             && url.getPort() <= 65535
                             && ("/reports/" + row.id()).equals(url.getRawPath())

@@ -80,6 +80,7 @@ Force legacy menus with `serve --notification-service-linux-backend gtk3`, or fo
 Automatic fallback does not suppress legacy Ayatana deprecation warnings, and even the modern GLib backend still needs GTK3 for details windows.
 See the canonical guide for platform requirements and diagnostics.
 Open the tray menu and select the notification's single-line preview to view its full details: kind, title, session, source and timestamp.
+On Linux, the previews are in the *Unread notifications* submenu; *Acknowledge unread* and *Quit* stay in the main menu, with *Quit* last as reminders change.
 Each preview is followed by its own *Dismiss* row, which removes that reminder directly without opening details and closes the native menu normally.
 Check that each Dismiss row acts on the preview immediately above it; icons are shown where supported and may be hidden by the desktop tray host.
 Repeat with a long title containing line breaks and Unicode characters: the preview must remain a single line of at most 60 Unicode code points, ending in `...` when shortened, while the bounded, wrapped, scrollable details retain the full received text.

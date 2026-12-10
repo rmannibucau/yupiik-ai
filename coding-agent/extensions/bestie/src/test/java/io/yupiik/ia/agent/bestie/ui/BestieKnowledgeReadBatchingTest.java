@@ -64,6 +64,9 @@ class BestieKnowledgeReadBatchingTest {
             assertEquals("ready", view.status());
             assertEquals(9, view.rows().size());
             assertEquals(oneSource, syncs.get(), "Each poll must have constant fresh recovery boundaries");
+            final var choices = page.taskChoices();
+            assertEquals(List.of(), choices.entries());
+            assertEquals(Set.of("a", "s1", "s2", "s3", "s4", "s5", "s6", "s7"), Set.copyOf(choices.sources()));
             assertEquals(
                     true,
                     view.rows().stream()

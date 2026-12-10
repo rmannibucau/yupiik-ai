@@ -10,22 +10,12 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
-import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
-import io.yupiik.ia.agent.bestie.location.ViewerLocationAuthority;
-import io.yupiik.ia.agent.bestie.report.ReportHttpService;
-import io.yupiik.ia.agent.bestie.report.ReportService;
-import io.yupiik.ia.agent.bestie.ui.BestieManagement;
-import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
-import io.yupiik.ia.agent.bestie.web.BestieReportViewer;
+import io.yupiik.ia.agent.bestie.location.BestieViewerLifecycle;
 import io.yupiik.ia.agent.core.io.Stdout;
-import java.net.URI;
-import java.time.Clock;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.locks.ReentrantLock;
 
-/** Explicit local owner action; stored HTTP enablement alone never creates this listener. */
+/** Explicit standalone viewer, sharing startup and shutdown with the daemon. */
 @DefaultScoped
 @Command(
         name = {"bestie", "reports", "serve"},
@@ -33,37 +23,16 @@ import java.util.concurrent.locks.ReentrantLock;
 public class BestieReportsServeCommand implements Runnable, AutoCloseable {
     private final Stdout stdout;
     private final Conf options;
-    private final BestieConfigurationService configuration;
-    private final ReportService reports;
-    private final JsonMapper mapper;
-    private final BestieManagement.Owner owner;
-    private final BestieUiResources resources;
-    private final Clock clock;
-    private final ViewerLocationAuthority locations;
+    private final BestieViewerLifecycle viewer;
     private final ReentrantLock lifecycle = new ReentrantLock();
     private final CountDownLatch stopped = new CountDownLatch(1);
-    private BestieReportViewer viewer;
+    private boolean started;
     private boolean closed;
 
-    public BestieReportsServeCommand(
-            final Conf options,
-            final BestieConfigurationService configuration,
-            final ReportService reports,
-            final JsonMapper mapper,
-            final BestieManagement.Owner owner,
-            final BestieUiResources resources,
-            final Clock clock,
-            final ViewerLocationAuthority locations,
-            final Stdout stdout) {
+    public BestieReportsServeCommand(final Conf options, final BestieViewerLifecycle viewer, final Stdout stdout) {
         this.stdout = stdout;
         this.options = options;
-        this.configuration = configuration;
-        this.reports = reports;
-        this.mapper = mapper;
-        this.owner = owner;
-        this.resources = resources;
-        this.clock = clock;
-        this.locations = locations;
+        this.viewer = viewer;
     }
 
     @Override
@@ -73,32 +42,12 @@ public class BestieReportsServeCommand implements Runnable, AutoCloseable {
         try {
             lifecycle.lock();
             try {
-                if (closed || viewer != null) {
+                if (closed || started) {
                     throw new IllegalStateException("Report viewer command already started or closed");
                 }
-                final var origin = managementOrigin(options.managementOrigin());
-                final var settings = configuration.resolve().settings().reports();
-                final var http = settings == null ? null : settings.http();
-                if (http == null || !Boolean.TRUE.equals(http.enabled())) {
-                    throw new IllegalStateException(
-                            "Report HTTP is disabled; explicit owner configuration is required");
-                }
-                viewer = new BestieReportViewer(
-                        new ReportHttpService.Configuration(
-                                true,
-                                http.host() == null ? "127.0.0.1" : http.host(),
-                                http.port() == null ? 6062 : http.port(),
-                                null,
-                                origin),
-                        reports,
-                        mapper,
-                        owner,
-                        resources,
-                        clock);
-                viewer.start(locations);
-                final var serving =
-                        URI.create(viewer.location("probe").viewerUrl()).resolve("/");
-                stdout.stream().println("Bestie report viewer listening on " + serving);
+                started = true;
+                viewer.startStandalone(options.managementOrigin());
+                stdout.stream().println("Bestie report viewer listening on " + viewer.origin());
                 stdout.stream()
                         .println("Single-use viewer pairing credential (valid for five minutes): "
                                 + viewer.createPairing());
@@ -124,30 +73,13 @@ public class BestieReportsServeCommand implements Runnable, AutoCloseable {
         try {
             closed = true;
             try {
-                if (viewer != null) {
-                    viewer.close();
-                }
+                viewer.close();
             } finally {
                 stopped.countDown();
             }
         } finally {
             lifecycle.unlock();
         }
-    }
-
-    private String managementOrigin(final String value) {
-        final var origin = URI.create(value);
-        if (!"http".equals(origin.getScheme())
-                || !Set.of("127.0.0.1", "::1", "[::1]").contains(origin.getHost())
-                || origin.getPort() < 1
-                || origin.getPort() > 65535
-                || origin.getRawUserInfo() != null
-                || origin.getRawQuery() != null
-                || origin.getRawFragment() != null
-                || !origin.getRawPath().isEmpty()) {
-            throw new IllegalArgumentException("Exact loopback management origin, without a path, is required");
-        }
-        return origin.toString();
     }
 
     @RootConfiguration("bestie.reports.serve")

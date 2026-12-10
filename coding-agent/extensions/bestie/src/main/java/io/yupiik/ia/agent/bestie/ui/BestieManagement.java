@@ -24,6 +24,7 @@ public final class BestieManagement {
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
     private static final Pattern SECRET_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
     private static final Pattern CUSTOM_TOOL_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_-]{0,63}");
+    private static final Pattern REPORT_USERNAME = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}");
     public static final List<String> PAGES = List.copyOf(Page.BY_ID.keySet());
 
     public enum Page {
@@ -37,7 +38,9 @@ public final class BestieManagement {
         DIAGNOSTICS("diagnostics"),
         ACTIVITY("activity"),
         CUSTOM_TOOLS("custom-tools"),
-        SECRETS("secrets");
+        SECRETS("secrets"),
+        REPORT_USERS("report-users"),
+        TASK_CHOICES("task-choices");
 
         private static final Map<String, Page> BY_ID = index();
         private final String id;
@@ -164,7 +167,9 @@ public final class BestieManagement {
             }
             identifier(requestId);
             if (!target.isEmpty()) {
-                if (!"secrets".equals(page) || !SECRET_NAME.matcher(target).matches()) {
+                if (!("secrets".equals(page) && SECRET_NAME.matcher(target).matches())
+                        && !("report-users".equals(page)
+                                && REPORT_USERNAME.matcher(target).matches())) {
                     identifier(target);
                 }
             }
@@ -175,13 +180,19 @@ public final class BestieManagement {
                 throw new SecurityException("Explicit action consent required");
             }
         }
+
+        @Override
+        public String toString() {
+            return "Command[page=" + page + ", action=" + action + ", requestId=" + requestId + ", input=<redacted>]";
+        }
     }
 
     public record Row(String id, String revision, String title, Map<String, Object> fields, List<Action> actions) {
         public Row {
             if (id == null
                     || !SECRET_NAME.matcher(id).matches()
-                            && !CUSTOM_TOOL_NAME.matcher(id).matches()) {
+                            && !CUSTOM_TOOL_NAME.matcher(id).matches()
+                            && !REPORT_USERNAME.matcher(id).matches()) {
                 identifier(id);
             }
             bounded(revision);
@@ -270,6 +281,24 @@ public final class BestieManagement {
         });
     }
 
+    /** Optional agent narrowing is specific to the read-only task choice projection. */
+    public CompletionStage<View> readTaskChoices(final Owner owner, final String policy, final String agent) {
+        Objects.requireNonNull(owner);
+        if (!agent.isEmpty()) {
+            identifier(agent);
+        }
+        if (agent.isEmpty() || !ports.containsKey(BestieTaskChoices.PAGE)) {
+            return read(owner, BestieTaskChoices.PAGE, policy);
+        }
+        if (!policy.isEmpty()) {
+            identifier(policy);
+        }
+        if (ports.get(BestieTaskChoices.PAGE) instanceof BestieTaskChoices choices) {
+            return choices.read(owner, policy, agent);
+        }
+        throw new UnavailableException();
+    }
+
     public CompletionStage<Result> mutate(final Owner owner, final Command command) {
         Objects.requireNonNull(owner);
         final var port = ports.get(command.page());
@@ -302,9 +331,10 @@ public final class BestieManagement {
                         Action.REVERT);
             case SETTINGS -> Set.of(Action.SAVE, Action.RESET);
             case SECRETS -> Set.of(Action.SAVE, Action.DELETE, Action.UNLOCK, Action.LOCK);
+            case REPORT_USERS -> Set.of(Action.SAVE, Action.DELETE);
             case REPORTS -> Set.of(Action.DELETE, Action.PURGE);
             case DIAGNOSTICS -> Set.of(Action.PURGE);
-            case ACTIVITY, CUSTOM_TOOLS -> Set.of();
+            case ACTIVITY, CUSTOM_TOOLS, TASK_CHOICES -> Set.of();
         };
     }
 

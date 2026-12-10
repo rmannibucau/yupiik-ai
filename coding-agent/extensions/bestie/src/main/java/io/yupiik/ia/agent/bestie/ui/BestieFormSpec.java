@@ -12,6 +12,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import io.yupiik.fusion.json.JsonMapper;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
@@ -27,10 +28,20 @@ record BestieFormSpec(String title, Map<String, Field> fields) {
         BOOLEAN,
         CHOICE,
         TEXT_LIST,
-        CHOICE_LIST
+        CHOICE_LIST,
+        FUTURE_INSTANT,
+        ANCHOR_INSTANT,
+        TIMEZONE,
+        LOCAL_TIME,
+        OBJECT,
+        LIST,
+        DICTIONARY,
+        INTEGER,
+        SECRET_REFERENCE,
+        TYPED_VALUE
     }
 
-    record Field(String label, Type type, List<String> options, List<String> when, String help) {}
+    record Field(String label, Type type, List<String> options, List<String> when, String help, String choiceKey) {}
 
     static Map<BestieManagement.Page, BestieFormSpec> load(final JsonMapper mapper) {
         final var forms = new EnumMap<BestieManagement.Page, BestieFormSpec>(BestieManagement.Page.class);
@@ -40,7 +51,9 @@ record BestieFormSpec(String title, Map<String, Field> fields) {
                     .forEach((id, raw) -> {
                         final var form = object(raw);
                         final var fields = new LinkedHashMap<String, Field>();
-                        for (final var candidate : (List<?>) form.get("fields")) {
+                        final var candidates = new ArrayList<Object>((List<?>) form.get("fields"));
+                        candidates.addAll((List<?>) form.getOrDefault("detailFields", List.of()));
+                        for (final var candidate : candidates) {
                             final var field = object(candidate);
                             final var key = (String) field.get("id");
                             if (fields.putIfAbsent(
@@ -50,7 +63,8 @@ record BestieFormSpec(String title, Map<String, Field> fields) {
                                                     Type.valueOf((String) field.get("type")),
                                                     strings(field, "options"),
                                                     strings(field, "when"),
-                                                    (String) field.getOrDefault("help", "")))
+                                                    (String) field.getOrDefault("help", ""),
+                                                    (String) field.get("choiceKey")))
                                     != null) {
                                 throw new IllegalStateException("Duplicate form field: " + id + '.' + key);
                             }

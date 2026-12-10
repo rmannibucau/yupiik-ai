@@ -20,16 +20,33 @@ This guide describes the implemented workflow, not permission to activate a serv
 == Create a task in the management UI
 
 . Open Tasks in the paired management browser, or enter `/management tasks` in `bestie tui`.
-. Use SAVE to create a definition with a stable task ID, instructions, a workspace, an execution policy and finite budgets.
-. Review the complete definition and confirm the save.
-. Reload the task before selecting RUN, then review its concrete inputs and confirm that separate action.
+. Use New task or SAVE to create a definition with a stable task ID, instructions, an execution policy and finite budgets.
+. Use the structured fields for the task definition, or use Advanced JSON for fields not shown in the form.
+. Review the exact proposed input before confirming the save.
+. After a confirmed save, choose Open saved task to read the definition back from the connected owner.
+. Select RUN only when ready, review its concrete inputs and confirm that separate action.
 . Inspect Runs for state and progress, Inbox for delivered outcomes, and Reports for available report artifacts.
 
 A SAVE does not start a worker or enable an automation.
+Configured reference suggestions do not grant permissions or guarantee that a worker can run with those settings.
+In Web Management, create a missing agent, project, or execution policy from its task field, or create a missing data policy from a knowledge provider exception.
+Use Configuration to manage those definitions directly.
+In the TUI, open `/management configuration` for guided owner setup, or create a missing agent, project, or execution policy from the corresponding task picker.
+An in-context save leaves the parent draft open and does not save it.
+In Web Management, review the confirmed child and explicitly rebase the draft before selecting it.
+In the TUI, the confirmed child save updates the parent draft's revision without saving the parent.
+An unrelated concurrent change makes the draft stale rather than silently overwriting that change.
+Use Knowledge > Remember knowledge or Import knowledge to add content under an existing data policy; use Configuration to set up that policy, not to add knowledge content.
+If the exact saved identity cannot be read back, check the connected owner and profile before trying to create it again.
 RUN requests admission through the existing coordinator; the controller must be running to execute admitted work.
 An admitted or waiting run is not a successful result.
 The explicit `bestie serve` entry owns the controller loop; `bestie management` starts only the management listener.
 Do not start a second controller for the same home to make a pending run advance.
+
+In Automations, calendar shortcuts only fill the draft: use a future instant for a one-shot, the current UTC instant as an interval anchor, or the current wall time in the selected timezone for a daily schedule.
+Automations can use an existing saved task with its declared inputs, an inline task, a reminder, or a learning action.
+Use the saved-task picker to find an existing task or create one with separate save consent.
+For new timezone values, the UI suggests its local timezone without overwriting existing or inherited settings.
 
 == Ask the assistant to create a task
 

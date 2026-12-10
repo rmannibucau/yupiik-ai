@@ -236,7 +236,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         require(
                 ((provider.providerSpecificOptions() == null
                                 || provider.providerSpecificOptions().isBlank())
-                        && implicitTuning(provider.tuning())
+                        && typedTuning(provider.tuning())
                         && (provider.models() == null || provider.models().isEmpty())
                         && !provider.usageEnabled()),
                 "provider options/quota");
@@ -604,7 +604,9 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                     "task sandbox binding");
             require(runtime.permissions().permissionMode() != PermissionMode.FULL_YOLO, "sandbox bypass");
             runtime.updateChatSettings(selection);
-            runtime.loop().maxIterationsCap(Math.toIntExact(spec.task().limits().maxModelRoundsPerInvocation()));
+            final var roundCeiling = Math.toIntExact(spec.task().limits().maxModelRoundsPerInvocation());
+            final var tunedRounds = providers.maxIterationsOverride(provider(pin.providerId()), pin.model());
+            runtime.loop().maxIterationsCap(modelRoundCap(roundCeiling, tunedRounds));
             final var scope = new SessionScope(
                     runtime,
                     taskClient,
@@ -648,6 +650,11 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         }
     }
 
+    /** Provider loop preferences never remove or increase the admitted invocation ceiling. */
+    static int modelRoundCap(final int ceiling, final int tunedRounds) {
+        return tunedRounds > 0 ? Math.min(ceiling, tunedRounds) : ceiling;
+    }
+
     private ProviderConfiguration provider(final String id) {
         return providers.providers().stream()
                 .filter(p -> Objects.equals(id, p.id()))
@@ -668,40 +675,18 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         };
     }
 
-    /** Fusion materializes an omitted nested record with its implicit defaults. This is equivalent
-     * to absent tuning, not an authorization for configured overrides or extra provider payloads.
+    /** Typed tuning is covered by the provider/configuration digests and cannot change the route or
+     * worker authority. Raw payloads and variants remain outside the qualified worker contract.
      */
-    private static boolean implicitTuning(final ModelTuningConfiguration tuning) {
+    private static boolean typedTuning(final ModelTuningConfiguration tuning) {
         return tuning == null
-                || (blank(tuning.reasoningEffort())
-                        && defaultEnum(tuning.repairToolCallArguments(), "AUTO")
-                        && defaultEnum(tuning.inBandToolCalls(), "AUTO")
-                        && defaultEnum(tuning.reasoningFormat(), "AUTO")
-                        && !Boolean.TRUE.equals(tuning.forceNonEmptyContent())
-                        && zeroOrNull(tuning.outputTokens())
-                        && zeroOrNull(tuning.systemPromptMaxChars())
-                        && zeroOrNull(tuning.plateauRounds())
-                        && zeroOrNull(tuning.maxIterations())
-                        && defaultEnum(tuning.plateauFeedback(), "NUDGE_2")
-                        && zeroOrNull(tuning.explorationNudgeRounds())
-                        && !Boolean.TRUE.equals(tuning.turnContinuesOnTextEnd())
-                        && zeroOrNull(tuning.repeatSuccessThreshold())
-                        && (tuning.variants() == null || tuning.variants().isEmpty())
+                || ((tuning.variants() == null || tuning.variants().isEmpty())
                         && blank(tuning.defaultVariant())
-                        && blank(tuning.providerSpecificOptions())
-                        && defaultEnum(tuning.compressionBoundaryOnly(), "AUTO"));
+                        && blank(tuning.providerSpecificOptions()));
     }
 
     private static boolean blank(final String value) {
         return value == null || value.isBlank();
-    }
-
-    private static boolean zeroOrNull(final Integer value) {
-        return value == null || value == 0;
-    }
-
-    private static boolean defaultEnum(final Enum<?> value, final String expected) {
-        return value == null || value.name().equals(expected);
     }
 
     private static void require(final boolean condition, final String capability) {

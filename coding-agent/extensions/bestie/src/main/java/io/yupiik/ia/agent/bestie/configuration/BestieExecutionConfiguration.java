@@ -23,8 +23,9 @@ public record BestieExecutionConfiguration(
         String tempRoot,
 
         @Property(
-                documentation = "Daily limits on task requests and tokens across this Bestie home. No limits are"
-                        + " supplied by default; paid tasks require explicit limits as well as separate approval.")
+                documentation = "Daily limits on task requests and tokens across this Bestie home. Omitted values"
+                        + " keep the home's pinned limits, or use the built-in UTC defaults for a new policy."
+                        + " Limits do not authorize execution or spending.")
         BestieDailyExecutionLimits dailyLimits,
 
         @Property(
@@ -49,6 +50,7 @@ public record BestieExecutionConfiguration(
                         + " To use subagents, explicitly list the relevant tools in foregroundTools.")
         AgentMode foregroundMode) {
     public BestieExecutionConfiguration {
+        dailyLimits = dailyLimits == null ? new BestieDailyExecutionLimits(null, null, null, null) : dailyLimits;
         foregroundMode = foregroundMode == null ? AgentMode.PLAN : foregroundMode;
         foregroundTools = foregroundTools == null ? List.of() : List.copyOf(foregroundTools);
         final var allowed = foregroundMode == AgentMode.BUILD

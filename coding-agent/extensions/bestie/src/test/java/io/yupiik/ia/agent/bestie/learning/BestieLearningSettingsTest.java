@@ -28,6 +28,44 @@ class BestieLearningSettingsTest {
     Path temporary;
 
     @Test
+    void outputDefaultsTo4096AndCanGrowWithinProviderCapacity() throws Exception {
+        try (final var artifacts = new ArtifactTestSupport(temporary);
+                final var configuration = new BestieConfigurationTestSupport()) {
+            final var profile = profile();
+            final var providers = new ProviderListConfiguration(
+                    List.of(),
+                    "default",
+                    "https://example.test/v1/chat/completions",
+                    "",
+                    "literal-model",
+                    ApiFlavor.COMPLETIONS,
+                    50_000,
+                    45_000,
+                    1,
+                    10,
+                    "");
+            final var settings = new BestieLearningSettings(
+                    configuration.service(profile), providers, artifacts.mapper(), artifacts.clock());
+            final var base = """
+                    {"bestie":{"providerOverrides":{"default":{"enforceCostBudget":false}},
+                      "learning":{"enabled":true,"publication":"review","modelRef":"$default/literal-model",
+                      "limits":{"maxInputTokens":6000,"maxDailyAttempts":8,"maxDailyInputTokens":100000,
+                        "maxDailyOutputTokens":100000%s}}}}
+                    """;
+            Files.writeString(profile.baseConfiguration(), base.formatted(""));
+            assertEquals(4096, settings.authorization().maxOutputTokens());
+            Files.writeString(profile.baseConfiguration(), base.formatted(",\"maxOutputTokens\":40096"));
+            assertEquals(40096, settings.authorization().maxOutputTokens());
+            Files.writeString(profile.baseConfiguration(), base.formatted(",\"maxOutputTokens\":0"));
+            assertThrows(IllegalArgumentException.class, settings::authorization);
+            for (final var invalid : List.of(44_001L, 45_001L, 2_147_483_648L)) {
+                Files.writeString(profile.baseConfiguration(), base.formatted(",\"maxOutputTokens\":" + invalid));
+                assertNull(settings.authorization(), "Invalid output size: " + invalid);
+            }
+        }
+    }
+
+    @Test
     void explicitPaidAndFreePoliciesAreReviewableWithoutTokenQualificationButStillNeedConsent() throws Exception {
         try (final var artifacts = new ArtifactTestSupport(temporary);
                 final var configuration = new BestieConfigurationTestSupport()) {

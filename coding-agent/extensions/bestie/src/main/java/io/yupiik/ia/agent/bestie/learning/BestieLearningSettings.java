@@ -6,6 +6,8 @@
  */
 package io.yupiik.ia.agent.bestie.learning;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieLearningLimitsConfiguration.RESERVED_INPUT_TOKENS;
+
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
@@ -84,11 +86,11 @@ public final class BestieLearningSettings {
         final var costBypass = !settings.enforcesCostBudget(providerId)
                 && (configuredPolicy == null
                         || configuredPolicy.mode() == BestieLearningRequestPolicy.Mode.PAID_REQUEST_BUDGET);
-        final var routeReason = unsupportedProvider(provider);
+        final var limits = learning.limits();
+        final var routeReason = unsupportedProvider(provider, limits.maxOutputTokens());
         if (routeReason != null) {
             return new Review(revision, learning, routeReason, null, fingerprint);
         }
-        final var limits = learning.limits();
         if (costBypass || configuredPolicy != null) {
             try {
                 final var policy = !costBypass
@@ -170,7 +172,7 @@ public final class BestieLearningSettings {
                     fingerprint);
         }
         try {
-            Math.multiplyExact(6000L + limits.maxOutputTokens(), price.maximumMicrosPerToken());
+            Math.multiplyExact(RESERVED_INPUT_TOKENS + limits.maxOutputTokens(), price.maximumMicrosPerToken());
             // The existing ledger charges total tokens. Use the smaller input/output daily ceiling:
             // this conservatively enforces BOTH independent configured caps, never their sum.
             final var authorization = new BestieLearningService.Authorization(
@@ -203,13 +205,16 @@ public final class BestieLearningSettings {
         return BestieConfigurationFingerprint.digest(mapper, provider);
     }
 
-    private static String unsupportedProvider(final ProviderConfiguration provider) {
+    private static String unsupportedProvider(final ProviderConfiguration provider, final long outputTokens) {
         if (provider.baseUrl() == null
                 || provider.baseUrl().isBlank()
-                || provider.contextWindow() < 10096
+                || provider.contextWindow() <= RESERVED_INPUT_TOKENS
                 || provider.outputTokens() < 1
                 || provider.timeoutSeconds() < 1) {
             return "unsupported-capability: explicit endpoint, context/output caps and timeout required";
+        }
+        if (outputTokens > provider.outputTokens() || outputTokens + RESERVED_INPUT_TOKENS > provider.contextWindow()) {
+            return "unsupported-capability: requested learning output exceeds provider output or context capacity";
         }
         if (provider.providerSpecificOptions() != null
                 && !provider.providerSpecificOptions().isBlank()) {
@@ -246,11 +251,11 @@ public final class BestieLearningSettings {
                 || limits.maxAttempts() > 32
                 || limits.maxInputTokens() == null
                 || (learning.requestPolicy() == null
-                        ? limits.maxInputTokens() < 6000
+                        ? limits.maxInputTokens() < RESERVED_INPUT_TOKENS
                         : limits.maxInputTokens() != Long.MAX_VALUE)
                 || limits.maxOutputTokens() == null
                 || limits.maxOutputTokens() < 1
-                || limits.maxOutputTokens() > 4096
+                || limits.maxOutputTokens() > Integer.MAX_VALUE
                 || limits.maxDailyAttempts() == null
                 || limits.maxDailyAttempts() < 1
                 || limits.maxDailyAttempts() > Integer.MAX_VALUE

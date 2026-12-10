@@ -85,11 +85,12 @@ public final class GioNotificationMenu implements AutoCloseable {
             summaryMenu = (MemorySegment) call("g_menu_new", POINTER);
             noticesMenu = (MemorySegment) call("g_menu_new", POINTER);
             actions = (MemorySegment) call("g_simple_action_group_new", POINTER);
-            // Only these sections change. Never remove/reinsert the exported root controls.
+            // Only the linked models change. Never remove/reinsert the exported root controls.
             call("g_menu_append_section", ACTION, menu, MemorySegment.NULL, summaryMenu);
-            call("g_menu_append_section", ACTION, menu, MemorySegment.NULL, noticesMenu);
             try (final var strings = Arena.ofConfined()) {
                 append(summaryMenu, summary, null, null, strings);
+                call("g_menu_append_submenu", ACTION, menu, strings.allocateFrom("Unread notifications"), noticesMenu);
+                append(noticesMenu, "No unread notifications", null, null, strings);
                 addAction("acknowledge", acknowledge, strings);
                 append(menu, "Acknowledge unread activity (not approval)", "acknowledge", null, strings);
                 addAction("quit", quit, strings);
@@ -131,6 +132,9 @@ public final class GioNotificationMenu implements AutoCloseable {
             }
             noticeActions.clear();
             call("g_menu_remove_all", VOID_POINTER, noticesMenu);
+            if (notices.isEmpty()) {
+                append(noticesMenu, "No unread notifications", null, null, strings);
+            }
             for (final var notice : notices) {
                 final var id = ++sequence;
                 final var openName = "open-" + id;

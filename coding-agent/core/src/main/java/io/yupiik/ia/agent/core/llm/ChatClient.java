@@ -1941,8 +1941,8 @@ public class ChatClient implements AutoCloseable {
                 false,
                 tools,
                 request.toolChoice(),
-                request.maxTokens() == null ? output : Math.min(output, request.maxTokens()),
-                null,
+                taskOutputTokens(request, provider, routed.model()),
+                providerManager.reasoningEffort(provider, routed.model()),
                 Map.of(),
                 request.sessionId(),
                 routed.request().settings());
@@ -2109,7 +2109,24 @@ public class ChatClient implements AutoCloseable {
                 && (usage.reasoningTokens() == null || usage.reasoningTokens() == 0)) {
             taskDispatch.settle(operation.get(), usage);
         }
-        return result;
+        return repairToolCalls(result, bounded, provider);
+    }
+
+    /** Only typed defaults: no family inference, variants, catalog lookup or raw extras.
+     * Tuning can reduce, but never raise, the mandatory dispatch ceiling.
+     */
+    private int taskOutputTokens(
+            final ChatCompletionRequest request, final ProviderConfiguration provider, final String model) {
+        final var limit = taskDispatch.outputLimit();
+        if (limit <= 0 || (request.maxTokens() != null && request.maxTokens() <= 0)) {
+            throw new IllegalArgumentException("Task bounds must be positive");
+        }
+        final var tuning = providerManager.tuning(provider, model);
+        final var configured = tuning == null ? null : tuning.outputTokens();
+        final var requested = request.maxTokens() != null
+                ? request.maxTokens()
+                : configured != null && configured > 0 ? configured : limit;
+        return Math.min(limit, requested);
     }
 
     private ChatResult sharedTaskChat(final ChatCompletionRequest request, final BooleanSupplier cancelled)
@@ -2123,7 +2140,6 @@ public class ChatClient implements AutoCloseable {
         if (stopped.getAsBoolean() || TaskTransportQualification.endpointRejectionReason(endpoint) != null) {
             throw new IOException("Task provider unavailable");
         }
-        final var max = taskDispatch.outputLimit();
         final var bounded = new ChatCompletionRequest(
                 routed.model(),
                 taskMessages(request.messages()),
@@ -2132,8 +2148,10 @@ public class ChatClient implements AutoCloseable {
                 false,
                 taskTools(request.tools(), request.toolChoice()),
                 request.toolChoice(),
-                request.maxTokens() == null ? max : Math.min(max, request.maxTokens()),
-                request.reasoningEffort(),
+                taskOutputTokens(request, provider, routed.model()),
+                request.reasoningEffort() == null || request.reasoningEffort().isBlank()
+                        ? providerManager.reasoningEffort(provider, routed.model())
+                        : request.reasoningEffort(),
                 request.others(),
                 request.sessionId(),
                 routed.request().settings());
@@ -2218,7 +2236,7 @@ public class ChatClient implements AutoCloseable {
                 taskDispatch.settle(operation.get(), usage);
             }
         }
-        return LlmWire.toChatResult(response);
+        return repairToolCalls(LlmWire.toChatResult(response), bounded, provider);
     }
 
     private boolean plainTaskReceipt(

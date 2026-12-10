@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.bestie.git.BestieGitService;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
+import io.yupiik.ia.agent.bestie.location.BestieViewerLifecycle;
 import io.yupiik.ia.agent.bestie.observability.BestieObservation;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
@@ -559,7 +560,13 @@ class BestieCoordinatorTest {
             final var owner = new BestieManagement.Owner("authenticated-owner");
             final var run = h.coordinator.runNow(owner.id(), "serve-admit", "audit", "task-v1", Map.of());
             h.coordinator.cancel(owner.id(), "serve-cancel", run.id(), 0);
-            final var command = new BestieServeCommand(new BestieServeCommand.Conf(100), controller, owner);
+            final var viewer = new BestieViewerLifecycle(null, null, null, null, null, null, null, null) {
+                @Override
+                public void startDaemon() {
+                    // This test isolates controller shutdown; viewer startup has its own lifecycle tests.
+                }
+            };
+            final var command = new BestieServeCommand(new BestieServeCommand.Conf(100), controller, owner, viewer);
             try {
                 final var started = new CountDownLatch(1);
                 final var future = CompletableFuture.runAsync(() -> {

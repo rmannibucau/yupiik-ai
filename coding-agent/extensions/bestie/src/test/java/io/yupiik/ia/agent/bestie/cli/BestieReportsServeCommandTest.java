@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
+import io.yupiik.ia.agent.bestie.location.BestieViewerLifecycle;
 import io.yupiik.ia.agent.bestie.location.ViewerLocationAuthority;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.TestStandardStreams;
@@ -124,21 +125,23 @@ class BestieReportsServeCommandTest {
                 directory.resolve("overlay.json"));
         return new BestieReportsServeCommand(
                 new BestieReportsServeCommand.Conf(managementOrigin),
-                configurations.service(profile),
-                support.reports(directory.resolve("reports"), ArtifactTestSupport.budget()),
-                support.mapper(),
-                new BestieManagement.Owner("owner"),
-                new BestieUiResources(new ClassLoader() {
-                    @Override
-                    public InputStream getResourceAsStream(final String name) {
-                        return name.startsWith("META-INF/bestie/ui/")
-                                ? new ByteArrayInputStream(
-                                        "<!doctype html><title>Viewer</title>".getBytes(StandardCharsets.UTF_8))
-                                : null;
-                    }
-                }),
-                support.clock(),
-                new ViewerLocationAuthority(profile.home()),
+                new BestieViewerLifecycle(
+                        configurations.service(profile),
+                        support.reports(directory.resolve("reports"), ArtifactTestSupport.budget()),
+                        support.mapper(),
+                        new BestieManagement.Owner("owner"),
+                        new BestieUiResources(new ClassLoader() {
+                            @Override
+                            public InputStream getResourceAsStream(final String name) {
+                                return name.startsWith("META-INF/bestie/ui/")
+                                        ? new ByteArrayInputStream(
+                                                "<!doctype html><title>Viewer</title>".getBytes(StandardCharsets.UTF_8))
+                                        : null;
+                            }
+                        }),
+                        support.clock(),
+                        new ViewerLocationAuthority(profile.home()),
+                        null),
                 stdout);
     }
 }

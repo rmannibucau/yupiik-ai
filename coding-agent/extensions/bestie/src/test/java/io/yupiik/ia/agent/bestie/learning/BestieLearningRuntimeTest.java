@@ -174,6 +174,7 @@ class BestieLearningRuntimeTest {
         final var provider = mapper.fromString(
                 ProviderConfiguration.class,
                 "{\"id\":\"synthetic\",\"model\":\"literal\",\"api\":\"COMPLETIONS\",\"maxConcurrent\":1,"
+                        + "\"contextWindow\":50000,\"outputTokens\":45000,"
                         + "\"timeoutSeconds\":5,\"baseUrl\":\"https://example.test/chat/completions\"}");
         final var route = BestieWorkerSessionFactory.knowledgeDestination(
                 provider.id(), BestieLearningSettings.fingerprint(provider, mapper), "literal");
@@ -187,6 +188,7 @@ class BestieLearningRuntimeTest {
                     @Override
                     public ChatResult chat(final ChatCompletionRequest request, final BooleanSupplier cancelled) {
                         assertFalse(cancelled.getAsBoolean());
+                        assertEquals(40096, request.maxTokens());
                         budget.reserveWire(request, provider, ApiFlavor.COMPLETIONS, new byte[bytes.get()]);
                         return new ChatResult(Message.user("{}"), null);
                     }
@@ -212,7 +214,7 @@ class BestieLearningRuntimeTest {
                         null,
                         List.of(),
                         route,
-                        7,
+                        40096,
                         policy,
                         "batch",
                         now.plusSeconds(90).toEpochMilli());

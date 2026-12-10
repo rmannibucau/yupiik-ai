@@ -290,7 +290,10 @@ class BestieTuiEnvironmentTest {
             if (title.contains("names only")) {
                 suggestions = List.copyOf(choices);
             }
-            final var next = next();
+            final var next = next().map(value -> choices.stream()
+                    .filter(choice -> choice.equals(value) || choice.startsWith(value + " - "))
+                    .findFirst()
+                    .orElse(value));
             next.ifPresent(value -> assertTrue(choices.contains(value), () -> title + ": " + choices));
             return completedFuture(next);
         }

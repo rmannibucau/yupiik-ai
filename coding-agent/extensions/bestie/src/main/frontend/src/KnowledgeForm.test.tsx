@@ -81,3 +81,23 @@ it('inspects canonical knowledge detail without invoking a mutation', async () =
   await mount(); await click('Inspect knowledge details');
   expect(calls).toEqual(['/api/bestie/knowledge', '/api/bestie/knowledge/pending-item']);
 });
+
+it('suggests owner-global and visible project scopes without selecting either automatically', async () => {
+  configureWebTransport((async (url, init) => {
+    expect(init?.method).not.toBe('POST');
+    if (String(url).endsWith('/task-choices')) {
+      return Response.json({ page: 'task-choices', status: 'available', rows: [
+        { id: 'project', revision: '', title: 'Projects', fields: { values: ['docs'] }, actions: [] },
+      ], actions: [] });
+    }
+    return Response.json(view('REMEMBER'));
+  }) as typeof fetch);
+  await mount(); await click('Remember knowledge');
+  const scope = container.querySelector<HTMLInputElement>('[aria-label="Knowledge scope"]')!;
+  expect(scope.value).toBe('');
+  const options = document.getElementById(scope.getAttribute('list')!)!.querySelectorAll('option');
+  expect([...options].map(option => option.value)).toEqual(['owner-global', 'docs']);
+  await edit('Knowledge scope', 'archived');
+  expect(scope.value).toBe('archived');
+  expect(container.textContent).toContain('Not in the current suggestions');
+});

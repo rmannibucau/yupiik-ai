@@ -55,7 +55,9 @@ class BestieReadOnlyManagementTest {
                         "diagnostics",
                         "activity",
                         "custom-tools",
-                        "secrets"),
+                        "secrets",
+                        "report-users",
+                        "task-choices"),
                 BestieManagement.PAGES);
         for (final var page : BestieManagement.Page.values()) {
             assertSame(page, BestieManagement.Page.fromId(page.id()));

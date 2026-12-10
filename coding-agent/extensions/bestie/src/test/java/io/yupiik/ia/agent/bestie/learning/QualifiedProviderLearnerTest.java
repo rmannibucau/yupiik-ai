@@ -140,7 +140,8 @@ class QualifiedProviderLearnerTest {
         server.start();
         provider = mapper.fromString(
                 ProviderConfiguration.class,
-                "{\"id\":\"local\",\"model\":\"literal\",\"api\":\"COMPLETIONS\",\"headers\":{\"X-Reviewed\":\"original\"},\"dynamicHeaders\":{\"X-Owner\":\"synthetic\"},\"timeoutSeconds\":5,\"baseUrl\":\"http://127.0.0.1:"
+                "{\"id\":\"local\",\"model\":\"literal\",\"api\":\"COMPLETIONS\",\"contextWindow\":16000,\"outputTokens\":8192,"
+                        + "\"headers\":{\"X-Reviewed\":\"original\"},\"dynamicHeaders\":{\"X-Owner\":\"synthetic\"},\"timeoutSeconds\":5,\"baseUrl\":\"http://127.0.0.1:"
                         + server.getAddress().getPort() + "/chat/completions\"}");
         destination = BestieWorkerSessionFactory.knowledgeDestination(
                 "local", BestieLearningSettings.fingerprint(provider, mapper), "literal");
@@ -279,18 +280,24 @@ class QualifiedProviderLearnerTest {
 
     @Test
     void unsupportedOutputAndOversizeRequestsNeverQualifyReserveOrSend() {
-        for (final var cap : List.of(-1, 0, 4097, Integer.MAX_VALUE)) {
+        for (final var cap : List.of(-1, 0, 8193, Integer.MAX_VALUE)) {
             final var request = new BestieLearningService.Request(
                     "instructions", "evidence", "[]", null, List.of(), destination, cap, null, null, 0);
-            assertThrows(
-                    IllegalArgumentException.class, () -> adapter().extract(request, () -> fail("Invalid output")));
+            if (cap <= 0) {
+                assertThrows(
+                        IllegalArgumentException.class, () -> adapter().extract(request, () -> fail("Invalid output")));
+            } else {
+                final var failure =
+                        assertThrows(IOException.class, () -> adapter().extract(request, () -> fail("Invalid output")));
+                assertEquals("Learning output exceeds provider capacity", failure.getMessage());
+            }
         }
         final var oversize = new BestieLearningService.Request(
                 "instructions", "x".repeat(32768), "[]", null, List.of(), destination, 7, null, null, 0);
         assertThrows(Exception.class, () -> adapter().extract(oversize, () -> fail("Invalid input")));
         assertTrue(events.isEmpty());
         assertNull(receivedBody);
-        assertEquals(1, taskClosed);
+        assertEquals(3, taskClosed);
         assertFalse(sharedClosed);
     }
 

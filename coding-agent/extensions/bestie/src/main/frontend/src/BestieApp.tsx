@@ -43,7 +43,7 @@ export function BestieApp() {
 const groups = [
   { label: 'Workspace', pages: ['conversation', 'activity', 'inbox'] },
   { label: 'Operations', pages: ['tasks', 'automations', 'runs', 'reports', 'diagnostics'] },
-  { label: 'Configuration', pages: ['configuration', 'knowledge', 'custom-tools', 'secrets', 'settings'] },
+  { label: 'Configuration', pages: ['configuration', 'knowledge', 'custom-tools', 'secrets', 'report-users', 'settings'] },
 ] as const satisfies readonly { label: string; pages: readonly (Page | 'conversation')[] }[];
 
 function BestieShell({ configurationCapability, onConfigurationLost, onLogout }: {
@@ -84,17 +84,19 @@ function BestieShell({ configurationCapability, onConfigurationLost, onLogout }:
       <Routes><Route path="/chat" element={<BestieChat />} />{pages.map(page =>
         <Route key={page} path={`/manage/${page}/*`} element={page === 'configuration'
           ? <ConfigurationPage capability={configurationCapability} onAccessLost={onConfigurationLost} />
-          : <RoutedManagement key={page} page={page} />} />)}
+          : <RoutedManagement key={page} page={page} configurationCapability={configurationCapability} onConfigurationLost={onConfigurationLost} />} />)}
         <Route path="*" element={<Navigate to="/manage/activity" replace />} /></Routes>
     </div>
   </div>;
 }
 
-function RoutedManagement({ page }: { page: Page }) {
+function RoutedManagement({ page, configurationCapability, onConfigurationLost }: {
+  page: Page; configurationCapability?: string; onConfigurationLost: () => void;
+}) {
   const navigate = useNavigate();
   const { state } = useLocation();
   const target = typeof state?.target === 'string' ? state.target : '';
-  return <ManagementPage page={page} initialTarget={target} onNavigate={(next, target = '') => {
+  return <ManagementPage page={page} initialTarget={target} configurationAccess={{ capability: configurationCapability, onAccessLost: onConfigurationLost }} onNavigate={(next, target = '') => {
     void navigate(`/manage/${next}`, { state: { target } });
   }} />;
 }

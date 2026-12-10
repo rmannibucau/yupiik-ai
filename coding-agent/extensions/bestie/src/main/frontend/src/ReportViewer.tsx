@@ -2,11 +2,62 @@ import { useEffect, useState } from 'react';
 import { Pairing } from './BestieApp';
 import { authenticatedTransport } from './management';
 
+type ReportLink = { reportId: string; title: string; summary: string; expiresAt: number };
+const browserTransport: typeof fetch = (path, options) => fetch(path, {
+  ...options, credentials: 'same-origin', cache: 'no-store', mode: 'same-origin', redirect: 'error',
+});
+
+function ReportIndex() {
+  const [reports, setReports] = useState<ReportLink[]>([]);
+  const [message, setMessage] = useState('Loading reports…');
+  useEffect(() => {
+    let active: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clear = () => { active?.abort(); clearTimeout(timer); setReports([]); };
+    const refresh = async () => {
+      clear();
+      if (document.hidden) { return; }
+      const request = new AbortController();
+      active = request;
+      try {
+        const response = await browserTransport('/api/reports', { signal: request.signal });
+        if (!response.ok) { throw new Error(); }
+        const value = await response.json() as ReportLink[];
+        if (request.signal.aborted) { return; }
+        const now = Date.now();
+        const available = value.filter(r => /^[A-Za-z0-9_-]+$/.test(r.reportId) && r.expiresAt > now);
+        setReports(available);
+        setMessage(available.length ? '' : 'No published reports are available.');
+        const next = available.reduce((delay, r) => Math.min(delay, r.expiresAt - now), 5000);
+        timer = setTimeout(() => { void refresh(); }, next);
+      } catch {
+        if (!request.signal.aborted) { setMessage('Reports unavailable. Reload this page to try again.'); }
+      }
+    };
+    const update = () => { void refresh(); };
+    window.addEventListener('pageshow', update);
+    window.addEventListener('pagehide', clear);
+    document.addEventListener('visibilitychange', update);
+    update();
+    return () => {
+      clear(); window.removeEventListener('pageshow', update); window.removeEventListener('pagehide', clear);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, []);
+  return <main className="bestie-page"><h1>Bestie reports</h1><p role="status">{message}</p>
+    <ul>{reports.map(report => <li key={report.reportId}>
+      <a href={`/reports/${report.reportId}`}>{report.title}</a><p>{report.summary}</p>
+    </li>)}</ul>
+  </main>;
+}
+
 /** No report markup enters the management DOM or any persistent browser cache. */
 export function ReportViewer() {
-  const [transport, setTransport] = useState<typeof fetch>();
+  const basic = document.documentElement.dataset.bestieReportAuth === 'basic';
+  const [pairedTransport, setTransport] = useState<typeof fetch>();
+  const transport = basic ? browserTransport : pairedTransport;
   const [html, setHtml] = useState('');
-  const [message, setMessage] = useState('Pair the viewer origin explicitly.');
+  const [message, setMessage] = useState(basic ? 'Loading report…' : 'Pair the viewer origin explicitly.');
   const id = /^\/reports\/([A-Za-z0-9_-]+)$/.exec(window.location.pathname)?.[1];
   useEffect(() => {
     if (!transport || !id) { return; }
@@ -81,12 +132,14 @@ export function ReportViewer() {
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [transport, id]);
+  if (basic && !id && window.location.pathname === '/') { return <ReportIndex />; }
   if (!transport) { return <Pairing viewer onPaired={token => {
     setTransport(() => authenticatedTransport(token, () => { setHtml(''); setTransport(undefined); }));
   }} />; }
   return <main className="bestie-page"><header className="bestie-management-header"><div>
     <h1>Bestie report viewer</h1><p role="status">{message}</p>
-    </div><button onClick={() => { setHtml(''); setTransport(undefined); }}>Discard content and local viewer access</button>
+    </div>{basic ? <a href="/">All reports</a>
+      : <button onClick={() => { setHtml(''); setTransport(undefined); }}>Discard content and local viewer access</button>}
     </header>
     {html && <iframe title="Unverified report" sandbox="" referrerPolicy="no-referrer" srcDoc={html} />}
   </main>;

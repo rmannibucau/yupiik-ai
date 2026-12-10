@@ -42,16 +42,71 @@ public final class BestieForegroundReceipts {
         this.journal = Objects.requireNonNull(journal);
     }
 
-    /** Result contains only assistant conversation text, not status/errors, tool output or credentials. */
-    public record Result(String requestId, String status, String sessionId, List<String> assistantTexts) {
+    public enum RejectionReason {
+        ADMISSION_DENIED("admission-denied"),
+        AUTHORIZATION_LOST("authorization-lost"),
+        FOREGROUND_BUSY("foreground-busy"),
+        SIDE_TARGET_UNAVAILABLE("side-target-unavailable");
+
+        private final String code;
+
+        RejectionReason(final String code) {
+            this.code = code;
+        }
+
+        private static RejectionReason fromCode(final Object code) {
+            for (final var reason : values()) {
+                if (reason.code.equals(code)) {
+                    return reason;
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Assistant text and an optional bounded rejection code, never raw errors, tool output or credentials. */
+    public record Result(
+            String requestId,
+            String status,
+            String sessionId,
+            List<String> assistantTexts,
+            RejectionReason rejectionReason) {
+        public Result(
+                final String requestId,
+                final String status,
+                final String sessionId,
+                final List<String> assistantTexts) {
+            this(requestId, status, sessionId, assistantTexts, null);
+        }
+
         public Result {
             Objects.requireNonNull(requestId);
             Objects.requireNonNull(status);
             Objects.requireNonNull(sessionId);
             assistantTexts = List.copyOf(assistantTexts);
+            if (!"rejected".equals(status)) {
+                rejectionReason = null;
+            }
+        }
+
+        static Result rejected(final String requestId, final RejectionReason reason) {
+            return new Result(requestId, "rejected", "", List.of(), reason);
         }
 
         public Map<String, Object> jsonValue() {
+            if (rejectionReason != null) {
+                return Map.of(
+                        "requestId",
+                        requestId,
+                        "status",
+                        status,
+                        "sessionId",
+                        sessionId,
+                        "assistantTexts",
+                        assistantTexts,
+                        "rejectionReason",
+                        rejectionReason.code);
+            }
             return Map.of(
                     "requestId", requestId, "status", status, "sessionId", sessionId, "assistantTexts", assistantTexts);
         }
@@ -147,7 +202,12 @@ public final class BestieForegroundReceipts {
             for (final var text : (List<?>) value.get("assistantTexts")) {
                 texts.add((String) text);
             }
-            return new Result(requestId, (String) value.get("status"), (String) value.get("sessionId"), texts);
+            return new Result(
+                    requestId,
+                    (String) value.get("status"),
+                    (String) value.get("sessionId"),
+                    texts,
+                    RejectionReason.fromCode(value.get("rejectionReason")));
         } catch (final RuntimeException unavailable) {
             return uncertain(requestId);
         }

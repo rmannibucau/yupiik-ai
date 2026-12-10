@@ -1974,6 +1974,50 @@ class BestieWorkerSessionFactoryTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"-1,8", "0,8", "2,2", "50,8"})
+    void typedIterationTuningCannotRemoveOrRaiseWorkerCeiling(final int tunedRounds, final int expected) {
+        assertEquals(expected, BestieWorkerSessionFactory.modelRoundCap(8, tunedRounds));
+    }
+
+    @Test
+    void acceptsPinnedTypedProviderTuningOnTheSameLiteralRoute() {
+        final var config =
+                mapper.fromString(CodingAgentConfiguration.class, CONFIGURATION.replace("\"outputTokens\":1024", """
+                        "outputTokens":1024,"tuning":{
+                          "reasoningEffort":"high","repairToolCallArguments":"DISABLED",
+                          "inBandToolCalls":"DISABLED","reasoningFormat":"QWEN",
+                          "forceNonEmptyContent":true,"outputTokens":4096,"systemPromptMaxChars":8192,
+                          "plateauRounds":-1,"maxIterations":-1,"plateauFeedback":"NONE",
+                          "explorationNudgeRounds":5,"turnContinuesOnTextEnd":true,
+                          "repeatSuccessThreshold":2,"compressionBoundaryOnly":"ENABLED"}
+                        """));
+        final var factory = factory(config, config, List.of());
+        final var pin = pin(factory, config, config, List.of());
+        assertEquals(pin, factory.preflight(spec(pin, task(List.of()))));
+        assertEquals("p", pin.providerId());
+        assertEquals("m", pin.model());
+        assertEquals(1024, pin.outputUpperBound());
+        final var changed = edit(config, CodingAgentConfiguration.class, json -> json.replace("high", "low"));
+        rejected(factory(config, changed, List.of()), spec(pin, task(List.of())), "provider pin changed");
+    }
+
+    @Test
+    void rejectsTuningPayloadsVariantsAndModelOverridesEvenWhenPinned() {
+        for (final var feature : List.of(
+                "\"tuning\":{\"providerSpecificOptions\":\"{}\"}",
+                "\"tuning\":{\"providerSpecificOptions\":\"{\\\"model\\\":\\\"other\\\"}\"}",
+                "\"tuning\":{\"variants\":[{\"name\":\"custom\"}]}",
+                "\"tuning\":{\"defaultVariant\":\"custom\"}",
+                "\"models\":[{\"model\":\"m\",\"behavior\":{\"reasoningEffort\":\"high\"}}]")) {
+            final var config = mapper.fromString(
+                    CodingAgentConfiguration.class,
+                    CONFIGURATION.replace("\"outputTokens\":1024", "\"outputTokens\":1024," + feature));
+            final var factory = factory(config, config, List.of());
+            rejected(factory, spec(pin(factory, config, config, List.of()), task(List.of())), "provider options/quota");
+        }
+    }
+
     @Test
     void rejectsNonLiteralHttpsDestinationsAndProviderSideFeatures() {
         for (final var endpoint : List.of(

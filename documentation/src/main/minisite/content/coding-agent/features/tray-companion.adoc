@@ -213,6 +213,7 @@ YCA_NOTIFICATION_SOURCE=main \
 
 A successful publisher exits with code zero; check that the tray tooltip shows `YCA - 1 unread session`, without including the title.
 Open the tray menu and select the reminder preview to inspect its details, including kind, full title, session, source and timestamp.
+On Linux, open the *Unread notifications* submenu for the previews; *Acknowledge unread* and *Quit* stay in the main menu, with *Quit* last as reminders change.
 Choose *Close* and verify that the reminder remains unread; reopen it and choose *Dismiss* to remove just that reminder.
 Publish reminders for two different sessions and verify that dismissing one leaves the other unread.
 Repeat with the *Dismiss* row immediately below a preview: it must remove only that reminder without opening details, and the native menu closes normally.

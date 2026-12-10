@@ -22,6 +22,7 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -39,6 +40,37 @@ class LinuxTrayTest {
     private static final FunctionDescriptor VOID_POINTER_INT = FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT);
     private static final FunctionDescriptor VOID_POINTER_POINTER_POINTER =
             FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, ADDRESS);
+
+    @Test
+    void gtkUpdatesOnlyTheUnreadSubmenu(@TempDir final Path directory) throws Exception {
+        try (final var gtk = new NativeGtk(directory)) {
+            final var root = gtk.segment("menu");
+            final var controls = gtk.children(root);
+            assertEquals(4, controls.size());
+            assertEquals("Unread notifications", gtk.label(controls.get(1)));
+            assertEquals("Acknowledge unread activity (not approval)", gtk.label(controls.get(2)));
+            assertEquals("Quit notifications service", gtk.label(controls.getLast()));
+            final var submenu = (MemorySegment) gtk.call("gtk_menu_item_get_submenu", POINTER_POINTER, controls.get(1));
+            assertEquals(
+                    List.of("No unread notifications"),
+                    gtk.children(submenu).stream().map(gtk::label).toList());
+
+            final var notice = new Notice(1, "session", "Question", "input_required", "main", 1, null);
+            gtk.tray.updateNotices(List.of(notice));
+            assertEquals(controls, gtk.children(root));
+            final var rows = gtk.children(submenu);
+            assertEquals(2, rows.size());
+            assertEquals("Dismiss", gtk.label(rows.getLast()));
+            gtk.call("gtk_menu_item_activate", VOID_POINTER, rows.getLast());
+            assertEquals(List.of(notice), gtk.tray.dismissed());
+
+            gtk.tray.updateNotices(List.of());
+            assertEquals(controls, gtk.children(root));
+            assertEquals(
+                    List.of("No unread notifications"),
+                    gtk.children(submenu).stream().map(gtk::label).toList());
+        }
+    }
 
     @Test
     void legacyQuitCancelsByDefaultAndOnWindowCloseThenAccepts(@TempDir final Path directory) throws Exception {
@@ -153,16 +185,30 @@ class LinuxTrayTest {
         }
 
         private void activateQuit() throws Exception {
-            final var children = (MemorySegment) call("gtk_container_get_children", POINTER_POINTER, segment("menu"));
+            call(
+                    "gtk_menu_item_activate",
+                    VOID_POINTER,
+                    children(segment("menu")).getLast());
+        }
+
+        private List<MemorySegment> children(final MemorySegment menu) {
+            final var children = (MemorySegment) call("gtk_container_get_children", POINTER_POINTER, menu);
             try {
-                final var last = (MemorySegment) call("g_list_last", POINTER_POINTER, children);
-                call(
-                        "gtk_menu_item_activate",
-                        VOID_POINTER,
-                        last.reinterpret(ADDRESS.byteSize()).get(ADDRESS, 0));
+                final var items = new ArrayList<MemorySegment>();
+                for (var node = children; node.address() != 0; ) {
+                    final var link = node.reinterpret(2 * ADDRESS.byteSize());
+                    items.add(link.getAtIndex(ADDRESS, 0));
+                    node = link.getAtIndex(ADDRESS, 1);
+                }
+                return items;
             } finally {
                 call("g_list_free", VOID_POINTER, children);
             }
+        }
+
+        private String label(final MemorySegment item) {
+            final var label = (MemorySegment) call("gtk_menu_item_get_label", POINTER_POINTER, item);
+            return label.reinterpret(4096).getString(0);
         }
 
         private void activateGioQuit(final GioNotificationMenu menu) {

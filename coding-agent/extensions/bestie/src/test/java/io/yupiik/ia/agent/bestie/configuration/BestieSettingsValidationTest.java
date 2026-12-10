@@ -105,6 +105,29 @@ class BestieSettingsValidationTest {
     }
 
     @Test
+    void dailyExecutionDefaultsApplyToOmittedAndPartialSettings() {
+        try (final var container = container();
+                final var handle = container.lookup(JsonMapper.class)) {
+            final var mapper = handle.instance();
+            for (final var json : List.of("{}", "{\"execution\":{}}", "{\"execution\":{\"dailyLimits\":{}}}")) {
+                final var settings = mapper.fromString(BestieConfiguration.class, json);
+                new BestieSettingsValidation().validate(settings);
+                assertEquals(
+                        new BestieDailyExecutionLimits("UTC", 480, 500_000_000, 10_000_000),
+                        settings.execution().dailyLimits());
+                assertNull(settings.execution().money());
+            }
+            final var partial = mapper.fromString(BestieConfiguration.class, """
+                    {"execution":{"dailyLimits":{"timezone":"Europe/Paris","maxRequests":5}}}
+                    """);
+            new BestieSettingsValidation().validate(partial);
+            assertEquals(
+                    new BestieDailyExecutionLimits("Europe/Paris", 5, 500_000_000, 10_000_000),
+                    partial.execution().dailyLimits());
+        }
+    }
+
+    @Test
     void omissionIsNotActivationAndLegacyConstructorsStillWork() {
         try (final var container = container();
                 final var handle = container.lookup(JsonMapper.class)) {
@@ -130,7 +153,6 @@ class BestieSettingsValidationTest {
     @ValueSource(
             strings = {
                 "{\"schemaVersion\":0}",
-                "{\"execution\":{\"dailyLimits\":{}}}",
                 "{\"execution\":{\"dailyLimits\":{\"timezone\":\"not-a-zone\",\"maxRequests\":1,\"maxInputTokens\":1,\"maxOutputTokens\":1}}}",
                 "{\"execution\":{\"dailyLimits\":{\"timezone\":\"UTC\",\"maxRequests\":0,\"maxInputTokens\":1,\"maxOutputTokens\":1}}}",
                 "{\"retention\":{\"maxAge\":\"PT0S\"}}",

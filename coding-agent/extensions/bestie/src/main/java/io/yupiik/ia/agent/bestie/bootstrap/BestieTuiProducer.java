@@ -66,6 +66,7 @@ public class BestieTuiProducer {
                         executor,
                         mapper,
                         (delay, action) -> CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS, executor)
-                                .execute(action)));
+                                .execute(action),
+                        configuration));
     }
 }

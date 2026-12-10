@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.coordinator.ResultSanitizer;
 import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
+import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger.DailyLimits;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
@@ -1119,6 +1120,57 @@ class BestieWorkerProducerTest {
             } catch (final IOException failure) {
                 throw new UncheckedIOException(failure);
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void missingDailyConfigurationPinsDefaultsOrRetainsAnExistingPolicy(final boolean existing) throws Exception {
+        configured("");
+        final var file = root.resolve("configuration.json");
+        final var original = Files.readString(file);
+        final var daily = "\"execution\":{\"dailyLimits\":{\"timezone\":\"UTC\",\"maxRequests\":10,"
+                + "\"maxInputTokens\":1280000,\"maxOutputTokens\":40960}},";
+        final var omitted = original.replace(daily, "");
+        assertFalse(original.equals(omitted));
+        Files.writeString(file, omitted);
+        try (final var container = container(new AtomicInteger(), false);
+                final var authority = container.lookup(AdmissionAuthority.class);
+                final var catalog = container.lookup(ConfigurationCatalog.class);
+                final var journal = container.lookup(BestieJournal.class)) {
+            final var ledger = new RunBudgetLedger(journal.instance(), Clock.systemUTC());
+            final Runnable authorize = () -> {
+                final var definitions = catalog.instance().get();
+                authority
+                        .instance()
+                        .authorize(
+                                definitions,
+                                "review",
+                                definitions.tasks().get("review").definition(),
+                                Map.of());
+            };
+            final var pinned = existing
+                    ? new DailyLimits("Europe/Paris", 20, 1_280_000, 40_960)
+                    : new DailyLimits("UTC", 480, 500_000_000, 10_000_000);
+            if (existing) {
+                ledger.pinDailyLimits("task-daily-policy-v1", pinned);
+            }
+            authorize.run();
+            assertEquals(pinned, ledger.resolveDailyLimits("test-check", current -> {
+                assertNotNull(current);
+                return current;
+            }));
+            Files.writeString(
+                    file,
+                    original.replace(
+                            daily,
+                            "\"execution\":{\"dailyLimits\":{\"maxRequests\":%d}},".formatted(pinned.maxRequests())));
+            authorize.run();
+            Files.writeString(file, original);
+            assertEquals(
+                    "invalid-definition",
+                    assertThrows(BestieJournal.JournalException.class, authorize::run)
+                            .code());
         }
     }
 

@@ -294,8 +294,13 @@ class BestieForegroundTaskFeedbackHttpTest {
                             final var unusedTerminal = new BestieForegroundShell();
                             return new BestieForegroundChat.Runtime(
                                     frontend,
-                                    input -> new BestieForegroundCommand.Entry(
-                                            admission, unusedTerminal, unusedTerminal),
+                                    input -> {
+                                        if ("Reject this draft".equals(input.prompt())) {
+                                            throw new IllegalArgumentException("Private admission detail");
+                                        }
+                                        return new BestieForegroundCommand.Entry(
+                                                admission, unusedTerminal, unusedTerminal);
+                                    },
                                     () -> {});
                         });
                 final var endpoint = BestieForegroundEndpoints.embedded(chat, credentials, mapper);
@@ -427,6 +432,21 @@ class BestieForegroundTaskFeedbackHttpTest {
                         assertEquals(json, post(http, mapper, origin, "send", token, turnInput, 200));
                         assertEquals(3, rounds.get(), "Receipt retry must not replay model work or mutations");
                         assertEquals(expected, commands);
+
+                        final var deniedInput = input(mapper, "denied-draft", "Reject this draft", null);
+                        final var denied = post(http, mapper, origin, "send", token, deniedInput, 400);
+                        assertEquals(
+                                Map.of(
+                                        "requestId", "denied-draft",
+                                        "status", "rejected",
+                                        "sessionId", "",
+                                        "assistantTexts", List.of(),
+                                        "rejectionReason", "admission-denied"),
+                                denied);
+                        assertEquals(denied, post(http, mapper, origin, "receipt", token, deniedInput, 400));
+                        assertEquals(denied, post(http, mapper, origin, "send", token, deniedInput, 400));
+                        assertEquals(2, lookups.get(), "Inspection and same-ID retry must not re-enter admission");
+                        assertEquals(3, rounds.get(), "Admission rejection must not call the model");
                     } finally {
                         // Release a pending tool waiter even if an assertion fails before it can answer.
                         credentials.revoke(token);

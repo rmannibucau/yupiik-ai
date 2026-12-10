@@ -7,6 +7,8 @@
 package io.yupiik.ia.agent.bestie.cli;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
+import static io.yupiik.ia.agent.bestie.configuration.BestieLearningLimitsConfiguration.DEFAULT_OUTPUT_TOKENS;
+import static io.yupiik.ia.agent.bestie.configuration.BestieLearningLimitsConfiguration.RESERVED_INPUT_TOKENS;
 
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.cli.Command;
@@ -165,7 +167,20 @@ public class BestieConfigWizardCommand implements Runnable {
         out.println("Review controls publication, not source transmission. Live consent is separate.");
         out.println(
                 "Provider caps below are needed by current learning admission. They also affect foreground defaults.");
-        if (!(provider.get("contextWindow") instanceof Number n && n.longValue() >= 10096)) {
+        final var limits = section(learning, "limits");
+        final var requestedOutput = learningLimit(
+                input,
+                out,
+                candidate,
+                edits,
+                limits,
+                "maxOutputTokens",
+                "Requested output tokens per learning request (not the foreground cap)",
+                DEFAULT_OUTPUT_TOKENS,
+                1,
+                Integer.MAX_VALUE - RESERVED_INPUT_TOKENS);
+        final var minimumContext = RESERVED_INPUT_TOKENS + requestedOutput;
+        if (!(provider.get("contextWindow") instanceof Number n && n.longValue() >= minimumContext)) {
             providerCap(
                     input,
                     out,
@@ -173,10 +188,10 @@ public class BestieConfigWizardCommand implements Runnable {
                     edits,
                     id,
                     "contextWindow",
-                    "Total provider context (input plus output); enter the verified limit, at least 10096",
-                    10096);
+                    "Total provider context (input plus output); enter the verified limit, at least " + minimumContext,
+                    minimumContext);
         }
-        if (!(provider.get("outputTokens") instanceof Number n && n.longValue() > 0)) {
+        if (!(provider.get("outputTokens") instanceof Number n && n.longValue() >= requestedOutput)) {
             providerCap(
                     input,
                     out,
@@ -185,9 +200,8 @@ public class BestieConfigWizardCommand implements Runnable {
                     id,
                     "outputTokens",
                     "Provider output cap; enter a verified limit. A model-level cap does not satisfy learning admission",
-                    1);
+                    requestedOutput);
         }
-        final var limits = section(learning, "limits");
         learningLimit(
                 input, out, candidate, edits, limits, "maxAttempts", "Maximum attempts per learning batch", 16, 1, 32);
         learningLimit(
@@ -201,17 +215,6 @@ public class BestieConfigWizardCommand implements Runnable {
                 6000,
                 6000,
                 Long.MAX_VALUE);
-        learningLimit(
-                input,
-                out,
-                candidate,
-                edits,
-                limits,
-                "maxOutputTokens",
-                "Requested output tokens per learning request (not the foreground cap)",
-                4096,
-                1,
-                4096);
         learningLimit(
                 input,
                 out,
@@ -277,7 +280,7 @@ public class BestieConfigWizardCommand implements Runnable {
         edits.put("provider.providers[" + id + "]." + key, value);
     }
 
-    private void learningLimit(
+    private long learningLimit(
             final Supplier<String> input,
             final PrintStream out,
             final Map<String, Object> candidate,
@@ -291,14 +294,9 @@ public class BestieConfigWizardCommand implements Runnable {
         final var proposed = limits.get(key) instanceof Number n && n.longValue() >= min && n.longValue() <= max
                 ? n.longValue()
                 : sample;
-        update(
-                candidate,
-                edits,
-                number(input, out, label, Long.toString(proposed), min, max),
-                "bestie",
-                "learning",
-                "limits",
-                key);
+        final var value = number(input, out, label, Long.toString(proposed), min, max);
+        update(candidate, edits, value, "bestie", "learning", "limits", key);
+        return value;
     }
 
     private static long number(

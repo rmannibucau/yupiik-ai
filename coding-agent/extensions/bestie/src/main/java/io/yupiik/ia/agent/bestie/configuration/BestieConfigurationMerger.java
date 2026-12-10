@@ -213,6 +213,7 @@ public final class BestieConfigurationMerger {
                             || Set.of(
                                             "bestie",
                                             "bestie.execution",
+                                            "bestie.execution.dailyLimits",
                                             "bestie.foreground",
                                             "bestie.customTools",
                                             "bestie.learning",
@@ -303,6 +304,10 @@ public final class BestieConfigurationMerger {
                 throw new IllegalArgumentException("foregroundMode must be PLAN or BUILD");
             }
             shape(execution, "dailyLimits", Set.of("timezone", "maxRequests", "maxInputTokens", "maxOutputTokens"));
+            if (execution.containsKey("dailyLimits")
+                    && object(execution.get("dailyLimits")).values().stream().anyMatch(value -> value == null)) {
+                throw new IllegalArgumentException("Daily task limit overrides cannot be null");
+            }
             shape(execution, "money", Set.of("currency", "maxRunMicros", "maxDailyMicros", "routes"));
             if (execution.containsKey("money")) {
                 final var money = object(execution.get("money"));

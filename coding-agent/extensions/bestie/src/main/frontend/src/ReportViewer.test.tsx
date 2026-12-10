@@ -29,7 +29,7 @@ beforeEach(() => {
   }));
   container = document.createElement('div'); document.body.append(container); root = createRoot(container);
 });
-afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(async () => { await act(async () => root.unmount()); container.remove(); delete document.documentElement.dataset.bestieReportAuth; vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 async function mountAndPair() {
   await act(async () => { root.render(<ReportViewer />); });
   expect(calls).toHaveLength(0);
@@ -50,6 +50,27 @@ it('uses an empty sandbox, never inserts report markup in the parent, and clears
   expect(container.querySelector('iframe')).not.toBeNull();
   await act(async () => { container.querySelector('button')!.click(); });
   expect(container.querySelector('iframe')).toBeNull();
+});
+
+it('uses browser credentials for the Basic index and removes the list when access is revoked', async () => {
+  vi.useFakeTimers();
+  document.documentElement.dataset.bestieReportAuth = 'basic';
+  window.history.replaceState({}, '', '/');
+  vi.mocked(fetch).mockImplementation(async (path, options) => {
+    expect(path).toBe('/api/reports');
+    expect(options?.credentials).toBe('same-origin');
+    expect(options?.headers).toBeUndefined();
+    return new Response(JSON.stringify([{ reportId: 'published', title: 'Published report',
+      expiresAt: Date.now() + 10000 }, { reportId: 'old', title: 'Expired report', expiresAt: Date.now() - 1 }]), { status });
+  });
+  await act(async () => root.render(<ReportViewer />));
+  expect(container.querySelector('a')?.getAttribute('href')).toBe('/reports/published');
+  expect(container.textContent).not.toContain('Expired report');
+  expect(container.textContent).not.toContain('Pair viewer');
+  status = 401;
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(container.querySelector('a')).toBeNull();
+  expect(container.textContent).toContain('Reports unavailable');
 });
 
 it('revalidates on focus/reconnect and discards content on purge or authentication loss', async () => {

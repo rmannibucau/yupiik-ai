@@ -209,7 +209,7 @@ public final class BestieReportPage implements BestieManagement.Port {
         try {
             final var url = URI.create(value);
             return "http".equals(url.getScheme())
-                    && Set.of("127.0.0.1", "[::1]", "::1").contains(url.getHost())
+                    && Set.of("127.0.0.1", "[::1]", "::1", "localhost").contains(url.getHost())
                     && url.getPort() > 0
                     && url.getPort() <= 65535
                     && url.getRawPath().equals("/reports/" + reportId)

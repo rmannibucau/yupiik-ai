@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { read, mutate, reportLink, type Action, type Command, type Page, type Row, type View } from './management';
-import { containsRedaction, ManagementForm, objectInput } from './ManagementForm';
+import { containsRedaction, ManagementForm, objectInput, pickerLabel, type CreateFromPicker, type PickerKind } from './ManagementForm';
+import { ConfigurationPickerEditor } from './ConfigurationPage';
 import { SecretsPage } from './SecretsPage';
+import { ReportUsersPage } from './ReportUsersPage';
 import { knowledgeDraft } from './KnowledgeForm';
 import './BestieOperations.css';
 
-type Pending = { action: Action; command: Command; rowId?: string; lockedTarget?: boolean; original?: Record<string, unknown> };
+type Pending = { action: Action; command: Command; runInputJson?: string; rowId?: string; lockedTarget?: boolean; original?: Record<string, unknown> };
+type Picker = { kind: PickerKind; select: (id: string) => void; savedId?: string };
+type ConfigurationAccess = { capability?: string; onAccessLost: () => void };
 
 const isDefinitionPage = (page: Page) => page === 'tasks' || page === 'automations';
 const isOperationalPage = (page: Page) => page === 'activity' || page === 'runs' || page === 'inbox' || page === 'reports' || page === 'diagnostics';
@@ -30,21 +34,25 @@ function inboxAttention(fields: Record<string, unknown>): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
 }
 
-export const pageLabel = (page: Page) => page === 'custom-tools' ? 'Custom tools' : page[0].toUpperCase() + page.slice(1);
+export const pageLabel = (page: Page) => page === 'custom-tools' ? 'Custom tools' : page === 'report-users' ? 'Report users' : page[0].toUpperCase() + page.slice(1);
 
-export function ManagementPage({ page, initialTarget = '', onNavigate }: { page: Page; initialTarget?: string; onNavigate?: (page: Page, target?: string) => void }) {
-  return <ManagementDestination key={`${page}/${initialTarget}`} page={page} initialTarget={initialTarget} onNavigate={onNavigate} />;
+export function ManagementPage({ page, initialTarget = '', onNavigate, configurationAccess }: { page: Page; initialTarget?: string; onNavigate?: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess }) {
+  return <ManagementDestination key={`${page}/${initialTarget}`} page={page} initialTarget={initialTarget} onNavigate={onNavigate} configurationAccess={configurationAccess} />;
 }
 
-function ManagementDestination({ page, initialTarget, onNavigate }: { page: Page; initialTarget: string; onNavigate?: (page: Page, target?: string) => void }) {
+function ManagementDestination({ page, initialTarget, onNavigate, configurationAccess }: { page: Page; initialTarget: string; onNavigate?: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess }) {
   const [destination, setDestination] = useState({ page, target: initialTarget });
   const navigate = onNavigate ?? ((next: Page, target = '') => setDestination({ page: next, target }));
   if (destination.page === 'secrets') { return <SecretsPage navigate={navigate} />; }
+  if (destination.page === 'report-users') { return <ReportUsersPage navigate={navigate} />; }
   return <ManagementDetail key={`${destination.page}/${destination.target}`} page={destination.page} initialTarget={destination.target}
-    navigate={navigate} />;
+    navigate={navigate} configurationAccess={configurationAccess} />;
 }
 
-function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initialTarget: string; navigate: (page: Page, target?: string) => void }) {
+function ManagementDetail({ page, initialTarget, navigate, configurationAccess, taskCreation }: {
+  page: Page; initialTarget: string; navigate: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess;
+  taskCreation?: { onSaved: (id: string) => void; onCancel: () => void };
+}) {
   const [view, setView] = useState<View>();
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -54,12 +62,19 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [receipt, setReceipt] = useState<Record<string, unknown>>();
+  const [savedTask, setSavedTask] = useState<{ id: string; name: string }>();
   const [uncertain, setUncertain] = useState<Pending>();
   const [pending, setPending] = useState<Pending>();
   const [formError, setFormError] = useState('');
   const [input, setInput] = useState('{}');
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [picker, setPicker] = useState<Picker>();
+  const [pickerError, setPickerError] = useState('');
+  const [choiceRefresh, setChoiceRefresh] = useState<string>();
+  const rebaseRequest = useRef<AbortController>(null);
+  const [rebasing, setRebasing] = useState(false);
+  const pickerHeading = useRef<HTMLHeadingElement>(null);
   const generation = useRef(0);
   const submitting = useRef(false);
   const dialog = useRef<HTMLElement>(null);
@@ -92,7 +107,9 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
     return () => { generation.current++; controller.abort(); clearTimeout(timer); };
   }, [page, target, refresh]);
 
-  useEffect(() => { if (pending) { dialog.current?.focus(); } }, [pending?.command.requestId]);
+  useEffect(() => { if (pending && !picker) { dialog.current?.focus(); } }, [pending?.command.requestId, picker]);
+  useEffect(() => () => rebaseRequest.current?.abort(), []);
+  useEffect(() => { if (picker) { pickerHeading.current?.focus(); } }, [picker?.kind, picker?.savedId]);
   useEffect(() => { if (operational && initialTarget) { pageHeading.current?.focus(); } }, [initialTarget, operational]);
 
   const select = (action: Action, row?: Row, duplicate = false) => {
@@ -108,8 +125,8 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
     } });
   };
   const submit = async () => {
-    if (!pending || submitting.current || !consent) { return; }
-    if ([...(dialog.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea') ?? [])].some(field => !field.checkValidity())) { setFormError('Correct invalid form sections before applying.'); return; }
+    if (!pending || picker || submitting.current || !consent) { return; }
+    if ([...(dialog.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select') ?? [])].some(field => !field.checkValidity())) { setFormError('Correct invalid form sections before applying.'); return; }
     if (page !== 'settings' && !boundedIdentity.test(pending.command.target)) { setFormError('A bounded target identity is required.'); return; }
     if (isDefinitionPage(page) && pending.action.id === 'SAVE' && !pending.lockedTarget && view?.rows.some(row => row.id === pending.command.target)) {
       setFormError('This identity is already listed. Edit its definition instead, or choose another identity.'); return;
@@ -128,27 +145,99 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
     }
     setFormError('');
     const command = { ...pending.command, consent: true, input: data };
-    await dispatch({ action: pending.action, command });
+    await dispatch({ ...pending, command, runInputJson: pending.action.id === 'RUN' ? input : undefined });
   };
   const dispatch = async (request: Pending) => {
     if (submitting.current) { return; }
     actionTrigger.current = null;
     submitting.current = true; setBusy(true); setError('');
     try {
-      const result = await mutate(page, request.action, request.command);
+      const result = await mutate(page, request.action, request.command, request.runInputJson);
       setReceipt({ requestId: request.command.requestId, ...result });
+      if (page === 'tasks' && request.action.id === 'SAVE' && result.status === 'applied') {
+        const definition = request.command.input.definition as Record<string, unknown> | undefined;
+        const id = request.command.target;
+        if (taskCreation) { taskCreation.onSaved(id); return; }
+        setSavedTask({ id, name: typeof definition?.name === 'string' ? definition.name : id });
+        setQuery('');
+        setTarget('');
+      }
       setMessage(`${result.status}: ${result.message}`); setPending(undefined); setUncertain(undefined); setRefresh(value => value + 1);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Status unknown. Reload and inspect receipts.');
       setReceipt({ requestId: request.command.requestId, status: 'not-confirmed' });
       // Only explicit exact-command replay may recover an uncertain durable receipt. No changed input/new identity.
-      setUncertain(failure instanceof Error && failure.name === 'ManagementRejected' ? undefined : request);
-      setPending(undefined);
+      const rejected = failure instanceof Error && failure.name === 'ManagementRejected';
+      setUncertain(rejected ? undefined : request);
+      if (rejected && request.action.id === 'SAVE' && isDefinitionPage(page)) { setConsent(false); }
+      else { setPending(undefined); }
     } finally {
       submitting.current = false; setBusy(false);
       if (operational) { pageHeading.current?.focus(); }
     }
   };
+  const openPicker: CreateFromPicker = (kind, select) => {
+    if (!pending || busy || submitting.current || picker || uncertain || (kind !== 'savedTask' && !configurationAccess?.capability)) { return; }
+    setConsent(false); setPickerError(''); setPicker({ kind, select });
+  };
+  const cancelPicker = () => { setPicker(undefined); setPickerError(''); };
+  const confirmPickerSave = (id: string) => setPicker(current => current && { ...current, savedId: id });
+  const rebase = async () => {
+    if (!pending || !picker?.savedId || rebaseRequest.current) { return; }
+    const savedId = picker.savedId;
+    const controller = new AbortController();
+    rebaseRequest.current = controller;
+    setRebasing(true); setPickerError('');
+    try {
+      const parentId = identity(pending.command.target);
+      const [fresh, exact, choices] = await Promise.all([
+        read(page, target, controller.signal),
+        parentId && parentId !== target ? read(page, parentId, controller.signal) : undefined,
+        picker.kind === 'savedTask' ? read('tasks', savedId, controller.signal) : read('task-choices', '', controller.signal),
+      ]);
+      if (controller.signal.aborted) { return; }
+      if (fresh.status !== 'available' || choices.status !== 'available' || choices.revision !== fresh.revision
+        || (exact && (exact.status !== 'available' || exact.revision !== fresh.revision))) {
+        setPickerError('Could not verify a consistent current revision. Your draft has not been rebased.'); return;
+      }
+      const row = parentId ? (exact ?? fresh).rows.find(item => item.id === parentId) : undefined;
+      const action = (pending.lockedTarget ? row?.actions : fresh.actions)?.find(item => item.id === 'SAVE' && item.input && !item.paid);
+      if (!action || (pending.lockedTarget
+        ? !row || row.revision !== pending.command.targetRevision || JSON.stringify(row.fields) !== JSON.stringify(pending.original)
+        : !!row)) {
+        setPickerError('The parent changed, its identity is now taken, or saving is no longer authorized. The draft has not been rebased.'); return;
+      }
+      const visible = picker.kind === 'savedTask' ? choices.rows.some(item => item.id === savedId && item.fields.status !== 'removed-by-overlay')
+        : choices.rows.some(item => item.id === picker.kind && Array.isArray(item.fields.values) && item.fields.values.includes(savedId));
+      if (!visible) { setPickerError('The saved reference is not in the current choices. Nothing was selected or rebased.'); return; }
+      const requestId = crypto.randomUUID();
+      setView(fresh);
+      setPending({ ...pending, action, command: { ...pending.command, requestId, consent: false,
+        expectedRevision: fresh.revision, targetRevision: row?.revision ?? fresh.revision } });
+      picker.select(savedId);
+      setChoiceRefresh(requestId); setConsent(false); cancelPicker();
+    } catch {
+      if (!controller.signal.aborted) { setPickerError('Could not check the current revision. Your draft has not been rebased.'); }
+    } finally {
+      if (rebaseRequest.current === controller) {
+        rebaseRequest.current = null;
+        if (!controller.signal.aborted) { setRebasing(false); }
+      }
+    }
+  };
+  const pickerEditor = picker && <section className="bestie-management-editor" aria-label="Create from picker">
+    <h2 tabIndex={-1} ref={pickerHeading}>{picker.savedId ? 'Review parent draft revision' : `New ${pickerLabel(picker.kind)}`}</h2>
+    {picker.savedId ? <>
+      <p>Saved <strong>{picker.savedId}</strong>. To select it, check the latest configuration and explicitly rebase this draft. This does not save the parent. Review and authorize the parent separately.</p>
+      {pickerError && <p role="alert">{pickerError}</p>}
+      <button disabled={rebasing} onClick={() => void rebase()}>Rebase draft and select {picker.savedId}</button>
+      <button disabled={rebasing} onClick={cancelPicker}>Back without rebasing</button>
+    </> : picker.kind === 'savedTask'
+      ? <ManagementDetail page="tasks" initialTarget="" navigate={navigate} configurationAccess={configurationAccess}
+        taskCreation={{ onSaved: confirmPickerSave, onCancel: cancelPicker }} />
+      : <ConfigurationPickerEditor capability={configurationAccess?.capability} onAccessLost={configurationAccess!.onAccessLost}
+        creation={{ kind: picker.kind, onCancel: cancelPicker, onSaved: confirmPickerSave }} />}
+  </section>;
   const disabled = busy || !!pending || !!uncertain;
   const filteringDisabled = busy || !!pending;
   const rows = view?.rows.filter(row => JSON.stringify(row).toLowerCase().includes(query.toLowerCase())
@@ -163,7 +252,7 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
     onClick={event => { actionTrigger.current = event.currentTarget; select(action, row); }}>{actionLabel(page, action, !!row)}{action.paid ? ' (paid)' : ''}</button>;
   const inline = pending?.action.id === 'SAVE' && (isDefinitionPage(page) || page === 'settings');
   const heading = pending && (inline && pending.rowId && !pending.lockedTarget ? 'Duplicate with new identity' : actionLabel(page, pending.action, !!pending.rowId));
-  const editor = pending && <section key={pending.command.requestId} ref={dialog} tabIndex={-1}
+  const editor = pending && <section hidden={!!picker} ref={dialog} tabIndex={-1}
       className="bestie-management-editor" role={inline ? undefined : 'dialog'} aria-label={heading}>
       {pending.rowId ? <h3>{heading}</h3> : <h2>{heading}</h2>}
       {inline && <p>{page === 'settings' ? 'Replace the partial overlay, not the inherited base or the effective settings.'
@@ -175,11 +264,12 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
       <p>{pending.action.paid ? 'This explicit action can use paid models and tools.' : 'This action does not request a paid model call.'}</p>
       {pending.action.destructive && !inline && <p>Changes or deletes controlled data.</p>}
       {actionConsequences[pending.action.id] && <p>{actionConsequences[pending.action.id]}</p>}
-      {page !== 'settings' && <label>Target identity<input aria-label="Target identity" disabled={busy || pending.lockedTarget} value={pending.command.target}
+      {page !== 'settings' && <label>{inline && !pending.lockedTarget ? 'New identity' : 'Target identity'}<input aria-label="Target identity" disabled={busy || pending.lockedTarget} value={pending.command.target}
         onChange={event => { setConsent(false); setPending({ ...pending, command: { ...pending.command, target: event.target.value } }); }} /></label>}
-      {(pending.action.input || pending.action.id === 'RUN') && <fieldset disabled={busy}><ManagementForm page={page} action={pending.action.id} text={input} setText={value => { setInput(value); setConsent(false); setFormError(''); }} /></fieldset>}
+      {(pending.action.input || pending.action.id === 'RUN') && <fieldset disabled={busy || !!picker}><ManagementForm page={page} action={pending.action.id} text={input} discoverChoices rowFields={view?.rows.find(row => row.id === pending.rowId)?.fields} setText={value => { setInput(value); setConsent(false); setFormError(''); }}
+        choiceRefresh={choiceRefresh} createFromPicker={inline && (page === 'automations' || (page === 'tasks' && configurationAccess?.capability)) ? openPicker : undefined} /></fieldset>}
       <details><summary>Request and revision details</summary><p>Revision {pending.command.expectedRevision}; target revision {pending.command.targetRevision}; request {pending.command.requestId}</p></details>
-      {pending.action.input && <details><summary>{inline ? 'Review replacement and exact input' : 'Review exact input'}</summary>
+      {(pending.action.input || pending.action.id === 'RUN') && <details><summary>{inline ? 'Review replacement and exact input' : 'Review exact input'}</summary>
         {pending.original && <><h4>Before (observed definition)</h4><pre>{JSON.stringify(pending.original, null, 2)}</pre></>}
         <h4>After (exact proposed input)</h4><pre>{input}</pre></details>}
       {formError && <p role="alert">{formError}</p>}
@@ -197,6 +287,21 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
     }
   }, [operational, pending, busy]);
 
+  if (taskCreation) {
+    const createAction = view?.status === 'available' && view.actions.find(action => action.id === 'SAVE' && action.input && !action.paid);
+    return <>
+      <p>Saving this task does not run it or activate the automation.</p>
+      {error && <p role="alert">{error}</p>}
+      {!view && !error && <p role="status">Checking task creation authority...</p>}
+      {view && !createAction && <p role="status">Task creation is not available for this owner.</p>}
+      {createAction && !pending && !uncertain && actionButton(createAction)}
+      {uncertain && <><p role="alert">The task save is not confirmed. Inspect or recover the exact request before selecting a task.</p>
+        <button disabled={busy} onClick={() => { void dispatch(uncertain); }}>Recover exact request receipt</button></>}
+      {editor}{pickerEditor}
+      <button disabled={busy || !!picker} onClick={taskCreation.onCancel}>Back to parent draft</button>
+    </>;
+  }
+
   return <main className={`bestie-page bestie-management${operational ? ' bestie-operations' : ''}`}>
     <header className="bestie-management-header">
       <div><h1 ref={pageHeading} tabIndex={operational ? -1 : undefined}>{pageLabel(page)}</h1><p>{descriptions[page]}</p></div>
@@ -210,13 +315,20 @@ function ManagementDetail({ page, initialTarget, navigate }: { page: Page; initi
       <button disabled={filteringDisabled} onClick={() => inspect('')}>{page === 'diagnostics' ? 'Clear run selection' : 'Back to complete bounded list'}</button>
     </div>}
     {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
+    {savedTask && <section className="bestie-card" aria-label="Saved task">
+      <p>Saved task definition: <strong>{savedTask.name}</strong> ({savedTask.id}). This did not run the task.</p>
+      <button disabled={filteringDisabled} onClick={() => inspect(savedTask.id)}>Open saved task</button>
+    </section>}
     {uncertain && <section className="bestie-card" role="alert"><p>Action status is uncertain. Inspect current observations. Recovering a receipt resends only the exact original command; it does not authorize replacement work.</p>
       <button disabled={busy} onClick={() => { void dispatch(uncertain); }}>Recover exact request receipt</button>
     </section>}
     {receipt && <details><summary>Action receipt</summary><pre>{JSON.stringify(receipt, null, 2)}</pre></details>}
     {!view && !error && <p role="status">Loading authenticated projection...</p>}
     {view && <div className="bestie-management-status"><p role="status">{view.status}: {view.message}</p><small>Revision: {view.revision}</small></div>}
+    {page === 'tasks' && target && view && !view.rows.some(row => row.id === target) &&
+      <p role="status">Task {target} is not in this authenticated observation. Check the connected owner and profile, or refresh.</p>}
     {pending && !pending.rowId && editor}
+    {pickerEditor}
     <div className="bestie-management-filters">
       {view && page !== 'settings' && page !== 'activity' && (page !== 'diagnostics' || target) && <label>Search this bounded projection<input aria-label="Search this bounded projection" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>}
       {page === 'inbox' && <fieldset disabled={filteringDisabled}><legend>Filter this bounded inbox projection</legend>
@@ -518,5 +630,6 @@ function submitLabel(page: Page, action: Action): string {
 const actionConsequences: Partial<Record<string, string>> = {
   ACKNOWLEDGE: 'Marking an item read does not resolve attention or outcomes.',
   CANCEL: 'Cancellation does not prove remote effects stopped.',
+  RESUME: 'Requests continuation of this recorded run, not a new task run. It does not prove execution started.',
   PURGE: 'Purge does not delete external copies.',
 };

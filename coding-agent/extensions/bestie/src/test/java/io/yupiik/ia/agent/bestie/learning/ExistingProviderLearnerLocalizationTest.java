@@ -442,6 +442,7 @@ class ExistingProviderLearnerLocalizationTest {
                             ProviderConfiguration.class,
                             "{\"id\":\"scripted\",\"model\":\"literal\",\"api\":\"COMPLETIONS\",\"apiKey\":\"\","
                                     + "\"baseUrl\":\"https://scripted.invalid/v1/chat/completions\","
+                                    + "\"contextWindow\":16000,\"outputTokens\":1024,"
                                     + "\"maxConcurrent\":1,\"timeoutSeconds\":1}");
             destination = BestieWorkerSessionFactory.knowledgeDestination(
                     "scripted", BestieLearningSettings.fingerprint(route, support.mapper()), "literal");
