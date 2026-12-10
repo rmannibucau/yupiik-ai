@@ -15,12 +15,14 @@
  */
 package io.yupiik.ia.agent.core.agent;
 
-import java.util.concurrent.Semaphore;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.IntSupplier;
 
 /**
- * Per-session sub-agent admission budget: the {@code yca.subagents.maxConcurrent} cap of one
- * session applied to the in-flight children it spawned (the "number of sub agents" limit).
+ * Per-session sub-agent admission budget: the root provider's effective override of
+ * {@code yca.subagents.maxConcurrent}, shared by all in-flight descendants.
  *
  * <p>Owned by the session object (the per-session {@code AgentLoop}, created by
  * {@code SessionRuntimeFactory}) so it dies with the session: no registry-side map to clean up.
@@ -29,43 +31,79 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@link SubagentRegistry} (it is global per instance, keyed by provider id).</p>
  */
 public final class SubagentBudget {
-    // the effective cap of this budget
-    private final int maxConcurrent;
-    // null when maxConcurrent <= 0: the budget is unlimited and nothing is ever acquired/released
-    private final Semaphore permits;
+    private final IntSupplier maxConcurrent;
+    private final boolean unlimited;
+    private final ReentrantLock lock = new ReentrantLock();
+    private int active;
 
+    /** Fixed standalone budget; nonpositive values retain the legacy unlimited behavior. */
     public SubagentBudget(final int maxConcurrent) {
-        this.maxConcurrent = Math.max(0, maxConcurrent);
-        // unlimited (0/negative config) -> no semaphore: tryAcquire always succeeds
-        this.permits = this.maxConcurrent > 0 ? new Semaphore(this.maxConcurrent) : null;
+        this.maxConcurrent = () -> Math.max(0, maxConcurrent);
+        this.unlimited = maxConcurrent <= 0;
+    }
+
+    /**
+     * Dynamic runtime budget shared by the root session and its descendants. The supplier resolves
+     * the root session's active provider cap, falling back to the global cap. Nonpositive effective
+     * caps disable new admissions; changes never reset existing reservations.
+     */
+    public SubagentBudget(final IntSupplier maxConcurrent) {
+        this.maxConcurrent = Objects.requireNonNull(maxConcurrent);
+        this.unlimited = false;
     }
 
     public int maxConcurrent() {
-        return maxConcurrent;
+        return Math.max(0, maxConcurrent.getAsInt());
     }
 
     public boolean unlimited() {
-        return permits == null;
+        return unlimited;
     }
 
     /** Acquires one in-flight child permit (atomic). False when the session budget is exhausted. */
     public boolean tryAcquire() {
-        return permits == null || permits.tryAcquire();
+        if (unlimited) {
+            return true;
+        }
+        lock.lock();
+        try {
+            if (active >= maxConcurrent()) {
+                return false;
+            }
+            active++;
+            return true;
+        } finally {
+            lock.unlock();
+        }
     }
 
-    /**
-     * Releases one in-flight child permit. Safe to call only after a successful
-     * {@link #tryAcquire()}; the atomics guard against a spurious over-release.
-     */
+    /** Releases a reservation, including when the effective cap has since decreased. */
     public void release() {
-        if (permits != null) {
-            permits.release();
+        if (unlimited) {
+            return;
+        }
+        lock.lock();
+        try {
+            if (active == 0) {
+                throw new IllegalStateException("No sub-agent reservation to release");
+            }
+            active--;
+        } finally {
+            lock.unlock();
         }
     }
 
     /** Current number of permits still available (informational). */
     public int available() {
-        return permits == null ? Integer.MAX_VALUE : permits.availablePermits();
+        if (unlimited) {
+            return Integer.MAX_VALUE;
+        }
+        lock.lock();
+        try {
+            return Math.max(0, maxConcurrent() - active);
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**

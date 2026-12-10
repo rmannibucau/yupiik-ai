@@ -15,8 +15,10 @@
  */
 package io.yupiik.ia.agent.core.shell;
 
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.FeedbackTiming;
+import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.context.CompactionCoordinator;
 import io.yupiik.ia.agent.core.context.ContextCompression;
 import io.yupiik.ia.agent.core.context.ContextMeasurement;
@@ -31,7 +33,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -47,15 +51,22 @@ import java.util.regex.Pattern;
  * {@link #regions(String)}.
  */
 public class ConversationTranscript {
+    private final SubagentLifecycle subagentLifecycle = new SubagentLifecycle();
     public static final String THOUGHT_BEGIN = "<<<yca:thought>>>";
     public static final String THOUGHT_END = "<<<yca:/thought>>>";
     public static final String TOOL_BEGIN = "<<<yca:tool>>>";
     public static final String TOOL_END = "<<<yca:/tool>>>";
     public static final String LOG_BEGIN = "<<<yca:log>>>";
     public static final String LOG_END = "<<<yca:/log>>>";
+    /** Display-only seam: hide the enclosed reasoning and resumed heading, not answer bytes. */
+    public static final String CONTINUATION_BEGIN = "<<<yca:continuation>>>";
+
+    public static final String CONTINUATION_END = "<<<yca:/continuation>>>";
 
     private static final long DEFAULT_MAX_HISTORY_CHARACTERS = 10_000_000L;
     private static final int MAX_EMBEDDED_TOOL_CHARS = 4000;
+    private static final Pattern ACTIVITY_WHITESPACE = Pattern.compile("\\s+");
+    private static final Pattern ACTIVITY_ANSI = Pattern.compile("\u001b\\[[0-?]*[ -/]*[@-~]");
     /**
      * Trailing partial-ref fragment of a split seam tag at the very end of the flushed text:
      * the first half ("@1250", "@b7", lone "@") of a split tag the streamer cut mid-tag. Only
@@ -73,8 +84,16 @@ public class ConversationTranscript {
     /** Whether the frozen header of the current feedback block was already flushed. */
     private boolean answerHeaderWritten;
 
+    private boolean continuationOpen;
+    private AgentEvent.FeedbackStarted previousFeedback;
+    private final StringBuilder flushedAnswer = new StringBuilder();
+
     private String feedbackLabel;
     private String thinkingLabel;
+    private String awaitingUserText;
+    private String awaitingUserMarker;
+    private int awaitingUserHeader = -1;
+    private AgentEvent.UserIntegrated queuedUserIntegration;
 
     @FunctionalInterface
     public interface FeedbackLabelResolver {
@@ -100,6 +119,9 @@ public class ConversationTranscript {
     private String feedbackMarker() {
         return feedbackLabel == null ? assistantMarker() : "**" + feedbackLabel + "**";
     }
+
+    /** Display-only role boundary for report headers whose child label differs from the parent. */
+    public static final String ASSISTANT_REPORT_BEGIN = "<!-- yca:assistant-report -->";
     /**
      * Pending tool executions, one {@link RunningTool} per started-not-finished
      * call. Keyed by tool name with a FIFO per name so parallel read-only tools
@@ -378,13 +400,45 @@ public class ConversationTranscript {
     /** Max number of appliance entries remembered for the sidebar. */
     private static final int MAX_APPLIANCES = 6;
 
-    public synchronized void onEvent(final AgentEvent event) {
+    /**
+     * Captures this display generation for asynchronous producers, including deliveries after reset.
+     * Retain the returned sink for the producer's lifetime; reacquiring it for each delivery would
+     * incorrectly assign old work to the new generation. Direct {@link #onEvent(AgentEvent)} calls
+     * belong to the generation current at method entry.
+     */
+    public synchronized Consumer<AgentEvent> eventSink() {
+        final var generation = subagentLifecycle.generation();
+        return event -> applyEvent(event, generation);
+    }
+
+    /** Disposes a session without allowing its late events to recreate display state. */
+    public synchronized void disposeSession(final String sessionId) {
+        subagentLifecycle.disposeSession(sessionId);
+    }
+
+    /** Bounded recent activity for live child captures; never stores task/user input or successful tool output. */
+    private final StringBuilder activityOutput = new StringBuilder();
+
+    private final StringBuilder activityOutputWithThinking = new StringBuilder();
+    private boolean activityThought;
+    private boolean activityThinkingSeen;
+
+    public void onEvent(final AgentEvent event) {
+        final var generation = subagentLifecycle.generation();
+        applyEvent(event, generation);
+    }
+
+    private synchronized void applyEvent(final AgentEvent event, final long generation) {
+        if (!subagentLifecycle.accept(event, generation)) {
+            return;
+        }
         // subagent streams never pollute the parent conversation: they are captured
         // per-subagent (the /subagents modal) or dropped; only the lifecycle markers
-        // (SubagentStarted/SubagentCompleted) are folded into the parent transcript
+        // (including invocation changes) are folded into the parent transcript
         if (event.subagentId() != null
                 && !captureSubagentEvents
                 && !(event instanceof AgentEvent.SubagentStarted)
+                && !(event instanceof AgentEvent.SubagentInvocationChanged)
                 && !(event instanceof AgentEvent.SubagentCompleted)) {
             return;
         }
@@ -395,17 +449,60 @@ public class ConversationTranscript {
             retryableErrorSeen = false;
             status = busy ? "working" : "";
         }
-        if (event instanceof AgentEvent.FeedbackStarted started) {
+        if (event instanceof AgentEvent.UserIntegrated integrated) {
+            if (awaitingUserHeader >= 0 && integrated.text().equals(awaitingUserText)) {
+                final var end = awaitingUserHeader + awaitingUserMarker.length();
+                if (end <= transcript.length()
+                        && transcript.substring(awaitingUserHeader, end).equals(awaitingUserMarker)) {
+                    transcript.replace(
+                            awaitingUserHeader,
+                            end,
+                            "**" + feedbackLabel(integrated.identity(), true, integrated.occurredAt()) + "**");
+                    touchTranscript();
+                    touch();
+                }
+                awaitingUserText = null;
+                awaitingUserMarker = null;
+                awaitingUserHeader = -1;
+            } else {
+                queuedUserIntegration = integrated;
+            }
+        } else if (event instanceof AgentEvent.FeedbackStarted started) {
+            appendActivityOutput("\n", "thinking".equals(started.kind()));
             // Flush with the previous frozen labels before opening the next structural block.
             flushThinking();
             flushPending();
+            final var sameActor = previousFeedback != null
+                    && Objects.equals(previousFeedback.sessionId(), started.sessionId())
+                    && Objects.equals(previousFeedback.subagentId(), started.subagentId());
+            if (!sameActor) {
+                breakFeedbackContinuation();
+            }
             final var label = feedbackLabel(null, false, started.startedAt());
             if ("thinking".equals(started.kind())) {
+                if (sameActor && "text".equals(previousFeedback.kind()) && answerHeaderWritten) {
+                    transcript.append(CONTINUATION_BEGIN);
+                    continuationOpen = true;
+                    touchTranscript();
+                }
                 thinkingLabel = label;
             } else if ("text".equals(started.kind())) {
                 feedbackLabel = label;
                 answerHeaderWritten = false;
+                if (continuationOpen) {
+                    transcript
+                            .append("\n\n")
+                            .append(feedbackMarker())
+                            .append("\n\n")
+                            .append(CONTINUATION_END);
+                    continuationOpen = false;
+                    answerHeaderWritten = true;
+                    touchTranscript();
+                } else {
+                    flushedAnswer.setLength(0);
+                }
             }
+            previousFeedback = started;
             touch();
         } else if (event
                 instanceof
@@ -416,7 +513,9 @@ public class ConversationTranscript {
             // GLM-style gateways inline the reasoning in the text channel: classify the
             // stream with the think-tag state machine instead of per-chunk regex
             for (final var segment : inlineThink.feed(delta)) {
-                if (segment.channel() == ThinkTagSplitter.Channel.THINKING) {
+                final var thought = segment.channel() == ThinkTagSplitter.Channel.THINKING;
+                appendActivityOutput(segment.text(), thought);
+                if (thought) {
                     thinking.append(segment.text());
                     touchThinking();
                 } else {
@@ -426,6 +525,8 @@ public class ConversationTranscript {
             }
         } else if (event
                 instanceof AgentEvent.TextReset(String sessionId, String subagentId, String subagentName, var _)) {
+            breakFeedbackContinuation();
+            clearActivity();
             pending.setLength(0);
             inlineThink.reset();
             // keep the reasoning visible: flush instead of dropping it, the model resets
@@ -440,6 +541,7 @@ public class ConversationTranscript {
                         String subagentId,
                         String subagentName,
                         var _)) {
+            appendActivityOutput(delta, true);
             thinking.append(delta);
             touchThinking();
         } else if (event
@@ -456,9 +558,13 @@ public class ConversationTranscript {
             // the answer streamed before the call is now final: write it in place so the
             // tool block that follows cannot jump on top of it
             flushPending();
+            breakFeedbackContinuation();
+            final var activityCall = captureSubagentEvents ? activityToolCall(name, args) : "";
+            appendActivityOutput("\n" + activityCall + "\n", false);
+            activityThinkingSeen = false;
             runningTools
                     .computeIfAbsent(name, n -> new ArrayDeque<>())
-                    .addLast(new RunningTool(name, toolCommand(args), ordinal > 0 ? ordinal : 0));
+                    .addLast(new RunningTool(name, toolCommand(args), ordinal > 0 ? ordinal : 0, activityCall));
             touch();
         } else if (event
                 instanceof
@@ -523,9 +629,24 @@ public class ConversationTranscript {
             if (deque != null && deque.isEmpty()) {
                 runningTools.remove(name);
             }
+            final var activityExit = captureSubagentEvents && !pending ? activityExitStatus(name, output) : "";
+            if (captureSubagentEvents && !pending && (!success || !activityExit.isEmpty())) {
+                final var call = tool == null ? activityToolCall(name, null) : tool.activityCall();
+                final var diagnostic = activityFailure(output);
+                removeTrailingActivityCall(activityOutput, call);
+                removeTrailingActivityCall(activityOutputWithThinking, call);
+                // Repeat the call at completion: parallel calls or assistant messages may have
+                // displaced its start. At most two lines keep the failure associated in a four-line tail.
+                appendActivityOutput(
+                        "\n" + call + " [failed" + (activityExit.isEmpty() ? "" : "; " + activityExit) + "]"
+                                + (diagnostic.isEmpty() ? "" : "\n" + diagnostic) + "\n",
+                        false);
+            }
             // defensive: a finish without its start (parallel batches emit from
             // worker threads) still has to close the answer chunk before the block
+            flushThinking();
             flushPending();
+            breakFeedbackContinuation();
             // one ordinal per finished call (even when nothing is rendered) so the
             // TUI's toolCallCount() mapping to cards stays exact; prefer the ordinal
             // stamped by the runner on ToolStarted so a running tool's card number is
@@ -684,6 +805,9 @@ public class ConversationTranscript {
                         Throwable cause,
                         AgentEvent.Notice.CompactionLifecycle compaction,
                         var _)) {
+            flushThinking();
+            flushPending();
+            breakFeedbackContinuation();
             final var tag =
                     switch (level) {
                         case ERROR -> "⚠ error";
@@ -716,6 +840,7 @@ public class ConversationTranscript {
             // the in-progress answer belongs above the prompt that just cut it off
             flushPending();
             // the queued prompt opens a **You** block that cuts the assistant answer off;
+            breakFeedbackContinuation();
             // once the turn resumes streaming, the continued model output must open a fresh
             // **Assistant** block (markdown() re-emits the marker when this is false) instead
             // of gluing onto the **You** segment and inheriting the user rail colour
@@ -723,10 +848,12 @@ public class ConversationTranscript {
             thinking.setLength(0);
             touchThinking();
             inlineThink.reset();
-            transcript
-                    .append("\n\n---\n\n" + userMarker() + "\n\n")
-                    .append(text)
-                    .append('\n');
+            final var integrated = queuedUserIntegration;
+            queuedUserIntegration = null;
+            final var marker = integrated != null && text.equals(integrated.text())
+                    ? "**" + feedbackLabel(integrated.identity(), true, integrated.occurredAt()) + "**"
+                    : "**" + feedbackLabel(null, true, null) + "**";
+            transcript.append("\n\n---\n\n" + marker + "\n\n").append(text).append('\n');
             status = "queued prompt integrated";
             touchTranscript();
             touch();
@@ -775,7 +902,32 @@ public class ConversationTranscript {
             // stream or is a regeneration, so it supersedes the pending tail and is written
             // fresh (no duplication).
             final var streamed = pending.toString();
-            final var visible = parts.visible();
+            final var complete = parts.visible();
+            final var frozen = flushedAnswer.toString();
+            final var visible = !frozen.isEmpty() && complete.startsWith(frozen)
+                    ? complete.substring(frozen.length())
+                    : !complete.isEmpty() && frozen.startsWith(complete) ? "" : complete;
+            if (captureSubagentEvents) {
+                if (!activityThinkingSeen && streamed.isEmpty() && frozen.isEmpty()) {
+                    appendActivityOutput(parts.thinking(), true);
+                }
+                if (visible.startsWith(streamed)) {
+                    appendActivityOutput(visible.substring(streamed.length()), false);
+                } else if (!streamed.startsWith(visible)) {
+                    appendActivityOutput("\n" + visible, false);
+                }
+                appendActivityOutput("\n", false);
+                activityThinkingSeen = false;
+            }
+            if (continuationOpen && !visible.isEmpty()) {
+                transcript
+                        .append("\n\n")
+                        .append(feedbackMarker())
+                        .append("\n\n")
+                        .append(CONTINUATION_END);
+                continuationOpen = false;
+                answerHeaderWritten = true;
+            }
             if (!streamed.isEmpty() && streamed.startsWith(visible)) {
                 flushPending();
             } else {
@@ -783,7 +935,7 @@ public class ConversationTranscript {
                 if (!answerHeaderWritten) {
                     answerHeaderWritten = true;
                     transcript.append("\n\n" + feedbackMarker() + "\n\n");
-                } else {
+                } else if (previousFeedback == null) {
                     transcript.append("\n\n");
                 }
                 // the final message is authoritative but is never persisted raw: a flash-class model
@@ -794,6 +946,7 @@ public class ConversationTranscript {
             thinking.setLength(0);
             touchThinking();
             inlineThink.reset();
+            breakFeedbackContinuation();
             answerHeaderWritten = false;
             busy = false;
             status = "ready";
@@ -807,6 +960,7 @@ public class ConversationTranscript {
             flushThinking();
             flushPending();
             inlineThink.reset();
+            breakFeedbackContinuation();
             answerHeaderWritten = false;
             busy = false;
             status = "cancelled";
@@ -820,11 +974,24 @@ public class ConversationTranscript {
             // ... and the answer it already streamed, above the error line
             flushPending();
             inlineThink.reset();
+            breakFeedbackContinuation();
             transcript.append("\n\n> error: ").append(message).append("\n");
             answerHeaderWritten = false;
             busy = false;
             status = "error: " + message;
             retryableErrorSeen = isRetryableLlmError(message);
+            touchTranscript();
+            touch();
+        } else if (event instanceof AgentEvent.SubagentInvocationChanged changed) {
+            appendSubagentReport(
+                    changed.subagentId(),
+                    changed.subagentName(),
+                    changed.state() + " (invocation " + changed.invocation() + ", "
+                            + (changed.resumable() ? "resumable" : "not resumable") + ")",
+                    changed.summary(),
+                    null,
+                    changed.occurredAt(),
+                    changed.identity());
             touchTranscript();
             touch();
         } else if (event
@@ -857,20 +1024,44 @@ public class ConversationTranscript {
                         String subagentId,
                         String subagentName,
                         String model,
-                        var _)) {
+                        var _,
+                        Long occurredAt,
+                        Message.Identity identity)) {
             appendSubagentReport(
                     subagentId,
                     subagentName,
                     success ? "completed" : cancelled ? "cancelled" : "failed",
                     summary,
-                    model);
+                    model,
+                    occurredAt,
+                    identity);
             touchTranscript();
             touch();
         }
     }
 
     private void appendSubagentReport(
-            final String id, final String name, final String state, final String summary, final String model) {
+            final String id,
+            final String name,
+            final String state,
+            final String summary,
+            final String model,
+            final Long occurredAt,
+            final Message.Identity identity) {
+        // Reports are their own assistant blocks, including when a parent answer is still streaming.
+        flushThinking();
+        flushPending();
+        breakFeedbackContinuation();
+        answerHeaderWritten = false;
+        // A missing child identity must never resolve to the parent model through the live resolver.
+        final var child = identity == null ? new Message.Identity(null, model, name) : identity;
+        final var reportMarker = "**" + feedbackLabel(child, false, occurredAt) + "**";
+        transcript
+                .append("\n\n---\n\n")
+                .append(ASSISTANT_REPORT_BEGIN)
+                .append('\n')
+                .append(reportMarker)
+                .append('\n');
         final var label = name == null || name.isBlank() ? id : name;
         transcript.append("\n\n> subagent `").append(label).append("` ").append(state);
         if (model != null && !model.isBlank()) {
@@ -881,7 +1072,11 @@ public class ConversationTranscript {
             // Keep the body unquoted so headings and fences render as real Markdown.
             transcript
                     .append('\n')
-                    .append(shieldSpeakerMarkers(userMarker(), assistantMarker(), capSummary(summary)))
+                    .append(shieldSpeakerMarkers(
+                                    userMarker(),
+                                    reportMarker,
+                                    shieldSpeakerMarkers(userMarker(), assistantMarker(), capSummary(summary)))
+                            .replace(ASSISTANT_REPORT_BEGIN, "&lt;!-- yca:assistant-report --&gt;"))
                     .append('\n');
         }
         transcript.append("\n> full report: /subagents ").append(id).append('\n');
@@ -969,11 +1164,8 @@ public class ConversationTranscript {
         if (pending.isEmpty()) {
             return;
         }
-        final var raw = pending.toString().stripTrailing();
+        final var raw = pending.toString();
         pending.setLength(0);
-        if (raw.isBlank()) {
-            return;
-        }
         // a seam tag can split across a flush boundary (the streamer emits "@1250" then "4@ done"):
         // withholding the trailing partial-ref fragment into pending lets the next delta compose
         // the complete tag, which the normal scrub then removes. Freezing it here would persist
@@ -987,16 +1179,21 @@ public class ConversationTranscript {
         // the flush freezes the tail into the durable transcript: strip complete echoed seams
         // AND withhold a trailing half-arrived seam fragment, exactly like the live render did,
         // so what is frozen matches what the user saw while it was streaming
-        final var sanitized = compression.withholdDanglingPrefix(text).stripTrailing();
-        if (sanitized.isBlank()) {
+        final var sanitized = compression.withholdDanglingPrefix(text);
+        if (sanitized.isEmpty()) {
             return;
         }
-        transcript.append("\n\n");
         if (!answerHeaderWritten) {
             answerHeaderWritten = true;
-            transcript.append(feedbackMarker() + "\n\n");
+            transcript.append("\n\n").append(feedbackMarker()).append("\n\n");
+        } else if (previousFeedback == null) {
+            transcript.append("\n\n");
         }
-        transcript.append(sanitized).append('\n');
+        transcript.append(sanitized);
+        if (previousFeedback == null) {
+            transcript.append('\n');
+        }
+        flushedAnswer.append(sanitized);
         touchTranscript();
         touch();
     }
@@ -1018,6 +1215,21 @@ public class ConversationTranscript {
     }
 
     private record SplitTrailing(String text, String fragment) {}
+
+    private void breakFeedbackContinuation() {
+        // Legacy producers have no feedback-start events and historically keep one heading
+        // through tool rounds. End timed blocks without changing that fallback contract.
+        if (previousFeedback != null) {
+            answerHeaderWritten = false;
+        }
+        if (continuationOpen) {
+            transcript.append(CONTINUATION_END);
+            continuationOpen = false;
+            touchTranscript();
+        }
+        previousFeedback = null;
+        flushedAnswer.setLength(0);
+    }
 
     public synchronized String markdown(final String spinner, final String fallback) {
         // hot path: nothing changed since the last build -> reuse the cached string
@@ -1051,10 +1263,11 @@ public class ConversationTranscript {
             // classified into the thinking buffer by the stream splitter. It renders
             // last because that is where it happened: everything the turn produced
             // before this chunk was already flushed into the transcript in place.
-            sb.append("\n\n");
             if (!answerHeaderWritten) {
                 // Same frozen feedback-block label as flushPending().
-                sb.append(feedbackMarker() + "\n\n");
+                sb.append("\n\n").append(feedbackMarker()).append("\n\n");
+            } else if (previousFeedback == null) {
+                sb.append("\n\n");
             }
             // the pending tail is sanitized BEFORE the running-tool blocks are appended: a
             // half-arrived seam fragment must stay hidden even once UI text follows it
@@ -1111,6 +1324,10 @@ public class ConversationTranscript {
      * with their own styling). Text outside markers is regular content.
      */
     public static List<Region> regions(final String md) {
+        // Other shells keep chronological regions too, without exposing display-only seams.
+        if (md.contains(CONTINUATION_BEGIN) || md.contains(CONTINUATION_END)) {
+            return regions(md.replace(CONTINUATION_BEGIN, "").replace(CONTINUATION_END, ""));
+        }
         final var out = new ArrayList<Region>();
         int from = 0;
         int cursor = 0;
@@ -1261,9 +1478,14 @@ public class ConversationTranscript {
                     } else {
                         // Explicitly leave the human turn: otherwise the TUI inherits its user styling.
                         // This is a display projection only; the stored role and LLM envelope stay intact.
-                        transcript.append("\n\n---\n\n" + assistantMarker() + "\n\n");
                         appendSubagentReport(
-                                delivery.subagentId(), delivery.name(), delivery.state(), delivery.summary(), null);
+                                delivery.subagentId(),
+                                delivery.name(),
+                                delivery.state(),
+                                delivery.summary(),
+                                null,
+                                FeedbackTiming.startedAt(message, "user"),
+                                FeedbackTiming.startedAt(message, "user") == null ? null : Message.identityOf(message));
                     }
                 }
                 case "assistant" -> {
@@ -1272,10 +1494,16 @@ public class ConversationTranscript {
                     final var parts = thinkTags.split(String.valueOf(message.content()));
                     final var storedThinking =
                             message.others() == null ? null : message.others().get("thinking");
+                    var textSeen = false;
+                    var seamOpen = false;
                     for (final var segment : FeedbackTiming.segments(
                             message, parts.visible(), storedThinking instanceof String s ? s : parts.thinking())) {
                         final var label = feedbackLabel(Message.identityOf(message), false, segment.startedAt());
                         if ("thinking".equals(segment.kind())) {
+                            if (textSeen && !seamOpen) {
+                                transcript.append(CONTINUATION_BEGIN);
+                                seamOpen = true;
+                            }
                             transcript
                                     .append("\n\n")
                                     .append(THOUGHT_BEGIN)
@@ -1288,16 +1516,24 @@ public class ConversationTranscript {
                                     .append('\n');
                         } else {
                             transcript
-                                    .append("\n\n---\n\n")
+                                    .append(seamOpen ? "\n\n" : "\n\n---\n\n")
                                     .append(
                                             feedbackLabelResolver == null
                                                     ? markerFor(message, false)
                                                     : "**" + label + "**")
-                                    .append("\n\n")
-                                    .append(segment.text())
-                                    .append('\n');
+                                    .append("\n\n");
+                            if (seamOpen) {
+                                transcript.append(CONTINUATION_END);
+                                seamOpen = false;
+                            }
+                            transcript.append(segment.text());
+                            textSeen = true;
                         }
                     }
+                    if (seamOpen) {
+                        transcript.append(CONTINUATION_END);
+                    }
+                    transcript.append('\n');
                 }
                 case "tool" -> {
                     final var name = Message.toolName(message, toolNamesByCallId);
@@ -1325,7 +1561,162 @@ public class ConversationTranscript {
         return transcript.substring(start);
     }
 
+    /** Bounded chronological assistant activity, optionally including reasoning; never rebuilds history. */
+    public synchronized String recentOutputTail(final boolean showThinking) {
+        return compression.withholdDanglingPrefix(
+                (showThinking ? activityOutputWithThinking : activityOutput).toString());
+    }
+
+    private void appendActivityOutput(final String text, final boolean thought) {
+        if (!captureSubagentEvents || text == null || text.isEmpty()) {
+            return;
+        }
+        if (activityThought != thought) {
+            appendActivityTail(activityOutputWithThinking, "\n");
+            if (thought) {
+                appendActivityTail(activityOutput, "\n");
+            }
+            activityThought = thought;
+        }
+        if (thought && !text.isBlank()) {
+            activityThinkingSeen = true;
+        }
+        appendActivityTail(activityOutputWithThinking, text);
+        if (!thought) {
+            appendActivityTail(activityOutput, text);
+        }
+    }
+
+    private static void appendActivityTail(final StringBuilder target, final String text) {
+        final var limit = 4096;
+        if (text.length() >= limit) {
+            target.setLength(0);
+            target.append(text, text.length() - limit, text.length());
+        } else {
+            final var excess = target.length() + text.length() - limit;
+            if (excess > 0) {
+                target.delete(0, excess);
+            }
+            target.append(text);
+        }
+    }
+
+    private static String activityToolCall(final String name, final String args) {
+        // Use the existing display formatter and a scoped, codec-free mapper: captures are also
+        // constructed outside DI and must not own an application mapper's lifecycle.
+        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+            if ("bash".equals(name)) {
+                final var parsed = args == null ? null : mapper.fromString(Object.class, args);
+                final var command = parsed instanceof Map<?, ?> map ? map.get("command") : null;
+                return "$ " + compactActivity(command instanceof String text ? text : "bash", 180);
+            }
+            return compactActivity(new ToolPresenter(mapper).summarize(name, args), 180);
+        } catch (final RuntimeException invalid) {
+            return compactActivity((name == null ? "tool" : name) + " " + (args == null ? "" : args), 180);
+        }
+    }
+
+    private static void removeTrailingActivityCall(final StringBuilder target, final String call) {
+        final var suffix = "\n" + call + "\n";
+        if (target.toString().endsWith(suffix)) {
+            target.setLength(target.length() - suffix.length());
+        }
+    }
+
+    private static String activityFailure(final String output) {
+        if (output == null || output.isBlank()) {
+            return "";
+        }
+        var text = output;
+        if (output.stripLeading().startsWith("{")) {
+            try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+                if (mapper.fromString(Object.class, output) instanceof Map<?, ?> map) {
+                    for (final var key : List.of("stderr", "error", "stdout", "output")) {
+                        if (map.get(key) instanceof String value && !value.isBlank()) {
+                            text = value;
+                            break;
+                        }
+                    }
+                }
+            } catch (final RuntimeException invalid) {
+                // Malformed/external results still get a best-effort plain text excerpt.
+            }
+        }
+        String fallback = "";
+        final var lines = text.lines().iterator();
+        while (lines.hasNext()) {
+            final var raw = lines.next();
+            final var line = ACTIVITY_ANSI.matcher(raw).replaceAll("").strip();
+            final var lower = line.toLowerCase(Locale.ROOT);
+            if (line.isEmpty()
+                    || lower.startsWith("exit code:")
+                    || lower.startsWith("$ ")
+                    || lower.contains("build failure")
+                    || lower.contains("failed to execute goal")
+                    || lower.contains("total time:")
+                    || lower.contains("finished at:")
+                    || lower.contains("[help ")
+                    || lower.contains("to see the full stack trace")
+                    || lower.contains("re-run maven")
+                    || lower.equals("[error]")
+                    || lower.contains("compilation error :")
+                    || lower.contains("there are test failures")
+                    || lower.startsWith("[error] tests run:")
+                    || lower.startsWith("[info] ---")) {
+                continue;
+            }
+            if (fallback.isEmpty()) {
+                fallback = line;
+            }
+            if (lower.contains("error")
+                    || lower.contains("exception")
+                    || lower.contains("failed")
+                    || lower.contains("cannot")
+                    || lower.contains("not found")
+                    || lower.contains("denied")) {
+                return compactActivity(line, 240);
+            }
+        }
+        return compactActivity(fallback, 240);
+    }
+
+    private static String compactActivity(final String text, final int limit) {
+        final var flat = ACTIVITY_WHITESPACE.matcher(text).replaceAll(" ").strip();
+        return flat.length() <= limit ? flat : flat.substring(0, limit - 3) + "...";
+    }
+
+    private static String activityExitStatus(final String name, final String output) {
+        // BashTool reports successful dispatch separately from the command's exit status.
+        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+            if (output != null && output.stripLeading().startsWith("{")) {
+                try {
+                    if (mapper.fromString(Object.class, output) instanceof Map<?, ?> map
+                            && map.get("exitCode") instanceof Number code
+                            && code.intValue() != 0) {
+                        return "exit " + code.intValue();
+                    }
+                } catch (final RuntimeException invalid) {
+                    // Fall back to the plain command diagnostic.
+                }
+            }
+            return new ToolPresenter(mapper).executionDiagnostic(name, output);
+        }
+    }
+
+    private void clearActivity() {
+        activityOutput.setLength(0);
+        activityOutputWithThinking.setLength(0);
+        activityThought = false;
+        activityThinkingSeen = false;
+    }
+
     public synchronized void clearConversation() {
+        breakFeedbackContinuation();
+        clearActivity();
+        awaitingUserHeader = -1;
+        awaitingUserText = null;
+        awaitingUserMarker = null;
+        queuedUserIntegration = null;
         feedbackLabel = null;
         thinkingLabel = null;
         transcript.setLength(0);
@@ -1339,9 +1730,15 @@ public class ConversationTranscript {
     }
 
     public synchronized void startUserTurn(final String text) {
+        breakFeedbackContinuation();
         feedbackLabel = null;
         thinkingLabel = null;
-        transcript.append("\n\n---\n\n" + userMarker() + "\n\n").append(text).append('\n');
+        queuedUserIntegration = null;
+        awaitingUserText = text;
+        awaitingUserMarker = "**" + feedbackLabel(null, true, null) + "**";
+        transcript.append("\n\n---\n\n");
+        awaitingUserHeader = transcript.length();
+        transcript.append(awaitingUserMarker).append("\n\n").append(text).append('\n');
         pending.setLength(0);
         thinking.setLength(0);
         touchThinking();
@@ -1357,6 +1754,13 @@ public class ConversationTranscript {
     }
 
     public synchronized void reset() {
+        breakFeedbackContinuation();
+        clearActivity();
+        awaitingUserHeader = -1;
+        awaitingUserText = null;
+        awaitingUserMarker = null;
+        queuedUserIntegration = null;
+        subagentLifecycle.reset();
         feedbackLabel = null;
         thinkingLabel = null;
         transcript.setLength(0);
@@ -1682,9 +2086,10 @@ public class ConversationTranscript {
     }
 
     /** One in-flight tool execution: its command label, streamed output and start clock. */
-    private record RunningTool(String name, String command, StringBuilder stream, long startedNanos, long ordinal) {
-        private RunningTool(final String name, final String command, final long ordinal) {
-            this(name, command, new StringBuilder(), System.nanoTime(), ordinal);
+    private record RunningTool(
+            String name, String command, StringBuilder stream, long startedNanos, long ordinal, String activityCall) {
+        private RunningTool(final String name, final String command, final long ordinal, final String activityCall) {
+            this(name, command, new StringBuilder(), System.nanoTime(), ordinal, activityCall);
         }
     }
 

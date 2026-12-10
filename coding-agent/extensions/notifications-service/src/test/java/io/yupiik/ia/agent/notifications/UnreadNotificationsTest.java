@@ -131,6 +131,26 @@ class UnreadNotificationsTest {
     }
 
     @Test
+    void closeAcknowledgementRejectsDelayedEventsOfEveryTypeButAllowsReopenedActivity() {
+        final var state = new UnreadNotifications();
+        final var other = notice("other", "main", 1);
+        state.publish(other);
+        for (final var source : List.of("main", "btw")) {
+            state.publish(notice("closed", source, 2));
+        }
+        state.publish(acknowledgement("closed", 3));
+        for (final var type : List.of("turn_end", "input_required", "approval_required")) {
+            for (final var source : List.of("main", "btw")) {
+                state.publish(new Notice(1, "closed", "", type, source, 2, null));
+            }
+        }
+        assertEquals(List.of(other), state.read());
+        final var reopened = notice("closed", "main", 4);
+        state.publish(reopened);
+        assertEquals(List.of(reopened, other), state.read());
+    }
+
+    @Test
     void trayDismissDoesNotCreateASessionHighWaterMark() {
         final var state = new UnreadNotifications();
         final var selected = notice("one", "main", 2);

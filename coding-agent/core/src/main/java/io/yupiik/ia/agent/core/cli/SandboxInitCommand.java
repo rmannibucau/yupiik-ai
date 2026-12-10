@@ -21,6 +21,7 @@ import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfigurationInitializer;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.wiring.LazyJsonConfigurationSource;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -31,6 +32,8 @@ import java.io.UncheckedIOException;
         description =
                 "Preview safe global sandbox defaults; --sandbox-init-apply true backs up and atomically updates the global JSON configuration. Existing conflicting choices are never overwritten. All agent modes accept --sandbox true|false (yca.sandbox.enabled), independently of tool permissions.")
 public class SandboxInitCommand implements Runnable {
+    private final Stdout stdout;
+
     private final Options options;
     private final Configuration configuration;
     private final SandboxConfigurationInitializer initializer;
@@ -38,7 +41,9 @@ public class SandboxInitCommand implements Runnable {
     public SandboxInitCommand(
             final Options options,
             final Configuration configuration,
-            final SandboxConfigurationInitializer initializer) {
+            final SandboxConfigurationInitializer initializer,
+            final Stdout stdout) {
+        this.stdout = stdout;
         this.options = options;
         this.configuration = configuration;
         this.initializer = initializer;
@@ -58,16 +63,16 @@ public class SandboxInitCommand implements Runnable {
             final var result = initializer.initialize(
                     LazyJsonConfigurationSource.resolveGlobalConfigurationFile(configuration), options.apply());
             if (!result.changed()) {
-                System.out.println("Sandbox defaults already initialized: " + result.path());
+                stdout.stream().println("Sandbox defaults already initialized: " + result.path());
             } else if (!options.apply()) {
-                System.out.println("Preview only; no files changed. Global configuration: " + result.path());
-                System.out.println("Sandbox defaults: " + result.defaultsJson());
-                System.out.println("Apply with: yca sandbox init --sandbox-init-apply true");
+                stdout.stream().println("Preview only; no files changed. Global configuration: " + result.path());
+                stdout.stream().println("Sandbox defaults: " + result.defaultsJson());
+                stdout.stream().println("Apply with: yca sandbox init --sandbox-init-apply true");
             } else {
                 if (result.backup() != null) {
-                    System.out.println("Backup: " + result.backup());
+                    stdout.stream().println("Backup: " + result.backup());
                 }
-                System.out.println("Initialized sandbox defaults: " + result.path());
+                stdout.stream().println("Initialized sandbox defaults: " + result.path());
             }
         } catch (final IOException e) {
             throw new UncheckedIOException("Cannot initialize sandbox configuration: " + e.getMessage(), e);

@@ -18,6 +18,19 @@
     <!-- Order metadata generation in the reactor without exposing companion commands to CLI discovery. -->
     <dependency>
       <groupId>io.yupiik.ai</groupId>
+      <artifactId>coding-agent-bestie</artifactId>
+      <version>${project.version}</version>
+      <type>pom</type>
+      <scope>provided</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
       <artifactId>notifications-service</artifactId>
       <version>${project.version}</version>
       <type>pom</type>
@@ -80,6 +93,12 @@
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- Direct configuration binding assertions inspect the records' build-time JSON annotations. -->
+    <dependency>
+      <groupId>io.yupiik.fusion</groupId>
+      <artifactId>fusion-build-api</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>
@@ -356,6 +375,17 @@ if uppercased, dot/hyphens replaced by underscores and leading hyphens/dots remo
                 <module>core</module>
                 <includeEnvironmentNames>true</includeEnvironmentNames>
                 <formatter>definitionlist</formatter>
+                <namePrefix>yca.slashcommands.opendiff.</namePrefix>
+                <output>${project.basedir}/src/main/minisite/content/coding-agent/_partials/generated/configuration-opendiff.adoc</output>
+              </configuration>
+            </preAction>
+            <preAction>
+              <type>io.yupiik.fusion.documentation.DocumentationGenerator</type>
+              <configuration>
+                <urls>${project.basedir}/../coding-agent/core/target/classes/META-INF/fusion/configuration/documentation.json</urls>
+                <module>core</module>
+                <includeEnvironmentNames>true</includeEnvironmentNames>
+                <formatter>definitionlist</formatter>
                 <namePrefix>yca.compaction.gate.</namePrefix>
                 <output>${project.basedir}/src/main/minisite/content/coding-agent/_partials/generated/configuration-compaction-gate.adoc</output>
               </configuration>
@@ -484,8 +514,9 @@ if uppercased, dot/hyphens replaced by underscores and leading hyphens/dots remo
             <preAction>
               <type>io.yupiik.ia.agent.documentation.ConfigurationJsonSchemaGenerator</type>
               <configuration>
-                <excludedRoots>io.yupiik.fusion.jwt.JwtSignerConfiguration,io.yupiik.fusion.jwt.JwtValidatorConfiguration,io.yupiik.maven.knowledge.mcp.configuration.MavenKnowledgeConfiguration,io.yupiik.ia.agent.core.configuration.BootstrapConfiguration,io.yupiik.ai.http.server.HttpHostingConfiguration,io.yupiik.ia.agent.core.cli.CliCommand$CliConf,io.yupiik.ia.agent.core.cli.CodeGraphIndexCommand$CodeGraphIndexConf,io.yupiik.ia.agent.core.cli.RunCommand$RunConf,io.yupiik.ia.agent.tui.TuiCommand$TuiConf,io.yupiik.ia.agent.github.configuration.GithubBotConfiguration,io.yupiik.ia.agent.github.command.PollCommand$Options,io.yupiik.ia.agent.github.command.CacheMaintenanceCommand$Options,io.yupiik.ia.agent.github.command.WorkerCommand$Options,io.yupiik.ia.agent.github.command.ListCommand$Options,io.yupiik.ia.agent.github.command.ShowCommand$Options,io.yupiik.ia.agent.github.command.CreateCommand$Options,io.yupiik.ia.agent.github.command.RetryCommand$Options,io.yupiik.ia.agent.github.command.DeleteCommand$Options,io.yupiik.ia.agent.github.command.PurgeCommand$Options,io.yupiik.ia.agent.github.command.CleanupCommand$Options,io.yupiik.ia.agent.github.configuration.GithubExecutorConfiguration,io.yupiik.ia.agent.github.configuration.AgentContextConfiguration,io.yupiik.ia.agent.github.configuration.ContextConfiguration,io.yupiik.ia.agent.github.configuration.FixConfiguration,io.yupiik.ia.agent.github.configuration.PromptConfiguration,io.yupiik.ia.agent.github.configuration.ReviewPresentationConfiguration,io.yupiik.ia.agent.slack.command.TaskOptions,io.yupiik.ia.agent.slack.configuration.SlackExecutorConfiguration,io.yupiik.ia.agent.slack.configuration.SlackProviderConfiguration,io.yupiik.ia.agent.slack.configuration.SlackPrompts,io.yupiik.fusion.a2a.configuration.A2AConfiguration,io.yupiik.fusion.mcp.configuration.MCPConfiguration</excludedRoots>
+                <excludedRoots>io.yupiik.fusion.jwt.JwtSignerConfiguration,io.yupiik.fusion.jwt.JwtValidatorConfiguration,io.yupiik.maven.knowledge.mcp.configuration.MavenKnowledgeConfiguration,io.yupiik.ia.agent.core.configuration.BootstrapConfiguration,io.yupiik.ia.agent.core.configuration.OpenTelemetryConfiguration,io.yupiik.ai.http.server.HttpHostingConfiguration,io.yupiik.ia.agent.core.cli.CliCommand$CliConf,io.yupiik.ia.agent.core.cli.CodeGraphIndexCommand$CodeGraphIndexConf,io.yupiik.ia.agent.core.cli.RunCommand$RunConf,io.yupiik.ia.agent.tui.TuiCommand$TuiConf,io.yupiik.ia.agent.github.configuration.GithubBotConfiguration,io.yupiik.ia.agent.github.command.PollCommand$Options,io.yupiik.ia.agent.github.command.CacheMaintenanceCommand$Options,io.yupiik.ia.agent.github.command.WorkerCommand$Options,io.yupiik.ia.agent.github.command.ListCommand$Options,io.yupiik.ia.agent.github.command.ShowCommand$Options,io.yupiik.ia.agent.github.command.CreateCommand$Options,io.yupiik.ia.agent.github.command.RetryCommand$Options,io.yupiik.ia.agent.github.command.DeleteCommand$Options,io.yupiik.ia.agent.github.command.PurgeCommand$Options,io.yupiik.ia.agent.github.command.CleanupCommand$Options,io.yupiik.ia.agent.github.configuration.GithubExecutorConfiguration,io.yupiik.ia.agent.github.configuration.AgentContextConfiguration,io.yupiik.ia.agent.github.configuration.ContextConfiguration,io.yupiik.ia.agent.github.configuration.FixConfiguration,io.yupiik.ia.agent.github.configuration.PromptConfiguration,io.yupiik.ia.agent.github.configuration.ReviewPresentationConfiguration,io.yupiik.ia.agent.slack.command.TaskOptions,io.yupiik.ia.agent.slack.configuration.SlackExecutorConfiguration,io.yupiik.ia.agent.slack.configuration.SlackProviderConfiguration,io.yupiik.ia.agent.slack.configuration.SlackPrompts,io.yupiik.fusion.a2a.configuration.A2AConfiguration,io.yupiik.fusion.mcp.configuration.MCPConfiguration</excludedRoots>
                 <partialOutput>content/coding-agent/_partials/generated/configuration.jsonschema.json</partialOutput>
+                <bestieMetadataDir>${project.basedir}/../coding-agent/extensions/bestie/target/classes</bestieMetadataDir>
               </configuration>
             </preAction>
             <preAction>
@@ -676,7 +707,9 @@ if uppercased, dot/hyphens replaced by underscores and leading hyphens/dots remo
                   io.yupiik.ai.http.server.HttpHostingConfiguration,
                   io.yupiik.ia.agent.core.configuration.BootstrapConfiguration,
                   io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration,
+                  io.yupiik.ia.agent.core.configuration.InteractiveLoginConfiguration,
                   io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration,
+                  io.yupiik.ia.agent.core.configuration.OpenTelemetryConfiguration,
                   io.yupiik.ia.agent.core.configuration.ProviderBudgetConfiguration,
                   io.yupiik.ia.agent.tui.TuiConfiguration,
                   io.yupiik.ia.agent.bot.feedback.BotFeedbackConfiguration,
@@ -705,6 +738,12 @@ if uppercased, dot/hyphens replaced by underscores and leading hyphens/dots remo
           <target>${project.build.directory}/site</target>
         </configuration>
         <dependencies>
+          <!-- The tools SNAPSHOT consumes the newer Handlebars helper API. -->
+          <dependency>
+            <groupId>io.yupiik.fusion</groupId>
+            <artifactId>fusion-handlebars</artifactId>
+            <version>${fusion.version}</version>
+          </dependency>
           <dependency>
             <groupId>io.yupiik.maven</groupId>
             <artifactId>asciidoc-java</artifactId>
@@ -727,21 +766,32 @@ if uppercased, dot/hyphens replaced by underscores and leading hyphens/dots remo
         </executions>
       </plugin>
       <plugin>
-        <groupId>org.codehaus.mojo</groupId>
-        <artifactId>exec-maven-plugin</artifactId>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
         <executions>
+          <execution>
+            <id>default-test</id>
+            <configuration>
+              <excludes>
+                <exclude>**/SiteAcceptanceTest.java</exclude>
+              </excludes>
+            </configuration>
+          </execution>
           <execution>
             <id>verify-rendered-site</id>
             <goals>
-              <goal>java</goal>
+              <goal>test</goal>
             </goals>
             <phase>verify</phase>
             <configuration>
-              <mainClass>io.yupiik.ia.agent.documentation.SiteAcceptance</mainClass>
-              <classpathScope>test</classpathScope>
-              <arguments>
-                <argument>${project.build.directory}/site</argument>
-              </arguments>
+              <includes>
+                <include>**/SiteAcceptanceTest.java</include>
+              </includes>
+              <systemPropertyVariables>
+                <siteAcceptance.directory>${project.build.directory}/site</siteAcceptance.directory>
+              </systemPropertyVariables>
+              <failIfNoTests>true</failIfNoTests>
+              <reportsDirectory>${project.build.directory}/site-surefire-reports</reportsDirectory>
             </configuration>
           </execution>
         </executions>

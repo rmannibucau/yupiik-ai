@@ -23,16 +23,17 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record GitProcessorOutputConfiguration(
         @Property(
                 defaultValue = "true",
-                documentation = "Enable the git output processor. When false it behaves as identity (passthrough).")
+                documentation =
+                        "Shorten Git command output before sending it to the model. On by default; turn off to leave output unchanged "
+                                + "by this filter.")
         boolean enabled,
 
         @Property(
                 defaultValue = "8192",
                 documentation =
-                        "Raw blob budget (git show <rev>:<path>), in characters. Above it the dump is windowed to a "
-                                + "head cut at the last line boundary plus a tail-recovery hint (user-run "
-                                + "`git show '<rev>:<path>' | sed -n 'N,$p'`, never a second git call). "
-                                + "0 disables windowing: the output is passed through byte-identical.")
+                        "Maximum characters to keep from `git show <rev>:<path>` before showing only the initial complete lines and a "
+                                + "hint for reading the rest. Defaults to 8,192. `0` keeps the full content. YCA does not run a second Git "
+                                + "command.")
         int maxBlobBytes) {
 
     /** @return maxBlobBytes value with the record default when the config resolved 0 from an absent entry. */

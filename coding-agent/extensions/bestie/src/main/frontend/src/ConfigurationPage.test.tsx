@@ -1,0 +1,223 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ConfigurationPage } from './ConfigurationPage';
+import type { ConfigurationDraft } from './configuration';
+
+const capability = 'b'.repeat(43);
+const initial: ConfigurationDraft = {
+  revision: 'r1', baseWritable: true, basePath: '/private/base.json', overlayPath: '/private/overlay.json',
+  base: { bestie: { monitoring: { refreshInterval: 'PT8S' } } },
+  overlay: { bestie: { reports: { maxStoredReports: 5 } }, other: { futureField: ['keep', 1] } },
+};
+let container: HTMLDivElement;
+let root: Root;
+let calls: { path: string; method: string; body: unknown }[];
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  calls = [];
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+async function render(backend: (path: string) => Response) {
+  vi.stubGlobal('fetch', vi.fn(async (url: URL, init: RequestInit) => {
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.search + url.hash).toBe('');
+    expect(url.href).not.toContain(capability);
+    expect(init).toMatchObject({ cache: 'no-store', credentials: 'omit', redirect: 'error' });
+    expect(new Headers(init.headers).get('authorization')).toBe(`Bearer ${capability}`);
+    if (init.method === 'POST') { expect(new Headers(init.headers).get('content-type')).toBe('application/json'); }
+    const path = url.pathname.substring('/api/bestie'.length);
+    calls.push({ path, method: init.method!, body: init.body ? JSON.parse(String(init.body)) : undefined });
+    return backend(path);
+  }));
+  await act(async () => root.render(<ConfigurationPage capability={capability} onAccessLost={vi.fn()} />));
+}
+
+const button = (text: string) => [...container.querySelectorAll('button')].find(item => item.textContent === text)!;
+const click = async (text: string) => act(async () => button(text).click());
+const select = (name: string) => [...container.querySelectorAll('select')].find(field => field.labels?.[0]?.firstChild?.textContent === name)!;
+async function choose(name: string, value: string) {
+  await act(async () => {
+    const field = select(name);
+    field.value = value;
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+const textarea = () => container.querySelector('textarea')!;
+async function editJson(value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea(), value);
+    textarea().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('round-trips Guided and JSON across both layers, then previews and explicitly confirms the exact draft', async () => {
+  const overlay = { ...initial.overlay, bestie: { reports: { maxStoredReports: 5, enabled: true } }, custom: { flag: true } };
+  const base = { bestie: { monitoring: { refreshInterval: 'PT5S' } } };
+  await render(path => {
+    if (path === '/configuration/preview') { return Response.json({ ...initial, base, overlay, restartNotice: 'Restart to apply.' }); }
+    if (path === '/configuration/save') { return Response.json({ ...initial, base, overlay, revision: 'r2', restartNotice: 'Restart to apply.' }); }
+    return Response.json(initial);
+  });
+  expect(container.textContent).toContain(initial.basePath);
+  expect(container.textContent).toContain(initial.overlayPath);
+  expect(calls).toEqual([{ path: '/configuration', method: 'GET', body: undefined }]);
+
+  await click('JSON');
+  await editJson(JSON.stringify({ ...initial.overlay, custom: { flag: true } }));
+  await click('Guided');
+  await choose('Report generation', 'true');
+  await click('JSON');
+  expect(JSON.parse(textarea().value)).toEqual(overlay);
+
+  await choose('Document', 'base');
+  await click('Guided');
+  expect(select('Activity refresh interval').selectedOptions[0].textContent).toBe('Custom: PT8S');
+  await choose('Activity refresh interval', 'PT5S');
+  expect(button('Confirm and save configuration')).toBeUndefined();
+  await click('Preview changes');
+  const change = { revision: 'r1', base, overlay };
+  expect(calls[1]).toEqual({ path: '/configuration/preview', method: 'POST', body: change });
+  expect(calls).toHaveLength(2);
+  expect(container.textContent).toContain('Restart to apply.');
+  expect(container.textContent).toContain('"refreshInterval": "PT5S"');
+  await click('Confirm and save configuration');
+  expect(calls[2]).toEqual({ path: '/configuration/save', method: 'POST', body: { ...change, confirm: true } });
+  expect(container.textContent).toContain('Configuration saved. Restart to apply.');
+  await click('Preview changes');
+  expect(calls[3].body).toMatchObject({ revision: 'r2' });
+});
+
+it('keeps an inherited base read-only and preserves invalid JSON while preventing preview', async () => {
+  await render(() => Response.json({ ...initial, baseWritable: false }));
+  await choose('Document', 'base');
+  expect(select('Activity refresh interval').closest('fieldset')?.disabled).toBe(true);
+  await click('JSON');
+  expect(textarea().readOnly).toBe(true);
+  await choose('Document', 'overlay');
+  expect(textarea().readOnly).toBe(false);
+  await editJson('[]');
+  await click('Guided');
+  expect(container.textContent).toContain('Your draft has been kept');
+  await click('Preview changes');
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe('Overlay must be a valid JSON object.');
+  expect(calls).toHaveLength(1);
+  await click('JSON');
+  expect(textarea().value).toBe('[]');
+  await editJson('{}');
+  await click('Preview changes');
+  expect(calls[1].body).toEqual({ revision: 'r1', base: initial.base, overlay: {} });
+});
+
+it('invalidates preview on edit and requires a read after a stale save without retrying it', async () => {
+  let revision = 'r1';
+  await render(path => {
+    if (path === '/configuration/save') { revision = 'r2'; return new Response(null, { status: 409 }); }
+    return Response.json({ ...initial, revision });
+  });
+  await click('Preview changes');
+  await choose('Report generation', 'false');
+  expect(button('Confirm and save configuration')).toBeUndefined();
+  await click('Preview changes');
+  await click('Confirm and save configuration');
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain('Configuration changed on disk');
+  expect(button('Preview changes').disabled).toBe(true);
+  expect(calls.map(call => call.path)).toEqual(['/configuration', '/configuration/preview', '/configuration/preview', '/configuration/save']);
+  await click('Reload and discard draft');
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toMatchObject({ revision: 'r2' });
+});
+
+it('looks up provider field help from the published schema without another request', async () => {
+  await render(() => Response.json(initial));
+  const query = container.querySelector<HTMLInputElement>('input[type=search]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(query, 'provider.providers[].contextWindow');
+    query.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(container.querySelector('dt')?.textContent).toBe('provider.providers[].contextWindow');
+  expect(calls).toHaveLength(1);
+});
+
+it('previews staged provider and learning changes across layers without reading JSON or granting consent', async () => {
+  const provider = ['provider', 'defaultProvider'];
+  const cost = ['bestie', 'providerOverrides', 'custom', 'enforceCostBudget'];
+  const route = ['bestie', 'learning', 'modelRef'];
+  const unset = { state: 'unset' } as const;
+  const choices = (path: string[], label: string, value: string | boolean, option: string) => ({
+    path, label, description: 'Draft setting', choices: [{ value, label: option }], base: unset, overlay: unset, effective: unset,
+  });
+
+  const fields = [choices(provider, 'Default provider', 'custom', 'Custom'),
+    choices(cost, 'Custom cost budget', false, 'Ignore'), choices(route, 'Learning route', '$custom/test', 'custom / test')];
+  const stored = { ...initial, guided: { fields, learning: { eligible: false, reason: 'disabled' } } };
+  const withValue = (value: string | boolean) => ({ state: 'value', value } as const);
+  const result = { ...stored, guided: { learning: { eligible: true, reason: 'ready' }, fields: [
+    { ...fields[0], base: withValue('custom'), effective: withValue('custom') },
+    { ...fields[1], overlay: withValue(false), effective: withValue(false) },
+    { ...fields[2], overlay: withValue('$custom/test'), effective: withValue('$custom/test') },
+  ] }, restartNotice: 'Restart to apply.' };
+  await render(path => Response.json(path.endsWith('/preview') ? result : path.endsWith('/save') ? { ...result, revision: 'r2' } : stored));
+  await choose('Document', 'base');
+  await choose('Default AI provider', 'choice-0');
+  await choose('Document', 'overlay');
+  await choose('Custom cost budget', 'choice-0');
+  await choose('AI provider and model for learning', 'choice-0');
+  expect(calls).toHaveLength(1);
+  await click('Preview changes');
+  const change = { revision: 'r1', edits: [
+    { layer: 'base', path: provider, op: 'set', value: 'custom' },
+    { layer: 'overlay', path: cost, op: 'set', value: false },
+    { layer: 'overlay', path: route, op: 'set', value: '$custom/test' },
+  ] };
+  expect(calls.at(-1)?.body).toEqual(change);
+  const review = container.querySelector('[aria-label="Configuration preview"]')!;
+  expect(review.textContent).toContain('Shared defaults');
+  expect(review.textContent).toContain('Bestie settings');
+  expect(review.textContent).toContain('Bestie will use: Ignore');
+  expect(review.textContent).toContain('Learning settings pass the check');
+  expect(review.textContent).toContain('Permission is a separate step.');
+  expect(review.querySelectorAll('details[open]')).toHaveLength(0);
+  await click('Cancel preview');
+  expect(calls).toHaveLength(2);
+  await click('Preview changes');
+  await click('Confirm and save configuration');
+  expect(calls.at(-1)).toMatchObject({ path: '/configuration/save', body: { ...change, confirm: true } });
+  expect(container.textContent).toContain('Configuration saved. Restart to apply.');
+});
+
+it('connects a provider and selects it for learning in one draft without revealing its key', async () => {
+  const stored = { ...initial, guided: { fields: [], learning: { eligible: false, reason: 'disabled' },
+    creation: { apiFlavors: ['COMPLETIONS'], dataPolicies: ['approved'] } } };
+  await render(() => Response.json(stored));
+  const form = container.querySelector('form')!;
+  const input = (name: string) => form.querySelector<HTMLInputElement>(`input[name=${name}]`)!;
+  input('id').value = 'my-ai';
+  input('model').value = 'my-model';
+  input('baseUrl').value = 'https://api.example.com/v1';
+  input('apiKey').value = 'private-test-key';
+  await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  expect(calls).toHaveLength(1);
+  expect(container.textContent).toContain('Connect my-ai using model my-model.');
+  expect(container.textContent).not.toContain('private-test-key');
+  await choose('AI provider and model for learning', 'choice-0');
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toEqual({ revision: 'r1', edits: [
+    { layer: 'overlay', op: 'create', path: ['provider', 'providers', 'my-ai'], value: {
+      model: 'my-model', baseUrl: 'https://api.example.com/v1', apiFlavor: 'COMPLETIONS', apiKey: 'private-test-key',
+    } },
+    { layer: 'overlay', op: 'set', path: ['bestie', 'learning', 'modelRef'], value: '$my-ai/my-model' },
+  ] });
+  expect(container.textContent).not.toContain('private-test-key');
+  expect(calls.some(call => call.path.endsWith('/save'))).toBe(false);
+});

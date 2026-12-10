@@ -4,9 +4,11 @@ import { MarkdownTextPrimitive, type MarkdownTextPrimitiveProps } from '@assista
 import remarkGfm from 'remark-gfm';
 import { remarkCallouts } from '../lib/remarkCallouts';
 import { CodeBlock } from './CodeBlock';
+import { remarkLocalFileLinks } from '../lib/remarkLocalFileLinks';
+import { LocalFileLink } from './LocalFilePreviewProvider';
 
 const components: MarkdownTextPrimitiveProps['components'] = {
-  a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+  a: LocalFileLink,
   CodeHeader: () => null,
   SyntaxHighlighter: ({ code, language }) => <CodeBlock code={code} language={language || undefined} />,
 };
@@ -21,7 +23,7 @@ export function MarkdownContent({ content, variant = 'document' }: {
         className="aui-md"
         containerProps={{ 'data-status': undefined, 'data-variant': variant } as MarkdownTextPrimitiveProps['containerProps']}
         smooth={false}
-        remarkPlugins={[remarkGfm, remarkCallouts]}
+        remarkPlugins={[remarkGfm, remarkCallouts, remarkLocalFileLinks]}
         components={components}
       />
     </TextMessagePartProvider>

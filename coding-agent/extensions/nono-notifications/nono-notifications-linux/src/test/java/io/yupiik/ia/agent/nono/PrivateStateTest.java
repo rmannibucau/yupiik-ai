@@ -18,9 +18,13 @@ package io.yupiik.ia.agent.nono;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -344,7 +348,9 @@ class PrivateStateTest {
                                                     "127.0.0.1",
                                                     ServeCommand.Ui.ZENITY,
                                                     "/usr/bin/notify-send"),
-                                            mapper)
+                                            mapper,
+                                            new Stdout(new PrintStream(OutputStream.nullOutputStream())),
+                                            new Stderr(new PrintStream(OutputStream.nullOutputStream())))
                                     .run());
                     assertTrue(error.getMessage().contains(path.toString()), error.getMessage());
                     assertTrue(error.getMessage().contains("permissions 700"), error.getMessage());

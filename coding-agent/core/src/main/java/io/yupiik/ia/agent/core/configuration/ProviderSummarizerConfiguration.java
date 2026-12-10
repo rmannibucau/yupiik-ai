@@ -28,23 +28,27 @@ public record ProviderSummarizerConfiguration(
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider summarizer chunk cap in chars; a negative value (the default) inherits the global yca.compaction.summarizer.chunkChars.")
+                        "Maximum characters in a chunk of history sent to the summarizer. Use 0 to size chunks automatically."
+                                + " Omit it or use a negative value to inherit yca.compaction.summarizer.chunkChars.")
         Integer chunkChars,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider summarizer chunk floor in chars; a negative value (the default) inherits the global yca.compaction.summarizer.minChunkChars.")
+                        "Minimum chunk size in characters when YCA sizes chunks automatically or retries with smaller chunks."
+                                + " Omit it or use a negative value to inherit yca.compaction.summarizer.minChunkChars.")
         Integer minChunkChars,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider summarizer digest cap in chars; a negative value (the default) inherits the global yca.compaction.summarizer.digestChars.")
+                        "Maximum characters carried forward in the running summary between chunks. Use 0 for half the effective"
+                                + " chunk limit. Omit it or use a negative value to inherit yca.compaction.summarizer.digestChars.")
         Integer digestChars,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider per-tool-output cap in chars; a negative value (the default) inherits the global yca.compaction.summarizer.toolOutputChars.")
+                        "Maximum characters of each tool output sent to the summarizer. Use 0 to send it without shortening. Omit"
+                                + " it or use a negative value to inherit yca.compaction.summarizer.toolOutputChars.")
         Integer toolOutputChars) {}

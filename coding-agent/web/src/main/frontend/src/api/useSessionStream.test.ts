@@ -18,6 +18,12 @@ function statusEv(message: string | null, busy?: boolean): WebEvent {
 }
 
 describe('turn throughput', () => {
+  it('preserves identical prompt submission and integration occurrences', () => {
+    for (const type of ['user', 'user-integrated']) {
+      const event = { ...ev(type, 'same prompt'), data: { pendingIntegration: true } };
+      expect(dedupKey(event, 1)).not.toBe(dedupKey(event, 2));
+    }
+  });
   const metrics = (data: Record<string, unknown>): WebEvent => ({ type: 'turn-metrics', sessionId: 's1', data });
   const complete = metrics({ requestTokensPerSecond: 12, tokensPerSecond: 99, serverTokensPerSecond: 30,
     completedRequests: 3, reportedRequests: 1, outputEstimated: true });

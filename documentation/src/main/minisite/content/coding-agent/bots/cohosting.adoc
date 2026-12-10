@@ -61,6 +61,8 @@ Use xref:qualification.adoc[advanced backend qualification] to record deployment
 `bot-runtime` contains the extracted sandbox/attempt/feedback mechanics.
 `bot-gateway` owns public CONNECT `EgressGateway` and neutral provider-only `ProviderServicesGateway`.
 `RestrictedServicesGateway` remains GitHub-domain code with GitHub broker policy.
+`bot-gateway-launcher` is the dedicated service-gateway application for both modes and must never be placed on either dispatcher's classpath.
+It owns the services image and native executable; egress and GitHub source helpers retain their separate entry points and artifacts.
 Slack Docker services use `SlackProviderServices` to prepare the neutral gateway, not a renamed GitHub broker configuration.
 
 Keep public CONNECT deny-by-default, permit only reviewed hosts and ports, and require resolve-once validation of every resolved address before numerical dialing.

@@ -64,6 +64,12 @@ class HttpOriginGuardTest {
         assertTrue(HttpOriginGuard.isValidHost("MYHOST:6060", "myhost"));
         // but a foreign host is still rejected even when a bound host is configured
         assertFalse(HttpOriginGuard.isValidHost("evil.com", "myhost"));
+        assertTrue(HttpOriginGuard.isValidHost("[2001:db8::1]:6060", "2001:db8::1"));
+        assertFalse(HttpOriginGuard.isValidHost("[2001:db8::2]:6060", "2001:db8::1"));
+        assertNull(HttpOriginGuard.rejectIfForeign(mockRequest("myhost:6060", "http://myhost:6060"), "myhost"));
+        assertTrue(HttpOriginGuard.rejectIfForeign(mockRequest("myhost:6060", "http://myhost:6060/path"), "myhost")
+                        .status()
+                == 403);
     }
 
     @Test
@@ -80,6 +86,11 @@ class HttpOriginGuardTest {
 
     @Test
     void foreignOriginsAreRejected() {
+        assertFalse(HttpOriginGuard.isValidOrigin("http:opaque"));
+        assertFalse(HttpOriginGuard.isValidOrigin("http://localhost:6060/path"));
+        assertFalse(HttpOriginGuard.isValidOrigin("http://localhost:6060?query"));
+        assertFalse(HttpOriginGuard.isValidOrigin("http://localhost:6060#fragment"));
+        assertFalse(HttpOriginGuard.isValidOrigin("http://localhost:6060@evil.com"));
         assertFalse(HttpOriginGuard.isValidOrigin("http://evil.com"));
         assertFalse(HttpOriginGuard.isValidOrigin("https://evil.com:443"));
         assertFalse(HttpOriginGuard.isValidOrigin("http://10.0.0.1"));
@@ -91,6 +102,11 @@ class HttpOriginGuardTest {
 
     @Test
     void portOnlyHostFormIsRejected() {
+        assertFalse(HttpOriginGuard.isValidHost("[::1]attacker", null));
+        assertFalse(HttpOriginGuard.isValidHost("localhost:65536", null));
+        assertFalse(HttpOriginGuard.isValidHost("localhost:6060/path", null));
+        assertFalse(HttpOriginGuard.isValidHost("localhost:6060@evil.com", null));
+        assertFalse(HttpOriginGuard.isValidHost("127.999.0.1", null));
         // "localhost:" (empty port) and ":6060" (no host) are not valid host forms
         assertFalse(HttpOriginGuard.isValidHost(":6060", null));
         assertFalse(HttpOriginGuard.isValidHost("localhost:", null));

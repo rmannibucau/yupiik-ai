@@ -57,6 +57,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /** Minimal real HTTP/1.1 + RFC6455 loopback peer; no timing sleeps or external server dependency. */
@@ -81,6 +82,7 @@ final class SlackTransportFixture implements AutoCloseable {
     private final ServerSocket listener = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final ConcurrentLinkedQueue<Socket> sockets = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean jsonClosed = new AtomicBoolean();
     private volatile Function<Request, Response> responder = request -> new Response(200, Map.of(), "{\"ok\":true}");
 
     SlackTransportFixture() throws IOException {
@@ -271,7 +273,13 @@ final class SlackTransportFixture implements AutoCloseable {
                         extended.close();
                     }
                 },
-                json::close,
+                () -> {
+                    // Tests deliberately close the fixture before the enclosing resource scope ends.
+                    // This mapper owns a Fusion container, which must be released exactly once.
+                    if (jsonClosed.compareAndSet(false, true)) {
+                        json.close();
+                    }
+                },
                 () -> assertTrue(failures.isEmpty(), () -> "Fixture failures: " + failures));
     }
 

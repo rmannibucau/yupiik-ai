@@ -1,0 +1,315 @@
+= Bestie Linux user-service lifecycle
+
+The lifecycle API installs only `bestie.service`, supervised as a foreground `bestie serve` process by the Linux user manager.
+It does not create per-task timers, install packages, invoke a shell or sudo, enable lingering, or make model calls.
+The existing `bestie service generate` renderer and its legacy optional learning-timer preview remain unchanged for compatibility; the new installer rejects that optional timer and installs only the coordinator.
+Generation is not installation, installation is not enablement, and systemd active state is not coordinator readiness.
+
+== Choose a launcher
+
+Choose one Bash function below as the `bestie` command for this guide.
+Each function supplies the application's `bestie` command prefix, so the common examples use `bestie tasks list`, not `bestie bestie tasks list`.
+The home and inherited configuration are the same in all three modes.
+
+[cols="1,3",options="header"]
+|===
+|Artifact |What you need
+|Native bundle |Platform-specific `bestie` executable, its shared libraries and the matching `sandbox-helper` in the same directory; no installed JDK is required to launch it.
+|Fat JAR |`coding-agent-bestie-VERSION-fatjar.jar` packages Bestie and its Java runtime dependencies together; run it with Java 25 or a compatible newer JDK.
+|Plain JAR |`coding-agent-bestie-VERSION.jar` contains Bestie itself; Java also needs all runtime dependency JARs on its classpath.
+|===
+
+.Native bundle
+[source,shell]
+----
+BESTIE_NATIVE=/absolute/path/to/release/bestie
+bestie() { "$BESTIE_NATIVE" bestie "$@"; }
+----
+
+.Fat JAR
+[source,shell]
+----
+BESTIE_JAVA=/absolute/path/to/jdk/bin/java
+BESTIE_FAT_JAR=/absolute/path/to/coding-agent-bestie-VERSION-fatjar.jar
+bestie() {
+    "$BESTIE_JAVA" -XX:+UseG1GC -XX:G1PeriodicGCInterval=5000 \
+        -XX:G1PeriodicGCSystemLoadThreshold=40 --enable-native-access=ALL-UNNAMED \
+        -jar "$BESTIE_FAT_JAR" bestie "$@"
+}
+----
+
+.Plain JAR
+From the matching source checkout's root, with the matching reactor dependencies already installed in the Maven repository, generate the runtime classpath:
+
+[source,shell]
+----
+BESTIE_CP_FILE=/absolute/path/to/bestie-runtime.classpath
+mvn -pl coding-agent/extensions/bestie dependency:build-classpath \
+    -DincludeScope=runtime "-Dmdep.outputFile=$BESTIE_CP_FILE"
+
+BESTIE_JAVA=/absolute/path/to/jdk/bin/java
+BESTIE_PLAIN_JAR=/absolute/path/to/coding-agent-bestie-VERSION.jar
+BESTIE_CP="$(cat "$BESTIE_CP_FILE"):$BESTIE_PLAIN_JAR"
+bestie() {
+    "$BESTIE_JAVA" -XX:+UseG1GC -XX:G1PeriodicGCInterval=5000 \
+        -XX:G1PeriodicGCSystemLoadThreshold=40 --enable-native-access=ALL-UNNAMED \
+        -cp "$BESTIE_CP" io.yupiik.fusion.framework.api.main.CliLauncher bestie "$@"
+}
+----
+
+The generated classpath contains machine-local paths: regenerate it in the target environment rather than copying the text alone to another machine.
+It lists dependencies, not Bestie itself, so append the plain JAR as shown.
+
+For all three launchers, point `YCA_BESTIE_HOME` to the private Bestie home and `YCA_CONFIGURATION_JSON` to the chosen base file before running commands such as `bestie configuration`, `bestie tasks list`, or `bestie tui`.
+For a new profile, use the directory and file preparation below regardless of launcher; do not run the installation commands for a plain JAR.
+
+== First systemd installation
+
+Run these steps as the intended owner in a Linux login with a working systemd user manager, without `sudo`.
+Verify the release against the published checksums and put its files in a stable, owner-controlled location.
+Use absolute paths without symlink components.
+Run each step separately and stop on any unexpected result.
+
+The installer supports a native executable or a fat JAR; choose the corresponding array for the examples below.
+The plain JAR can run the same CLI commands (including `bestie serve` in the foreground), but the installer does not accept a separate classpath for the managed unit.
+
+[source,shell]
+----
+launcher=(--native-executable "$BESTIE_NATIVE")
+# Or, for the fat JAR:
+# launcher=(--java-executable "$BESTIE_JAVA" --fat-jar "$BESTIE_FAT_JAR")
+----
+
+[source,shell]
+----
+systemctl --user show-environment >/dev/null
+systemctl --user show bestie.service -p LoadState -p FragmentPath
+# For a fresh install, expect LoadState=not-found and an empty FragmentPath.
+
+umask 077
+export YCA_BESTIE_HOME="$HOME/.yupiik/coding-agent/bestie"
+export YCA_CONFIGURATION_JSON="$HOME/.yupiik/coding-agent/bestie-base.json"
+export YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY="${XDG_RUNTIME_DIR:?Use a systemd user login}"
+export YCA_BESTIE_SERVICE_BUSADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+mkdir -p -- "${YCA_BESTIE_HOME%/*}"
+mkdir -- "$YCA_BESTIE_HOME" # Stop if the home already exists.
+if [ ! -e "$YCA_CONFIGURATION_JSON" ]; then
+    (set -C; printf '{}\n' > "$YCA_CONFIGURATION_JSON")
+fi
+(set -C; printf '{}\n' > "$YCA_BESTIE_HOME/configuration.json")
+
+bestie service install --home "$YCA_BESTIE_HOME" \
+    --base-configuration "$YCA_CONFIGURATION_JSON" "${launcher[@]}"
+----
+
+Check that the preview names the intended executable, home and base configuration before applying it.
+The example uses a dedicated base file rather than altering the global YCA configuration.
+To inherit existing YCA settings instead, point to a compatible file using canonical nested properties and check it with `bestie configuration` before installation.
+
+[source,shell]
+----
+bestie service install --home "$YCA_BESTIE_HOME" \
+    --base-configuration "$YCA_CONFIGURATION_JSON" "${launcher[@]}" --apply true
+bestie service control --action status
+# Expect installed, disabled and inactive.
+
+# Optional: enable automatic activation by the user manager.
+bestie service control --action enable --apply true
+bestie service control --action start --apply true
+bestie service control --action status
+----
+
+Check for `active=active` and authenticated `ready=true`; if readiness is still unknown immediately after start, check `status` again without starting another process.
+Enablement does not start the service or arrange for the user manager to survive logout.
+This example installs the service without authorizing any model calls.
+Before admitting work, review the inherited settings and configure your workload using xref:onboarding.adoc[model-free onboarding].
+
+== Replace an owned installation without resetting data
+
+Keep the same owner, unit directory, Bestie home, and inherited configuration, and reuse the service environment from the initial setup.
+Stage the verified new release at a different absolute path; keep the old release intact rather than overwriting its files.
+Do not run uninstall or recreate the home or its configuration overlay.
+If the existing unit uses `--vault-credential-encrypted`, supply the same reviewed path on both install commands below.
+
+. Using the currently installed binary, run `bestie service control --action status` and then `bestie service control --action stop --apply true`.
+  If stop is refused, leave the old unit and state in place and retry only after resolving the cause; do not use a raw restart or forced stop.
+. Verify that the owned unit is inactive.
+  Take any pre-change data backup while the service and other writers are stopped; the installer's recovery copy covers the unit, not your data, configuration, workspaces or credentials.
+. Point the `bestie` function and `launcher` array at the new release, preview the unit and check that only the intended launcher changes, then apply the owned replacement:
++
+[source,shell]
+----
+bestie service install --home "$YCA_BESTIE_HOME" \
+    --base-configuration "$YCA_CONFIGURATION_JSON" "${launcher[@]}"
+bestie service install --home "$YCA_BESTIE_HOME" \
+    --base-configuration "$YCA_CONFIGURATION_JSON" "${launcher[@]}" \
+    --replace-owned true --apply true
+bestie service control --action status
+----
++
+Replacement reloads the unit definition without starting the service or changing enablement.
+If the replacement is refused or fails, inspect the installed state rather than editing the unit or its ownership manifest to bypass the refusal.
+. With the unit still inactive, reopen admissions explicitly, then start and verify:
++
+[source,shell]
+----
+bestie service control --action resume --apply true
+bestie service control --action start --apply true
+bestie service control --action status
+----
++
+Continue to `start` only if `resume` succeeds, then check authenticated `ready=true` and verify the existing runs and configuration using read-only Bestie commands.
+This procedure preserves existing state at its original paths; it is not a data migration procedure.
+
+== Public composition and parent registration
+
+`io.yupiik.ia.agent.bestie.service.ServiceLifecycle` is constructed by the normally injected `BestieServiceLifecycleProducer` for the resolved private Bestie home.
+Its public constructor takes `(Path userUnitDirectory, Path bestieHome, ServiceInstaller renderer, CommandRunner runner, DrainController drain, HealthProbe health)`.
+The default user-unit directory is `~/.config/systemd/user`, resolved through the injected configuration to an absolute normalized path; trusted installation configuration may select another directory.
+Do not accept installation destinations from tasks, models, imported configuration, or remote controller inputs.
+Construction does not look up a provider, start a coordinator, or contact the service manager.
+The production composition supplies the bounded command runner and a model-free authenticated service-control client bound to the same home-scoped admission gate as the controller and foreground owners.
+Only explicit `bestie serve` starts its private controller control channel; inspection and client construction do not start a controller, listener or provider.
+An absent, stale, forged or unreachable controller still yields unknown readiness and refuses drain rather than guessing evidence.
+The annotated commands are `BestieServiceInstallCommand`, `BestieServiceControlCommand`, and `BestieServiceRemoveCommand`; normal Fusion annotation processing generates their CLI/configuration registrations.
+The existing `ServiceInstaller` remains normally injectable.
+
+The parent supplies these public nested interfaces:
+
+* `CommandRunner.run(List<String> argv)` returns `CommandResult(int exitCode, String output)` and may throw `IOException`.
+Use a bounded local argv-only executor with fixed trusted executable resolution, bounded captured output and execution time, no shell, no sudo, no paid calls, and no implicit retries.
+The production `ServiceCommandRunner` validates a fixed command allowlist and resolves trusted executables without a shell.
+Its default execution timeout is 15 seconds, its reap timeout is one second, and captured output is bounded to 65,536 bytes.
+It uses an explicitly constructed environment, not inherited ambient credentials; construction never starts a command.
+* `HealthProbe.observe()` returns `Health(boolean ready, boolean degraded, String detail)` from a current authenticated coordinator/owner observation for the composed home, not a systemd active flag or a stale status file.
+Return an explicitly unknown/degraded result if readiness cannot be established; do not claim readiness on successful process launch alone.
+Keep `detail` sanitized and secret-free because commands display it.
+* `DrainController.stopAdmissionsAndDrain(Path home)` returns a `DrainLease`, or throws while retaining the persisted admission inhibition and unresolved ownership.
+This adapter must use the authoritative shared admission/ownership machinery for this exact home, across resident and foreground coordinators, manual admissions, schedules, continuations, workers and descendants.
+There is no default adapter based on persisted run statuses.
+
+The drain adapter must first establish an exclusive operation/owner fence against other coordinators and admission paths, persist shutdown transitions, and drain or cancel according to the configured owner policy.
+`DrainLease.currentEvidence()` attests to admissions fencing, persisted transitions, worker drainage, descendant drainage, foreground-resource drainage and resolved ownership only while its fence remains valid.
+Each true fact is a live trusted attestation from the owning supervisor, not a caller-selected CLI boolean.
+The adapter must positively account for worker resource ownership, runtime handoffs, spawned descendants and cleanup, including crash/recovery uncertainty; terminal runs, missing/stale PIDs, an old heartbeat, empty queues and inactive units do not prove drain.
+If the coordinator is absent, the adapter still needs exclusive fenced recovery/ownership reconciliation before it can attest to absence of work.
+A fence must survive stopping the coordinator's service process, for example through an external owner-controlled operation lease and persistent admission inhibition shared by all admission paths.
+The adapter must not hold a journal/configuration lock that would deadlock the coordinator's drain protocol.
+`DrainLease.close()` releases only the operation lease; it must never reopen admission, delete unresolved ownership, discard recovery state or abandon uncertain descendants, on success or failure.
+`start()` does not bypass or clear this inhibition.
+To restart after a clean lifecycle stop, the owner explicitly resumes admissions while the owned unit is inactive, then starts the unit separately.
+If the earlier stop was refused or the unit was accidentally started while fenced, obtain a successful lifecycle stop before attempting resume.
+
+The authenticated drain handler commits the shared admission fence before joining the controller iteration, without holding the OS gate while waiting for the iteration lock.
+The iteration join waits at most one second for synchronous maintenance, delivery and idle-learning work to return before coordinator cancellation and resource verification can proceed.
+A busy or interrupted join leaves the generation fenced and unresolved, sends no successful drain receipt, and can be retried explicitly once that work returns.
+Subsequent controller ticks observe the durable fence and do not start another iteration of work.
+The control listener closes accepted sockets, interrupts its executor and waits at most two seconds for actual handler termination; cancelling a task or interrupting it alone is not join evidence.
+A control callback cannot join its own handler; it revokes the listener and fails immediately without publishing closure, leaving an external owner to retry the join.
+Controller close rejects subsequent ticks before waiting, closes the listener outside the iteration lock, and waits at most one second to acquire that lock before closing coordinator resources.
+An iteration cannot close its own resources reentrantly.
+If a handler or iteration remains pending, controller close retains coordinator ownership instead of releasing it in a `finally` block, and a later explicit close can retry the join.
+These barriers account for synchronous controller iteration and control-handler lifetimes only; they do not attest to untracked asynchronous provider work, worker descendants or sandbox cleanup.
+
+WARNING: Do not register an always-true drain provider to make removal work before the real ownership integration exists.
+
+== API and explicit command adapters
+
+[cols="1,3",options="header"]
+|===
+|API |Behavior
+|`preview(ServiceInstaller.Request)` |Pure render and launcher/home/configuration validation; requires the composed home and no learning interval.
+|`inspect()` |Read-only local ownership inspection, with enabled/active unknown and coordinator not probed; no writes or manager calls.
+|`status()` |Local inspection plus fixed `systemctl --user is-enabled bestie.service` and `is-active` queries for an installed unit, and an independent health observation; never activates.
+|`install(request, replaceOwned)` |Explicit staged verification, private manifest and unit write, then daemon reload; never enables or starts.
+|`enable()` / `disable()` |Explicit user-manager enable/disable only; neither starts nor stops an already running service.
+|`start()` |Explicit user-manager start, then returns a separate current coordinator health observation; an unhealthy result does not imply rollback or worker absence.
+|`stop()` |Stops admissions, obtains trusted drain evidence, stops the unit, then rechecks evidence; preserves unit, data and ownership state.
+|`resume()` |Requires an owned inactive unit and the current closed admission fence with verified worker and foreground closure; reopens admissions without starting or enabling the unit.
+|`remove()` |The same fenced drain and stop, then disable, another evidence check, owned-unit removal and daemon reload; preserves Bestie data/workspaces and private recovery backups.
+|===
+
+The CLI adapters default to dry-run/read-only behavior:
+
+[source,text]
+----
+bestie service install --home /absolute/bestie --base-configuration /absolute/configuration.json --native-executable /absolute/bestie-executable
+bestie service install --home /absolute/bestie --base-configuration /absolute/configuration.json --native-executable /absolute/bestie-executable --apply true
+bestie service control --action inspect
+bestie service control --action status
+bestie service control --action enable --apply true
+bestie service control --action start --apply true
+bestie service control --action stop --apply true
+bestie service control --action resume --apply true
+bestie service control --action disable --apply true
+bestie service remove
+bestie service remove --apply true
+----
+
+For the JVM launcher supply `--java-executable /absolute/java --fat-jar /absolute/bestie-fatjar.jar` instead of `--native-executable`.
+Owned replacement additionally requires `--replace-owned true`.
+`control` accepts only the documented action allowlist; unit names and arbitrary manager arguments are never CLI inputs.
+`remove` is the uninstall adapter; this slice does not add an `uninstall` alias or separate command aliases for each control action.
+The examples describe installed command metadata, not commands executed during implementation or authorization to activate a service.
+
+== Filesystem ownership, failures and recovery
+
+All launcher, home, configuration and destination paths must be absolute, normalized, control-free and without symlink components.
+The renderer validates existing executables, fat JARs and configuration files and uses systemd argument/specifier escaping rather than shell quoting.
+The owner must provision protected credential references in trusted configuration; the lifecycle does not copy configuration, credentials or environment secrets into its manifest or reports.
+Only the renderer's fixed launcher/home/configuration arguments enter the unit.
+The unit directory and Bestie home must belong to the current local owner, and the unit directory must not be writable by other users.
+New directories are created private; `.bestie-service/` must have mode `0700`.
+A bounded set of JVM writer locks serializes independent instances before taking the cooperating-writer file lock under that directory.
+Waiting for the JVM lock is interruptible, and reentrant mutations are refused rather than colliding with an already-held OS lock.
+The private manifest binds the normalized Bestie home, installation directory and exact unit SHA-256 digest.
+An unrelated, edited, symlinked or incomplete unit/manifest pair is refused, including for removal; a generated header alone does not establish ownership.
+Legacy generated or manually installed units are not silently adopted.
+
+Before writing the installed pair, installation runs the injected runner with `systemd-analyze --user verify` on a staged `bestie.service`.
+Unavailable verification is an error, not a silent success or an activation fallback.
+Owned replacement stores a uniquely named recovery copy inside the private metadata directory before replacement.
+Writes flush file content before same-filesystem atomic rename and flush the destination directory afterward.
+Recovery copies are created with mode `0600` and their contents and namespace entries are flushed before replacement or removal proceeds.
+Deletion and rollback also flush the affected unit and metadata directories.
+A file-write or daemon-reload failure attempts to restore the previous pair (or remove a new pair) and reloads again; rollback errors are retained as suppressed exceptions.
+Removal also stores a recovery copy and restores the unit/manifest pair if deletion or reload fails.
+A failed stop/disable/drain leaves the owned files in place, and rollback never restarts, reenables or reopens admissions implicitly.
+Enabled/active manager state may therefore have changed even if an operation failed; inspect it explicitly before deciding what to do next.
+Command output is not copied into failure messages because it may contain sensitive material.
+
+Only the fixed owned unit and its manifest are removed.
+Sessions, configuration, knowledge, run journals, unresolved ownership records, reusable workspaces/clones and unrelated units are not deleted.
+Metadata, lock files and immutable recovery copies are deliberately retained and not automatically expired by this slice.
+Removal refuses uncertain drain even if all stored runs look terminal or the service manager reports inactive.
+
+== Historical source-level qualification
+
+Lifecycle tests use only fake service-manager command runners, with JUnit temporary directories and no model calls.
+Separate control-plane integration tests launch actual fixture JVMs and the private authenticated channel with synthetic resource supervisors; they do not activate systemd or establish real worker-descendant closure.
+They cover preview/inspect/status non-activation, native/JVM quoting, command action injection, invalid paths/symlinks, unrelated/modified units, staged verification, private replacement backups, concurrent independent-instance writers, rollback and rollback errors, manager transport errors, all uncertain drain facts, fence loss after stop, explicit command delegation and data preservation.
+The unchanged generator regression tests are also run.
+Current focused verification uses an offline isolated workspace at `/tmp/bestie-service-current.E0gcVF`, forked Java 25 compilation and forked Maven tests, without touching shared build targets or modifying the dependency seed workspace.
+The workspace copies current source and seeds dependency outputs from `/tmp/bestie-integrated-current.SKZaPx`; the selected reactor then compiles current dependencies and all Bestie main/test sources with normal annotation processing, rather than reusing stale Bestie bindings.
+The service package tests plus `BestieServiceLifecycleProducerTest` and `BestieServiceIntegrationTest` pass: 109 tests, zero failures, errors or skips, including 17 private-channel/subprocess integration tests.
+The subprocess fixture exercises an actual `BestieController`, coordinator ownership, journal and authenticated gate without authorizing any task execution.
+Regression coverage includes a drain refused while idle-learning holds the iteration, an explicit successful retry after it returns, bounded close that retains the controller lifetime lock while an iteration is active, and rejection of a handler joining itself without publishing closure.
+The source-reactor test log is `/tmp/bestie-service-current.E0gcVF/current-reactor-service-tests2.log`; the earlier stale-dependency and test-compilation attempts are retained separately and are not counted as passing tests.
+Unrelated source formatting checks are skipped for the selected reactor; the four service Java files receive a separate scoped Spotless check.
+This qualifies the selected current-source service/bootstrap tests, not the full test suite or a packaged/native release distribution.
+
+The production client, shared gate, explicit controller control-channel lifecycle and authenticated readiness probe are connected for supported positively closed resource paths.
+The tests cover known-empty drain across controller exit, positively attested synthetic generation closure, independent foreground owners, committed admission fences, busy cross-process ownership, replay/wrong revision, replaced gate/controller inodes and forged/stale/unreachable peers.
+Unconfirmed worker handoffs, descendants and unreachable foreground owners remain ownership debt and refuse destructive service operations.
+Supported synthetic closure is not qualification of every real sandbox/native backend, and this implementation must not be presented as an end-to-end enabled service distribution.
+These historical source tests did not exercise a real user manager.
+A subsequent packaged-native rehearsal exercised fresh installation, enablement, authenticated start, active-work drain and stop, removal, and a same-path cold restore followed by explicit resume and start in an isolated systemd user manager.
+That rehearsal does not qualify every launcher, credential setup, login-persistence setting or platform.
+
+The two-file unit/manifest update is not a power-loss transaction.
+An interrupted update can leave a mismatched pair, which fails closed and requires owner inspection/recovery from the private backup; no force-adopt or force-remove bypass is supplied.
+The path checks and cooperating lock do not defend against a malicious same-user process ignoring the protocol and swapping directories during an operation.
+Use an owner-controlled local filesystem, not an untrusted/shared writable destination.
+User-manager login availability and logout persistence remain owner-managed; no automatic lingering is configured.
+Unit hardening is defense in depth, not a qualified task sandbox.

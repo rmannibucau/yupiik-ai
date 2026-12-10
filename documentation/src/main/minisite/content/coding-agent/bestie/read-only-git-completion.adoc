@@ -1,0 +1,37 @@
+= Read-only Git completion boundary
+
+Read-only Git mediation has separate local-operation, controller-authority, and resource-drain obligations.
+A successful shell exit or a closed bridge alone does not satisfy all three.
+Git writes remain denied by Bestie's Git policy.
+
+== Local operation evidence
+
+The Linux command owner must establish normal completion and successful command-owned cleanup under the existing qualified filesystem and helper restrictions.
+The ordinary offline-command receipt remains limited to offline execution.
+A distinct mediated-local receipt may admit only the exact trusted read-only Git capability, its single private bridge, and its generated environment, without general network authority, task credentials, inherited environment, or additional bridges.
+The receipt matches the capability object supplied at launch, not merely an equal path or environment.
+Only the exact successful Bash operation may retire its own local effect debt.
+A later successful operation cannot clear earlier ambiguous or failed effects.
+
+== Controller authority and drainage
+
+The controller must retain evidence of the actual immutable read-only grants supplied to the embedded proxy for the exact run, attempt, generation, process, and session.
+Receive-pack must be denied before upstream credential resolution or dispatch.
+Pending controller evidence must be durable before handing invocation credentials to the worker.
+Positive read-only qualification additionally requires both proxy and relay drainage, independently of worker-local completion.
+Resource-only drainage receipts cannot be upgraded into read-only effect proof.
+Pending evidence whose live handles were lost remains unresolved after restart.
+
+The authenticated Git-close acknowledgment means closure was requested, not that asynchronous cleanup completed.
+Terminal reconciliation must retain claims while either local completion, controller authority, or positive drainage remains unknown.
+Each continuation requires fresh invocation credentials and its own exact evidence.
+
+== Scope and qualification
+
+Read-only mediation excludes upstream Git mutation through the admitted proxy contract; it does not assert that the upstream server performs no logging, computation, or caching.
+Permitted local clone or fetch output remains governed by the filesystem policy.
+This boundary does not qualify arbitrary networked Bash, write-capable Git grants, additional credentials, integrations, or custom helper executables.
+
+The recorded production-journey diagnostic reached authenticated worker admission, mandatory sandbox execution, a successful local Git read, and upstream write denial, but logical completion remained blocked by missing mediated effect qualification.
+Implementation and focused regression results for the distinct receipts must be joined with that journey before claiming successful end-to-end completion.
+The exact current-source root build and the remaining release-matrix gates are separate obligations.

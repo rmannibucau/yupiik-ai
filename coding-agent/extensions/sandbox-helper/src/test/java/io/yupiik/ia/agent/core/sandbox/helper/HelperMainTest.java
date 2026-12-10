@@ -9,11 +9,15 @@ package io.yupiik.ia.agent.core.sandbox.helper;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.yupiik.ia.agent.core.io.StandardStreamsProducer;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -31,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.AutoClose;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -43,6 +48,11 @@ import org.junit.jupiter.params.provider.MethodSource;
 @Timeout(30)
 @ResourceLock("sandbox-bridge-loopback-3128")
 class HelperMainTest {
+    @AutoClose
+    private final PrintStream output = new PrintStream(OutputStream.nullOutputStream());
+
+    private final Stdout stdout = new Stdout(output);
+
     @TempDir
     Path root;
 
@@ -264,7 +274,7 @@ class HelperMainTest {
                         false));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> SandboxBridge.run("relative.sock", ProcessHandle.current().pid(), Map.of()));
+                () -> SandboxBridge.run("relative.sock", ProcessHandle.current().pid(), Map.of(), stdout));
     }
 
     @Test
@@ -273,11 +283,12 @@ class HelperMainTest {
             assertThrows(
                     IllegalArgumentException.class,
                     () -> SandboxBridge.run(
-                            "/tmp/policy", ProcessHandle.current().pid(), Map.of(port, "/tmp/socket")));
+                            "/tmp/policy", ProcessHandle.current().pid(), Map.of(port, "/tmp/socket"), stdout));
         }
         assertThrows(
                 IllegalArgumentException.class,
-                () -> SandboxBridge.run("/tmp/policy", ProcessHandle.current().pid(), Map.of(18371, "relative")));
+                () -> SandboxBridge.run(
+                        "/tmp/policy", ProcessHandle.current().pid(), Map.of(18371, "relative"), stdout));
     }
 
     @Test
@@ -308,12 +319,13 @@ class HelperMainTest {
         final var bridges = new LinkedHashMap<Integer, String>();
         bridges.put(18371, "/tmp/first.sock");
         bridges.put(18372, "/tmp/second.sock");
+        final var stdout = new StandardStreamsProducer().stdout();
         try {
-            SandboxBridge.run("/tmp/policy.sock", ProcessHandle.current().pid(), bridges);
+            SandboxBridge.run("/tmp/policy.sock", ProcessHandle.current().pid(), bridges, stdout);
             throw new IllegalStateException("Expected occupied-port failure");
         } catch (final BindException expected) {
-            System.out.println("FAILED");
-            System.out.flush();
+            stdout.stream().println("FAILED");
+            stdout.stream().flush();
             System.in.read();
         } catch (final Throwable failure) {
             throw new IllegalStateException(failure);
@@ -361,6 +373,12 @@ class HelperMainTest {
                                 .toURI())
                         + File.pathSeparator
                         + Path.of(HelperMainTest.class
+                                .getProtectionDomain()
+                                .getCodeSource()
+                                .getLocation()
+                                .toURI())
+                        + File.pathSeparator
+                        + Path.of(Stdout.class
                                 .getProtectionDomain()
                                 .getCodeSource()
                                 .getLocation()

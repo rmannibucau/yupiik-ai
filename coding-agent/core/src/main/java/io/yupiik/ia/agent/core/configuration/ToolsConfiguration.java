@@ -17,70 +17,130 @@ package io.yupiik.ia.agent.core.configuration;
 
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import java.util.List;
 
 @JsonModel
 public record ToolsConfiguration(
-        @Property(documentation = "Embedded (built-in) tools settings.")
+        @Property(documentation = "Which built-in tools YCA makes available to the agent.")
         BuiltinToolsConfiguration builtin,
 
-        @Property(documentation = "Subagent catalog and model-routing allowlists.")
+        @Property(documentation = "Which agents and model routes the `spawn_subagent` tool can use.")
         SpawnSubagentToolConfiguration spawnSubagent,
 
-        @Property(documentation = "Web search tool settings.")
+        @Property(documentation = "Search providers and defaults for the `websearch` tool.")
         WebSearchConfiguration websearch,
 
-        @Property(documentation = "manage_context tool settings (model-driven context management).")
+        @Property(
+                documentation = "Whether the model can use `manage_context` to shorten or reduce conversation history.")
         ManageContextToolConfiguration manageContext,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Run consecutive read-only tool calls of a single model reply concurrently on virtual threads"
-                                + " (eg. parallel read/grep batches). State-changing tools stay sequential and the"
-                                + " message order always follows the model's call order. Set to false for fully"
-                                + " sequential tool execution.")
+                        "Run consecutive read-only calls from one model reply in parallel. On by default. Calls that can change state "
+                                + "stay sequential, and results are recorded in the original call order. Turn off to run every tool call "
+                                + "sequentially.")
         boolean parallelReadonly,
 
         @Property(
                 defaultValue = "65536",
                 documentation =
-                        "Maximum characters of a bash command output kept in the transcript (and returned to the model);"
-                                + " beyond it the output is truncated with a marker. Mirrors opencode's ~50 KiB tool-output"
-                                + " cap (64 KiB default keeps a little headroom) so a verbose test/build log cannot bloat"
-                                + " every later LLM turn (see also optimize.logNoise for framework log filtering).")
+                        "Maximum characters of shell command output kept in the transcript and returned to the model. Defaults to "
+                                + "65,536 characters; longer output is truncated with a marker. See `optimize.logNoise` to filter repetitive "
+                                + "logs.")
         int maxOutputChars,
 
         @Property(
                 defaultValue = "3",
                 documentation =
-                        "Doom-loop success threshold, for the models that do not set a per-model behavior or per-provider"
-                                + " tuning repeatSuccessThreshold: the maximum number of identical tool calls (same tool + same"
-                                + " normalized arguments) whose result succeeded AND carried no new information (identical"
-                                + " output, ignoring embedded dates/timestamps) before the next one is refused with a"
-                                + " strategy-change directive. A failing call is never counted (it is a legitimate retry), and an"
-                                + " interleaved failure or productive round resets the streak. 0 disables the guard entirely.")
+                        "Maximum consecutive successful repeats of the same tool and equivalent arguments with no change in output, "
+                                + "ignoring dates and timestamps. Defaults to 3; YCA refuses the next repeat and asks the model to change "
+                                + "strategy. Failures or new information reset the count. `0` disables the guard. Model or provider settings can "
+                                + "override it.")
         int repeatSuccessThreshold,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "When enabled, the code_resolve tool also appends its short Maven artifact-knowledge note"
-                                + " (which dependency provides the symbol, read with maven_knowledge_content) when the"
-                                + " symbol was found in the local code graph. Disabled by default: with graph hits the"
-                                + " note is skipped to keep resolve output lean. Requires the Maven repository knowledge"
-                                + " feature to be enabled.")
+                        "Include a Maven dependency documentation hint in `code_resolve` even when the local source index finds the "
+                                + "symbol. Off by default. Requires Maven repository knowledge to be enabled.")
         boolean alwaysSuggestMavenKnowledge,
 
         @Property(
                 documentation =
-                        "Which shell binary the bash tool launches with `-c`. When unset or `auto` (default) it uses a"
-                                + " real bash when one is found in the well-known locations (/bin/bash, /usr/bin/bash)"
-                                + " so the model can rely on bash-isms (PIPESTATUS, ${VAR:-x}, [[ ]], =~ ...) that a"
-                                + " minimal /bin/sh (dash on Debian/Ubuntu) would reject with 'Bad substitution'; it"
-                                + " falls back to /bin/sh when no bash is present (alpine, Windows without Git Bash/WSL)."
-                                + " Explicit `bash`, `sh` or `dash` pins the binary; when the pinned one cannot be found"
-                                + " the tool falls back to /bin/sh and reports the deviation in the output.")
+                        "Shell used by the `bash` tool. Unset or `auto` uses Bash from `/bin/bash` or `/usr/bin/bash` if available, "
+                                + "otherwise `/bin/sh`. Set `bash`, `sh`, or `dash` to request a specific shell; if unavailable, YCA reports the "
+                                + "fallback to `/bin/sh` in the output.")
         String shell,
 
-        @Property(documentation = "In-process reimplementation of a safe subset of read-only bash survey commands.")
-        BashOverridesConfiguration bashOverrides) {}
+        @Property(
+                documentation =
+                        "When the shell tool can run supported read-only commands directly inside YCA instead of starting a shell.")
+        BashOverridesConfiguration bashOverrides,
+
+        @Property(
+                defaultValue = "java.util.List.of()",
+                documentation = "Executable tools you define for the agent to call. None are configured by default.")
+        List<CustomToolConfiguration> custom,
+
+        @Property(
+                documentation =
+                        "Time limits and polling for communication with worker processes, separate from custom-tool command timeouts.")
+        WorkerControlConfiguration workerControl) {
+    public ToolsConfiguration {
+        custom = custom == null ? List.of() : List.copyOf(custom);
+        workerControl = workerControl == null ? WorkerControlConfiguration.defaults() : workerControl;
+    }
+
+    public ToolsConfiguration(
+            final BuiltinToolsConfiguration builtin,
+            final SpawnSubagentToolConfiguration spawnSubagent,
+            final WebSearchConfiguration websearch,
+            final ManageContextToolConfiguration manageContext,
+            final boolean parallelReadonly,
+            final int maxOutputChars,
+            final int repeatSuccessThreshold,
+            final boolean alwaysSuggestMavenKnowledge,
+            final String shell,
+            final BashOverridesConfiguration bashOverrides,
+            final List<CustomToolConfiguration> custom) {
+        this(
+                builtin,
+                spawnSubagent,
+                websearch,
+                manageContext,
+                parallelReadonly,
+                maxOutputChars,
+                repeatSuccessThreshold,
+                alwaysSuggestMavenKnowledge,
+                shell,
+                bashOverrides,
+                custom,
+                WorkerControlConfiguration.defaults());
+    }
+
+    public ToolsConfiguration(
+            final BuiltinToolsConfiguration builtin,
+            final SpawnSubagentToolConfiguration spawnSubagent,
+            final WebSearchConfiguration websearch,
+            final ManageContextToolConfiguration manageContext,
+            final boolean parallelReadonly,
+            final int maxOutputChars,
+            final int repeatSuccessThreshold,
+            final boolean alwaysSuggestMavenKnowledge,
+            final String shell,
+            final BashOverridesConfiguration bashOverrides) {
+        this(
+                builtin,
+                spawnSubagent,
+                websearch,
+                manageContext,
+                parallelReadonly,
+                maxOutputChars,
+                repeatSuccessThreshold,
+                alwaysSuggestMavenKnowledge,
+                shell,
+                bashOverrides,
+                List.of());
+    }
+}

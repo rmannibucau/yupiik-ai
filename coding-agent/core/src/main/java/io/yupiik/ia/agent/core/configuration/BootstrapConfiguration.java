@@ -9,18 +9,22 @@ public record BootstrapConfiguration(
         @Property(
                 value = "configuration.json",
                 documentation =
-                        "Global JSON configuration file. When unset, resolves configuration.json under yca.storage.home, or ~/.yupiik/coding-agent. Trusted CLI/environment/system sources only.")
+                        "Path to the user-level JSON configuration file. Unset looks for `configuration.json` under `yca.storage.home` "
+                                + "(default `~/.yupiik/coding-agent`). Set only through trusted CLI, environment, or system configuration.")
         String configurationFile,
 
         @Property(
                 value = "configuration.project.enabled",
                 defaultValue = "true",
                 documentation =
-                        "Load project-local .yca/configuration.json. Set false in trusted CLI/environment/system configuration to ignore project-controlled configuration.")
+                        "Load `.yca/configuration.json` from the project. On by default. Turn it off through trusted CLI, environment, "
+                                + "or system configuration to ignore project-controlled settings.")
         boolean projectEnabled,
 
         @Property(
                 value = "storage.home",
                 documentation =
-                        "Bootstrap storage directory used to locate the global configuration file; supports a leading ~/. Defaults to ~/.yupiik/coding-agent. Trusted CLI/environment/system sources only; distinct from the typed yca.storageHome setting.")
+                        "Directory used at startup to locate the user-level configuration file. Defaults to `~/.yupiik/coding-agent` "
+                                + "and expands a leading `~/`. Set only through trusted CLI, environment, or system configuration. This lookup is "
+                                + "separate from `yca.storageHome`.")
         String storageHome) {}

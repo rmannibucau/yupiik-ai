@@ -19,6 +19,7 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.ModelsResponse;
 import io.yupiik.ia.agent.core.llm.Usage;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -28,6 +29,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class SubagentUsageTracker extends UsageTracker {
     private final UsageTracker parent;
     private final String subagentId;
+    private final AtomicBoolean merged = new AtomicBoolean();
     private final AtomicLong promptTokens = new AtomicLong();
     private final AtomicLong contextInputTokens = new AtomicLong();
     private final AtomicLong completionTokens = new AtomicLong();
@@ -60,15 +62,23 @@ public class SubagentUsageTracker extends UsageTracker {
 
     @Override
     public void recordAuxiliary(final Usage usage) {
-        if (usage == null) {
-            return;
-        }
-        promptTokens.addAndGet(usage.promptTokens());
-        contextInputTokens.addAndGet(usage.contextInputTokens());
-        completionTokens.addAndGet(usage.completionTokens());
-        reasoningTokens.addAndGet(usage.reasoningTokens());
-        cacheReadTokens.addAndGet(usage.cacheReadTokens());
-        requests.incrementAndGet();
+        record(usage);
+    }
+
+    @Override
+    protected void mergeAuxiliaryCounters(
+            final long prompt,
+            final long contextInput,
+            final long completion,
+            final long reasoning,
+            final long cacheRead,
+            final long requestCount) {
+        promptTokens.addAndGet(prompt);
+        contextInputTokens.addAndGet(contextInput);
+        completionTokens.addAndGet(completion);
+        reasoningTokens.addAndGet(reasoning);
+        cacheReadTokens.addAndGet(cacheRead);
+        requests.addAndGet(requestCount);
     }
 
     @Override
@@ -185,6 +195,7 @@ public class SubagentUsageTracker extends UsageTracker {
         optimizedCharsAfter.set(0);
         optimizedTokenSavings.set(0);
         clearAnchor();
+        merged.set(false);
     }
 
     @Override
@@ -223,19 +234,18 @@ public class SubagentUsageTracker extends UsageTracker {
     }
 
     /**
-     * Merges this subagent's usage into parent's auxiliary counters.
+     * Merges this completed subagent's usage into parent's auxiliary counters once per reset.
+     * All child calls and nested merges must have completed before this method is called.
      */
     public void mergeToParent() {
-        if (parent != null) {
-            parent.recordAuxiliary(new Usage(
-                    (int) promptTokens.get(),
-                    (int) completionTokens.get(),
-                    (int) (promptTokens.get() + completionTokens.get()),
-                    (int) cacheReadTokens.get(),
-                    0,
-                    (int) reasoningTokens.get(),
-                    0,
-                    (int) contextInputTokens.get()));
+        if (merged.compareAndSet(false, true)) {
+            parent.mergeAuxiliaryCounters(
+                    promptTokens.get(),
+                    contextInputTokens.get(),
+                    completionTokens.get(),
+                    reasoningTokens.get(),
+                    cacheReadTokens.get(),
+                    requests.get());
             if (optimizedOutputs.get() > 0) {
                 parent.mergeOptimizationCounters(
                         optimizedOutputs.get(),

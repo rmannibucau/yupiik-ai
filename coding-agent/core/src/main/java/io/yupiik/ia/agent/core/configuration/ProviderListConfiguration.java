@@ -26,13 +26,15 @@ public record ProviderListConfiguration(
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "List of OpenAI compatible providers. Each provider has an id used to reference it as $<id>/<model> in model properties.")
+                        "Model providers available to YCA. Use $<id>/<model> to select a specific provider and model. If the list"
+                                + " is empty, YCA creates a provider named default from the settings in this section.")
         List<ProviderConfiguration> providers,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Id of the default provider. When blank or unknown, the first provider in the list wins.")
+                        "ID of the provider to use when no provider is selected. If blank (the default) or unknown, YCA uses the"
+                                + " first provider.")
         String defaultProvider,
 
         // for convenience: when 'providers' is empty these legacy flat scalars (previously at yca.provider.*)
@@ -41,55 +43,67 @@ public record ProviderListConfiguration(
         @Property(
                 defaultValue = "\"https://api.openai.com/v1\"",
                 documentation =
-                        "Convenience shorthand for the default provider base URL (used only when no providers are listed).")
+                        "Endpoint URL for the implicit default provider, used only when no providers are listed. Defaults to"
+                                + " https://api.openai.com/v1.")
         String baseUrl,
 
         @Property(
                 defaultValue = "configuration.get(\"OPENAI_API_KEY\").orElse(\"\")",
                 documentation =
-                        "Convenience shorthand for the default provider API key (used only when no providers are listed). When unset, defaults to OPENAI_API_KEY through configuration; an explicit empty value disables this default.")
+                        "API key for the implicit default provider, used only when no providers are listed. If unset, uses"
+                                + " OPENAI_API_KEY when available; an explicit empty value skips that fallback.")
         String apiKey,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Convenience shorthand for the default provider model (used only when no providers are listed).")
+                        "Chat model for the implicit default provider, used only when no providers are listed. Blank by default;"
+                                + " no model is selected by this setting.")
         String model,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.llm.ApiFlavor.AUTO",
                 documentation =
-                        "Convenience shorthand for the default provider API flavor (used only when no providers are listed).")
+                        "API for the implicit default provider, used only when no providers are listed. Defaults to auto, which"
+                                + " checks the endpoint URL and falls back to Chat Completions.")
         ApiFlavor api,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Convenience shorthand for the default provider context window (used only when no providers are listed). Zero or negative auto-detects it from the provider /v1/models vendor extensions, caches it one day per provider and model and falls back to 32000.")
+                        "Total input and output tokens for the implicit default provider, used only when no providers are listed."
+                                + " At 0 or below, YCA tries the provider's model metadata, caches the result for a day and falls back to"
+                                + " 32,000 tokens.")
         int contextWindow,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Convenience shorthand for the default provider output token budget (used only when no providers are listed). Zero or negative auto-detects it from the provider /v1/models max_tokens and falls back to 32000.")
+                        "Output token limit for the implicit default provider, used only when no providers are listed. At 0 or"
+                                + " below, YCA tries the provider's model metadata and falls back to 32,000 tokens before adjusting for the"
+                                + " context size.")
         int outputTokens,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Convenience shorthand for the default provider maximum concurrent in-flight LLM requests (used only when no providers are listed). Zero or negative falls back to the global yca.llm.maxConcurrent; when that is also unset the concurrency is unlimited and adapted from the provider 429 concurrency_limit_exceeded responses.")
+                        "Maximum simultaneous requests for the implicit default provider, used only when no providers are listed."
+                                + " Use 0 or a negative value to inherit yca.llm.maxConcurrent. Without a positive limit, YCA starts without"
+                                + " a fixed cap and can learn one from the provider.")
         int maxConcurrent,
 
         @Property(
                 defaultValue = "300",
                 documentation =
-                        "Convenience shorthand for the default provider timeout (used only when no providers are listed).")
+                        "HTTP request timeout for the implicit default provider, used only when no providers are listed. Defaults"
+                                + " to 300 seconds (5 minutes).")
         int timeoutSeconds,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Convenience shorthand for the default provider base display tone (hex, used only when no providers are listed).")
+                        "Hex color for models on the implicit default provider, used only when no providers are listed. If blank,"
+                                + " YCA derives the color from the provider ID.")
         String color) {
 
     public String resolvedDefaultProvider() {

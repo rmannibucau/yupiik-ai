@@ -28,17 +28,20 @@ public record ProviderBufferConfiguration(
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider buffer trigger percent; a negative value (the default) inherits the global yca.compaction.buffer.percent.")
+                        "Percentage of the full context window to reserve as headroom before automatic compaction. Omit it or use"
+                                + " a negative value to inherit yca.compaction.buffer.percent.")
         Integer percent,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider buffer trigger floor in tokens; a negative value (the default) inherits the global yca.compaction.buffer.minTokens.")
+                        "Minimum headroom to reserve for automatic compaction, in tokens. Omit it or use a negative value to"
+                                + " inherit yca.compaction.buffer.minTokens.")
         Integer minTokens,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider buffer safety cap percent; a negative value (the default) inherits the global yca.compaction.buffer.safetyPercent.")
+                        "Latest point at which automatic compaction can start, as a percentage of the usable window (1 to 100)."
+                                + " Omit it or use a negative value to inherit yca.compaction.buffer.safetyPercent.")
         Integer safetyPercent) {}

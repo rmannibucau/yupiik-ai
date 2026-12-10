@@ -24,39 +24,47 @@ public record HttpClientConfiguration(
         @Property(
                 defaultValue = "java.util.Map.of()",
                 documentation =
-                        "Extra headers, KEY=VALUE, applied to every request sent through the shared HTTP client (webfetch, websearch and MCP over HTTP). A user-agent header set here overrides the default Chrome user-agent.")
+                        "Extra `name=value` headers for shared HTTP requests, including `webfetch`, `websearch`, and HTTP-based MCP "
+                                + "servers. Defaults to no extra headers. A `User-Agent` header replaces YCA's default Chrome user agent.")
         Map<String, String> headers,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Disable TLS certificate validation and hostname verification. Only intended for internal/testing endpoints, use with care.")
+                        "Skip certificate and hostname verification. Off by default. Enable only for controlled test endpoints; this "
+                                + "removes protections against impersonation.")
         boolean disableTlsCheck,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Are cookies enabled client side. Some gateway will need it for routing purpose (and cache reuse).")
+                        "Allow the client to store and send cookies. Off by default. Some gateways use cookies for routing or cache "
+                                + "reuse.")
         boolean enableCookies,
 
-        @Property(defaultValue = "\"HTTP/1.1\"", documentation = "HTTP version to use: HTTP/1.1 or HTTP_2.")
+        @Property(
+                defaultValue = "\"HTTP/1.1\"",
+                documentation = "Preferred HTTP version: `HTTP/1.1` (default) or `HTTP_2`.")
         String version,
 
-        @Property(defaultValue = "30", documentation = "Connect timeout in seconds.")
+        @Property(defaultValue = "30", documentation = "Maximum seconds to establish a connection. Defaults to 30.")
         int connectTimeoutSeconds,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Log every HTTP exchange (method, URL, headers and payload) as a curl-style trace. Only for debugging; the authorization header is redacted.")
+                        "Log HTTP methods, URLs, headers, and payloads in a curl-style trace. Off by default. The authorization header "
+                                + "is masked, but other request data may still be sensitive.")
         boolean debug,
 
         @Property(
                 documentation =
-                        "HTTP proxy settings of the shared client. When host is blank the JDK default proxy selection is kept (http.proxyHost system property, HTTPS_PROXY environment variable, ...). Applies to every request sent through the shared HTTP client: LLM calls, webfetch, websearch, MCP over HTTP and maven repository knowledge lookups.")
+                        "Proxy for the shared HTTP client, including model calls and HTTP tools. If `host` is blank, YCA keeps default "
+                                + "proxy selection rather than installing an explicit proxy.")
         HttpClientProxyConfiguration proxy,
 
         @Property(
                 documentation =
-                        "TLS trust settings of the shared client: optional import of the JVM global trust store plus explicit PEM certificates. Ignored when disableTlsCheck is enabled.")
+                        "Certificates trusted by the shared HTTP client. YCA can use the JVM trust store and add your PEM certificates. "
+                                + "Ignored when `disableTlsCheck` is on.")
         HttpClientCertificateConfiguration certificates) {}

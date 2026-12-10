@@ -1,0 +1,51 @@
+= Standalone report viewer location discovery
+
+The owner report page discovers the actual standalone report viewer through private-home location authority, not a configured URL or a fixed port.
+Configuration and opening the report page never start a listener.
+The owner must explicitly enable report HTTP and run `bestie reports serve` with the actual separate management origin.
+The existing standalone command remains responsible for the listener lifetime and its separately issued report-viewer pairing credential.
+
+== Readiness and identity
+
+Only after the explicitly requested listener has started successfully does the command publish `viewer-control/location` beneath the Bestie home.
+The home and control directory must be owned by the current user and inaccessible to group and other users.
+Control files must also be owner-only regular files with one hard link; symlink paths and unsafe permissions fail closed.
+The bounded registration contains a random instance identity, a location-only secret and the actual literal loopback listener origin.
+The secret is not a report-read capability, a management credential or a viewer pairing credential.
+The stable publication lock coordinates replacement and conditional removal; publication uses atomic replacement.
+
+For each exact report ID, the production management adapter reads a bounded private registration and makes one synchronous, deadline-bounded challenge exchange with `/api/viewer-location` on that listener.
+It does not probe configured URLs, use DNS names, follow redirects, use proxies, start a daemon or schedule background probes.
+A fresh random nonce and domain-separated request/reply HMACs bind the instance, nonce, exact report ID and origin.
+The secret is never sent over HTTP; in particular, no bearer secret is disclosed to a stale port that another listener has rebound.
+Proofs travel only in dedicated headers and are never browser navigation URLs or renderer data.
+The reply must verify against the expected binding and the source inode, containing directory identities and registration must still match after the exchange.
+A file, timestamp, process ID or reachable port alone is never readiness proof.
+The client network deadline is 500 milliseconds, with a 200-millisecond connect ceiling and a 4096-byte response-header ceiling.
+
+Replacing the registration fences replies from the old generation.
+Closing a viewer fences its replies before stopping the listener and only removes the registration if it still owns the published generation and source inode.
+A crash can leave a disposable stale registration; this cannot authenticate an offline listener or a rebound port.
+Unknown, offline, malformed, unsafe or unverified discovery produces `readiness-unknown` without a clickable URL.
+
+== Owner page and report authentication
+
+The production owner report adapter maps `reportId`, `servingStatus` and `viewerUrl` from the trusted location result.
+Only an exactly bound, ready location for a currently published report can produce a link, and the URL path must identify that same report.
+Deleted and expired reports never link even if the viewer is currently ready.
+Discovery cannot read reports, list report metadata, mutate Bestie state or admit work.
+The viewer still requires separate explicit owner pairing, memory-only report credentials, reauthentication after reload and an opaque sandboxed report iframe.
+The existing report authorization, exact-origin checks, content security policy and access-time expiry remain in force.
+Location discovery does not imply execution completion, privacy erasure or termination.
+Report owner deletion and purge retain their existing exact request identity, CAS and durable receipt semantics; missing purge participants still produce an incomplete result.
+
+== Verification
+
+The isolated forked-compiler viewer/location/management/report run passed 82 tests with no failures, errors or skips.
+It includes generated production management composition through real HTTP with model/provider lookup forbidden, exact report identity, authenticated standalone discovery, generation replacement, offline and rebound ports, forged proofs, wrong nonce/report/instance/origin bindings, replayed responses, inode replacement, unsafe permissions and symlink/hard-link refusal.
+The current frontend also passed 52 tests, its TypeScript check and an isolated production build without package installation.
+The focused Linux Firefox 159.0.1 qualification was rerun against that build and the discovery-enabled report server: all eight browser checks and three actual-server viewer regressions passed.
+These are component and browser-boundary results, not complete A-F, cross-platform, power-loss or product-wide privacy-erasure qualification.
+
+The execution workspace was `/tmp/bestie-location-verified.CW3yUt`.
+The parent verification logs are `/tmp/bestie-location-parent-tests.log`, `/tmp/bestie-location-parent-frontend.log`, `/tmp/bestie-location-parent-typescript.log`, `/tmp/bestie-location-parent-frontend-build.log` and `/tmp/bestie-location-parent-firefox.log`.

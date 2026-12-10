@@ -38,7 +38,7 @@ import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCall.FunctionCall;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -1147,15 +1147,22 @@ class ContextManagerTest {
                     .orElseThrow();
             assertTrue(prompt.contains("<prior-summary>"), "a previous summary must anchor the new one");
             assertTrue(prompt.contains("old summary"));
-            final var systemPrompt = String.valueOf(captured.get(0).get(0).content());
-            assertTrue(
-                    systemPrompt.contains("## Objective"),
-                    "the structured template must live in the stable system prompt");
+            final var firstMessage = captured.get(0).get(0);
+            assertEquals("system", firstMessage.role());
+            final var systemPrompt = String.valueOf(firstMessage.content());
             assertTrue(
                     systemPrompt.contains("structured summary"), "the summarizer system prompt must describe the role");
             assertTrue(
-                    systemPrompt.contains("## Work State") && systemPrompt.contains("### Blocked"),
-                    "the full SUMMARY_TEMPLATE must be a fixed system-prompt prefix so it is cache-stable");
+                    systemPrompt.contains("""
+                            ## Objective
+                            ## Continuity Handoff
+                            ### Active Constraints
+                            ### Current Decisions
+                            ### Observed Progress
+                            ### Open Work
+                            ## Relevant Files and Notes
+                            """),
+                    "the structured handoff headings must live in the leading system prompt for cache stability");
         }
     }
 

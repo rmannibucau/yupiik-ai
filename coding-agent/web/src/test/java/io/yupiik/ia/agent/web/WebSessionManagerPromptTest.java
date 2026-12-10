@@ -29,6 +29,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.jsonrpc.impl.JsonRpcMethod;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
@@ -52,6 +53,7 @@ import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
+import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
@@ -135,6 +137,7 @@ class WebSessionManagerPromptTest {
         sessionStore = new FileSessionStore(configuration, mapper, Clock.systemUTC());
         runtimeFactory =
                 new SessionRuntimeFactory(
+                        new SubagentDeliveryBus(),
                         null,
                         null,
                         null,
@@ -178,7 +181,7 @@ class WebSessionManagerPromptTest {
                 configuration,
                 runtimeFactory,
                 new NoopShellRegistry(),
-                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore),
+                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore, null, mapper),
                 turnRunner,
                 sessionStore,
                 new SessionLifecycle(sessionStore),
@@ -542,7 +545,7 @@ class WebSessionManagerPromptTest {
                 null,
                 null,
                 configuration,
-                new WebSlashCommands(registry, null, sessionStore),
+                new WebSlashCommands(registry, null, sessionStore, null, mapper),
                 client,
                 null,
                 null,
@@ -585,9 +588,39 @@ class WebSessionManagerPromptTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acceptedPromptRemovesOnlyTheSessionPreviewEvenWhenQueued(final boolean busy) throws Exception {
+        final var attached = manager.attach("s1");
+        attached.env().session().busy(busy);
+        final var preview = SessionPreview.path(configuration, "s1");
+        Files.createDirectories(preview.getParent());
+        Files.writeString(preview, "previous preview");
+        final var exported = storageHome.resolve("export.html");
+        Files.writeString(exported, "user-owned export");
+        manager.submit("s1", "next real prompt", null).join();
+        assertFalse(Files.exists(preview));
+        assertEquals("user-owned export", Files.readString(exported));
+    }
+
+    @Test
+    void resumeAndSlashCommandsKeepThePreview() throws Exception {
+        manager.attach("s1");
+        final var preview = SessionPreview.path(configuration, "s1");
+        Files.createDirectories(preview.getParent());
+        Files.writeString(preview, "previous preview");
+        manager.submit("s1", null, null).join();
+        manager.submit("s1", "/help", null).join();
+        assertEquals("previous preview", Files.readString(preview));
+    }
+
     @Test
     void freshSubmitBroadcastsAUserEventForThePrompt() {
-        manager.attach("s1");
+        manager.attach("s1").transcript().setFeedbackLabelResolver((identity, user, at) -> {
+            assertNull(at, "submission label must use unknown time");
+            assertTrue(user);
+            return "Configured user (unknown time)";
+        });
 
         manager.submit("s1", "hello there", null);
 
@@ -595,6 +628,9 @@ class WebSessionManagerPromptTest {
         assertNotNull(frame, "a user frame must be broadcast for a fresh submit");
         assertTrue(frame.contains("\"type\":\"user\""), frame);
         assertTrue(frame.contains("\"message\":\"hello there\""), frame);
+        assertTrue(frame.contains("\"pendingIntegration\":true"), frame);
+        assertTrue(frame.contains("\"speakerLabel\":\"Configured user (unknown time)\""), frame);
+        assertFalse(frame.contains("\"startedAt\""), "submission must not invent an integration time");
         // the prompt was handed to the turn runner (not queued)
         assertEquals("hello there", turnRunner.lastPrompt);
         assertEquals(0, manager.queuedPromptCount("s1"));
@@ -603,7 +639,13 @@ class WebSessionManagerPromptTest {
     @Test
     void queuedSubmitBroadcastsAUserEventAndEnqueuesInsteadOfStartingATurn() {
         // mark the session busy (simulating a running turn)
-        manager.attach("s1").env().session().busy(true);
+        final var session = manager.attach("s1");
+        session.env().session().busy(true);
+        session.transcript().setFeedbackLabelResolver((identity, user, at) -> {
+            assertNull(at, "queued submission label must use unknown time");
+            assertTrue(user);
+            return "Queued user (unknown time)";
+        });
 
         manager.submit("s1", "follow up meanwhile", null);
 
@@ -611,6 +653,9 @@ class WebSessionManagerPromptTest {
         assertNotNull(frame, "a user frame must be broadcast for a queued submit");
         assertTrue(frame.contains("\"type\":\"user\""), frame);
         assertTrue(frame.contains("\"message\":\"follow up meanwhile\""), frame);
+        assertTrue(frame.contains("\"speakerLabel\":\"Queued user (unknown time)\""), frame);
+        assertTrue(frame.contains("\"pendingIntegration\":true"), frame);
+        assertFalse(frame.contains("\"startedAt\""), "queueing must not capture an integration time");
         // the turn runner was NOT invoked: the prompt is queued for the next checkpoint
         assertNull(turnRunner.lastPrompt);
         assertEquals(1, manager.queuedPromptCount("s1"));

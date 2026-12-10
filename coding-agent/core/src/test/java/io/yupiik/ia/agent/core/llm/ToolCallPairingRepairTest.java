@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class ToolCallPairingRepairTest {
@@ -144,5 +145,45 @@ class ToolCallPairingRepairTest {
 
     private static ToolCall call(final String id, final String name) {
         return new ToolCall(id, "function", new ToolCall.FunctionCall(name, "{}"), 0);
+    }
+
+    @Test
+    void inverseHttpRejectionIsNarrowlyClassified() {
+        final var text = "No Tool Call Found For Function Call Output with call_id call_1";
+        assertTrue(ToolCallPairingRepair.isPairingRejection(new LlmHttpFailureException(400, text, null)));
+        assertTrue(ToolCallPairingRepair.isPairingRejection(new IOException("LLM request failed (400): " + text)));
+        assertFalse(ToolCallPairingRepair.isPairingRejection(new LlmHttpFailureException(500, text, null)));
+        assertFalse(ToolCallPairingRepair.isPairingRejection(new IOException(text)));
+        assertFalse(ToolCallPairingRepair.isPairingRejection(
+                new LlmHttpFailureException(400, "invalid function call output", null)));
+    }
+
+    @Test
+    void rejectedOutputNeedsAPrecedingSerializedCall() {
+        final var output = Message.tool("late", "result");
+        final var messages = List.of(output, Message.assistant("", List.of(call("late", "read"))));
+        final var body = Map.of(
+                "input",
+                List.of(
+                        Map.of("type", "function_call_output", "call_id", "late"),
+                        Map.of("type", "function_call", "call_id", "late")));
+        assertEquals(List.of(messages.getLast()), ToolCallPairingRepair.dropRejectedOrphanOutputs(messages, body));
+        assertEquals(2, messages.size());
+    }
+
+    @Test
+    void rejectedOutputsMustCorrespondExactlyToSourceToolMessages() {
+        final var messages = List.of(Message.tool("source", "result"));
+        for (final var input : List.of(
+                List.of(Map.of("type", "function_call_output", "call_id", "other")),
+                List.of(Map.of("type", "function_call_output", "call_id", "")),
+                List.of(Map.of("type", "function_call_output", "call_id", " source ")),
+                List.of(Map.of("type", "function_call_output", "call_id", 42)),
+                List.of(Map.of("type", "function_call_output")),
+                List.of(
+                        Map.of("type", "function_call_output", "call_id", "source"),
+                        Map.of("type", "function_call_output", "call_id", "source")))) {
+            assertSame(messages, ToolCallPairingRepair.dropRejectedOrphanOutputs(messages, Map.of("input", input)));
+        }
     }
 }

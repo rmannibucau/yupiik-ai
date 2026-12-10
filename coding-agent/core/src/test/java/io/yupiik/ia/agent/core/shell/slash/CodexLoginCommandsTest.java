@@ -35,7 +35,7 @@ import io.yupiik.ia.agent.core.shell.ShellIO;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ShellSession;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;

@@ -107,6 +107,8 @@ final class UiState {
     /** Last URL surfaced via the frontend (e.g. a Codex login); opened on-demand by Alt+O. */
     volatile String lastExternalUrl;
 
+    volatile String managementMarkdown;
+
     /** Whether the last turn completed: drives the tab-bar done icon until a new turn starts. */
     volatile boolean turnCompleted;
 
@@ -149,6 +151,7 @@ final class UiState {
     volatile boolean completionDismissed;
 
     final SelectionState selection = new SelectionState();
+    volatile FileLinkHitMap fileLinkHitMap = FileLinkHitMap.EMPTY;
     volatile String[][] screenGrid = new String[0][0];
     /** The frozen frame a selection copies from, published once per render tick. */
     volatile SelectionState.SelectionFrame selectionFrame;
@@ -343,6 +346,9 @@ final class UiState {
     volatile String subagentsOverlay = null;
 
     volatile int subagentsScroll;
+    SubagentActivity subagentActivity = new SubagentActivity();
+    String subagentActivitySessionId;
+    boolean subagentActivityVisible;
     volatile String lastCodeBlock;
     /** Pending tool args per name (FIFO), mirroring the core transcript's running tools. */
     final Map<String, ArrayDeque<String>> pendingToolArgs = new HashMap<>();

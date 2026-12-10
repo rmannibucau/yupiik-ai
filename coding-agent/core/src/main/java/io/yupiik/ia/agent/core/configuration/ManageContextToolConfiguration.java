@@ -23,5 +23,6 @@ public record ManageContextToolConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Expose the manage_context tool to the model so it can check its own context usage and request a compaction or a tool-output pruning.")
+                        "Enable the `manage_context` tool so the model can request local pruning or compaction of conversation history. "
+                                + "On by default.")
         boolean enabled) {}

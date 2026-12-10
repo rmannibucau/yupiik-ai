@@ -1,0 +1,355 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.core.tools.custom;
+
+import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
+import io.yupiik.ia.agent.core.tools.ToolContext;
+import io.yupiik.ia.agent.core.tools.ToolDiagnosticException;
+import io.yupiik.ia.agent.core.tools.ToolResult;
+import io.yupiik.maven.knowledge.process.ProcessService;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Executes one trusted executable invocation; neither arguments nor environment values are interpolated. */
+@ApplicationScoped
+public class CustomToolExecutor {
+    private static final String INPUT = "CUSTOM_TOOL_INPUT";
+    private final JsonMapper mapper;
+    private final ProcessService processes;
+
+    public CustomToolExecutor(final JsonMapper mapper, final ProcessService processes) {
+        this.mapper = mapper;
+        this.processes = processes;
+    }
+
+    protected CustomToolExecutor() {
+        this(null, null);
+    }
+
+    public ToolResult execute(
+            final CustomToolConfiguration config, final Map<String, Object> args, final ToolContext context) {
+        try {
+            checkCancelled(context);
+            if (!config.enabled()
+                    || !"simple-json".equals(config.outputProtocol())
+                    || config.timeoutSeconds() < 1
+                    || config.timeoutSeconds() > 3600
+                    || config.maxInputBytes() < 1
+                    || config.maxInputBytes() > 16777216
+                    || config.maxOutputBytes() < 1
+                    || config.maxOutputBytes() > 16777216) {
+                throw failure("INVOCATION_FAILED", "invalid executable configuration");
+            }
+            final var input = input(args, config.maxInputBytes());
+            final var binary = trustedPath(config.binary());
+            final var directory =
+                    config.directory() == null || config.directory().isBlank()
+                            ? context.projectDir()
+                            : trustedPath(config.directory());
+            if (!directory.isAbsolute()) {
+                throw failure("INVOCATION_FAILED", "invalid executable configuration");
+            }
+            final var command = new ArrayList<String>();
+            command.add(binary.toString());
+            command.addAll(config.args());
+            final var builder = new ProcessBuilder(command).directory(directory.toFile());
+            final var environment = builder.environment();
+            environment.clear();
+            if (config.environment() != null) {
+                for (final var name : config.environment().inherit()) {
+                    if (INPUT.equals(name)) {
+                        throw failure("INVOCATION_FAILED", "reserved input environment variable");
+                    }
+                    final var value = System.getenv(name);
+                    if (value != null) {
+                        environment.put(name, value);
+                    }
+                }
+                if (config.environment().set().containsKey(INPUT)) {
+                    throw failure("INVOCATION_FAILED", "reserved input environment variable");
+                }
+                environment.putAll(config.environment().set());
+            }
+            environment.put(INPUT, input);
+            checkCancelled(context);
+            return invoke(builder, config, context);
+        } catch (final ToolDiagnosticException failure) {
+            throw failure;
+        } catch (final RuntimeException | StackOverflowError failure) {
+            throw failure("INVOCATION_FAILED", "could not invoke executable");
+        }
+    }
+
+    /** Monotonic time source, overridable by hosts with a controlled runtime clock. */
+    protected long nanoTime() {
+        return System.nanoTime();
+    }
+
+    private ToolResult invoke(
+            final ProcessBuilder builder, final CustomToolConfiguration config, final ToolContext context) {
+        Process process = null;
+        final var descendants = new HashMap<Long, ProcessHandle>();
+        final var readers = Executors.newVirtualThreadPerTaskExecutor();
+        final var overflow = new AtomicBoolean();
+        final var bytes = new AtomicLong();
+        final var stdout = new ByteArrayOutputStream(Math.min(config.maxOutputBytes(), 8192));
+        final var started = nanoTime();
+        final var budget = TimeUnit.SECONDS.toNanos(config.timeoutSeconds());
+        try {
+            process = builder.start();
+            // Retain ownership even if tracking itself fails.
+            processes.track(process);
+            process.getOutputStream().close(); // input is supplied only through the reserved environment variable
+            final var running = process;
+            final var out = CompletableFuture.runAsync(
+                    () -> drain(running.getInputStream(), stdout, bytes, overflow, config.maxOutputBytes()), readers);
+            final var err = CompletableFuture.runAsync(
+                    () -> drain(running.getErrorStream(), null, bytes, overflow, config.maxOutputBytes()), readers);
+            final var complete = CompletableFuture.allOf(out, err, process.onExit());
+            while (true) {
+                checkCancelled(context);
+                if (overflow.get()) {
+                    throw failure("OUTPUT_LIMIT", "process output exceeds the configured byte limit");
+                }
+                if (nanoTime() - started >= budget) {
+                    throw failure("TIMEOUT", "process exceeded its execution deadline");
+                }
+                if (process.isAlive()) {
+                    process.descendants().forEach(child -> descendants.put(child.pid(), child));
+                }
+                try {
+                    complete.get(10, TimeUnit.MILLISECONDS);
+                    break;
+                } catch (final TimeoutException notFinished) {
+                    // Poll cancellation and the deadline even when a descendant holds a pipe open.
+                }
+            }
+            checkCancelled(context);
+            if (nanoTime() - started >= budget) {
+                throw failure("TIMEOUT", "process exceeded its execution deadline");
+            }
+            if (overflow.get()) {
+                throw failure("OUTPUT_LIMIT", "process output exceeds the configured byte limit");
+            }
+            final var exit = process.exitValue();
+            if (exit != 0) {
+                throw failure("EXIT_NONZERO", "process exited with status " + exit);
+            }
+            try {
+                final var output = StandardCharsets.UTF_8
+                        .newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(stdout.toByteArray()))
+                        .toString();
+                checkExecution(context, started, budget);
+                StrictJsonDocument.validate(output, () -> checkExecution(context, started, budget));
+                checkExecution(context, started, budget);
+                // Strict validation has already limited leading whitespace to JSON whitespace.
+                if (!output.stripLeading().startsWith("{")) {
+                    throw new IllegalArgumentException("Invalid custom tool response");
+                }
+                final var decoded = mapper.fromString(CustomToolOutput.class, output);
+                checkExecution(context, started, budget);
+                final var rendered = render(decoded);
+                checkExecution(context, started, budget);
+                if (rendered.getBytes(StandardCharsets.UTF_8).length > config.maxOutputBytes()) {
+                    throw failure("OUTPUT_LIMIT", "rendered response exceeds the configured byte limit");
+                }
+                checkExecution(context, started, budget);
+                final boolean success = decoded.success();
+                return new ToolResult(
+                        success ? ToolResult.Status.OK : ToolResult.Status.ERROR, rendered, List.of(), success);
+            } catch (final ToolDiagnosticException diagnostic) {
+                throw diagnostic;
+            } catch (final IOException | RuntimeException | StackOverflowError invalid) {
+                throw failure("INVALID_OUTPUT", "stdout must contain exactly one valid UTF-8 simple-json object");
+            }
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw failure("CANCELLED", "process execution was cancelled");
+        } catch (final IOException | ExecutionException failed) {
+            throw failure("INVOCATION_FAILED", "could not invoke executable or read its output");
+        } finally {
+            cleanup(process, descendants, readers);
+        }
+    }
+
+    private String render(final CustomToolOutput output) {
+        var text = output.result() == null ? "" : output.result();
+        if (!output.success() && output.error() != null && !output.error().isEmpty()) {
+            text = output.error() + (text.isEmpty() ? "" : "\n" + text);
+        }
+        final var data = output.data();
+        if (data != null) {
+            final var json = data instanceof String || data instanceof Number || data instanceof Boolean
+                    ? String.valueOf(data)
+                    : mapper.toString(data);
+            text += (text.isEmpty() ? "" : "\n\n") + "```json\n" + json + "\n```";
+        }
+        return text;
+    }
+
+    private String input(final Map<String, Object> args, final int limit) {
+        final var overflow = new AtomicBoolean();
+        final var buffer = new ByteArrayOutputStream(Math.min(limit, 8192)) {
+            @Override
+            public void write(final int value) {
+                check(1);
+                super.write(value);
+            }
+
+            @Override
+            public void write(final byte[] value, final int offset, final int length) {
+                check(length);
+                super.write(value, offset, length);
+            }
+
+            private void check(final int length) {
+                if (length > limit - count) {
+                    overflow.set(true);
+                    throw failure("INPUT_LIMIT", "JSON input exceeds the configured byte limit");
+                }
+            }
+        };
+        try {
+            mapper.write(args, buffer);
+        } catch (final RuntimeException failed) {
+            if (overflow.get()) {
+                throw failure("INPUT_LIMIT", "JSON input exceeds the configured byte limit");
+            }
+            throw failed;
+        }
+        return buffer.toString(StandardCharsets.UTF_8);
+    }
+
+    private void cleanup(
+            final Process process, final Map<Long, ProcessHandle> descendants, final ExecutorService readers) {
+        // Cleanup may reap even when cancellation arrived as an interrupt. Restore the caller's flag afterwards.
+        final var interrupted = Thread.interrupted();
+        try {
+            // Kill before closing pipes: closing a stream while another thread reads it can otherwise block.
+            try {
+                if (process != null) {
+                    processes.dispose(process);
+                }
+            } finally {
+                try {
+                    for (final var child : descendants.values()) {
+                        if (child.isAlive()) {
+                            child.destroyForcibly();
+                        }
+                    }
+                } finally {
+                    // A reparented, unsampled child can still hold a pipe open after disposal.
+                    // Never acquire a pipe's read/close lock on the invocation thread.
+                    if (process != null) {
+                        final var disposed = process;
+                        Thread.startVirtualThread(() -> close(disposed.getInputStream()));
+                        Thread.startVirtualThread(() -> close(disposed.getErrorStream()));
+                        Thread.startVirtualThread(() -> close(disposed.getOutputStream()));
+                    }
+                    readers.shutdownNow();
+                    try {
+                        // Best effort only: incomplete cleanup must not replace TIMEOUT/CANCELLED.
+                        readers.awaitTermination(200, TimeUnit.MILLISECONDS);
+                    } catch (final InterruptedException cancelled) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void drain(
+            final InputStream stream,
+            final ByteArrayOutputStream capture,
+            final AtomicLong bytes,
+            final AtomicBoolean overflow,
+            final int limit) {
+        // The invocation owns these streams. In particular, do not close a pipe on overflow:
+        // that could SIGPIPE the leader before ProcessService snapshots and kills its children.
+        try {
+            final var buffer = new byte[Math.min(8192, limit + 1)];
+            int count;
+            while ((count = stream.read(buffer)) != -1) {
+                if (overflow.get()) {
+                    continue;
+                }
+                if (bytes.addAndGet(count) > limit) {
+                    overflow.set(true);
+                    continue;
+                }
+                if (capture != null) {
+                    capture.write(buffer, 0, count);
+                }
+            }
+        } catch (final IOException failed) {
+            throw failure("INVOCATION_FAILED", "could not read process output");
+        }
+    }
+
+    private Path trustedPath(final String value) {
+        final var expanded = value.startsWith("~/")
+                ? Path.of(System.getProperty("user.home")).resolve(value.substring(2))
+                : Path.of(value);
+        if (!expanded.isAbsolute()) {
+            throw failure("INVOCATION_FAILED", "executable paths must be absolute");
+        }
+        return expanded;
+    }
+
+    private void checkExecution(final ToolContext context, final long started, final long budget) {
+        checkCancelled(context);
+        if (nanoTime() - started >= budget) {
+            throw failure("TIMEOUT", "process exceeded its execution deadline");
+        }
+    }
+
+    private void checkCancelled(final ToolContext context) {
+        if (Thread.currentThread().isInterrupted() || context.isCancelled() || context.isCallCancelled()) {
+            throw failure("CANCELLED", "process execution was cancelled");
+        }
+    }
+
+    private ToolDiagnosticException failure(final String code, final String message) {
+        // Metadata only: never attach process exceptions, input, paths, argv, or output.
+        final var safe = code + ": " + message;
+        return new ToolDiagnosticException(safe, safe);
+    }
+
+    private void close(final AutoCloseable resource) {
+        try {
+            resource.close();
+        } catch (final Exception ignored) {
+            // Disposal already ran; a pipe close failure must not mask the sanitized execution diagnostic.
+        }
+    }
+}

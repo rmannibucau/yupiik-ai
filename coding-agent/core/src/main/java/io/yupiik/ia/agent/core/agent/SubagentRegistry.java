@@ -18,14 +18,18 @@ package io.yupiik.ia.agent.core.agent;
 import static java.util.stream.Collectors.joining;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -36,13 +40,15 @@ import java.util.logging.Logger;
 import java.util.stream.Stream;
 
 @ApplicationScoped
-public class SubagentRegistry {
+public class SubagentRegistry implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(SubagentRegistry.class.getName());
 
     private final CodingAgentConfiguration configuration;
     private final ProviderManager providerManager;
     private final Map<String, SubagentState> subagents = new ConcurrentHashMap<>();
     private final ReentrantLock admissionLock = new ReentrantLock();
+    private boolean closed;
+    private long completedSequence;
     private final Map<String, ConversationTranscript> subagentTranscripts = new ConcurrentHashMap<>();
     /**
      * The effective (provider, model) tuple of a sub-agent, captured when its runner resolves the
@@ -50,16 +56,26 @@ public class SubagentRegistry {
      * what the child actually runs on instead of the process-wide current provider.
      */
     private final Map<String, TranscriptIdentity> transcriptIdentities = new ConcurrentHashMap<>();
+
+    private record CompletedResult(String parentSessionId, SubagentResult result) {}
+
+    private record ResultDelivery(String parentSessionId, long invocation, boolean claimed) {}
+
+    // Small receipts, not summaries: collection can remove state before a delayed runner push.
+    // Guarded by admissionLock and retained independently of the destructive collect API.
+    private final Map<String, ResultDelivery> resultDeliveries = new LinkedHashMap<>();
+
     /**
      * Completed sub-agent results keyed by sub-agent id. Kept separately from {@link #subagents} so
      * {@code collect} can still return a finished result even after the state was LRU-evicted from
      * {@link #subagents} (the {@code get -> collect} race). Bounded (via an insertion-ordered eviction
      * policy) above the state-map bound so a result whose state was just evicted survives a delayed collect.
      */
-    private final Map<String, SubagentResult> completedResults =
-            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+    private final Map<String, CompletedResult> completedResults =
+            // Ownership probes must not reorder foreign results; collection remains insertion-ordered.
+            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, false) {
                 @Override
-                protected boolean removeEldestEntry(final Map.Entry<String, SubagentResult> eldest) {
+                protected boolean removeEldestEntry(final Map.Entry<String, CompletedResult> eldest) {
                     return size() > Math.max(maxCompletedStates(), 64);
                 }
             });
@@ -108,11 +124,17 @@ public class SubagentRegistry {
         return sessionMaxConcurrent;
     }
 
+    /** Administrative switch; session-specific concurrency is checked separately. */
     public boolean enabled() {
         return configuration != null
                 && configuration.subagents() != null
-                && configuration.subagents().enabled()
-                && sessionMaxConcurrent > 0;
+                && configuration.subagents().enabled();
+    }
+
+    /** Whether the root session's effective cap permits sub-agent execution. */
+    public boolean enabled(final SubagentBudget budget) {
+        return enabled()
+                && (budget == null ? sessionMaxConcurrent > 0 : budget.unlimited() || budget.maxConcurrent() > 0);
     }
 
     /** Why a sub-agent spawn was refused, surfaced to the LLM by {@code spawn_subagent}. */
@@ -124,7 +146,10 @@ public class SubagentRegistry {
         /** Target provider already runs N-1 sub-agents (its cap minus the main-session slot). */
         PROVIDER_FULL,
         /** The spawning session already has {@code yca.subagents.maxConcurrent} sub-agents in flight. */
-        SESSION_FULL
+        SESSION_FULL,
+        NOT_RESUMABLE,
+        CONTINUATION_LIMIT,
+        STALE_INVOCATION
     }
 
     /** Admission outcome: the started state, or the reason it was refused (null state). */
@@ -183,12 +208,12 @@ public class SubagentRegistry {
             }
             return startAdmitted(spec, providerId, budget);
         } finally {
-            admissionLock.unlock();
+            unlockAdmission();
         }
     }
 
     private StartResult startAdmitted(final AgentRunSpec spec, final String providerId, final SubagentBudget budget) {
-        if (!enabled()) {
+        if (closed || !enabled(budget)) {
             return new StartResult(null, RefusalReason.DISABLED);
         }
         final var n = providerConcurrency(providerId);
@@ -203,7 +228,7 @@ public class SubagentRegistry {
                 counter.decrementAndGet();
                 return new StartResult(null, RefusalReason.PROVIDER_FULL);
             }
-            final var state = admit(budget, spec, providerKey(providerId));
+            final var state = admit(budget, spec, providerKey(providerId), true);
             if (state == null) {
                 counter.decrementAndGet();
                 return new StartResult(null, RefusalReason.SESSION_FULL);
@@ -211,7 +236,7 @@ public class SubagentRegistry {
             return new StartResult(state, null);
         }
         // unlimited provider (n <= 0): only the session cap applies
-        final var state = admit(budget, spec, providerKey(providerId));
+        final var state = admit(budget, spec, providerKey(providerId), false);
         if (state == null) {
             return new StartResult(null, RefusalReason.SESSION_FULL);
         }
@@ -221,12 +246,23 @@ public class SubagentRegistry {
     /** The per-session permit acquisition + state creation, factored so the caller rolls back the
      * provider reservation when it fails. Returns null when the session budget is exhausted.
      * The budget is stored on the state so {@code complete}/{@code cancel} can release it. */
-    private SubagentState admit(final SubagentBudget budget, final AgentRunSpec spec, final String providerKey) {
+    private SubagentState admit(
+            final SubagentBudget budget,
+            final AgentRunSpec spec,
+            final String providerKey,
+            final boolean providerPermit) {
         if (budget != null && !budget.tryAcquire()) {
             return null;
         }
+        if (budget != null) {
+            retainedConcurrency.accumulateAndGet(budget.maxConcurrent(), Math::max);
+        }
         final var id = UUID.randomUUID().toString();
         final var state = new SubagentState(id, spec, System.currentTimeMillis(), providerKey, budget);
+        state.owner = this;
+        state.admittedBudget = budget;
+        state.providerPermit = providerPermit;
+        state.sessionPermit = budget != null;
         subagents.put(id, state);
         return state;
     }
@@ -259,39 +295,293 @@ public class SubagentRegistry {
 
     /** Releases both limits held by a state (its provider reservation + its session permit). */
     private void release(final SubagentState state) {
-        if (state.providerId() != null) {
+        if (state.providerPermit) {
+            state.providerPermit = false;
             final var counter = providerSubagents.get(state.providerId());
             if (counter != null) {
                 counter.decrementAndGet();
             }
         }
         final var budget = state.subagentBudget();
-        if (budget != null) {
+        if (state.sessionPermit) {
+            state.sessionPermit = false;
             budget.release();
         }
     }
 
     public void complete(final String subagentId, final SubagentResult result) {
-        final var state = subagents.get(subagentId);
-        if (state != null && state.complete(result)) {
-            release(state);
-            completedResults.put(subagentId, result);
+        admissionLock.lock();
+        try {
+            final var state = subagents.get(subagentId);
+            if (state != null) {
+                complete(subagentId, state.invocation(), result);
+            }
+        } finally {
+            unlockAdmission();
         }
+    }
+
+    /** Accepts exactly one completion for the current invocation. */
+    public boolean complete(final String id, final long invocation, final SubagentResult result) {
+        Objects.requireNonNull(result, "result");
+        admissionLock.lock();
+        try {
+            final var state = subagents.get(id);
+            if (state == null || state.invocation() != invocation || state.isDone() || state.terminalPending) {
+                return false;
+            }
+            final var resumable = result.budgetExhausted()
+                    && !state.isCancelled()
+                    && state.resume != null
+                    && state.continues() < maxContinues();
+            final var accepted = result.withInvocation(invocation, resumable);
+            if (!resumable) {
+                finishAfterCleanup(state, accepted);
+            } else {
+                publishCompletion(state, accepted);
+            }
+            return true;
+        } finally {
+            unlockAdmission();
+        }
+    }
+
+    private void publishCompletion(final SubagentState state, final SubagentResult result) {
+        state.completeLocal(result);
+        rememberDelivery(state);
+        state.completionOrder = ++completedSequence;
+        release(state);
+        completedResults.put(state.id(), new CompletedResult(state.parentSessionId(), result));
         cleanup();
+    }
+
+    /** Claim termination under admission, but close retained resources before publishing any terminal outcome. */
+    private void finishAfterCleanup(final SubagentState state, final SubagentResult result) {
+        state.terminalPending = true;
+        final var close = takeRetained(state);
+        runCleanup(() -> {
+            if (close != null) {
+                runCleanup(close);
+            }
+            admissionLock.lock();
+            try {
+                if (state.isCancelled()) {
+                    state.publishCancellation();
+                    rememberDelivery(state);
+                    release(state);
+                    subagents.remove(state.id(), state);
+                    completedResults.remove(state.id());
+                } else {
+                    publishCompletion(state, result);
+                }
+                state.terminalPending = false;
+            } finally {
+                unlockAdmission();
+            }
+        });
+    }
+
+    private int maxContinues() {
+        return configuration != null && configuration.subagents() != null
+                ? Math.max(0, configuration.subagents().maxContinues())
+                : 2;
+    }
+
+    /** Transfers a continuation and its resource cleanup to this invocation. Stale transfers are closed. */
+    public void retain(final String id, final long invocation, final Runnable resume, final Runnable close) {
+        Objects.requireNonNull(resume, "resume");
+        Objects.requireNonNull(close, "close");
+        admissionLock.lock();
+        try {
+            final var state = subagents.get(id);
+            if (closed
+                    || state == null
+                    || state.invocation() != invocation
+                    || state.terminalPending
+                    || state.isCancelled()
+                    || (state.isDone() && (!state.result().budgetExhausted() || state.continues() >= maxContinues()))) {
+                runCleanup(close);
+                return;
+            }
+            closeRetained(state);
+            state.resume = resume;
+            state.close = close;
+            if (state.isDone()) {
+                state.result = state.result().withInvocation(invocation, true);
+                if (!state.collected) {
+                    completedResults.put(id, new CompletedResult(state.parentSessionId(), state.result()));
+                }
+            }
+        } finally {
+            unlockAdmission();
+        }
+    }
+
+    /** Atomically re-admits the same child; the continuation is invoked only after releasing admission. */
+    public StartResult resume(final String parent, final String id, final long expectedInvocation) {
+        final SubagentState state;
+        final Runnable continuation;
+        final long invocation;
+        admissionLock.lock();
+        try {
+            state = get(parent, id).orElse(null);
+            if (state == null) {
+                return new StartResult(null, RefusalReason.NOT_RESUMABLE);
+            }
+            if (state.invocation() != expectedInvocation) {
+                return new StartResult(null, RefusalReason.STALE_INVOCATION);
+            }
+            if (state.isCancelled()
+                    || (state.spec().subagentScope() != null
+                            && state.spec().subagentScope().parentCancelled().getAsBoolean())) {
+                cancelState(state);
+                return new StartResult(null, RefusalReason.PARENT_CANCELLED);
+            }
+            if (!state.isDone() || state.result() == null || !state.result().budgetExhausted()) {
+                return new StartResult(null, RefusalReason.NOT_RESUMABLE);
+            }
+            if (state.continues() >= maxContinues()) {
+                return new StartResult(null, RefusalReason.CONTINUATION_LIMIT);
+            }
+            if (state.resume == null || !state.result().resumable()) {
+                return new StartResult(null, RefusalReason.NOT_RESUMABLE);
+            }
+            if (closed || !enabled(state.subagentBudget())) {
+                return new StartResult(null, RefusalReason.DISABLED);
+            }
+            final var n = providerConcurrency(state.providerId());
+            if (n == 1) {
+                return new StartResult(null, RefusalReason.PROVIDER_FORBIDDEN);
+            }
+            final var counter = providerCounter(state.providerId());
+            if (n > 1 && counter.get() >= n - 1) {
+                return new StartResult(null, RefusalReason.PROVIDER_FULL);
+            }
+            final var budget = state.subagentBudget();
+            if (budget != null && !budget.tryAcquire()) {
+                return new StartResult(null, RefusalReason.SESSION_FULL);
+            }
+            state.sessionPermit = budget != null;
+            if (budget != null) {
+                retainedConcurrency.accumulateAndGet(budget.maxConcurrent(), Math::max);
+            }
+            state.providerPermit = n > 1;
+            if (state.providerPermit) {
+                counter.incrementAndGet();
+            }
+            completedResults.remove(id);
+            continuation = state.resume;
+            invocation = state.reset();
+        } finally {
+            unlockAdmission();
+        }
+        try {
+            continuation.run();
+        } catch (final RuntimeException | Error failure) {
+            complete(id, invocation, SubagentResult.error("Continuation failed: " + failure.getMessage(), null));
+        }
+        return new StartResult(state, null);
+    }
+
+    private void closeRetained(final SubagentState state) {
+        final var close = takeRetained(state);
+        if (close != null) {
+            runCleanup(close);
+        }
+    }
+
+    private Runnable takeRetained(final SubagentState state) {
+        final var close = state.close;
+        state.resume = null;
+        state.close = null;
+        return close;
+    }
+
+    private final ThreadLocal<ArrayList<Runnable>> deferredCleanup = new ThreadLocal<>();
+
+    /** Retained cleanup can publish owner-gated events. Never invoke it under the admission lock. */
+    private void unlockAdmission() {
+        final var outermost = admissionLock.getHoldCount() == 1;
+        final var callbacks = outermost ? deferredCleanup.get() : null;
+        if (outermost) {
+            deferredCleanup.remove();
+        }
+        admissionLock.unlock();
+        if (callbacks != null) {
+            callbacks.forEach(this::runCleanup);
+        }
+    }
+
+    private void runCleanup(final Runnable close) {
+        if (admissionLock.isHeldByCurrentThread()) {
+            var callbacks = deferredCleanup.get();
+            if (callbacks == null) {
+                callbacks = new ArrayList<>();
+                deferredCleanup.set(callbacks);
+            }
+            callbacks.add(close);
+            return;
+        }
+        try {
+            close.run();
+        } catch (final RuntimeException failure) {
+            LOGGER.warning("Sub-agent cleanup failed: " + failure.getMessage());
+        }
+    }
+
+    @Override
+    @Destroy
+    public void close() {
+        admissionLock.lock();
+        try {
+            closed = true;
+            for (final var state : List.copyOf(subagents.values())) {
+                cancelState(state);
+            }
+            subagents.clear();
+            completedResults.clear();
+            resultDeliveries.clear();
+            subagentTranscripts.clear();
+            transcriptIdentities.clear();
+        } finally {
+            unlockAdmission();
+        }
+    }
+
+    /** Cancels only a direct child owned by the supplied session. Missing owners fail closed. */
+    public void cancel(final String parentSessionId, final String subagentId) {
+        admissionLock.lock();
+        try {
+            if (get(parentSessionId, subagentId).isPresent()) {
+                cancel(subagentId);
+            }
+        } finally {
+            unlockAdmission();
+        }
     }
 
     public void cancel(final String subagentId) {
         admissionLock.lock();
         try {
             final var state = subagents.get(subagentId);
-            if (state != null && state.cancel()) {
-                cancelByParentSession(state.childSessionId());
-                subagents.remove(subagentId, state);
-                release(state);
+            if (state != null) {
+                cancelState(state);
             }
         } finally {
-            admissionLock.unlock();
+            unlockAdmission();
         }
+    }
+
+    private boolean cancelState(final SubagentState state) {
+        final var changed = state.requestCancellation();
+        if (!changed) {
+            return false;
+        }
+        cancelByParentSession(state.childSessionId());
+        if (!state.terminalPending) {
+            finishAfterCleanup(state, null);
+        }
+        return changed;
     }
 
     /**
@@ -306,14 +596,19 @@ public class SubagentRegistry {
         if (parentSessionId == null || parentSessionId.isBlank()) {
             return 0;
         }
-        var cancelled = 0;
-        for (final var entry : List.copyOf(subagents.entrySet())) {
-            if (parentSessionId.equals(entry.getValue().parentSessionId())) {
-                cancel(entry.getKey());
-                cancelled++;
+        admissionLock.lock();
+        try {
+            var cancelled = 0;
+            for (final var entry : List.copyOf(subagents.entrySet())) {
+                if (parentSessionId.equals(entry.getValue().parentSessionId())) {
+                    cancel(entry.getKey());
+                    cancelled++;
+                }
             }
+            return cancelled;
+        } finally {
+            unlockAdmission();
         }
-        return cancelled;
     }
 
     /** The effective (provider, model) a sub-agent runs on, captured by its runner at model-resolution time. */
@@ -350,38 +645,40 @@ public class SubagentRegistry {
      * transcript) so the TUI can render the child conversation through
      * {@code /subagents <id>} without mixing two model voices in one pane. The default
      * speaker labels use the identity stored by {@link #setTranscriptIdentity} when known,
-     * else the process-wide current provider (the transcript is sometimes created before
-     * the runner resolves the routing).
+     * else an unknown identity until the runner resolves the routing.
      */
     public ConversationTranscript transcriptOf(final String subagentId) {
         return subagentTranscripts.computeIfAbsent(subagentId, id -> {
             final var t = new ConversationTranscript(true);
             if (speakerLabels != null) {
-                final var identity = transcriptIdentities.get(id);
-                final var provider = identity != null
-                                && identity.provider() != null
-                                && !identity.provider().isBlank()
-                        ? identity.provider()
-                        : (providerManager == null ? null : providerManager.currentProviderId());
-                final var model = identity != null
-                                && identity.model() != null
-                                && !identity.model().isBlank()
-                        ? identity.model()
-                        : (providerManager == null
-                                        || providerManager.current() == null
-                                        || providerManager.current().model() == null
-                                ? null
-                                : providerManager.current().model());
-                final var ctx = new SpeakerLabels.Ctx(model, provider, id, null, null, null);
+                final var ctx = transcriptContext(id, null, null);
                 t.setLabels(speakerLabels.userLabel(ctx), speakerLabels.assistantLabel(ctx));
-                t.setLabelResolver((identity2, user) -> {
-                    final var ictx = new SpeakerLabels.Ctx(
-                            identity2.model(), identity2.provider(), identity2.agent(), null, null, null);
-                    return user ? speakerLabels.userLabel(ictx) : speakerLabels.assistantLabel(ictx);
+                t.setFeedbackLabelResolver((identity, user, at) -> {
+                    final var captured = transcriptContext(id, identity, at);
+                    return user ? speakerLabels.userLabel(captured) : speakerLabels.assistantLabel(captured);
+                });
+                t.setLabelResolver((identity, user) -> {
+                    final var captured = transcriptContext(id, identity, null);
+                    return user ? speakerLabels.userLabel(captured) : speakerLabels.assistantLabel(captured);
                 });
             }
             return t;
         });
+    }
+
+    private SpeakerLabels.Ctx transcriptContext(final String id, final Message.Identity identity, final Long at) {
+        final var latest = transcriptIdentities.get(id);
+        final var state = subagents.get(id);
+        return new SpeakerLabels.Ctx(
+                        identity != null ? identity.model() : latest == null ? null : latest.model(),
+                        identity != null ? identity.provider() : latest == null ? null : latest.provider(),
+                        identity != null && identity.agent() != null
+                                ? identity.agent()
+                                : state == null ? null : state.profile(),
+                        null,
+                        state == null ? null : state.childSessionId(),
+                        null)
+                .at(at);
     }
 
     /** Drops the transient subagent captures that already completed; bounded by the LRU cleanup. */
@@ -391,15 +688,91 @@ public class SubagentRegistry {
     }
 
     public Optional<SubagentResult> collect(final String subagentId) {
-        final var state = subagents.remove(subagentId);
-        if (state != null && state.isDone()) {
-            completedResults.remove(subagentId);
-            return Optional.ofNullable(state.result());
+        return collectResult(null, subagentId, false);
+    }
+
+    /** One-shot collection of an owned direct child, including results whose state was evicted. */
+    public Optional<SubagentResult> collect(final String parentSessionId, final String subagentId) {
+        return collectResult(parentSessionId, subagentId, true);
+    }
+
+    /** Atomically chooses the single model-facing summary delivery for an owned invocation. */
+    public boolean claimResultDelivery(final String parentSessionId, final String subagentId, final long invocation) {
+        admissionLock.lock();
+        try {
+            final var receipt = resultDeliveries.get(subagentId);
+            if (closed
+                    || receipt == null
+                    || receipt.claimed()
+                    || receipt.invocation() != invocation
+                    || parentSessionId == null
+                    || !parentSessionId.equals(receipt.parentSessionId())) {
+                return false;
+            }
+            resultDeliveries.put(subagentId, new ResultDelivery(parentSessionId, invocation, true));
+            return true;
+        } finally {
+            unlockAdmission();
         }
-        // the state may have been LRU-evicted from the (bounded) subagents map by a concurrent
-        // complete() of another child in the get->collect window; the result cache still holds the
-        // finished outcome so a delayed collect is never a spurious "no result".
-        return Optional.ofNullable(completedResults.remove(subagentId));
+    }
+
+    private void rememberDelivery(final SubagentState state) {
+        final var previous = resultDeliveries.remove(state.id());
+        final var claimed = previous != null && previous.invocation() == state.invocation() && previous.claimed();
+        resultDeliveries.put(state.id(), new ResultDelivery(state.parentSessionId(), state.invocation(), claimed));
+        while (resultDeliveries.size() > Math.max(maxCompletedStates(), 1024)) {
+            resultDeliveries.remove(resultDeliveries.keySet().iterator().next());
+        }
+    }
+
+    private Optional<SubagentResult> collectResult(
+            final String parentSessionId, final String subagentId, final boolean scoped) {
+        if (subagentId == null || (scoped && (parentSessionId == null || parentSessionId.isBlank()))) {
+            return Optional.empty();
+        }
+        admissionLock.lock();
+        try {
+            final var state = subagents.get(subagentId);
+            if (state != null) {
+                if ((scoped && !parentSessionId.equals(state.parentSessionId())) || !state.isDone()) {
+                    return Optional.empty();
+                }
+                if (state.collected) {
+                    return Optional.empty();
+                }
+                state.collected = true;
+                if (state.result() == null || !state.result().budgetExhausted()) {
+                    subagents.remove(subagentId, state);
+                }
+                completedResults.remove(subagentId);
+                return Optional.ofNullable(state.result());
+            }
+            final var cached = completedResults.get(subagentId);
+            if (cached == null || (scoped && !parentSessionId.equals(cached.parentSessionId()))) {
+                return Optional.empty();
+            }
+            completedResults.remove(subagentId);
+            return Optional.ofNullable(cached.result());
+        } finally {
+            unlockAdmission();
+        }
+    }
+
+    /** Looks up only direct children; null/blank sessions never grant global access. */
+    public Optional<SubagentState> get(final String parentSessionId, final String subagentId) {
+        if (parentSessionId == null || parentSessionId.isBlank() || subagentId == null) {
+            return Optional.empty();
+        }
+        return get(subagentId).filter(state -> parentSessionId.equals(state.parentSessionId()));
+    }
+
+    public List<SubagentState> listActive(final String parentSessionId) {
+        if (parentSessionId == null || parentSessionId.isBlank()) {
+            return List.of();
+        }
+        return subagents.values().stream()
+                .filter(state -> parentSessionId.equals(state.parentSessionId()) && !state.isDone())
+                .toList();
     }
 
     public Optional<SubagentState> get(final String subagentId) {
@@ -457,24 +830,35 @@ public class SubagentRegistry {
         return counter == null ? 0 : counter.get();
     }
 
+    private final AtomicInteger retainedConcurrency = new AtomicInteger();
+
     /**
-     * Safety guard: maximum completed states retained before LRU eviction.
-     * Scales with the per-session concurrency limit to bound memory.
+     * Safety guard: maximum completed states retained before LRU eviction. Scale with the largest
+     * admitted session cap, including provider overrides, without evicting on a provider switch.
      */
     private int maxCompletedStates() {
-        return Math.max(3, sessionMaxConcurrent * 3);
+        return (int) Math.min(
+                Integer.MAX_VALUE, Math.max(3L, Math.max(sessionMaxConcurrent, retainedConcurrency.get()) * 3L));
     }
 
     private void cleanup() {
         // Evict oldest completed states when exceeding maxCompletedStates()
         final var completed = subagents.values().stream()
                 .filter(SubagentState::isDone)
-                .sorted((a, b) -> Long.compare(a.completedAt(), b.completedAt()))
+                .sorted((a, b) -> Long.compare(a.completionOrder, b.completionOrder))
                 .toList();
         final var toRemove = completed.size() - maxCompletedStates();
         if (toRemove > 0) {
             for (int i = 0; i < toRemove; i++) {
-                subagents.remove(completed.get(i).id());
+                final var state = completed.get(i);
+                closeRetained(state);
+                if (state.result() != null) {
+                    state.result = state.result().withInvocation(state.invocation(), false);
+                    if (completedResults.containsKey(state.id())) {
+                        completedResults.put(state.id(), new CompletedResult(state.parentSessionId(), state.result()));
+                    }
+                }
+                subagents.remove(state.id());
             }
         }
     }
@@ -492,6 +876,18 @@ public class SubagentRegistry {
         private volatile boolean cancelled;
         private volatile boolean done;
         private volatile long completedAt;
+        private volatile long invocation = 1;
+        private volatile int continues;
+        private SubagentRegistry owner;
+        private SubagentBudget admittedBudget;
+        // Guarded by the owning registry's admission lock.
+        private boolean providerPermit;
+        private boolean sessionPermit;
+        private boolean collected;
+        private long completionOrder;
+        private Runnable resume;
+        private Runnable close;
+        private boolean terminalPending;
 
         public SubagentState(final String id, final String parentSessionId, final String task, final long startedAt) {
             this(id, new AgentRunSpec(parentSessionId, task, null, null, null, null, null, null), startedAt);
@@ -597,7 +993,7 @@ public class SubagentRegistry {
 
         /** The spawning session's budget this child holds a permit of, or null. */
         public SubagentBudget subagentBudget() {
-            return spec.subagentBudget();
+            return owner == null ? spec.subagentBudget() : admittedBudget;
         }
 
         public AgentRunSpec spec() {
@@ -612,7 +1008,31 @@ public class SubagentRegistry {
             return completedAt;
         }
 
-        public synchronized boolean complete(final SubagentResult result) {
+        public long invocation() {
+            return invocation;
+        }
+
+        public int continues() {
+            return continues;
+        }
+
+        private synchronized long reset() {
+            invocation++;
+            continues++;
+            result = null;
+            completedAt = 0;
+            collected = false;
+            done = false;
+            return invocation;
+        }
+
+        public boolean complete(final SubagentResult result) {
+            return owner == null
+                    ? completeLocal(result.withInvocation(invocation, false))
+                    : owner.complete(id, invocation, result);
+        }
+
+        private synchronized boolean completeLocal(final SubagentResult result) {
             if (done) {
                 return false;
             }
@@ -623,15 +1043,41 @@ public class SubagentRegistry {
             return true;
         }
 
-        public synchronized boolean cancel() {
-            if (done) {
+        public boolean cancel() {
+            if (owner == null) {
+                return cancelLocal();
+            }
+            owner.admissionLock.lock();
+            try {
+                return owner.cancelState(this);
+            } finally {
+                owner.unlockAdmission();
+            }
+        }
+
+        private synchronized boolean cancelLocal() {
+            if (!requestCancellation()) {
+                return false;
+            }
+            publishCancellation();
+            return true;
+        }
+
+        private synchronized boolean requestCancellation() {
+            if (cancelled || (done && result != null && !result.budgetExhausted())) {
                 return false;
             }
             this.cancelled = true;
+            return true;
+        }
+
+        private synchronized void publishCancellation() {
+            if (result != null) {
+                result = result.withInvocation(invocation, false);
+            }
             this.done = true;
             this.completedAt = System.currentTimeMillis();
             notifyAll();
-            return true;
         }
 
         public synchronized SubagentResult awaitResult() throws InterruptedException {
@@ -667,6 +1113,8 @@ public class SubagentRegistry {
         private final List<String> artifacts;
         private final Status status;
         private final String error;
+        private final long invocation;
+        private final boolean resumable;
 
         private SubagentResult(
                 final String summary,
@@ -674,11 +1122,45 @@ public class SubagentRegistry {
                 final List<String> artifacts,
                 final Status status,
                 final String error) {
-            this.summary = summary;
-            this.fullConversation = fullConversation;
-            this.artifacts = List.copyOf(artifacts);
+            this(summary, fullConversation, artifacts, status, error, 1, false);
+        }
+
+        private SubagentResult(
+                final String summary,
+                final String fullConversation,
+                final List<String> artifacts,
+                final Status status,
+                final String error,
+                final long invocation,
+                final boolean resumable) {
+            this.summary = bounded(summary, 16_384);
+            this.fullConversation = bounded(fullConversation, 65_536);
+            this.artifacts = artifacts == null
+                    ? List.of()
+                    : artifacts.stream()
+                            .limit(128)
+                            .map(artifact -> bounded(Objects.requireNonNull(artifact, "artifact"), 4_096))
+                            .toList();
             this.status = status;
-            this.error = error;
+            this.error = bounded(error, 16_384);
+            this.invocation = invocation;
+            this.resumable = resumable;
+        }
+
+        private static String bounded(final String value, final int limit) {
+            return value == null || value.length() <= limit ? value : value.substring(0, limit);
+        }
+
+        public long invocation() {
+            return invocation;
+        }
+
+        public boolean resumable() {
+            return resumable;
+        }
+
+        public SubagentResult withInvocation(final long invocation, final boolean resumable) {
+            return new SubagentResult(summary, fullConversation, artifacts, status, error, invocation, resumable);
         }
 
         public static SubagentResult success(
@@ -696,11 +1178,23 @@ public class SubagentRegistry {
          * cancellation, not as a red "Subagent failed" card.
          */
         public static SubagentResult cancelled(final String fullConversation) {
-            return new SubagentResult(null, fullConversation, List.of(), Status.CANCELLED, "Sub-agent cancelled");
+            return cancelled(null, fullConversation);
+        }
+
+        public static SubagentResult cancelled(final String summary, final String fullConversation) {
+            return new SubagentResult(summary, fullConversation, List.of(), Status.CANCELLED, "Sub-agent cancelled");
         }
 
         public static SubagentResult budgetExhausted(final String fullConversation, final String message) {
-            return new SubagentResult(null, fullConversation, List.of(), Status.BUDGET_EXHAUSTED, message);
+            return budgetExhausted(null, fullConversation, List.of(), message);
+        }
+
+        public static SubagentResult budgetExhausted(
+                final String summary,
+                final String fullConversation,
+                final List<String> artifacts,
+                final String message) {
+            return new SubagentResult(summary, fullConversation, artifacts, Status.BUDGET_EXHAUSTED, message);
         }
 
         public String summary() {

@@ -1,0 +1,122 @@
+= Embedded Git transports
+
+This JDK-only module supplies two independent Git transports with no bot or Bestie dependency.
+`EmbeddedGitProxy` is a real in-process HTTP listener forwarding exact smart-HTTP requests to approved HTTPS repository roots.
+The retained `TrustedGitStore`, `GitReadPolicy`, `ReadOnlyGitRequest` and `InvocationCredentials` APIs preserve the bot's pinned read-only path unchanged.
+There is no main class, service discovery, DI registration or automatically enabled transport.
+Merely adding the dependency or configuring an upstream token enables nothing.
+
+== Embedded shared read/write listener
+
+The controller explicitly constructs `EmbeddedGitProxy(InetSocketAddress, Limits, Clock, SSLContext)` and owns it for the logical task lifetime.
+The constructor starts a JDK HTTP listener on an explicitly resolved loopback address; port zero selects an ephemeral port.
+A null SSL context uses JDK trust for upstream HTTPS; a supplied context supports controller-managed private CAs without disabling hostname verification.
+The transport builds its own HTTP client without cookies, authenticator, system proxy or redirects.
+It launches no Git or proxy process.
+
+[cols="1,3",options="header"]
+|===
+|API |Contract
+|`Limits(requestBytes, responseBytes, timeout, concurrency)` |Positive per-exchange byte ceilings, a deadline up to one hour (including streaming), and a concurrent-exchange ceiling for this listener.
+|`Grant.readOnly(URI)` |Default read capability for one exact approved HTTPS repository root.
+|`new Grant(URI, true)` |Explicit receive-pack opt-in for that root, in addition to reads.
+|`Authority(task, session, attempt)` |Immutable exact logical-task/session/attempt identity passed to every authority check and upstream credential lookup.
+|`open(Authority, Instant expiresAt, Map<String, Grant>, AuthorityCheck, UpstreamCredentials, Consumer<String> privatePasswordHandoff)` |Copy the approved alias map and create a new scope with a fresh 256-bit Basic-auth password, handed off privately once; expiry must be in the future and within fifteen minutes.
+|`AuthorityCheck.check(Authority)` |Mandatory controller callback: throw unless this exact task/session/attempt and its current state, generation, policy and credential revisions remain authorized.
+|`UpstreamCredentials.authorization(Authority, String alias, URI approvedUpstream)` |Controller-only callback returning a full upstream Authorization value, or null for anonymous access; called afresh only after authenticated route and capability validation.
+|`Scope.username()` |Fresh random invocation handle, not an upstream identity or proof on its own.
+|`Scope.repository(alias)` |Credential-free local repository URI `/git/<handle>/<alias>.git`, suitable as the worker remote URL.
+|`Scope.close()` |Permanent revocation, scope removal and best-effort cancellation of active exchanges; no reopen operation.
+|`EmbeddedGitProxy.close()` |Revoke all scopes and stop the owned listener, client, timer and executor.
+|===
+
+Aliases use `[A-Za-z0-9_-]{1,80}` and resolve only through the immutable per-scope map.
+Repository roots must be HTTPS without userinfo, query, fragment, encoded path characters, dot segments, empty segments or trailing slash.
+Roots may have nested simple path segments and need not end in `.git`.
+A root is a trusted controller-approved server and repository path, not a worker-provided URL or a pinned snapshot.
+The controller remains responsible for DNS/network egress policy and approval of the upstream server, including any private CA context.
+Unlike `TrustedGitStore`, this transport serves the current upstream repository and makes no snapshot or object-closure guarantee.
+
+The exact routes are:
+
+[cols="1,2,2",options="header"]
+|===
+|Method |Suffix |Query
+|GET |`/info/refs` |Exactly `service=git-upload-pack` or, with a write grant, `service=git-receive-pack`
+|POST |`/git-upload-pack` |None
+|POST |`/git-receive-pack` |None; requires a write grant
+|===
+
+POST Content-Type must exactly match `application/x-git-upload-pack-request` or `application/x-git-receive-pack-request`.
+GET bodies, all other methods, query variants, percent escapes, path suffixes, browser Origin, cookies, forwarding headers, upgrades, duplicate headers and mismatched Host are rejected.
+The optional Git-Protocol header is restricted to `version=2`; protocol v0 is available by omitting it.
+Ordinary Git client Accept, Accept-Encoding, Accept-Language, Pragma, Cache-Control and User-Agent headers are accepted but discarded, not copied upstream.
+Only validated Git-Protocol, computed Git media types, identity response encoding and the controller's Authorization value are sent upstream.
+`Expect: 100-continue` and HTTP/1.1 chunked request framing are accepted; compressed request bodies are not.
+The worker's Authorization is verified locally and never forwarded.
+
+Authentication precedes body consumption and upstream credential lookup.
+Authority is rechecked after credential lookup immediately before dispatch, and on each streamed request/response chunk.
+A scheduled expiry permanently revokes idle scopes as well; an observed authority failure permanently closes the password verifier even if host state later becomes authorized again.
+The controller MUST call `Scope.close()` when entering WAITING, on cancellation, restart, revocation or termination, even if no request arrives in the interim.
+A callback cannot observe a WAITING-to-RUNNING interval entirely between requests.
+A continuation MUST call `open` again with a newly approved map and exact current identity, and privately hand off the new password; old credentials cannot authenticate a fresh scope.
+The library does not maintain a competing task registry or infer task state.
+
+Request and response bytes stream through an 8 KiB buffer, with per-exchange size limits, a deadline and best-effort active cancellation.
+Known oversized request Content-Length is rejected before dispatch.
+For unknown-length uploads, a prefix can reach the upstream before a limit, cancellation or authority failure is detected; this is not atomic prevalidation.
+An oversized or revoked response already committed to the worker is terminated, not replaced with a new HTTP status.
+Only successful HTTP 200 Git-media responses are streamed; upstream redirects, authentication challenges, cookies, error bodies and diagnostic headers are never relayed.
+No provider/HTTP exception message is logged or rendered.
+The approved upstream is trusted to supply Git bytes: arbitrary credential strings inside a successful binary body cannot be safely redacted by a streaming protocol-opaque proxy.
+
+=== Security and write-policy boundary
+
+Basic authentication is not encryption.
+The embedded listener is plaintext loopback and requires explicit acceptance of same-user loopback trust, or an independently secured private bridge with authenticated controller identity.
+Do not expose it to a LAN or untrusted OS users; loopback does not isolate processes running as the same user.
+The worker receives only the short-lived local password through the parent's private credential-helper/handoff mechanism, never an upstream credential.
+Do not put either credential in URLs, logs, errors, persisted configuration, pins or task descriptions.
+The controller credential provider must not log values or exceptions containing them.
+The transport retains only the local password verifier; HTTP request machinery necessarily holds the upstream Authorization value while forwarding.
+
+A write grant is a coarse repository receive-pack capability, NOT enforcement of a no-force or single-branch policy.
+The proxy does not inspect Git packet lines, old/new object IDs, refs or pack contents.
+The default is read-only; if writes are enabled, a default instruction such as "do not force-push" or "publish only the task branch" is guidance, not a transport guarantee.
+An optional user publication-count instruction is likewise not a hard counter or durable reservation.
+There is no publication-intent journal, remote receipt, expected-head transaction, reconciliation or claim that cancellation rolls back remote effects.
+A stronger guarantee requires protocol-aware validation or trusted host-side publication and independent upstream verification, outside this transport.
+
+== Retained pinned read-only bot API
+
+[cols="1,3",options="header"]
+|===
+|API |Contract
+|`TrustedGitStore(Path, String, Duration, long, long, Supplier<String>)` |Host-owned disposable snapshot store, bounded native Git operations, private credential-helper environment, isolated object closure, read-only CGI and close/retry cleanup.
+|`prepare(...) -> View` |Prepare exact pinned SHA-1/depth/approved base snapshots, retaining the canonical GitHub HTTPS URL restriction.
+|`read(View, List<String>)` |Execute positively validated read argv against that exact store-owned view, never a worker Git directory.
+|`httpStream(View, method, query, body, protocol) -> HttpStream` |Serve a pinned read-only snapshot through native Git HTTP backend and bounded private response spool; caller closes the returned stream.
+|`GitReadPolicy.validate(List<String>)` |Pure lexical read-command validation, not repository authorization or runtime/output accounting.
+|`ReadOnlyGitRequest.parse(rawSuffix, method, rawQuery, contentType, protocol)` |Opaque-alias upload-pack discovery and POST only; never receive-pack or arbitrary URL/path forwarding.
+|`ReadOnlyGitRequest.body(InputStream, contentLength, encoding)` |Compressed and expanded request limits of 64 KiB, optional gzip, no close of listener-owned input.
+|`InvocationCredentials(username, authorityCheck, privateHandoff)` |Fresh random 256-bit local password, private one-time handoff, SHA-256 verifier, constant-time comparison.
+|`InvocationCredentials.check()/close()` |Revalidate host authority or permanently fence the invocation; does not drain resources or undo remote effects.
+|===
+
+The bot still mounts these unchanged mechanics in its existing `ContextHttpServer` and uses its own pinned store, authority, budgets and trusted gateway/TLS transport.
+Its `RestrictedServicesGateway` retains its own read-only routing; `StrictSolvePublisher` remains separate and unchanged.
+Adding the embedded shared proxy does not widen any bot grant or change `ReadOnlyGitRequest` semantics.
+The native store's disk budget remains sampled/soft, not an OS quota, and its POSIX/process behavior requires platform qualification.
+
+== Parent integration and tests
+
+Bestie must directly depend on `io.yupiik.ai:git-proxy:${project.version}`, not github-bot.
+The parent owns opt-in UI/policy, approved upstreams, exact lifecycle callbacks, private worker credential handoff and task-level cleanup.
+The module supplies a usable embedded transport, not a Bestie producer/controller adapter; those integrations remain parent-owned.
+
+`EmbeddedGitProxyTest` uses the actual embedded listener and a synthetic loopback JDK HttpsServer with a local test certificate generated by JDK keytool.
+It covers read/write forwarding, no default write, immutable aliases and escape rejection, identity separation, idle expiry, explicit and observed revocation, fresh scopes, strict methods/queries/headers, controller-only auth, redirect/error suppression, size/deadline/concurrency bounds and active cancellation.
+No real remote Git, provider or systemd is used.
+`InvocationCredentialsTest`, `ReadOnlyGitRequestTest`, `GitReadPolicyTest` and `EmbeddedReadContractTest` retain the synthetic read-only regression slice.
+`TrustedGitStoreTest` intentionally invokes native Git and is excluded from that no-Git slice.

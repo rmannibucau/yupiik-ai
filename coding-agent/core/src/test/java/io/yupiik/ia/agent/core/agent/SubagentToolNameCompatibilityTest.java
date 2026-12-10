@@ -44,7 +44,7 @@ import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -226,6 +226,8 @@ class SubagentToolNameCompatibilityTest {
         final var clock = Clock.systemUTC();
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             final var runner = new SubagentRunner(
+                    new SubagentDeliveryBus(),
+                    List.of(),
                     client,
                     toolRegistry,
                     null,

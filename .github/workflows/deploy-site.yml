@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MAVEN_ARGS: -B -ntp -T2 -Daether.connector.basic.downstreamThreads=128
+  MAVEN_ARGS: -B -ntp -T2 -Daether.connector.basic.downstreamThreads=128 -Dmaven.build.cache.enabled=false
 
 jobs:
   build:

@@ -194,7 +194,8 @@ class ConfigCommandsTest {
         for (final var argument : List.of("", "refresh=false", "refresh=true")) {
             try (final var client = new ModelClient()) {
                 final var picked = new ArrayList<String>();
-                final var result = modelCommand(client).action()
+                final var result = modelCommand(client)
+                        .action()
                         .apply(
                                 argument,
                                 new ShellEnv(null, modelIO(picked), sessionWithLoop(), new ConversationTranscript()))
@@ -215,7 +216,8 @@ class ConfigCommandsTest {
         try (final var client = new ModelClient()) {
             final var session = sessionWithLoop();
             final var initial = session.chatSettings();
-            final var result = modelCommand(client).action()
+            final var result = modelCommand(client)
+                    .action()
                     .apply(
                             "refresh=true other-model fast temp=0.5",
                             new ShellEnv(null, modelIO(new ArrayList<>()), session, new ConversationTranscript()))
@@ -236,7 +238,8 @@ class ConfigCommandsTest {
         for (final var argument : List.of("other-model fast temp=0.5", "other-model fast temp=0.5 refresh=false")) {
             try (final var client = new ModelClient()) {
                 final var session = sessionWithLoop();
-                final var result = modelCommand(client).action()
+                final var result = modelCommand(client)
+                        .action()
                         .apply(
                                 argument,
                                 new ShellEnv(null, modelIO(new ArrayList<>()), session, new ConversationTranscript()))
@@ -254,10 +257,12 @@ class ConfigCommandsTest {
     void refreshWithSamplingOnlyPreservesTheCurrentModelAndVariant() {
         try (final var client = new ModelClient()) {
             final var session = sessionWithLoop();
-            session.runtime().updateChatSettings(
-                    ChatSettings.EMPTY.withModel("current-model").withVariant("fast"),
-                    modelIO(new ArrayList<>()).settingsUpdateCancellation());
-            final var result = modelCommand(client).action()
+            session.runtime()
+                    .updateChatSettings(
+                            ChatSettings.EMPTY.withModel("current-model").withVariant("fast"),
+                            modelIO(new ArrayList<>()).settingsUpdateCancellation());
+            final var result = modelCommand(client)
+                    .action()
                     .apply(
                             "temp=0.5 refresh=true",
                             new ShellEnv(null, modelIO(new ArrayList<>()), session, new ConversationTranscript()))
@@ -268,8 +273,7 @@ class ConfigCommandsTest {
             assertTrue(result.join() instanceof ShellOutcome.Status);
             assertEquals("current-model", session.chatSettings().model());
             assertEquals("fast", session.chatSettings().variant());
-            assertEquals(
-                    Optional.of(0.5), session.chatSettings().sampling().get(ChatClient.SamplingField.TEMPERATURE));
+            assertEquals(Optional.of(0.5), session.chatSettings().sampling().get(ChatClient.SamplingField.TEMPERATURE));
         }
     }
 
@@ -281,7 +285,8 @@ class ConfigCommandsTest {
             for (final var argument : List.of("refresh=", "refresh=yes", "other-model refresh=1")) {
                 assertEquals(
                         ShellOutcome.error("usage: /model ... [refresh=true|false]"),
-                        modelCommand(client).action()
+                        modelCommand(client)
+                                .action()
                                 .apply(argument, new ShellEnv(null, null, session, new ConversationTranscript()))
                                 .toCompletableFuture()
                                 .join());
@@ -297,7 +302,8 @@ class ConfigCommandsTest {
             try (final var client = new ModelClient()) {
                 final var session = sessionWithLoop();
                 final var initial = session.chatSettings();
-                final var result = modelCommand(client).action()
+                final var result = modelCommand(client)
+                        .action()
                         .apply(argument, new ShellEnv(null, null, session, new ConversationTranscript()))
                         .toCompletableFuture();
                 client.catalog.completeExceptionally(new CompletionException(new IOException("catalog unavailable")));
@@ -326,17 +332,24 @@ class ConfigCommandsTest {
                 return List.of("fast");
             }
         };
-        assertEquals(List.of("refresh=false", "refresh=true"), completion.complete("", "refresh=", env).items());
-        assertEquals(List.of("test-model"), completion.complete("refresh=true", "", env).items());
-        assertEquals(List.of("fast"), completion.complete("refresh=true test-model", "", env).items());
+        assertEquals(
+                List.of("refresh=false", "refresh=true"),
+                completion.complete("", "refresh=", env).items());
+        assertEquals(
+                List.of("test-model"),
+                completion.complete("refresh=true", "", env).items());
+        assertEquals(
+                List.of("fast"),
+                completion.complete("refresh=true test-model", "", env).items());
     }
 
     private SlashCommand modelCommand(final ChatClient client) {
         final var service = new AgentSessionService(null, null, null, null, null, null, null, null, null, null, null);
-        return new ConfigCommands(service, client, null, null, null, null, null).commands().stream()
-                .filter(c -> c.spec().name().equals("/model"))
-                .findFirst()
-                .orElseThrow();
+        return new ConfigCommands(service, client, null, null, null, null, null)
+                .commands().stream()
+                        .filter(c -> c.spec().name().equals("/model"))
+                        .findFirst()
+                        .orElseThrow();
     }
 
     private ShellIO modelIO(final List<String> picked) {

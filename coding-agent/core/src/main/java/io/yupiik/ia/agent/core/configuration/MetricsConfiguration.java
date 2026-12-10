@@ -23,13 +23,15 @@ public record MetricsConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Show per-turn metrics (LLM calls, thinking, tool duration and output tokens per second).")
+                        "Show model request counts, reasoning time, tool time, and output tokens per second for each turn. On by "
+                                + "default.")
         boolean showPerTurn,
 
-        @Property(defaultValue = "true", documentation = "Show session level totals.")
+        @Property(defaultValue = "true", documentation = "Show cumulative metrics for the session. On by default.")
         boolean showSessionTotals,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.MetricsDisplayMode.COMPACT",
-                documentation = "Metrics display mode: compact (single line per turn) or full (verbose labels).")
+                documentation =
+                        "How to display metrics: `compact` (default) uses one line per turn; `full` uses more detailed labels.")
         MetricsDisplayMode displayMode) {}

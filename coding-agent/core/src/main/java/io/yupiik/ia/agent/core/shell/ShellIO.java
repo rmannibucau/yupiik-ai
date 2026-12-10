@@ -20,8 +20,10 @@ import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 /**
  * Interaction side of a shell: the primitives commands use to get user input.
@@ -35,6 +37,45 @@ public interface ShellIO {
     /** Captures cancellation of the current command for a settings commit after blocking hooks. */
     default BooleanSupplier settingsUpdateCancellation() {
         return () -> false;
+    }
+
+    /**
+     * True only when this frontend implements non-echoing, non-transcript input.
+     * The default is fail-closed; callers must never substitute readLine.
+     */
+    default boolean hiddenInputAvailable() {
+        return false;
+    }
+
+    /** Caller owns and must erase the returned characters. Empty means cancellation. */
+    default CompletionStage<Optional<char[]>> readHidden(final String prompt) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("Hidden input unavailable"));
+    }
+
+    /** Whether the frontend can hold a name and a write-only value in a single secure interaction. */
+    default boolean secretFormAvailable() {
+        return false;
+    }
+
+    /** A result is returned only after explicit submit. The recipient owns and must erase its value. */
+    default CompletionStage<Optional<SecretDraft>> readSecretForm(final SecretForm form) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("Secret form unavailable"));
+    }
+
+    /** Presentation and validation only. An empty fixed name means the name is editable. */
+    record SecretForm(
+            String title,
+            String submitLabel,
+            String fixedName,
+            String catalogRevision,
+            String entryRevision,
+            Function<String, Optional<String>> nameError) {}
+
+    record SecretDraft(String name, char[] value) {
+        @Override
+        public String toString() {
+            return "SecretDraft[write-only]";
+        }
     }
 
     /**

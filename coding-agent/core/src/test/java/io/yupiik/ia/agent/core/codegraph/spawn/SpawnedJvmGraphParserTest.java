@@ -224,7 +224,9 @@ class SpawnedJvmGraphParserTest {
         final var scratch = tempDir.resolve("scratch");
         final var repoRoot = repoRoot();
         final var jars = ParserJars.classResource(
-                repoRoot.resolve("core/target/classes"), repoRoot.resolve("code-graph-index/target/classes"));
+                repoRoot.resolve("core/target/classes"),
+                repoRoot.resolve("code-graph-index/target/classes"),
+                repoRoot.resolve("io/target/classes"));
         // a real JDK (JAVA_HOME) has a compiler; confine discovery to that single known JDK so the test does not walk
         // or probe every JDK on the machine (hermetic apart from the genuine child JVM needed for the spawn).
         assertNotNull(System.getenv("JAVA_HOME"), "test needs JAVA_HOME pointing at a JDK to spawn");
@@ -298,7 +300,9 @@ class SpawnedJvmGraphParserTest {
         final var scratch = tempDir.resolve("scratch");
         final var repoRoot = repoRoot();
         final var jars = ParserJars.classResource(
-                repoRoot.resolve("core/target/classes"), repoRoot.resolve("code-graph-index/target/classes"));
+                repoRoot.resolve("core/target/classes"),
+                repoRoot.resolve("code-graph-index/target/classes"),
+                repoRoot.resolve("io/target/classes"));
         final var parser = configured(singleJdkLocator(), scratch, jars, 30L, ParserJars.classes(), false);
         final var src = tempDir.resolve("Demo.java");
         Files.writeString(src, "public class Demo {}\n");
@@ -324,7 +328,9 @@ class SpawnedJvmGraphParserTest {
         final var scratch = tempDir.resolve("scratch");
         final var repoRoot = repoRoot();
         final var jars = ParserJars.classResource(
-                repoRoot.resolve("core/target/classes"), repoRoot.resolve("code-graph-index/target/classes"));
+                repoRoot.resolve("core/target/classes"),
+                repoRoot.resolve("code-graph-index/target/classes"),
+                repoRoot.resolve("io/target/classes"));
         final var resourceReads = new AtomicInteger();
         final var parser = configured(
                 singleJdkLocator(),
@@ -386,7 +392,9 @@ class SpawnedJvmGraphParserTest {
         final var scratch = tempDir.resolve("stale");
         final var repoRoot = repoRoot();
         final var base = ParserJars.classResource(
-                repoRoot.resolve("core/target/classes"), repoRoot.resolve("code-graph-index/target/classes"));
+                repoRoot.resolve("core/target/classes"),
+                repoRoot.resolve("code-graph-index/target/classes"),
+                repoRoot.resolve("io/target/classes"));
 
         // mutable: flips to "simulated different build" by altering one class's bytes after the first assembly
         final var changed = new boolean[] {false};
@@ -424,7 +432,9 @@ class SpawnedJvmGraphParserTest {
         final var scratch = tempDir.resolve("scratch");
         final var repoRoot = repoRoot();
         final var jars = ParserJars.classResource(
-                repoRoot.resolve("core/target/classes"), repoRoot.resolve("code-graph-index/target/classes"));
+                repoRoot.resolve("core/target/classes"),
+                repoRoot.resolve("code-graph-index/target/classes"),
+                repoRoot.resolve("io/target/classes"));
         assertNotNull(System.getenv("JAVA_HOME"), "test needs JAVA_HOME pointing at a JDK to spawn");
         final var parser = configured(singleJdkLocator(), scratch, jars, 30L, ParserJars.classes(), false);
         set(parser, "javacOptions", List.of("-Xshare:auto"));

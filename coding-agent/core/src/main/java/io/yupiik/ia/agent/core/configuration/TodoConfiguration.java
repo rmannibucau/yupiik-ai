@@ -29,24 +29,31 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record TodoConfiguration(
         @Property(
                 documentation =
-                        "Global todo and plan guidance, used for every provider that leaves yca.provider.<id>.prompt.todo unset or at 'auto'. Same semantics as the per-provider value: 'auto' (or unset) resolves the guidance tuned for the provider family detected from its base URL, any other non-empty value is injected verbatim as the todo-guidance appendix, and an empty string or the literal 'false' disables the extra guidance entirely.")
+                        "Default task-list and planning instructions for providers that omit their own `prompt.todo` or set it to "
+                                + "`auto`. Unset or `auto` selects instructions based on the provider family. Custom text is appended verbatim; "
+                                + "blank or `false` omits the extra guidance.")
         String guidance,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "When a turn ends text-only while the todo list still has unfinished items (pending or in_progress - a todo is unfinished until it is completed or cancelled), automatically ask the model to continue instead of ending the turn (up to maxContinues continuations per turn, then the turn is ended with the usual warning notice). The continuation is also attempted before giving up on an exhausted iteration window, a truncated reply or an empty completion, so unfinished todos keep the turn going across those mid-turn stops. Applies to build mode, to the top-level turns only (never to sub-agents) and is skipped in a turn where a prompt typed while the loop was running was injected.")
+                        "Automatically continue a top-level build turn with pending or in-progress tasks. Off by default. This also "
+                                + "applies before stopping for exhausted model rounds, a cut-off reply, or an empty reply. It does not apply to "
+                                + "subagents or turns that received a new user prompt while running. `maxContinues` limits restarts.")
         boolean continueOnUnfinished,
 
         @Property(
                 defaultValue = "25",
                 documentation =
-                        "Maximum automatic continuations per turn when continueOnUnfinished is enabled. Each continuation costs one LLM round-trip and starts a fresh yca.llm.maxIterations window, so a long turn is bounded by this budget rather than by a single iteration window.")
+                        "Maximum automatic continuations per turn when enabled. Defaults to 25. Each continuation makes another model "
+                                + "request and starts a fresh `yca.llm.maxIterations` window.")
         int maxContinues,
 
         @Property(
                 documentation =
-                        "Instruction sent to the model when continueOnUnfinished fires; empty or unset uses a built-in continuation instruction telling it to act on the next unfinished todo (pending or in_progress, finishing or cancelling the in_progress ones it started) instead of narrating. From the second continuation on, a strategy-change clause is appended. Note: a custom value replaces the whole built-in instruction, so keep the unfinished-todo wording and the finish-or-cancel guidance in your text if you override it.")
+                        "Instructions to send when continuing unfinished work. Blank or unset uses the built-in prompt to act on the "
+                                + "next task and finish or cancel work already started. A custom value replaces that instruction entirely. From "
+                                + "the second continuation, YCA also asks for a change of strategy.")
         String continuePrompt) {
 
     /** The continuation instruction to use, or the built-in one when none is configured. */

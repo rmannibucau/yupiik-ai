@@ -57,8 +57,14 @@ public class JreAccessLogger implements Endpoint {
     private static final DateTimeFormatter CLF_TIME = DateTimeFormatter.ofPattern("dd/MMM/yyyy:HH:mm:ss", Locale.US);
 
     private final List<Endpoint> endpoints;
+    private final boolean includeQuery;
 
     public JreAccessLogger(final List<Endpoint> endpoints) {
+        this(endpoints, true);
+    }
+
+    public JreAccessLogger(final List<Endpoint> endpoints, final boolean includeQuery) {
+        this.includeQuery = includeQuery;
         this.endpoints = endpoints.stream()
                 .sorted(Comparator.comparingInt(Endpoint::priority).reversed())
                 .toList();
@@ -105,7 +111,7 @@ public class JreAccessLogger implements Endpoint {
      * {@code host - - [dd/MMM/yyyy:HH:mm:ss +ZZZZ] "METHOD path[?query] HTTP/1.1" status bytes}.
      * identd and authuser are always {@code -} (no authentication in this server).
      */
-    private static String clf(final Request request, final int status, final String bytes) {
+    private String clf(final Request request, final int status, final String bytes) {
         final var host = firstNonBlank(request.header("host"));
         final var now = ZonedDateTime.now(ZoneId.systemDefault());
         final var timestamp = CLF_TIME.format(now) + " " + zoneOffset(now);
@@ -113,8 +119,11 @@ public class JreAccessLogger implements Endpoint {
         return host + " - - [" + timestamp + "] " + requestLine + ' ' + status + ' ' + bytes;
     }
 
-    private static String target(final Request request) {
+    private String target(final Request request) {
         final var path = request.path();
+        if (!includeQuery) {
+            return path;
+        }
         final var query = request.query();
         return query == null || query.isBlank() ? path : path + '?' + query;
     }

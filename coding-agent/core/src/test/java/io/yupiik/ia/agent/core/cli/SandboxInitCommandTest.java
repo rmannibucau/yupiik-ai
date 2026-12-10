@@ -33,7 +33,12 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.SandboxConfigurationInitializer;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.ParameterizedType;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -55,9 +60,9 @@ class SandboxInitCommandTest {
                 Map.of("yca.configuration.json", path.toString(), "yca.workingDir", temp.toString()))));
         try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
             final var initializer = new SandboxConfigurationInitializer(mapper, injectedConfiguration);
-            new SandboxInitCommand(new SandboxInitCommand.Options(false), configuration, initializer).run();
+            new SandboxInitCommand(new SandboxInitCommand.Options(false), configuration, initializer, stdout).run();
             assertFalse(Files.exists(path.getParent()));
-            new SandboxInitCommand(new SandboxInitCommand.Options(true), configuration, initializer).run();
+            new SandboxInitCommand(new SandboxInitCommand.Options(true), configuration, initializer, stdout).run();
             assertTrue(Files.isRegularFile(path));
             assertFalse(Files.exists(temp.resolve(".yca/configuration.json")));
         }
@@ -90,4 +95,9 @@ class SandboxInitCommandTest {
             assertTrue(command.parameters().getFirst().description().contains("read-only preview"));
         }
     }
+
+    private final ByteArrayOutputStream stdioOut = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream stdioErr = new ByteArrayOutputStream();
+    private final Stdout stdout = new Stdout(new PrintStream(stdioOut, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(stdioErr, true, StandardCharsets.UTF_8));
 }

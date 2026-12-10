@@ -20,14 +20,19 @@ import static java.util.stream.Collectors.joining;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.codegraph.TaskCodeResolveTool;
+import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
+import io.yupiik.ia.agent.core.maven.TaskMavenKnowledgeTool;
 import io.yupiik.ia.agent.core.optimize.AfterToolExecutionEvent;
 import io.yupiik.ia.agent.core.optimize.BeforeToolExecutionEvent;
 import io.yupiik.ia.agent.core.optimize.CommandOutputPostProcessor;
 import io.yupiik.ia.agent.core.optimize.OutputProcessor;
+import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.security.ToolExecutionPrepare;
 import io.yupiik.ia.agent.core.tools.builtin.ApplyPatchTool;
+import io.yupiik.ia.agent.core.tools.builtin.ArtifactOutputTool;
 import io.yupiik.ia.agent.core.tools.builtin.AskUserTool;
 import io.yupiik.ia.agent.core.tools.builtin.BashTool;
 import io.yupiik.ia.agent.core.tools.builtin.CheckSubagentsTool;
@@ -47,6 +52,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.logging.Logger;
 
 @ApplicationScoped
@@ -59,6 +65,7 @@ public class ToolExecutionService {
     private final CommandOutputPostProcessor commandOutput;
     private final String subagentId;
     private final String subagentName;
+    private final List<EmbeddedTool> controllerTools;
 
     public ToolExecutionService(
             final CodingAgentConfiguration configuration,
@@ -82,6 +89,17 @@ public class ToolExecutionService {
             final CommandOutputPostProcessor commandOutput,
             final String subagentId,
             final String subagentName) {
+        this(configuration, emitter, processors, commandOutput, subagentId, subagentName, List.of());
+    }
+
+    private ToolExecutionService(
+            final CodingAgentConfiguration configuration,
+            final Emitter emitter,
+            final List<OutputProcessor> processors,
+            final CommandOutputPostProcessor commandOutput,
+            final String subagentId,
+            final String subagentName,
+            final List<EmbeddedTool> controllerTools) {
         this.configuration = configuration;
         this.emitter = emitter;
         this.processors = processors;
@@ -90,7 +108,61 @@ public class ToolExecutionService {
         this.commandOutput = commandOutput == null ? new CommandOutputPostProcessor() : commandOutput;
         this.subagentId = subagentId;
         this.subagentName = subagentName;
+        this.controllerTools = List.copyOf(controllerTools);
     }
+
+    /** Isolated dispatch wrapper; reservations precede even denied task-policy attempts. */
+    public ToolExecutionService withTaskReservation(final Runnable reservation) {
+        return withTaskReservation(reservation, null);
+    }
+
+    /** The owned runtime explicitly binds the same evidence to every dispatched tool context. */
+    public ToolExecutionService withTaskReservation(final Runnable reservation, final TaskToolEvidence evidence) {
+        return withTaskReservation(reservation, evidence, () -> {});
+    }
+
+    /** Trusted per-dispatch admission after consent and preparation, not a preflight check.
+     * Returning admits exactly the following invocation; release state locks before returning.
+     * Configuration revocation does not retroactively cancel admitted in-flight invocations.
+     */
+    public ToolExecutionService withTaskReservation(
+            final Runnable reservation, final TaskToolEvidence evidence, final Runnable admission) {
+        return withTaskReservation(reservation, evidence, admission, List.of());
+    }
+
+    /** Explicit foreground controller binding, never inherited by ordinary reservation wrappers. */
+    public ToolExecutionService withTaskReservation(
+            final Runnable reservation,
+            final TaskToolEvidence evidence,
+            final Runnable admission,
+            final List<EmbeddedTool> controllerTools) {
+        Objects.requireNonNull(reservation);
+        Objects.requireNonNull(admission);
+        return new ToolExecutionService(
+                configuration, emitter, processors, commandOutput, subagentId, subagentName, controllerTools) {
+            @Override
+            public void beforeAttempt() {
+                reservation.run();
+            }
+
+            @Override
+            protected void admitDispatch() {
+                admission.run();
+            }
+
+            @Override
+            public ToolResult execute(
+                    final EmbeddedTool tool, final Map<String, Object> args, final ToolContext context) {
+                return super.execute(tool, args, evidence == null ? context : context.withTaskToolEvidence(evidence));
+            }
+        };
+    }
+
+    /** Called before lookup, argument parsing and consent, including denied/unknown attempts. */
+    public void beforeAttempt() {}
+
+    /** Final trusted dispatch hook. Never called by beforeAttempt or preparation observers. */
+    protected void admitDispatch() {}
 
     /**
      * Executes a tool with the session context of the running turn: timing events are tagged with
@@ -99,7 +171,32 @@ public class ToolExecutionService {
      */
     public ToolResult execute(final EmbeddedTool tool, final Map<String, Object> args, final ToolContext context) {
         final var ctx = Objects.requireNonNull(context, "context");
-        if (ctx.sandbox().enabled() && !sandboxAdapted(tool) && !trustedIntegration(tool)) {
+        final var task = ctx.sandbox().taskPolicy();
+        final var controller = task != null
+                && ctx.subagentId() == null
+                && ctx.subagentName() == null
+                && task.mode() == AgentMode.BUILD
+                && task.tools().contains(tool.name())
+                && controllerTools.stream().anyMatch(bound -> bound == tool);
+        if (task != null) {
+            try {
+                ctx.sandbox().checkActive();
+            } catch (final SecurityException | IllegalStateException denied) {
+                return ToolResult.error(denied.getMessage());
+            }
+            if (!controller && !admittedTaskTool(tool, task)) {
+                return ToolResult.error("Task sandbox denied [" + task.scopeId() + ", tool-ceiling]: " + tool.name());
+            }
+            if (ctx.permissions() == null) {
+                return ToolResult.error("Task sandbox requires bound task permission state");
+            }
+            final var decision = ctx.permissions().check(tool.name(), tool.category(), args, tool.readonly());
+            if (!decision.allowed()) {
+                return ToolResult.error(
+                        "Task sandbox denied [" + task.scopeId() + ", permission]: " + decision.reason());
+            }
+        }
+        if (ctx.sandbox().enabled() && !controller && !sandboxAdapted(tool) && !trustedIntegration(tool)) {
             return ToolResult.error("Sandbox restriction: tool '" + tool.name() + "' is not sandbox-adapted. "
                     + "ACP/client and extension tools require additional trust, not filesystem confinement; "
                     + "they require an exact opt-in in trusted global sandbox.trustedIntegrations ("
@@ -124,7 +221,10 @@ public class ToolExecutionService {
             // right before execution so commands that need a credential still work (the provider
             // never saw the real value). Only registry-tracked fakes are restored.
             emitter.emit(new ToolExecutionPrepare(tool.name(), args, ctx.sessionId()));
-            result = tool.execute(args, ctx);
+            admitDispatch();
+            result = ctx.taskToolEvidence() == null
+                    ? tool.execute(args, ctx)
+                    : ctx.taskToolEvidence().execute(tool, args, ctx);
         } catch (final RuntimeException failure) {
             final var e = ToolDiagnosticException.fromFailure(tool.name(), failure);
             result = ToolResult.error(e.getMessage());
@@ -195,12 +295,63 @@ public class ToolExecutionService {
         }
         // preserve the tri-state (OK/PENDING/ERROR) so a PENDING result is not collapsed to ERROR:
         // use the status-preserving copy rather than the legacy boolean constructor.
-        return new ToolResult(result.status(), output, result.fileMutations());
+        return new ToolResult(result.status(), output, result.fileMutations(), result.customCompleted());
     }
 
     /** Positive implementation allowlist: tool names, READ category and readonly are not security claims. */
+    public static boolean admittedTaskTool(final EmbeddedTool tool, final TaskSandboxPolicy task) {
+        return task.tools().contains(tool.name())
+                && (controllerCustomToolProxy(tool)
+                        || Set.of(
+                                        ArtifactOutputTool.class,
+                                        ReadFileTool.class,
+                                        WriteFileTool.class,
+                                        EditFileTool.class,
+                                        ApplyPatchTool.class,
+                                        GlobTool.class,
+                                        GrepTool.class,
+                                        TaskCodeResolveTool.class,
+                                        TaskMavenKnowledgeTool.class,
+                                        BashTool.class,
+                                        WebFetchTool.class,
+                                        WebSearchTool.class,
+                                        WriteTodoTool.class,
+                                        ManageContextTool.class,
+                                        SpawnSubagentTool.class,
+                                        ListSubagentOptionsTool.class,
+                                        CheckSubagentsTool.class)
+                                .stream()
+                                .anyMatch(type -> builtinIdentity(tool.getClass(), type)))
+                && !(tool instanceof AskUserTool)
+                && !(tool instanceof SandboxAccessTool)
+                && (task.mode() != AgentMode.PLAN
+                        || !(tool instanceof ArtifactOutputTool
+                                || tool instanceof BashTool
+                                || tool instanceof WriteFileTool
+                                || tool instanceof EditFileTool
+                                || tool instanceof ApplyPatchTool
+                                || (controllerCustomToolProxy(tool) && !tool.readonly())));
+    }
+
+    // Core cannot depend on the optional Bestie module. Only its final adapter in the
+    // application loader is admitted; arbitrary extensions and local executables are not.
+    static boolean builtinIdentity(final Class<?> actual, final Class<?> builtin) {
+        return actual == builtin
+                || (actual.getSuperclass() == builtin
+                        && actual.getClassLoader() == builtin.getClassLoader()
+                        && actual.getName().equals(builtin.getName() + "$FusionSubclass"));
+    }
+
+    private static boolean controllerCustomToolProxy(final EmbeddedTool tool) {
+        return tool.getClass().getClassLoader() == ToolExecutionService.class.getClassLoader()
+                && tool.getClass().getName().equals("io.yupiik.ia.agent.bestie.runtime.BestieCustomToolProxy");
+    }
+
     private static boolean sandboxAdapted(final EmbeddedTool tool) {
-        return tool instanceof ReadFileTool
+        return tool.getClass() == ArtifactOutputTool.class
+                || tool.getClass() == TaskCodeResolveTool.class
+                || tool.getClass() == TaskMavenKnowledgeTool.class
+                || tool instanceof ReadFileTool
                 || tool instanceof WriteFileTool
                 || tool instanceof EditFileTool
                 || tool instanceof ApplyPatchTool

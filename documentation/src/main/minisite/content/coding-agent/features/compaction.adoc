@@ -69,7 +69,7 @@ The `urgent` option below explicitly permits destructive local fallback.
 
 * *Incremental input*: a recognized prior digest is supplied once as prior state, with uncovered events as new input.
 Only complete whole-message user-role `<compacted-context>` digests count as covered state; ordinary tool, assistant and prose messages are not dropped.
-* *Finite output*: summarizer `max_tokens` defaults to `8192`, independently of character-based digest caps.
+* *Finite output*: summarizer `max_tokens` defaults to `16384`, independently of character-based digest caps.
 Override it with `yca.model.compact.max_tokens` or per-provider compact tuning.
 For models with a shared reasoning/output budget, reasoning consumes that same allowance.
 * *One transient retry*: `yca.compaction.retriesMaxAttempts=2` means one initial attempt plus one transient retry per chunk.

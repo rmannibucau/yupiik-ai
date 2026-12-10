@@ -18,7 +18,7 @@ package io.yupiik.ia.agent.slack.context;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -398,6 +398,6 @@ class SlackContextMailboxTest {
     }
 
     private static JsonMapper json() {
-        return JsonMappers.create(ignored -> Optional.empty());
+        return TestJsonMappers.create(ignored -> Optional.empty());
     }
 }

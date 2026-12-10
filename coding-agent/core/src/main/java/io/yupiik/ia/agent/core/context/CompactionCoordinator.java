@@ -108,13 +108,16 @@ public class CompactionCoordinator {
     private static final String SUMMARY_TEMPLATE = """
             Output this markdown structure exactly, keeping every section even when empty:
             ## Objective
-            ## Important Details
-            ## Work State
-            ### Completed
-            ### Active
-            ### Blocked
-            ## Next Move
-            ## Relevant Files""";
+            ## Continuity Handoff
+            ### Active Constraints
+            ### Current Decisions
+            ### Observed Progress
+            ### Open Work
+            ## Relevant Files and Notes
+            Carry forward active user constraints unless explicitly superseded. \
+            Apply newer explicit corrections to current decisions; retain the reason if it prevents rework. \
+            Scope observed results to the exact checks run and distinguish historical results from current verification. \
+            Keep unverified or unfinished work open. Avoid repeating a fact in multiple sections.""";
 
     /**
      * The default {@code max_tokens} for a summarizer call when the compact model's tuning leaves it
@@ -125,7 +128,7 @@ public class CompactionCoordinator {
      * on reasoning models means this bounds the total completion (reasoning + digest), and a truncated
      * completion is accepted as-is (the digest is folded and clamped locally regardless).
      */
-    static final int DEFAULT_SUMMARIZER_MAX_TOKENS = 8192;
+    static final int DEFAULT_SUMMARIZER_MAX_TOKENS = 16_384;
 
     /**
      * A bounded input view of the summarizable region {@code [from, boundary)}: the previous digest
@@ -155,6 +158,7 @@ public class CompactionCoordinator {
     private final Emitter emitter;
     private final String sessionId;
     private final BackoffSleeper backoffSleeper;
+    private final boolean pinnedRoute;
     private volatile boolean warnedCompactModel;
 
     public CompactionCoordinator(
@@ -166,6 +170,28 @@ public class CompactionCoordinator {
             final String sessionId,
             final BackoffSleeper backoffSleeper,
             final Path workdir) {
+        this(
+                configuration,
+                chatClient,
+                usageTracker,
+                providerManager,
+                emitter,
+                sessionId,
+                backoffSleeper,
+                workdir,
+                false);
+    }
+
+    public CompactionCoordinator(
+            final CodingAgentConfiguration configuration,
+            final ChatClient chatClient,
+            final UsageTracker usageTracker,
+            final ProviderManager providerManager,
+            final Emitter emitter,
+            final String sessionId,
+            final BackoffSleeper backoffSleeper,
+            final Path workdir,
+            final boolean pinnedRoute) {
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = configuration;
         this.chatClient = chatClient;
@@ -174,6 +200,7 @@ public class CompactionCoordinator {
         this.emitter = emitter;
         this.sessionId = sessionId;
         this.backoffSleeper = backoffSleeper;
+        this.pinnedRoute = pinnedRoute;
     }
 
     /**
@@ -390,6 +417,7 @@ public class CompactionCoordinator {
             final var outcome = summarizeWithSingleRequest(
                     "speculative compaction",
                     configSystemPrompt(),
+                    input.events(),
                     chunks,
                     input.priorState(),
                     null,
@@ -773,6 +801,7 @@ public class CompactionCoordinator {
             outcome = summarizeReducing(
                     "compaction",
                     configSystemPrompt(),
+                    summaryInput.events(),
                     chunks,
                     summaryInput.priorState(),
                     focus,
@@ -1229,12 +1258,13 @@ public class CompactionCoordinator {
 
     /**
      * First tries one token-budgeted request when automatic chunks can be combined safely.
-     * Otherwise summarizes the same history with a rolling digest, retrying each call with backoff.
+     * Otherwise packs automatic batches against the same budget with the actual rolling digest.
      * Size rejections fall back to the original chunks, then to the caller's halving recovery.
      */
     private Outcome summarizeReducing(
             final String label,
             final String systemPrompt,
+            final List<Message> events,
             final List<String> chunks,
             final String priorSummary,
             final String focus,
@@ -1247,6 +1277,7 @@ public class CompactionCoordinator {
         return summarizeWithSingleRequest(
                 label,
                 systemPrompt,
+                events,
                 chunks,
                 priorSummary,
                 focus,
@@ -1261,14 +1292,14 @@ public class CompactionCoordinator {
     /**
      * Keep the existing model-specific output reserve and another 20% uncertainty margin, then
      * reserve the actual request's completion budget as well. This deliberately conservative bound
-     * is only used to combine automatic chunks, never to enlarge an explicit character cap.
+     * is only used for automatic batching, never to enlarge an explicit character cap.
      */
     private int singleRequestInputBudget(final ChatCompletionRequest template) {
         if (usageTracker == null || summarizerChunkChars() > 0) {
             return 0;
         }
         final var output = template.maxTokens() == null ? DEFAULT_SUMMARIZER_MAX_TOKENS : template.maxTokens();
-        final var usable = usageTracker.usableWindowForModel(template.model());
+        final var usable = usageTracker.usableWindowForModel(pinnedRoute ? null : template.model());
         return (int) Math.max(0L, usable * 80L / 100L - Math.max(0, output));
     }
 
@@ -1276,6 +1307,7 @@ public class CompactionCoordinator {
     private Outcome summarizeWithSingleRequest(
             final String label,
             final String systemPrompt,
+            final List<Message> events,
             final List<String> chunks,
             final String priorSummary,
             final String focus,
@@ -1285,12 +1317,23 @@ public class CompactionCoordinator {
             final ChatCompletionRequest template,
             final int digestCap,
             final int inputBudget) {
-        if (inputBudget > 0 && chunks.size() > 1) {
+        if (inputBudget > 0 && !chunks.isEmpty()) {
             final var combined = List.of(String.join("", chunks));
             final var prompt = chunkPrompt(combined, 0, new StringBuilder(), priorSummary, focus, digestCap);
-            // Include both messages, the prior digest/focus already in the prompt, and wire framing.
-            final var inputTokens = (long) TokenEstimator.estimate(systemPrompt) + TokenEstimator.estimate(prompt) + 64;
-            if (inputTokens <= inputBudget) {
+            if (fitsSummaryRequest(systemPrompt, prompt, inputBudget)) {
+                if (chunks.size() == 1) {
+                    return summarizeReducing(
+                            label,
+                            systemPrompt,
+                            chunks,
+                            priorSummary,
+                            focus,
+                            cancelled,
+                            settings,
+                            quiet,
+                            template,
+                            digestCap);
+                }
                 final var single = summarizeReducing(
                         label,
                         systemPrompt,
@@ -1325,17 +1368,107 @@ public class CompactionCoordinator {
                         fallback.sizeError(),
                         fallback.transientFailure());
             }
+            final var units = summaryUnits(events);
+            if (!units.isEmpty()) {
+                return summarizeReducing(
+                        label,
+                        systemPrompt,
+                        units,
+                        priorSummary,
+                        focus,
+                        cancelled,
+                        settings,
+                        quiet,
+                        template,
+                        digestCap,
+                        inputBudget);
+            }
         }
         return summarizeReducing(
                 label, systemPrompt, chunks, priorSummary, focus, cancelled, settings, quiet, template, digestCap);
     }
 
+    /** Render contiguous units without cutting a tool-call batch away from any of its results. */
+    private List<String> summaryUnits(final List<Message> events) {
+        final var units = new ArrayList<String>();
+        final var outstanding = new HashSet<String>();
+        final var unit = new StringBuilder();
+        for (final var message : events) {
+            if (message.toolCalls() != null) {
+                for (final var call : message.toolCalls()) {
+                    if (call == null || call.id() == null || !outstanding.add(call.id())) {
+                        return List.of(); // Legacy recovery for unpaired historical data.
+                    }
+                }
+            }
+            if ("tool".equals(message.role()) && !outstanding.remove(message.toolCallId())) {
+                return List.of();
+            }
+            unit.append(renderForSummary(message)).append('\n');
+            if (outstanding.isEmpty()) {
+                units.add(unit.toString());
+                unit.setLength(0);
+            }
+        }
+        return outstanding.isEmpty() ? units : List.of();
+    }
+
+    private static boolean fitsSummaryRequest(final String systemPrompt, final String prompt, final int inputBudget) {
+        return (long) TokenEstimator.estimate(systemPrompt) + TokenEstimator.estimate(prompt) + 64 <= inputBudget;
+    }
+
+    private record SummaryBatch(String prompt, int end) {}
+
+    private record RenderedUnits(String text, int[] offsets) {
+        private RenderedUnits(final List<String> units) {
+            this(String.join("", units), unitOffsets(units));
+        }
+
+        private static int[] unitOffsets(final List<String> units) {
+            final var offsets = new int[units.size() + 1];
+            for (var i = 0; i < units.size(); i++) {
+                offsets[i + 1] = offsets[i] + units.get(i).length();
+            }
+            return offsets;
+        }
+    }
+
+    private static SummaryBatch largestFittingPrompt(
+            final String systemPrompt,
+            final RenderedUnits units,
+            final int start,
+            final StringBuilder carry,
+            final String priorSummary,
+            final String focus,
+            final int digestCap,
+            final int inputBudget) {
+        final var size = units.offsets().length - 1;
+        var lo = start;
+        var hi = size;
+        SummaryBatch best = null;
+        while (lo < hi) {
+            final var end = lo + (hi - lo + 1) / 2;
+            final var events = units.text().substring(units.offsets()[start], units.offsets()[end]);
+            final var prompt = chunkPrompt(
+                    events, end < size ? "\n(More conversation follows.)" : "", carry, priorSummary, focus, digestCap);
+            if (fitsSummaryRequest(systemPrompt, prompt, inputBudget)) {
+                best = new SummaryBatch(prompt, end);
+                lo = end;
+            } else {
+                hi = end - 1;
+            }
+        }
+        return best;
+    }
+
     private ChatCompletionRequest summaryRequest(
             final String model, final String systemPrompt, final String prompt, final ChatSettings settings) {
         final var routed = settings == null ? ChatSettings.EMPTY : settings;
-        final var tuning = providerManager == null ? null : providerManager.resolvedBackgroundTuning(routed, "compact");
+        final var tuning = providerManager == null || pinnedRoute
+                ? null
+                : providerManager.resolvedBackgroundTuning(routed, "compact");
         var request = new ChatCompletionRequest(
-                        model,
+                        pinnedRoute ? routed.model() : model,
                         List.of(Message.system(systemPrompt), Message.user(prompt)),
                         null,
                         null,
@@ -1420,8 +1553,9 @@ public class CompactionCoordinator {
         if (providerManager == null) {
             return false;
         }
-        final var resolved = providerManager.resolve(model);
-        final var provider = resolved.provider();
+        final var provider = pinnedRoute
+                ? providerManager.provider(routed.providerId())
+                : providerManager.resolve(model).provider();
         if (provider == null) {
             return false;
         }
@@ -1443,17 +1577,47 @@ public class CompactionCoordinator {
             final boolean quiet,
             final ChatCompletionRequest template,
             final int digestCap) {
+        return summarizeReducing(
+                label, systemPrompt, chunks, priorSummary, focus, cancelled, settings, quiet, template, digestCap, 0);
+    }
+
+    private Outcome summarizeReducing(
+            final String label,
+            final String systemPrompt,
+            final List<String> chunks,
+            final String priorSummary,
+            final String focus,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final boolean quiet,
+            final ChatCompletionRequest template,
+            final int digestCap,
+            final int inputBudget) {
         final var summary = new StringBuilder();
+        final var adaptive = inputBudget > 0;
         var calls = 0;
         if (!quiet) {
             warnOnceWhenNoCompactModel();
-            emit(new AgentEvent.Status(label + " (chunk 1/" + chunks.size() + ")...", sessionId, null, null, workdir));
+            emit(new AgentEvent.Status(
+                    label + (adaptive ? " (adaptive batches)..." : " (chunk 1/" + chunks.size() + ")..."),
+                    sessionId,
+                    null,
+                    null,
+                    workdir));
         }
-        for (var c = 0; c < chunks.size(); c++) {
+        final var units = adaptive ? new RenderedUnits(chunks) : null;
+        for (int c = 0, end; c < chunks.size(); c = end) {
             if (cancelled.getAsBoolean()) {
                 return new Outcome("", label + " cancelled", calls, false, false);
             }
-            final var prompt = chunkPrompt(chunks, c, summary, priorSummary, focus, digestCap);
+            final var batch = adaptive
+                    ? largestFittingPrompt(systemPrompt, units, c, summary, priorSummary, focus, digestCap, inputBudget)
+                    : new SummaryBatch(chunkPrompt(chunks, c, summary, priorSummary, focus, digestCap), c + 1);
+            if (batch == null) {
+                return new Outcome("", label + " could not fit the next complete exchange", calls, true, false);
+            }
+            end = batch.end();
+            final var prompt = batch.prompt();
             String part = null;
             String error = null;
             for (var attempt = 0; attempt < retries(settings); attempt++) {
@@ -1570,7 +1734,7 @@ public class CompactionCoordinator {
                                 // merged replacement state (the summarizer already had the running state in
                                 // its input), so the digest reflects the LATEST merge, not an accumulation
                                 replaceBounded(summary, fallbackPart, digestCap);
-                                if (!quiet && c + 1 < chunks.size()) {
+                                if (!quiet && !adaptive && c + 1 < chunks.size()) {
                                     emit(new AgentEvent.Status(
                                             label + " (chunk " + (c + 2) + "/" + chunks.size() + ")...",
                                             sessionId,
@@ -1606,7 +1770,7 @@ public class CompactionCoordinator {
             // replacement state (the running summary was already in the chunk's input), so the digest
             // reflects the LATEST merge instead of accumulating stale lines across chunks
             replaceBounded(summary, part, digestCap);
-            if (!quiet && c + 1 < chunks.size()) {
+            if (!quiet && !adaptive && c + 1 < chunks.size()) {
                 emit(new AgentEvent.Status(
                         label + " (chunk " + (c + 2) + "/" + chunks.size() + ")...", sessionId, null, null, workdir));
             }
@@ -1633,11 +1797,29 @@ public class CompactionCoordinator {
             final String priorSummary,
             final String focus,
             final int digestCap) {
+        return chunkPrompt(
+                chunks.get(index),
+                index + 1 < chunks.size()
+                        ? "\n(this is part " + (index + 1) + " of " + chunks.size() + "; continue merging)"
+                        : "",
+                rollingSummary,
+                priorSummary,
+                focus,
+                digestCap);
+    }
+
+    private static String chunkPrompt(
+            final String events,
+            final String continuation,
+            final StringBuilder rollingSummary,
+            final String priorSummary,
+            final String focus,
+            final int digestCap) {
         final var sb = new StringBuilder();
         if (rollingSummary.isEmpty() && priorSummary != null && !priorSummary.isBlank()) {
             sb.append("Below is the previous summary of this conversation, followed by more conversation.")
-                    .append(" Update the previous summary with the new information: the conversation wins on")
-                    .append(" conflicts, move finished Active items to Completed, and keep the same structure.\n\n")
+                    .append(" Update it using the newly covered conversation and the required output format.")
+                    .append(" Use the required format even if the previous summary has older headings.\n\n")
                     .append("<prior-summary>\n")
                     .append(priorSummary)
                     .append("\n</prior-summary>\n\nConversation:\n");
@@ -1648,19 +1830,12 @@ public class CompactionCoordinator {
                     ? rollingSummary.substring(rollingSummary.length() - digestCap)
                     : rollingSummary.toString();
             sb.append(
-                            "Below is a summary of earlier context, followed by more conversation. Merge them into one concise, lossless summary. Preserve key decisions, file paths, commands, results, current state and next steps.\n\nEarlier context summary:\n")
+                            "Below is a draft handoff for earlier context, followed by more conversation. Update it using the required output format and return one replacement handoff.\n\nEarlier context summary:\n")
                     .append("<summary>")
                     .append(summaryText)
                     .append("</summary>");
         }
-        sb.append(chunks.get(index));
-        if (index + 1 < chunks.size()) {
-            sb.append("\n(this is part ")
-                    .append(index + 1)
-                    .append(" of ")
-                    .append(chunks.size())
-                    .append("; continue merging)");
-        }
+        sb.append(events).append(continuation);
         if (focus != null && !focus.isBlank()) {
             sb.append("\n\nExtra focus requested for this summary: ").append(focus.strip());
         }
@@ -1985,6 +2160,10 @@ public class CompactionCoordinator {
      * "no explicit model": the request settings alone resolve it.
      */
     private String compactModelReference(final ChatSettings settings) {
+        if (pinnedRoute) {
+            // The admitting client owns the route. Size against the active conversation window.
+            return null;
+        }
         if (providerManager != null && configuration != null) {
             final var resolved = providerManager.resolvedCompact(settings);
             if (resolved != null && !resolved.isBlank()) {
@@ -2033,6 +2212,9 @@ public class CompactionCoordinator {
      * model is configured (otherwise the summarizer already runs on the main model).
      */
     private boolean fallbackToMainModel(final ChatSettings settings) {
+        if (pinnedRoute) {
+            return false;
+        }
         final var overrides = compactionOverrides(settings);
         if (overrides != null && overrides.fallbackToMainModel() != null) {
             return overrides.fallbackToMainModel();

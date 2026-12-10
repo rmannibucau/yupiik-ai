@@ -28,21 +28,19 @@ import java.util.Locale;
  */
 @JsonModel
 public enum CompactionLlmMode {
-    @Property(
-            documentation = "Inherit: for a per-provider block, the global yca.compaction.mode applies; for the global "
-                    + "configuration, resolves to \"llm\" (the built-in behavior).")
+    @Property(documentation = "Inherit the global mode for a provider. At the global level, use `llm`.")
     AUTO,
 
     @Property(
-            documentation = "LLM-backed compaction: the summarizer model (backgroundModelOverrides.compact, then "
-                    + "yca.model.compact, then the session model) folds old messages into a digest.")
+            documentation =
+                    "Summarize older messages with a model. YCA tries `backgroundModelOverrides.compact`, then `yca.model.compact`, "
+                            + "then the session model.")
     LLM,
 
     @Property(
-            documentation = "LLM-free compaction: automatic, gate, overflow and manual compactions run only local "
-                    + "strategies (prune, tool-output splice/spill, dedup/supersede/purge when enabled) "
-                    + "and never call a model. History is spliced instead of folded into a digest and "
-                    + "grows monotonically. Speculative compaction is always off in this mode.")
+            documentation =
+                    "Shorten history locally without model calls, including during automatic or manual compaction and recovery from "
+                            + "context overflow.")
     NO_LLM;
 
     /** Parses the configuration string; blank/unrecognized values inherit (AUTO). */

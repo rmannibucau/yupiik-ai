@@ -93,7 +93,7 @@ public final class DockerRestrictedServices {
 
     public void start(final String runtimeId, final Path settingsFile, final Map<String, String> gatewaySecrets) {
         validateRuntime(runtimeId);
-        final var entrypoint = policy.gateway().mainClass();
+        final var mode = policy.gateway().mode();
         final var secrets = secrets(gatewaySecrets);
         final String user;
         try {
@@ -209,9 +209,11 @@ public final class DockerRestrictedServices {
                 "java",
                 configuration.image(),
                 "-Xmx128m",
+                "-Dfusion.launcher.useHook=true",
                 "-cp",
                 "@/app/jib-classpath-file",
-                entrypoint,
+                ExecutionPolicy.Gateway.MAIN_CLASS,
+                mode,
                 "--config",
                 "/services/config.json"));
         command(launchSecrets, args.toArray(String[]::new));
@@ -255,7 +257,8 @@ public final class DockerRestrictedServices {
                     "-Xmx32m",
                     "-cp",
                     "@/app/jib-classpath-file",
-                    entrypoint,
+                    ExecutionPolicy.Gateway.MAIN_CLASS,
+                    mode,
                     "--check",
                     "/services/config.json");
             if (probe.code() == 0 && !probe.truncated() && System.nanoTime() <= deadline) {

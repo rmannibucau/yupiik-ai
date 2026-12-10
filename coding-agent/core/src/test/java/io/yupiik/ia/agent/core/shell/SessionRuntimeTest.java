@@ -26,27 +26,41 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.AgentLoop;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.configuration.SecretRedactionMode;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
+import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
+import io.yupiik.ia.agent.core.security.SecretRedactor;
+import io.yupiik.ia.agent.core.security.SecretRegistry;
+import io.yupiik.ia.agent.core.security.SecretSessionModes;
+import io.yupiik.ia.agent.core.security.SecretVault;
 import io.yupiik.ia.agent.core.todo.TodoItem;
+import io.yupiik.ia.agent.core.tools.ToolExecutionService;
+import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -86,10 +100,15 @@ class SessionRuntimeTest {
     }
 
     private SessionRuntimeFactory factory() {
+        return factory(null);
+    }
+
+    private SessionRuntimeFactory factory(final SecretRedactor redactor) {
         return new SessionRuntimeFactory(
+                new SubagentDeliveryBus(),
+                new ChatClient() {},
                 null,
-                null,
-                null,
+                new ToolExecutionService(configuration, null, List.of()),
                 configuration,
                 null,
                 null,
@@ -109,8 +128,85 @@ class SessionRuntimeTest {
                 null,
                 null, // memory production policy
                 null, // quota store
-                null,
+                redactor,
                 null);
+    }
+
+    @Test
+    void closingRuntimeClearsOnlyItsSecretProvenanceAndMode() {
+        final var vault = new SecretVault();
+        final var modes = new SecretSessionModes();
+        final var redactor = new SecretRedactor(new SecretRegistry(configuration, List.of(), vault, List.of()), modes);
+        final var factory = factory(redactor);
+        final var first = factory.create("tab", "s1", storageHome);
+        final var second = factory.create("tab", "s2", storageHome);
+        try {
+            vault.record("s1", "fake-first", "real-first");
+            vault.record("s2", "fake-second", "real-second");
+            modes.set("s1", SecretRedactionMode.PASSTHROUGH);
+            modes.set("s2", SecretRedactionMode.PASSTHROUGH);
+            first.close();
+            first.close();
+            assertEquals(0, vault.count("s1"));
+            assertNull(modes.of("s1"));
+            assertEquals("real-second", vault.realOf("s2", "fake-second"));
+            assertEquals(SecretRedactionMode.PASSTHROUGH, modes.of("s2"));
+        } finally {
+            first.close();
+            second.close();
+        }
+        assertEquals(0, vault.count("s2"));
+        assertNull(modes.of("s2"));
+    }
+
+    @Test
+    void loopCloseFailureStillReleasesOwnedScratchAndSecrets() {
+        final var vault = new SecretVault();
+        final var modes = new SecretSessionModes();
+        final var redactor = new SecretRedactor(new SecretRegistry(configuration, List.of(), vault, List.of()), modes);
+        final var permissions = new PermissionService(configuration, storageHome);
+        final var sandbox = SessionSandbox.forSession(
+                configuration.sandbox(), configuration.resolveWorkingDir(), storageHome, permissions, "s1");
+        final var failure = new IllegalStateException("close failure");
+        final var loop = new AgentLoop(storageHome, sandbox) {
+            @Override
+            public void close() {
+                throw failure;
+            }
+        };
+        final var runtime = new SessionRuntime(
+                loop, permissions, null, null, null, null, null, null, null, "s1", storageHome, sandbox, redactor);
+        vault.record("s1", "fake", "real");
+        modes.set("s1", SecretRedactionMode.PASSTHROUGH);
+        assertSame(failure, assertThrows(IllegalStateException.class, runtime::close));
+        assertFalse(Files.exists(sandbox.tempDir()));
+        assertEquals(0, vault.count("s1"));
+        assertNull(modes.of("s1"));
+        runtime.close();
+    }
+
+    @Test
+    void taskFactoryBindsMandatoryAuthorityAndRevokesBeforeLoopClose() throws Exception {
+        final var workspace = Files.createDirectory(storageHome.resolve("task-workspace"));
+        final var directory = Files.createDirectory(storageHome.resolve("task-directory"));
+        final var scratch = Files.createDirectories(
+                storageHome.resolve("attempts/scope"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var policy = new TaskSandboxPolicy(
+                "attempt", AgentMode.BUILD, directory, workspace, scratch, Set.of("read"), List.of(), List.of(), false);
+        final var runtime = factory()
+                .createTask("task", "task", List.of(new ReadFileTool(configuration)), configuration.sandbox(), policy);
+        final var revoked = new AtomicBoolean();
+        runtime.sandbox().own(() -> revoked.set(true));
+        assertEquals(workspace, runtime.workdir());
+        assertSame(policy, runtime.sandbox().taskPolicy());
+        assertEquals(AgentMode.BUILD, runtime.permissions().mode());
+        assertThrows(SecurityException.class, () -> runtime.permissions().setPermissionMode(PermissionMode.FULL_YOLO));
+        assertThrows(SecurityException.class, () -> runtime.permissions().setMode(AgentMode.PLAN));
+        runtime.close();
+        assertTrue(revoked.get());
+        assertThrows(SecurityException.class, () -> runtime.sandbox().requireRead(workspace));
+        assertTrue(Files.isDirectory(workspace));
     }
 
     @Test
@@ -320,33 +416,87 @@ class SessionRuntimeTest {
     }
 
     @Test
-    void todosArePersistedPerSessionKey() throws Exception {
+    void todosArePersistedPerSessionIdentityNotFrontendKey() throws Exception {
         final var factory = factory();
-        factory.create("k1", "s1", storageHome).todos().replace(List.of(new TodoItem("step", "pending")));
-
-        final var file = storageHome.resolve("todos-k1.json");
-        assertTrue(Files.isRegularFile(file), "the tab todo list is stored under its own key");
-        assertFalse(Files.exists(storageHome.resolve("todos-k2.json")));
-
-        // a later runtime for the same key reloads its own list, a different key starts empty
-        assertEquals(
-                1, factory.create("k1", "s1-again", storageHome).todos().all().size());
-        assertTrue(factory.create("k2", "s2", storageHome).todos().all().isEmpty());
+        final var first = factory.create("same-tab", "s1", storageHome);
+        final var second = factory.create("same-tab", "s2", storageHome);
+        try {
+            first.todos().replace(List.of(new TodoItem("first-session", "pending")));
+            second.todos().replace(List.of(new TodoItem("second-session", "completed")));
+        } finally {
+            first.close();
+            second.close();
+        }
+        final var resumedFirst = factory.create("different-tab", "s1", storageHome);
+        final var resumedSecond = factory.create("different-tab", "s2", storageHome);
+        try {
+            assertEquals(
+                    List.of(new TodoItem("first-session", "pending")),
+                    resumedFirst.todos().all());
+            assertEquals(
+                    List.of(new TodoItem("second-session", "completed")),
+                    resumedSecond.todos().all());
+            assertTrue(Files.isRegularFile(storageHome.resolve("sessions/s1/todos.json")));
+            assertTrue(Files.isRegularFile(storageHome.resolve("sessions/s2/todos.json")));
+        } finally {
+            resumedFirst.close();
+            resumedSecond.close();
+        }
     }
 
     @Test
-    void sessionShapedKeysPersistTodosInTheSessionFolder() throws Exception {
+    void sessionIdentityDeterminesTheSessionFolder() throws Exception {
         final var factory = factory();
-        final var key = "s1a0e47e830a";
-        factory.create(key, "s1", storageHome).todos().replace(List.of(new TodoItem("step", "pending")));
+        final var id = "s1a0e47e830a";
+        final var runtime = factory.create("frontend-key", id, storageHome);
+        try {
+            runtime.todos().replace(List.of(new TodoItem("step", "pending")));
+            assertTrue(Files.isRegularFile(
+                    storageHome.resolve("sessions").resolve(id).resolve("todos.json")));
+            assertFalse(Files.exists(storageHome.resolve("todos-frontend-key.json")));
+        } finally {
+            runtime.close();
+        }
+        final var resumed = factory.create("new-frontend-key", id, storageHome);
+        try {
+            assertEquals(1, resumed.todos().all().size());
+        } finally {
+            resumed.close();
+        }
+    }
 
-        final var file = storageHome.resolve("sessions").resolve(key).resolve("todos.json");
-        assertTrue(Files.isRegularFile(file), "a session-shaped key stores todos in the session folder");
-        assertFalse(Files.exists(storageHome.resolve("todos-" + key + ".json")), "no legacy root file anymore");
+    @Test
+    void ordinaryRuntimesOwnSeparateScratchAndCleanOnlyTheirLeaf() throws Exception {
+        final var factory = factory();
+        final var first = factory.create("tab", "s1", storageHome);
+        final var second = factory.create("tab", "s2", storageHome);
+        final var firstScratch = first.sandbox().tempDir();
+        final var secondScratch = second.sandbox().tempDir();
+        try {
+            assertFalse(firstScratch.equals(secondScratch));
+            assertEquals(firstScratch.getParent(), secondScratch.getParent());
+            final var firstFile = Files.writeString(firstScratch.resolve("private"), "first");
+            final var secondFile = Files.writeString(secondScratch.resolve("private"), "second");
+            first.sandbox().requireWrite(firstFile);
+            second.sandbox().requireRead(secondFile);
+            assertThrows(SecurityException.class, () -> first.sandbox().requireRead(secondFile));
+            assertThrows(SecurityException.class, () -> first.sandbox().requireWrite(secondFile));
+            first.close();
+            first.close();
+            assertFalse(Files.exists(firstScratch));
+            assertEquals("second", Files.readString(secondFile));
+            assertTrue(Files.isDirectory(storageHome));
+        } finally {
+            first.close();
+            second.close();
+        }
+        assertFalse(Files.exists(secondScratch));
+    }
 
-        // a later runtime for the same key reloads its own list
-        assertEquals(
-                1, factory.create(key, "s1-again", storageHome).todos().all().size());
+    @Test
+    void runtimeRequiresAnActualSessionIdentity() {
+        assertThrows(IllegalArgumentException.class, () -> factory().create("tab", null, storageHome));
+        assertThrows(IllegalArgumentException.class, () -> factory().create("tab", " ", storageHome));
     }
 
     @Test
@@ -367,10 +517,8 @@ class SessionRuntimeTest {
                     "yca.storageHome", storageHome.toString(),
                     "yca.mode", "PLAN",
                     "yca.sandbox.enabled", "true",
-                    "yca.sandbox.filesystem.allowRead",
-                            storageHome.resolve("project").toString(),
-                    "yca.sandbox.filesystem.allowWrite",
-                            storageHome.resolve("project").toString(),
+                    "yca.sandbox.filesystem.allowRead", storageHome.resolve("project") + ",${tempdir}",
+                    "yca.sandbox.filesystem.allowWrite", storageHome.resolve("project") + ",${tempdir}",
                     "yca.sandbox.filesystem.denyRead", "",
                     "yca.sandbox.filesystem.denyWrite", "",
                     "yca.sandbox.network.allowedDomains", "1.1.1.1:443"));

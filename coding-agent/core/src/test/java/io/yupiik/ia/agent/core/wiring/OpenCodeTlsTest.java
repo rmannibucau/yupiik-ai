@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.core.wiring;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsParameters;
@@ -127,7 +128,8 @@ class OpenCodeTlsTest {
             exchange.close();
         });
         server.start();
-        try (final var transport = new OpenCodeHttpClient(HttpClient.newHttpClient(), trusted ? keyStore : null);
+        final var transport = new OpenCodeHttpClient(HttpClient.newHttpClient(), trusted ? keyStore : null);
+        try (transport;
                 final var client = new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
                         .setDelegate(transport)
                         .setRequestListeners(List.of(new RequestListener<Void>() {
@@ -161,8 +163,10 @@ class OpenCodeTlsTest {
                 assertThrows(Exception.class, () -> client.send(request, HttpResponse.BodyHandlers.discarding()));
                 assertEquals(0, received.get());
             }
+            transport.shutdownNow();
         } finally {
             server.stop(0);
         }
+        assertTrue(transport.isTerminated(), "Shutdown must drain the selected TLS transport too");
     }
 }

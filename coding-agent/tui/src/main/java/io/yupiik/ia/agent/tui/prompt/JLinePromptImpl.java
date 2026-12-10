@@ -20,7 +20,8 @@ import io.yupiik.fusion.framework.build.api.order.Order;
 import io.yupiik.ia.agent.core.cli.prompt.Prompt;
 import io.yupiik.ia.agent.core.cli.prompt.PromptInterruptException;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
-import io.yupiik.ia.agent.core.wiring.HackStdIo;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -32,7 +33,11 @@ import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
+import org.jline.reader.LineReaderBuilder;
+import org.jline.reader.MaskingCallback;
 import org.jline.reader.UserInterruptException;
+import org.jline.terminal.Terminal;
+import org.jline.terminal.spi.TerminalExt;
 import org.jline.utils.NonBlockingReader;
 
 /**
@@ -72,14 +77,10 @@ public class JLinePromptImpl implements Prompt {
 
     private final LineReader reader;
 
-    /**
-     * The terminal stream owner. {@code null} only when constructed outside the
-     * runtime (tests): {@code raw()} then writes to the live {@code System.out},
-     * which is the terminal in that context. In the app the runtime holds the
-     * streams and {@link HackStdIo#out()}/{@link HackStdIo#err()} return the
-     * pristine ones so a raw write cannot feed the wrapper back into the sink.
-     */
-    private final HackStdIo stdio;
+    /** Borrowed terminal streams; never resolve destinations through mutable process globals. */
+    private final Stdout stdout;
+
+    private final Stderr stderr;
 
     /**
      * Guards the {@code readerLive} / {@code lineDirty} pair below. Taken for
@@ -89,6 +90,11 @@ public class JLinePromptImpl implements Prompt {
      * {@code reader.readLine} itself, so the user is never blocked by a writer.
      */
     private final ReentrantLock terminalLock = new ReentrantLock();
+
+    private final ReentrantLock readLock = new ReentrantLock();
+
+    /** The current reader, including the disposable secret reader, under terminalLock. */
+    private LineReader liveReader;
 
     /** Whether {@code readLine} currently owns the prompt row. Guarded by {@link #terminalLock}. */
     private boolean readerLive;
@@ -107,18 +113,24 @@ public class JLinePromptImpl implements Prompt {
     private final boolean trace;
     private final Path tracePath;
 
-    public JLinePromptImpl(final LineReader reader, final HackStdIo stdio) {
-        this(reader, stdio, tracing());
+    public JLinePromptImpl(final LineReader reader, final Stdout stdout, final Stderr stderr) {
+        this(reader, stdout, stderr, tracing());
     }
 
-    JLinePromptImpl(final LineReader reader, final HackStdIo stdio, final boolean trace) {
-        this(reader, stdio, trace, trace ? traceFile() : null);
+    JLinePromptImpl(final LineReader reader, final Stdout stdout, final Stderr stderr, final boolean trace) {
+        this(reader, stdout, stderr, trace, trace ? traceFile() : null);
     }
 
     /** Explicit trace file seam, so a test never has to touch {@code user.home}. */
-    JLinePromptImpl(final LineReader reader, final HackStdIo stdio, final boolean trace, final Path tracePath) {
+    JLinePromptImpl(
+            final LineReader reader,
+            final Stdout stdout,
+            final Stderr stderr,
+            final boolean trace,
+            final Path tracePath) {
         this.reader = reader;
-        this.stdio = stdio;
+        this.stdout = stdout;
+        this.stderr = stderr;
         this.trace = trace;
         this.tracePath = tracePath;
     }
@@ -135,8 +147,11 @@ public class JLinePromptImpl implements Prompt {
 
     @Override
     public Optional<String> readLine(final String prompt) throws IOException {
-        beginRead();
+        if (readLock.isHeldByCurrentThread() || !readLock.tryLock()) {
+            throw new IOException("Terminal input already in progress");
+        }
         try {
+            beginRead(reader);
             return Optional.ofNullable(reader.readLine(escapePromptForJLine(prompt)));
         } catch (final UserInterruptException e) {
             throw new PromptInterruptException();
@@ -144,6 +159,71 @@ public class JLinePromptImpl implements Prompt {
             return Optional.empty();
         } finally {
             endRead();
+            readLock.unlock();
+        }
+    }
+
+    @Override
+    public boolean hiddenInputAvailable() {
+        final var terminal = reader.getTerminal();
+        return terminal instanceof TerminalExt ext
+                && ext.getSystemStream() != null
+                && !Terminal.TYPE_DUMB.equals(terminal.getType())
+                && !Terminal.TYPE_DUMB_COLOR.equals(terminal.getType());
+    }
+
+    @Override
+    public Optional<char[]> readHidden(final String prompt) throws IOException {
+        if (!hiddenInputAvailable()) {
+            throw new IOException("Hidden input unavailable: system terminal required");
+        }
+        if (readLock.isHeldByCurrentThread() || !readLock.tryLock()) {
+            throw new IOException("Terminal input already in progress");
+        }
+        LineReader secretReader = null;
+        try {
+            // Never use the shared editor: undo, completion, kill/yank and parser
+            // state must not make a secret available to a later ordinary prompt.
+            secretReader = LineReaderBuilder.builder()
+                    .terminal(reader.getTerminal())
+                    .option(LineReader.Option.DISABLE_UNDO, true)
+                    .option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
+                    .build();
+            beginRead(secretReader);
+            final var value = secretReader.readLine(
+                    escapePromptForJLine(prompt),
+                    null,
+                    new MaskingCallback() {
+                        @Override
+                        public String display(final String line) {
+                            return "";
+                        }
+
+                        @Override
+                        public String history(final String line) {
+                            return null;
+                        }
+                    },
+                    null);
+            if (value.length() > 4096) {
+                throw new IOException("Hidden input exceeds 4096 characters");
+            }
+            return Optional.of(value.toCharArray());
+        } catch (final UserInterruptException e) {
+            // Do not propagate JLine's exception: it contains the partial secret.
+            throw new PromptInterruptException();
+        } catch (final EndOfFileException e) {
+            return Optional.empty();
+        } finally {
+            try {
+                if (secretReader != null) {
+                    secretReader.zeroOut();
+                    secretReader.getBuffer().clear();
+                }
+            } finally {
+                endRead();
+                readLock.unlock();
+            }
         }
     }
 
@@ -153,7 +233,7 @@ public class JLinePromptImpl implements Prompt {
      * <em>before</em> jline paints - so any concurrent write is forced through
      * {@code printAbove} instead of landing on the prompt.
      */
-    private void beginRead() {
+    private void beginRead(final LineReader currentReader) {
         resyncTerminal();
         terminalLock.lock();
         try {
@@ -163,6 +243,7 @@ public class JLinePromptImpl implements Prompt {
                 trace("fresh-line", "");
             }
             readerLive = true;
+            liveReader = currentReader;
         } finally {
             terminalLock.unlock();
         }
@@ -173,6 +254,7 @@ public class JLinePromptImpl implements Prompt {
         terminalLock.lock();
         try {
             readerLive = false;
+            liveReader = null;
         } finally {
             terminalLock.unlock();
         }
@@ -194,7 +276,7 @@ public class JLinePromptImpl implements Prompt {
         } catch (final RuntimeException e) {
             // fall through to the raw stream
         }
-        final var out = stdio == null ? System.out : stdio.out();
+        final var out = stdout.stream();
         out.print('\n');
         out.flush();
     }
@@ -346,7 +428,7 @@ public class JLinePromptImpl implements Prompt {
 
     private void printAbove(final String text) {
         try {
-            reader.printAbove(text);
+            liveReader.printAbove(text);
             trace("printAbove", text);
         } catch (final RuntimeException e) {
             // last-resort fallback: a closed/overridden reader still lets the
@@ -358,8 +440,7 @@ public class JLinePromptImpl implements Prompt {
     private void raw(final String text, final boolean err) {
         // never System.out/System.err directly: the runtime owns those streams now, so
         // writing to them would feed the wrapper back into the prompt sink
-        final PrintStream stream =
-                err ? (stdio == null ? System.err : stdio.err()) : (stdio == null ? System.out : stdio.out());
+        final PrintStream stream = err ? stderr.stream() : stdout.stream();
         stream.print(text);
         stream.flush();
         trace("raw", text);
@@ -434,6 +515,9 @@ public class JLinePromptImpl implements Prompt {
      */
     @Override
     public boolean pollInterrupt() {
+        if (readLock.isHeldByCurrentThread() || !readLock.tryLock()) {
+            return false;
+        }
         try {
             final var terminal = reader.getTerminal();
             if (terminal == null) {
@@ -457,6 +541,8 @@ public class JLinePromptImpl implements Prompt {
             return true;
         } catch (final Exception e) {
             return false;
+        } finally {
+            readLock.unlock();
         }
     }
 }

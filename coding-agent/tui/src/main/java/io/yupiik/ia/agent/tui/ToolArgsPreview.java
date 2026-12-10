@@ -109,6 +109,34 @@ public class ToolArgsPreview {
         }
     }
 
+    /** Write-only fallback, not an exact diff. Callers must authorize display and label it as replacement content. */
+    public List<Line> replacementPreview(
+            final String argsJson, final int width, final Palette palette, final DiffViewMode mode) {
+        if (argsJson == null || argsJson.isBlank()) {
+            return null;
+        }
+        try {
+            final var args = toolOutputFormat.parseArguments(argsJson);
+            return args == null ? null : writeReplacement(args, width, palette, mode);
+        } catch (final RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    private List<Line> writeReplacement(
+            final Map<String, Object> args, final int width, final Palette palette, final DiffViewMode mode) {
+        if (!(args.get("content") instanceof final String content)
+                || !(args.get("path") instanceof final String path)) {
+            return null;
+        }
+        final var lines = heading(path, palette);
+        lines.set(0, Line.from(Span.styled("Replacement content", palette.bold(palette.primary()))));
+        lines.add(Line.from(Span.styled("content: " + description(content), palette.muted())));
+        lines.addAll(diffRenderer.renderReplacement(
+                content, Math.max(1, width), palette, mode, syntaxHighlighter, SyntaxHighlighter.guessLanguage(path)));
+        return lines;
+    }
+
     private List<Line> editFile(
             final Map<String, Object> args, final int width, final Palette palette, final DiffViewMode mode) {
         if (!(args.get("path") instanceof final String path)

@@ -55,6 +55,29 @@ class AcpUpdatesTest {
     private static final Map<String, ?> ALL = Map.of("session", Map.of("notices", Map.of(), "compaction", Map.of()));
 
     @Test
+    void invocationLifecycleRejectsStaleAndDuplicateUpdatesAndKeepsBudgetNeutral() {
+        try (final var f = new Fixture(ALL)) {
+            f.updates.event(new AgentEvent.SubagentInvocationChanged(
+                    "budget_exhausted", 1, true, "partial", "s", "child", "Worker", eventWorkdir));
+            assertEquals("info", f.wire.getLast().get("severity"));
+            assertTrue(f.mapper.toString(f.wire.getLast()).contains("resumable"));
+            final var next = new AgentEvent.SubagentInvocationChanged(
+                    "continuing", 2, false, "next", "s", "child", "Worker", eventWorkdir);
+            f.updates.event(next);
+            final var current = f.mapper.toString(f.wire);
+            f.updates.event(next);
+            f.updates.event(new AgentEvent.SubagentInvocationChanged(
+                    "failed", 1, false, "late", "s", "child", "Worker", eventWorkdir));
+            f.updates.event(new AgentEvent.SubagentCompleted("legacy", false, "s", "child", "Worker", eventWorkdir));
+            assertEquals(current, f.mapper.toString(f.wire));
+            final var meta = (Map<?, ?>) ((Map<?, ?>) f.wire.getLast().get("_meta")).get("yca");
+            assertEquals(2L, meta.get("invocation"));
+            assertEquals("continuing", meta.get("state"));
+            assertEquals(false, meta.get("resumable"));
+        }
+    }
+
+    @Test
     void diagnosticIsToolDisplayContentNeverRawOutputAndKeepsCanonicalScope() {
         try (final var f = new Fixture(ALL)) {
             f.updates.tool(

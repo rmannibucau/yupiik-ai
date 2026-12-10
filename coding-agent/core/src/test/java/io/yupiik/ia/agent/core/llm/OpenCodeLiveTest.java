@@ -26,7 +26,7 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;

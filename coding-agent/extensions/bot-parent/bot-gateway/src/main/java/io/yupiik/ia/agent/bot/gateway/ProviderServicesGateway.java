@@ -21,28 +21,26 @@ import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsServer;
 import io.yupiik.fusion.framework.api.configuration.Configuration;
-import io.yupiik.fusion.framework.api.container.configuration.ConfigurationImpl;
+import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.ia.agent.bot.gateway.transport.ExchangeLease;
 import io.yupiik.ia.agent.bot.gateway.transport.GatewayTransport;
 import io.yupiik.ia.agent.core.configuration.ProviderBudgetConfiguration;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatRoutes;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.core.llm.ProviderRequestBudget;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -60,6 +58,7 @@ import java.util.regex.Pattern;
  * The constructor's typed budget configuration supplies optional ProviderRequestBudget
  * settings; these must never originate from agent configuration or request headers.
  */
+@DefaultScoped
 public final class ProviderServicesGateway implements AutoCloseable {
     public static final String YCA_SERVICES_PROVIDER_TOKEN = "YCA_SERVICES_PROVIDER_TOKEN";
     public static final String YCA_SERVICES_UPSTREAM_TOKEN = "YCA_SERVICES_UPSTREAM_TOKEN";
@@ -218,37 +217,67 @@ public final class ProviderServicesGateway implements AutoCloseable {
     public ProviderServicesGateway(
             final Settings settings,
             final Configuration configuration,
-            final ProviderBudgetConfiguration budgetConfiguration)
-            throws IOException {
-        if (configuration.get("YCA_CONTEXT_TOKEN").isPresent()
-                || configuration.get("YCA_CONTEXT_GIT_TOKEN").isPresent()) {
-            throw new IllegalArgumentException("GitHub capabilities are not supported");
-        }
-        this.settings = settings;
-        this.budget = ProviderRequestBudget.fromConfiguration(budgetConfiguration);
-        slots = new Semaphore(settings.maxConcurrent());
-        provider = "Bearer " + secret(configuration, YCA_SERVICES_PROVIDER_TOKEN);
-        final var credential = configuration.get(YCA_SERVICES_UPSTREAM_TOKEN).orElse(null);
-        if (credential != null
-                && (credential.length() > 4096 || credential.chars().anyMatch(c -> c < 33 || c > 126))) {
-            if (!credential.isEmpty()) {
-                throw new IllegalArgumentException("Invalid upstream credential");
+            final ProviderBudgetConfiguration budgetConfiguration) {
+        try {
+            if (configuration.get("YCA_CONTEXT_TOKEN").isPresent()
+                    || configuration.get("YCA_CONTEXT_GIT_TOKEN").isPresent()) {
+                throw new IllegalArgumentException("GitHub capabilities are not supported");
             }
+            this.settings = settings;
+            this.budget = ProviderRequestBudget.fromConfiguration(budgetConfiguration);
+            slots = new Semaphore(settings.maxConcurrent());
+            provider = "Bearer " + secret(configuration, YCA_SERVICES_PROVIDER_TOKEN);
+            final var credential =
+                    configuration.get(YCA_SERVICES_UPSTREAM_TOKEN).orElse(null);
+            if (credential != null
+                    && (credential.length() > 4096 || credential.chars().anyMatch(c -> c < 33 || c > 126))) {
+                if (!credential.isEmpty()) {
+                    throw new IllegalArgumentException("Invalid upstream credential");
+                }
+            }
+            upstream = credential == null || credential.isEmpty() ? null : "Bearer " + credential;
+            final var tls = tls(
+                    settings.keyStore(),
+                    settings.serverName(),
+                    configuration.get(settings.keyStorePasswordEnv()).orElse(null));
+            expires = System.nanoTime() + TimeUnit.SECONDS.toNanos(settings.lifetimeSeconds());
+            try {
+                server = HttpsServer.create(new InetSocketAddress("0.0.0.0", settings.port()), 4);
+            } catch (final IOException failure) {
+                watchdog.shutdownNow();
+                executor.shutdownNow();
+                throw new UncheckedIOException("Cannot bind services listener", failure);
+            }
+            HttpClient allocatedClient = null;
+            try {
+                server.setHttpsConfigurator(GatewayTransport.configurator(tls, settings.serverName()));
+                allocatedClient = GatewayTransport.client(executor, settings.timeoutSeconds());
+                client = allocatedClient;
+                server.setExecutor(executor);
+                server.createContext("/", this::handle);
+                watchdog.setRemoveOnCancelPolicy(true);
+                server.start();
+                watchdog.schedule(this::close, Math.max(0, expires - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (final RuntimeException | Error failure) {
+                try {
+                    server.stop(0);
+                } finally {
+                    try {
+                        if (allocatedClient != null) {
+                            allocatedClient.shutdownNow();
+                        }
+                    } finally {
+                        watchdog.shutdownNow();
+                        executor.shutdownNow();
+                    }
+                }
+                throw failure;
+            }
+        } catch (final IOException failure) {
+            watchdog.shutdownNow();
+            executor.shutdownNow();
+            throw new UncheckedIOException("Cannot initialize services listener", failure);
         }
-        upstream = credential == null || credential.isEmpty() ? null : "Bearer " + credential;
-        final var tls = tls(
-                settings.keyStore(),
-                settings.serverName(),
-                configuration.get(settings.keyStorePasswordEnv()).orElse(null));
-        expires = System.nanoTime() + TimeUnit.SECONDS.toNanos(settings.lifetimeSeconds());
-        server = HttpsServer.create(new InetSocketAddress("0.0.0.0", settings.port()), 4);
-        server.setHttpsConfigurator(GatewayTransport.configurator(tls, settings.serverName()));
-        client = GatewayTransport.client(executor, settings.timeoutSeconds());
-        server.setExecutor(executor);
-        server.createContext("/", this::handle);
-        watchdog.setRemoveOnCancelPolicy(true);
-        server.start();
-        watchdog.schedule(this::close, Math.max(0, expires - System.nanoTime()), TimeUnit.NANOSECONDS);
     }
 
     public int port() {
@@ -367,6 +396,7 @@ public final class ProviderServicesGateway implements AutoCloseable {
     }
 
     @Override
+    @Destroy
     public void close() {
         if (closed.compareAndSet(false, true)) {
             provider = "";
@@ -380,58 +410,12 @@ public final class ProviderServicesGateway implements AutoCloseable {
         }
     }
 
-    public static void main(final String[] args) {
-        run(args, new ConfigurationImpl(List.of()));
-    }
-
-    private static void run(final String[] args, final Configuration configuration) {
-        if (args.length != 2 || !("--config".equals(args[0]) || "--check".equals(args[0]))) {
-            throw new IllegalArgumentException("Expected --config or --check file");
-        }
-        try (final var json = JsonMappers.forModels(ignored -> Optional.empty(), Settings.class);
-                final var reader = Files.newBufferedReader(Path.of(args[1]))) {
-            final var settings = json.read(Settings.class, reader);
-            if ("--check".equals(args[0])) {
-                final var context = tls(
-                        settings.keyStore(),
-                        settings.serverName(),
-                        configuration.get(settings.keyStorePasswordEnv()).orElse(null));
-                GatewayTransport.check(context, settings.serverName(), settings.port());
-                return;
-            }
-            // JDK parser limits are read once. Configure only this dedicated process, never embedding
-            // JVMs/tests.
-            System.setProperty("sun.net.httpserver.maxReqHeaders", "64");
-            System.setProperty("sun.net.httpserver.maxReqHeaderSize", "16384");
-            System.setProperty("jdk.httpserver.maxConnections", "8");
-            System.setProperty("sun.net.httpserver.maxIdleConnections", "4");
-            System.setProperty("sun.net.httpserver.maxReqTime", "" + settings.timeoutSeconds());
-            System.setProperty("sun.net.httpserver.maxRspTime", "" + settings.timeoutSeconds());
-            try (final var gateway = new ProviderServicesGateway(
-                    settings,
-                    configuration,
-                    new ProviderBudgetConfiguration(
-                            configuration.get(ProviderRequestBudget.ROOT).orElse(null),
-                            configuration.get(ProviderRequestBudget.ID).orElse(null),
-                            configuration.get(ProviderRequestBudget.SLOTS).orElse(null)))) {
-                final var hook = new Thread(gateway::close, "services-shutdown");
-                Runtime.getRuntime().addShutdownHook(hook);
-                try {
-                    gateway.stopped.await();
-                } finally {
-                    try {
-                        Runtime.getRuntime().removeShutdownHook(hook);
-                    } catch (final IllegalStateException stopping) {
-                        // JVM shutdown already owns the hook.
-                    }
-                }
-            }
-        } catch (final Exception unavailable) {
-            if (!"--check".equals(args[0])) {
-                System.getLogger(ProviderServicesGateway.class.getName())
-                        .log(System.Logger.Level.ERROR, "Services gateway unavailable");
-            }
-            System.exit(1);
+    public void await() {
+        try {
+            stopped.await();
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            close();
         }
     }
 }

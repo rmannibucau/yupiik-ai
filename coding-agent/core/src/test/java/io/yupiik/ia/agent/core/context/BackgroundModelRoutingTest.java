@@ -33,7 +33,7 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.LlmHttpFailureException;
 import java.io.IOException;
 import java.time.Clock;
@@ -456,7 +456,7 @@ class BackgroundModelRoutingTest {
             assertFalse(captured.isEmpty());
             for (final var request : captured) {
                 assertEquals(
-                        Integer.valueOf(8192),
+                        Integer.valueOf(16_384),
                         request.maxTokens(),
                         "an unset compact tuning maxTokens must default to the finite summarizer budget");
                 assertNull(request.reasoningEffort(), "a non-Codex target must not have an effort forced on it");
@@ -502,7 +502,7 @@ class BackgroundModelRoutingTest {
                     longHistory(), true, null, 0, () -> false, new ChatSettings("main", "main-model", null, null));
             assertEquals(CompactionResult.Mode.SUMMARY, result.mode(), result.error());
             assertFalse(captured.isEmpty());
-            // an explicit positive tuning maxTokens always wins over the 8192 default
+            // an explicit positive tuning maxTokens always wins over the default
             assertEquals(Integer.valueOf(4096), captured.getFirst().maxTokens());
             // an explicit tuning reasoningEffort is preserved (kept by put-if-absent)
             assertEquals("high", captured.getFirst().reasoningEffort());
@@ -551,7 +551,7 @@ class BackgroundModelRoutingTest {
                     captured.getFirst().reasoningEffort(),
                     "an unconfigured Codex-backed summarizer must default to low reasoning");
             assertEquals(
-                    Integer.valueOf(8192),
+                    Integer.valueOf(16_384),
                     captured.getFirst().maxTokens(),
                     "the default output budget applies to the Codex path too");
         }

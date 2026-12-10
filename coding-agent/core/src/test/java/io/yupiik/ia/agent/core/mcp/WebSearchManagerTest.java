@@ -34,7 +34,7 @@ import io.yupiik.ia.agent.core.configuration.ToolsConfiguration;
 import io.yupiik.ia.agent.core.configuration.WebSearchConfiguration;
 import io.yupiik.ia.agent.core.configuration.WebSearchProvider;
 import io.yupiik.ia.agent.core.configuration.WebSearchProviderConfiguration;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;

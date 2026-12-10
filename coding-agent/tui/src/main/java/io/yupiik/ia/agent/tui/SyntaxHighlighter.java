@@ -53,6 +53,7 @@ public class SyntaxHighlighter {
     private static final long MAX_SPLIT_WEIGHT = 1L << 20;
     private static final long MAX_BLOCK_WEIGHT = 4L << 20;
     private static final long MAX_LINE_WEIGHT = 2L << 20;
+    private static final Line EMPTY_CODE_LINE = Line.from(Span.raw(""));
 
     private static final io.yupiik.language.tokenizer.SyntaxHighlighter TOKENIZER =
             new io.yupiik.language.tokenizer.SyntaxHighlighter();
@@ -393,8 +394,12 @@ public class SyntaxHighlighter {
         final var lines = code.replace("\r\n", "\n").split("\n", -1);
         final var result = new ArrayList<Line>(lines.length);
         for (final var line : lines) {
-            result.add(Line.from(
-                    colored(language, line, generation, theme, maxLineLength).toArray(Span[]::new)));
+            if (line.isEmpty()) {
+                result.add(EMPTY_CODE_LINE);
+            } else {
+                result.add(Line.from(colored(language, line, generation, theme, maxLineLength)
+                        .toArray(Span[]::new)));
+            }
         }
         final var immutable = List.copyOf(result);
         synchronized (blockCache) {

@@ -1,75 +1,174 @@
 /*
  * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
  * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *  http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
  */
 package io.yupiik.ia.agent.core.agent;
 
+import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
+import io.yupiik.ia.agent.core.llm.Message;
 import java.util.ArrayDeque;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.Map;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
-/**
- * In-process push channel that carries a finished sub-agent's result to its <em>parent</em> turn.
- *
- * <p>The spawning {@code AgentLoop} drains its own session-id
- * queue at the round head, right next to the queued-prompt integration, and injects the completion as a
- * {@code user}-role {@code <subagent ...>...</subagent>} message so the parent model's <em>next round</em>
- * automatically sees the finished result. This is what removes the need for the model to poll
- * {@code check_subagents}: the completion is pushed, not fetched.</p>
- *
- * <p>Keyed by the <em>parent</em> session id ({@code SubagentState#parentSessionId()}), which both the
- * spawning loop owns as its {@code currentSessionId}. Nested parents open a lifetime-scoped channel;
- * closing one discards late deliveries. Root-session deliveries arriving between turns are retained
- * until the next turn drains them.</p>
- */
-public final class SubagentDeliveryBus {
-    private static final SubagentDeliveryBus INSTANCE = new SubagentDeliveryBus();
+/** Container-owned, invocation-fenced outcomes for the immediate parent, shared by every frontend. */
+@ApplicationScoped
+public class SubagentDeliveryBus implements AutoCloseable {
+    private final ReentrantLock lifecycle = new ReentrantLock();
+    private final Map<String, Channel> pending = new LinkedHashMap<>();
+    private final SubagentRegistry registry;
+    private boolean closed;
 
-    private final ConcurrentHashMap<String, Channel> pending = new ConcurrentHashMap<>();
-
-    private record Channel(boolean active, ArrayDeque<Delivery> deliveries) {}
-
-    /** Nested parents have a bounded lifetime: late completions must not recreate their queues. */
-    public void open(final String sessionId) {
-        pending.put(sessionId, new Channel(true, new ArrayDeque<>()));
+    public SubagentDeliveryBus(final SubagentRegistry registry) {
+        this.registry = registry;
     }
 
-    public void close(final String sessionId) {
-        pending.remove(sessionId);
+    public SubagentDeliveryBus() {
+        this.registry = null;
     }
 
-    /** A finished sub-agent's outcome, to be injected into the parent context. */
-    public record Delivery(String subagentId, String name, String summary, boolean success, boolean cancelled) {
-        /** The injected message text, matching opencode's tagged {@code <subagent>} shape. */
-        public String message() {
-            final var state = cancelled ? "cancelled" : success ? "completed" : "failed";
-            final var text = summary == null || summary.isBlank() ? "[no summary]" : summary;
-            return "<subagent sessionID=\"" + subagentId + "\" state=\"" + state + "\" description=\""
-                    + (name == null ? "" : name.replace("\"", "'")) + "\">\n" + text + "\n</subagent>";
+    private static final class Channel {
+        private final boolean active;
+        private final ArrayDeque<Delivery> deliveries = new ArrayDeque<>();
+        private final Map<String, Long> seen = new LinkedHashMap<>();
+
+        private Channel(final boolean active) {
+            this.active = active;
         }
     }
 
-    private SubagentDeliveryBus() {
-        // static process-global bus
+    public void open(final String sessionId) {
+        lifecycle.lock();
+        try {
+            if (!closed) {
+                pending.computeIfAbsent(sessionId, _ -> new Channel(true));
+            }
+        } finally {
+            lifecycle.unlock();
+        }
     }
 
-    public static SubagentDeliveryBus get() {
-        return INSTANCE;
+    public void close(final String sessionId) {
+        lifecycle.lock();
+        try {
+            pending.remove(sessionId);
+        } finally {
+            lifecycle.unlock();
+        }
     }
 
-    /** Delivers a finished sub-agent result to its parent session (idempotent per subagent id). */
+    /** One immutable invocation outcome. Capabilities never enter model text or persisted history. */
+    public record Delivery(
+            String subagentId,
+            String name,
+            SubagentRegistry.SubagentResult result,
+            BooleanSupplier resume,
+            BooleanSupplier running,
+            Message.Identity identity) {
+        public Delivery(
+                final String subagentId,
+                final String name,
+                final SubagentRegistry.SubagentResult result,
+                final BooleanSupplier resume,
+                final BooleanSupplier running) {
+            this(subagentId, name, result, resume, running, null);
+        }
+
+        public Delivery(
+                final String id,
+                final String name,
+                final String summary,
+                final boolean success,
+                final boolean cancelled) {
+            this(
+                    id,
+                    name,
+                    success
+                            ? SubagentRegistry.SubagentResult.success(summary, "", List.of())
+                            : cancelled
+                                    ? SubagentRegistry.SubagentResult.cancelled(summary, "")
+                                    : SubagentRegistry.SubagentResult.error(summary, ""),
+                    null,
+                    null);
+        }
+
+        public long invocation() {
+            return result.invocation();
+        }
+
+        public String summary() {
+            return result.summary() == null ? result.error() : result.summary();
+        }
+
+        public boolean success() {
+            return result.success();
+        }
+
+        public boolean cancelled() {
+            return result.cancelled();
+        }
+
+        public String message() {
+            final var state = result.budgetExhausted()
+                    ? "budget_exhausted"
+                    : cancelled() ? "cancelled" : success() ? "completed" : "failed";
+            final var text = summary() == null || summary().isBlank() ? "[no summary]" : summary();
+            final var artifacts =
+                    result.artifacts().isEmpty() ? "" : "\nArtifacts: " + String.join(", ", result.artifacts());
+            return "<subagent sessionID=\"" + escape(subagentId) + "\" invocation=\"" + invocation()
+                    + "\" state=\"" + state + "\" resumable=\"" + result.resumable() + "\" description=\""
+                    + escape(name) + "\">\n" + text + artifacts + "\n</subagent>";
+        }
+
+        private static String escape(final String text) {
+            return text == null
+                    ? ""
+                    : text.replace("&", "&amp;")
+                            .replace("\"", "&quot;")
+                            .replace("<", "&lt;")
+                            .replace(">", "&gt;");
+        }
+    }
+
+    /** Re-admission is fenced by the invocation, including races with an explicit collect/resume. */
+    public boolean resume(final String parentSessionId, final Delivery delivery) {
+        if (!delivery.result().budgetExhausted()) {
+            return false;
+        }
+        if (registry != null) {
+            final var current =
+                    registry.get(parentSessionId, delivery.subagentId()).orElse(null);
+            if (current != null && current.invocation() > delivery.invocation()) {
+                return true;
+            }
+            return registry.resume(parentSessionId, delivery.subagentId(), delivery.invocation())
+                    .admitted();
+        }
+        return delivery.resume() != null && delivery.resume().getAsBoolean()
+                || delivery.running() != null && delivery.running().getAsBoolean();
+    }
+
+    public boolean hasActive(final String parentSessionId) {
+        return registry != null && !registry.listActive(parentSessionId).isEmpty();
+    }
+
+    @Override
+    @Destroy
+    public void close() {
+        lifecycle.lock();
+        try {
+            closed = true;
+            pending.clear();
+        } finally {
+            lifecycle.unlock();
+        }
+    }
+
     public void deliver(final String parentSessionId, final Delivery delivery) {
         deliver(parentSessionId, delivery, false);
     }
@@ -78,30 +177,97 @@ public final class SubagentDeliveryBus {
         if (parentSessionId == null || parentSessionId.isBlank() || delivery == null) {
             return;
         }
-        pending.compute(parentSessionId, (k, channel) -> {
-            if (requireActive && (channel == null || !channel.active())) {
-                return channel;
+        lifecycle.lock();
+        try {
+            if (closed) {
+                return;
             }
-            final var target = channel == null ? new Channel(false, new ArrayDeque<>()) : channel;
-            final var q = target.deliveries();
-            // idempotency: a single completion may fan out (e.g. push + a concurrent collect)
-            if (q.stream().noneMatch(d -> d.subagentId().equals(delivery.subagentId()))) {
-                q.addLast(delivery);
+            final var channel = pending.get(parentSessionId);
+            if (requireActive && (channel == null || !channel.active)) {
+                return;
             }
-            return target;
-        });
+            final var target = channel == null ? new Channel(false) : channel;
+            enqueue(target, delivery);
+            pending.put(parentSessionId, target);
+            trim();
+        } finally {
+            lifecycle.unlock();
+        }
     }
 
-    /** Drains and returns the pending deliveries for a parent session (removing them from the queue). */
+    private void enqueue(final Channel channel, final Delivery delivery) {
+        if (channel.seen.getOrDefault(delivery.subagentId(), -1L) >= delivery.invocation()
+                || channel.deliveries.stream()
+                        .anyMatch(previous -> previous.subagentId().equals(delivery.subagentId())
+                                && previous.invocation() >= delivery.invocation())) {
+            return;
+        }
+        channel.deliveries.removeIf(previous -> previous.subagentId().equals(delivery.subagentId()));
+        channel.deliveries.addLast(delivery);
+        while (channel.deliveries.size() > 256) {
+            channel.deliveries.removeFirst();
+        }
+    }
+
+    private void trim() {
+        if (pending.size() > 1024) {
+            final var idle = pending.entrySet().iterator();
+            while (pending.size() > 1024 && idle.hasNext()) {
+                if (!idle.next().getValue().active) {
+                    idle.remove();
+                }
+            }
+        }
+    }
+
+    /** Registry snapshots close the completion-before-push race and survive collection of partial work. */
     public List<Delivery> drain(final String parentSessionId) {
         if (parentSessionId == null || parentSessionId.isBlank()) {
             return List.of();
         }
-        final var drained = new AtomicReference<List<Delivery>>(List.of());
-        pending.computeIfPresent(parentSessionId, (key, channel) -> {
-            drained.set(List.copyOf(channel.deliveries()));
-            return channel.active() ? new Channel(true, new ArrayDeque<>()) : null;
-        });
-        return drained.get();
+        final var completed = registry == null
+                ? List.<SubagentRegistry.SubagentState>of()
+                : registry.listAll(parentSessionId).stream()
+                        .filter(SubagentRegistry.SubagentState::isDone)
+                        .toList();
+        lifecycle.lock();
+        try {
+            if (closed) {
+                return List.of();
+            }
+            var channel = pending.get(parentSessionId);
+            if (channel == null && completed.isEmpty()) {
+                return List.of();
+            }
+            if (channel == null) {
+                channel = new Channel(false);
+                pending.put(parentSessionId, channel);
+            }
+            for (final var state : completed) {
+                final var result = state.result();
+                if (result != null) {
+                    final var identity = registry.identityOf(state.id())
+                            .map(it -> new Message.Identity(it.provider(), it.model(), state.profile()))
+                            .orElse(null);
+                    enqueue(channel, new Delivery(state.id(), state.name(), result, null, null, identity));
+                }
+            }
+            final var drained = channel.deliveries.stream()
+                    .filter(delivery -> registry == null
+                            || registry.claimResultDelivery(
+                                    parentSessionId, delivery.subagentId(), delivery.invocation()))
+                    .toList();
+            for (final var delivery : channel.deliveries) {
+                channel.seen.put(delivery.subagentId(), delivery.invocation());
+            }
+            channel.deliveries.clear();
+            while (channel.seen.size() > 256) {
+                channel.seen.remove(channel.seen.keySet().iterator().next());
+            }
+            trim();
+            return drained;
+        } finally {
+            lifecycle.unlock();
+        }
     }
 }

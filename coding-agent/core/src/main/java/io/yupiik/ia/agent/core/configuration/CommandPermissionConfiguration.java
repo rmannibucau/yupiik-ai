@@ -34,21 +34,21 @@ import java.util.List;
 public record CommandPermissionConfiguration(
         @Property(
                 documentation =
-                        "How to recognize the command: leading tokens (`commandStart`) and options rejected even when they match (`excludeOptions`).")
+                        "Defines which command prefixes this rule matches and which options disqualify an otherwise matching command.")
         CommandStartMatcherConfiguration matcher,
 
         @Property(
                 documentation =
-                        "Permission mode applied in plan mode when the matcher matches (ask/auto_edit/yolo, `all` = yolo)."
-                                + " Absent = same as `default`.")
+                        "Permission mode for matching commands in plan mode: `ask`, `auto_edit`, or `yolo` (`all` is an alias for "
+                                + "`yolo`). If omitted, use the rule's default mode.")
         PermissionMode plan,
 
         @JsonProperty("default")
         @Property(
                 value = "default",
                 documentation =
-                        "Permission mode applied in build mode when the matcher matches (ask/auto_edit/yolo, `all` = yolo)."
-                                + " Absent (null) = inherit `plan`.")
+                        "Permission mode for matching commands in build mode: `ask`, `auto_edit`, or `yolo` (`all` is an alias for "
+                                + "`yolo`). If omitted, use the rule's plan mode.")
         PermissionMode defaultMode) {
 
     /**

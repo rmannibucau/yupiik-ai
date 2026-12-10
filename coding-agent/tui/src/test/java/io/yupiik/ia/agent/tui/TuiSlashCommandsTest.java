@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
@@ -29,12 +30,14 @@ import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import java.time.Clock;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class TuiSlashCommandsTest {
 
     private final TabManager tabManager = new TabManager();
-    private final TuiSlashCommands commands = new TuiSlashCommands(tabManager);
+    private final TuiSlashCommands commands = new TuiSlashCommands(tabManager, Optional.empty());
     private final ShellEnv env = new ShellEnv(null, null, new ShellSession(), new ConversationTranscript());
 
     private void seed(final int count) {
@@ -122,6 +125,41 @@ class TuiSlashCommandsTest {
                 .map(s -> s.name())
                 .toList();
         assertTrue(names.contains("/tabs"), "expected /tabs in " + names);
+    }
+
+    @Test
+    void subagentOutputControlsAreUiOnlyAndKeepDetailViewerIndependent() {
+        final var activity = new SubagentActivity();
+        final var opened = new AtomicReference<String>();
+        commands.bindSubagents(arg -> {
+            opened.set(arg);
+            return ShellOutcome.none();
+        });
+        commands.bindSubagentOutput(arg -> {
+            assertTrue(activity.command(arg, 0));
+            return ShellOutcome.none();
+        });
+        final var output = commands.commands().stream()
+                .filter(c -> c.spec().name().equals("/subagent-output"))
+                .findFirst()
+                .orElseThrow();
+        assertInstanceOf(
+                ShellOutcome.None.class,
+                output.action().apply("separate", env).toCompletableFuture().join());
+        assertFalse(activity.rolling());
+        assertNull(opened.get(), "mode changes must not automatically open a child");
+        final var details = commands.commands().stream()
+                .filter(c -> c.spec().name().equals("/subagents"))
+                .findFirst()
+                .orElseThrow();
+        assertInstanceOf(
+                ShellOutcome.None.class,
+                details.action().apply("child", env).toCompletableFuture().join());
+        assertEquals("child", opened.get());
+        assertInstanceOf(
+                ShellOutcome.None.class,
+                output.action().apply("rolling", env).toCompletableFuture().join());
+        assertTrue(activity.rolling());
     }
 
     @Test

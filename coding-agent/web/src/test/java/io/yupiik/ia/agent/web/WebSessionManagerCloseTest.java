@@ -23,8 +23,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.SessionLifecycle;
@@ -36,12 +38,15 @@ import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
@@ -89,6 +94,7 @@ class WebSessionManagerCloseTest {
         final var sessionStore = new SessionStore() {};
         final var runtimeFactory =
                 new SessionRuntimeFactory(
+                        new SubagentDeliveryBus(),
                         null,
                         null,
                         null,
@@ -126,7 +132,7 @@ class WebSessionManagerCloseTest {
                 configuration,
                 runtimeFactory,
                 new NoopShellRegistry(),
-                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore),
+                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore, null, mapper),
                 turnRunner,
                 sessionStore,
                 new SessionLifecycle(sessionStore),
@@ -169,7 +175,9 @@ class WebSessionManagerCloseTest {
                 null,
                 mapper,
                 null,
-                mcp);
+                mcp,
+                new WebServerCustomization.Selection(Optional.empty()),
+                new Stdout(new PrintStream(OutputStream.nullOutputStream())));
         assertEquals(stopped, assertThrows(IllegalStateException.class, command::run));
 
         manager.attach("s1");

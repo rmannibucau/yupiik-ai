@@ -1,0 +1,245 @@
+= Custom executable tools
+:minisite-breadcrumb: Home[../index.html] > Features[../features.html] > Custom executable tools
+
+Custom executable tools expose a trusted program as an ordinary yca `EmbeddedTool`.
+They do not require an MCP server, an MCP client or subprocess discovery.
+The model sees the configured name, description, parameter schema and read-only flag, not the executable settings or environment.
+
+== Configure a tool
+
+Define `tools.custom` in the trusted global configuration, normally `~/.yupiik/coding-agent/configuration.json`.
+Project configuration cannot define, override or clear this list, even with `$inherit: false`.
+The following example assumes an installed, owner-managed mail reader at `/opt/local-tools/mail-reader`:
+
+[source,json]
+----
+{
+  "tools": {
+    "custom": [
+      {
+        "name": "mail_read",
+        "description": "Read recent messages in the configured mailbox without modifying them.",
+        "jsonSchema": "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20}},\"additionalProperties\":false}",
+        "binary": "/opt/local-tools/mail-reader",
+        "args": ["--json"],
+        "directory": "/opt/local-tools",
+        "environment": {
+          "inherit": ["MAIL_READER_TOKEN"],
+          "set": {"MAIL_ACCOUNT": "work"}
+        },
+        "enabled": true,
+        "readonly": true,
+        "outputProtocol": "simple-json",
+        "timeoutSeconds": 30,
+        "maxInputBytes": 65536,
+        "maxOutputBytes": 1048576
+      }
+    ]
+  },
+  "sandbox": {
+    "trustedIntegrations": ["custom:mail_read"]
+  }
+}
+----
+
+Use a unique tool name containing letters, digits, underscores or hyphens, beginning with a letter or underscore and limited to 64 characters.
+Names colliding with built-in, extension or MCP tools are rejected instead of silently overriding another tool.
+`jsonSchema` is a JSON string containing an object parameter schema, not a nested configuration object.
+Executable and explicit working-directory paths must be absolute or start with `~/`; the runtime never searches `PATH` for the executable.
+Arguments are a literal array passed directly to the program, without shell expansion or model-controlled substitutions.
+
+[cols="1,1,3",options="header"]
+|===
+|Setting |Default |Meaning
+|`enabled` |`true` |Disabled entries are not registered.
+|`readonly` |`false` |Owner assertion that the tool has no side effects; required for PLAN mode.
+|`outputProtocol` |`simple-json` |The only supported protocol; returns a typed response with optional success, error, result and data fields.
+|`timeoutSeconds` |`60` |Execution deadline, between 1 and 3600 seconds.
+|`maxInputBytes` |`1048576` |Maximum UTF-8 input bytes, between 1 and 16777216.
+|`maxOutputBytes` |`1048576` |Combined stdout/stderr byte budget and separate rendered-result byte limit, between 1 and 16777216.
+|===
+
+== Environment and executable protocol
+
+The child environment is empty unless variables are explicitly configured.
+`environment.inherit` copies exactly the named ambient host variables, ignoring absent names.
+`environment.set` supplies literal string values and overrides inherited values with the same name.
+There is no `${env.NAME}` interpolation: such text stays literal.
+`CUSTOM_TOOL_INPUT` is reserved and cannot be inherited or set by configuration.
+
+For each invocation, the runtime starts one process and places the JSON argument object in `CUSTOM_TOOL_INPUT`.
+Standard input is closed; the program must read the environment variable instead.
+On success, exit with status zero and write exactly one UTF-8 JSON object using the `simple-json` response contract below.
+Trailing whitespace is allowed, but logging, a second JSON value or any other trailing data is not.
+Write operational logging to stderr, remembering that stderr consumes the same bounded output budget.
+Output is still untrusted tool content and must not be interpreted as permission to run other operations.
+
+== Simple JSON response
+
+`simple-json` is the only supported output protocol and is the default when `outputProtocol` is omitted.
+Other protocol names, including `json` and `effects-v1`, are rejected.
+The runtime decodes stdout with `JsonMapper` into this generated `@JsonModel` record:
+
+[source,java]
+----
+@JsonModel
+public record CustomToolOutput(Boolean success, String error, String result, Object data) {}
+----
+
+The response JSON schema is:
+
+[source,json]
+----
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Custom executable tool simple-json response",
+  "type": "object",
+  "properties": {
+    "success": {
+      "type": ["boolean", "null"],
+      "default": true,
+      "description": "Missing or null means true; false fails the tool call even with exit status zero."
+    },
+    "error": {
+      "type": ["string", "null"],
+      "description": "Feedback shown to the model only when success is false."
+    },
+    "result": {
+      "type": ["string", "null"],
+      "description": "Human-readable message returned to the model."
+    },
+    "data": {
+      "description": "Optional arbitrary JSON value appended in a JSON code block; null omits the block."
+    }
+  }
+}
+----
+
+All four fields are optional; an empty object is a successful response with no message or data.
+`success` uses nullable `Boolean` so an absent or `null` value means success, rather than a primitive boolean's default false.
+An explicit `false` produces an ordinary failed tool result, even if the executable exited with status zero.
+In that case, a nonempty `error` is shown before `result`, separated by a newline when both are present.
+`error` is ignored for successful responses.
+Missing or null `result` contributes no message text.
+
+For example, the mail reader can receive `{"limit":5}` and return:
+
+[source,json]
+----
+{
+  "success": true,
+  "result": "Found one recent message.",
+  "data": {"messages": [{"subject": "Build complete"}]}
+}
+----
+
+The model receives the `result` text followed by a blank line and a fenced `json` code block containing `data`, not the original response envelope.
+Objects and arrays are serialized as compact plain JSON using `JsonMapper.toString()`.
+String, number and boolean data values are written directly without serializing them again; null produces no code block.
+For the example above, the returned text is:
+
+[source,markdown]
+----
+Found one recent message.
+
+```json
+{"messages":[{"subject":"Build complete"}]}
+```
+----
+
+A business failure can return `{"success":false,"error":"Mailbox access denied.","result":"Check the configured account."}` with exit status zero.
+The tool call fails and the model receives both feedback messages.
+Malformed JSON, trailing content, a non-object response or a value with an incompatible field type fails with `INVALID_OUTPUT`; failed process stdout is not exposed as feedback.
+Nonzero process exits remain failures regardless of any response already written to stdout.
+
+This is a synchronous contract: the program must finish its work before returning success and must not leave invocation-owned background work running.
+A successful, uncancelled invocation qualifies only its own completion; it cannot clear uncertainty from an earlier failed or interrupted call.
+There is no asynchronous job lifecycle or effect-status field in this protocol.
+`readonly` remains a separate static owner assertion controlling permissions and PLAN admission.
+
+== Failures and cancellation
+
+Nonzero exit, timeout, cancellation, input/output limits, invalid JSON and launch failures become ordinary tool errors.
+The model receives a categorical code and a safe reason, for example `EXIT_NONZERO: process exited with status 7`.
+It does not receive stderr, failed stdout, process arguments, private paths, input values or nested exception diagnostics.
+Detailed execution diagnostics must remain on UI-only diagnostic surfaces and must not be copied to model history.
+The runtime terminates owned processes on timeout or cancellation and never retries a call automatically.
+A failure does not prove that the external operation had no side effects; inspect the external system before deciding to invoke it again.
+
+== Security boundary
+
+These tools are trusted integrations, not filesystem/network-confined commands.
+Sandboxed sessions require the exact global integration ID `custom:<name>`, in addition to normal tool permissions and agent/tool ceilings.
+A filesystem approval, `sandbox_access` grant or wildcard is not an integration-trust grant.
+`readonly` is an owner assertion, not a mechanism that makes a mutating program safe.
+
+Keep binaries, scripts, their imported modules and credential/configuration files outside agent-writable directories.
+Use owner-controlled filesystem permissions and sandbox deny rules for execution definitions and credentials.
+Do not put secrets in names, descriptions, parameter schemas or literal arguments that a program may echo in a successful response.
+Explicitly inherited credentials are host-side capabilities: inherit only the minimum needed, and avoid broad variables such as a general-purpose `PATH` unless required by the program.
+
+== Bestie
+
+Bestie custom-tool execution is opt-in and disabled by default:
+
+[source,json]
+----
+{"bestie":{"customTools":{"enabled":true}}}
+----
+
+The controller owns tool definitions and resolves the executable and environment.
+Workers receive only safe descriptors and invoke admitted tools over the authenticated controller connection; executable paths and environment values must not enter worker configuration.
+Tool availability remains the intersection of controller policy, agent capabilities and task selection, with read-only restrictions in PLAN mode.
+Use the Bestie tool-selection assistance to choose tools instead of guessing integration IDs or internal permission names.
+
+Select an execution policy in the task editor to see its eligible custom tools, descriptions and read-only status.
+From the CLI, use `yca bestie tools --bestie-tools-policy <policy>` to inspect the same policy-filtered metadata without executing a tool.
+Choosing a tool adds its configured name to the task restriction; it does not enable execution or grant integration trust.
+The selected agent, execution policy and task restriction must all permit the tool.
+Normal permission checks also apply: unattended tasks need an explicit tool-name allow grant (for example `permissions.allow: ["mail_read"]`) rather than an interactive approval.
+Changing a tool definition or revoking authority invalidates existing execution pins; restart the controller and obtain fresh admission after changing executable settings.
+
+Controller calls retain transport bounds of 64 KiB for arguments and results.
+Execution uses the same `tools.custom[].timeoutSeconds` configured in YCA, capped by the remaining task/invocation budget and live authority; there is no separate Bestie tool timeout.
+For example, a healthy minute-long executable can use `timeoutSeconds: 120` when the task and invocation have sufficient remaining time.
+Each call consumes an existing tool-call reservation and a durable one-use invocation receipt before execution.
+The controller runs the executable outside the coordinator lock and admission gate, while the worker continues heartbeats and observes that same invocation through bounded status exchanges.
+Status polling neither starts another executable nor consumes another tool-call reservation.
+A lost reply, cancellation or failed call is never automatically replayed.
+
+Shared control-channel timing is configured once in YCA's trusted global configuration, not in Bestie task JSON:
+
+[source,json]
+----
+{
+  "tools": {
+    "workerControl": {
+      "heartbeatIntervalMillis": 2000,
+      "leaseMillis": 10000,
+      "exchangeTimeoutMillis": 10000,
+      "pollIntervalMillis": 100,
+      "authorityCheckIntervalMillis": 100,
+      "cancellationGraceMillis": 10000,
+      "processTerminationGraceMillis": 5000
+    }
+  }
+}
+----
+
+These are the defaults, in milliseconds, and control responsiveness rather than executable lifetime.
+`heartbeatIntervalMillis` must be shorter than `leaseMillis`, and `exchangeTimeoutMillis` must not exceed `leaseMillis`.
+Every interval must be within `1..3600000`.
+`pollIntervalMillis` controls observation cadence; cancellation is still checked during longer polling waits.
+`authorityCheckIntervalMillis` bounds the interval between live controller-authority checks while an executable is running.
+`cancellationGraceMillis` bounds the worker's accounting-only grace before control channel closure; it is not permission to start new work.
+`processTerminationGraceMillis` controls the controller's delay before requesting worker process termination after revocation (default five seconds).
+Losing authority or exhausting the remaining task/invocation budget cancels the original invocation and prevents late result acceptance.
+
+For a successful `simple-json` call, the controller revalidates live authority and persists an invocation-bound completion receipt before acknowledging the result to the worker.
+Bestie independently checks those durable receipts when accepting task completion; a worker's completion assertion cannot replace them.
+Missing, lost or excluded receipts remain unresolved, and a later successful invocation never clears prior debt.
+A qualified custom call removes only its own effect uncertainty; whole-task completion still requires the existing resource, provider, descendant and task-outcome checks.
+Failed calls, including `success: false`, still require the existing owner reconciliation workflow.
+
+NOTE: Executable tools are owner-trusted host integrations, and worker configuration masking is not a new operating-system isolation boundary for a malicious worker process.
+Process-tree cleanup is best effort for descendants that detach before the runtime observes them; programs must not daemonize or leave background processes holding stdout/stderr open.

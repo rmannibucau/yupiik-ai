@@ -232,6 +232,31 @@ class MarkdownLinesTest {
     }
 
     @Test
+    void tableKeepsShortLabelsIntactBesideLongProse() {
+        final var md =
+                """
+                | Area | Finding and recommendation |
+                |---|---|
+                | `codex-yupiik` | %s |
+                | `freeinference` | Available for manual selection. |
+                | Base vs. overlay | Keep the default in the base. |
+                | Learning | Set explicit limits before enabling dispatch. |
+                """.formatted("The existing settings are independent and can be reviewed separately. ".repeat(5));
+
+        final var wide = plain(renderer.render(md, 133, Style.EMPTY, MarkdownStyles.DEFAULTS));
+        for (final var label : List.of("codex-yupiik", "freeinference", "Base vs. overlay", "Learning")) {
+            assertTrue(wide.stream().anyMatch(line -> line.startsWith("│ " + label + " ")), wide.toString());
+        }
+        assertTrue(wide.stream().allMatch(line -> TableRenderer.displayWidth(line) == 133), wide.toString());
+
+        final var narrow = plain(renderer.render(md, 24, Style.EMPTY, MarkdownStyles.DEFAULTS));
+        final var gridWidth = TableRenderer.displayWidth(narrow.getFirst());
+        assertTrue(gridWidth <= 24, narrow.toString());
+        assertTrue(narrow.stream().allMatch(line -> TableRenderer.displayWidth(line) == gridWidth), narrow.toString());
+        assertTrue(narrow.size() > wide.size(), narrow.toString());
+    }
+
+    @Test
     void tableCellInlineCodeIsKept() {
         // inline code (`Code` nodes have no Text child) must not be dropped from cells
         final var md = """

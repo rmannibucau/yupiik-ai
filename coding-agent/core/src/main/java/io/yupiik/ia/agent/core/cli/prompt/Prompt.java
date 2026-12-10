@@ -37,6 +37,16 @@ public interface Prompt {
      */
     Optional<String> readLine(String prompt) throws IOException;
 
+    /** True only for exclusive, non-echoing terminal input; never substitute readLine. */
+    default boolean hiddenInputAvailable() {
+        return false;
+    }
+
+    /** Caller owns and must erase the result. Empty means EOF or cancellation. */
+    default Optional<char[]> readHidden(final String prompt) throws IOException {
+        throw new IOException("Hidden input unavailable");
+    }
+
     /**
      * @return {@code true} when the prompt supports rich line edition
      *         (history, word motion, ...).
@@ -73,14 +83,13 @@ public interface Prompt {
      * with the read lifecycle - between a raw terminal write and a
      * {@code printAbove} + prompt repaint, so external output can never
      * desynchronize the prompt display; the plain {@code stdin} backend has no
-     * in-place display and returns {@link PromptOutput#raw()}.
+     * in-place display and can return {@code null} for callers to supply their explicit raw streams.
      * <p>
-     * Never {@code null}: callers must not need a fallback branch, as choosing
-     * one themselves is precisely the race this sink removes.
+     * A {@code null} sink means there is no prompt display to coordinate.
      *
      * @return the sink routing the REPL output for this backend.
      */
     default PromptOutput externalOutput() {
-        return PromptOutput.raw();
+        return null;
     }
 }

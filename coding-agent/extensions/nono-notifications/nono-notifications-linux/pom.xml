@@ -11,6 +11,11 @@
   <name>Yupiik AI :: Coding Agent :: Extensions :: Nono Notifications :: Linux</name>
   <dependencies>
     <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>coding-agent-io</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
       <groupId>io.yupiik.fusion</groupId>
       <artifactId>fusion-cli</artifactId>
     </dependency>

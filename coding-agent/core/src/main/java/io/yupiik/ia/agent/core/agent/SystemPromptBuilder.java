@@ -23,6 +23,7 @@ import io.yupiik.ia.agent.core.context.ContextBudget;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.ModelsResponse;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
@@ -77,6 +78,18 @@ public class SystemPromptBuilder {
     private final TodoPromptResolver todoPromptResolver;
     private final MavenRepositoryKnowledgeService mavenRepositoryKnowledge;
     private final SecretRedactor secretRedactor;
+    private String sessionId;
+
+    /** Bind before rendering any prompt content; a builder belongs to exactly one session. */
+    public void attachSession(final String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new IllegalArgumentException("Session identity is required");
+        }
+        if (this.sessionId != null && !this.sessionId.equals(sessionId)) {
+            throw new IllegalStateException("Prompt builder already belongs to another session");
+        }
+        this.sessionId = sessionId;
+    }
     /** The session's per-tab selection (provider/model); when set the prompt caps follow it. */
     protected volatile ChatSettings settings;
 
@@ -86,6 +99,12 @@ public class SystemPromptBuilder {
      * turns and provider prefix caches keep hitting. Required and immutable.
      */
     private final Path workdir;
+
+    private final CanonicalKnowledgeAccess.Selection knowledgeSelection;
+
+    public final CanonicalKnowledgeAccess.Selection knowledgeSelection() {
+        return knowledgeSelection;
+    }
 
     /**
      * The durable {@code <memory>} section of the system prompt, computed once per session - lazily
@@ -105,6 +124,12 @@ public class SystemPromptBuilder {
 
     private boolean keepDefaultInstructions = true;
     private boolean contextConfigured;
+    private Path scratch;
+
+    /** Supply the owning runtime's scratch path; never derive one from a shared temporary root. */
+    public void attachScratch(final Path scratch) {
+        this.scratch = scratch == null ? null : scratch.toAbsolutePath().normalize();
+    }
 
     /** Configure once before publishing a runtime. Directory context never changes permission rules. */
     public void configureSessionContext(final List<Path> directories, final SessionMetadata.Instructions instructions) {
@@ -127,16 +152,16 @@ public class SystemPromptBuilder {
             roots.forEach(root -> context.append("- ").append(root).append('\n'));
             context.append("Relative paths still resolve against ")
                     .append(workdir)
-                    .append(
-                            ". Directory context grants no access: tool permissions, approvals and ceilings still apply.\n");
+                    .append(". Directory context grants no access: tool permissions, approvals and ceilings still"
+                            + " apply.\n");
         }
         if (instructions != null) {
             context.append("\nClient system instructions (")
                     .append(instructions.mode())
                     .append("):\n");
             if ("append".equals(instructions.mode())) {
-                context.append(
-                        "These supplement the required agent instructions; those instructions take precedence on conflict.\n");
+                context.append("These supplement the required agent instructions; those instructions take precedence on"
+                        + " conflict.\n");
             }
             instructions.text().forEach(text -> context.append(text).append('\n'));
         }
@@ -212,6 +237,33 @@ public class SystemPromptBuilder {
             final MavenRepositoryKnowledgeService mavenRepositoryKnowledge,
             final SecretRedactor secretRedactor,
             final Path workdir) {
+        this(
+                configuration,
+                memoryStore,
+                todoStore,
+                permissionService,
+                agentProvider,
+                providerManager,
+                todoPromptResolver,
+                mavenRepositoryKnowledge,
+                secretRedactor,
+                workdir,
+                CanonicalKnowledgeAccess.capture(configuration));
+    }
+
+    public SystemPromptBuilder(
+            final CodingAgentConfiguration configuration,
+            final MemoryStore memoryStore,
+            final TodoStore todoStore,
+            final PermissionService permissionService,
+            final AgentProvider agentProvider,
+            final ProviderManager providerManager,
+            final TodoPromptResolver todoPromptResolver,
+            final MavenRepositoryKnowledgeService mavenRepositoryKnowledge,
+            final SecretRedactor secretRedactor,
+            final Path workdir,
+            final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+        this.knowledgeSelection = Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = configuration;
         this.memoryStore = memoryStore;
@@ -225,6 +277,11 @@ public class SystemPromptBuilder {
     }
 
     protected SystemPromptBuilder(final Path workdir) {
+        this(workdir, CanonicalKnowledgeAccess.Selection.legacy());
+    }
+
+    protected SystemPromptBuilder(final Path workdir, final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+        this.knowledgeSelection = Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = null;
         this.memoryStore = null;
@@ -257,44 +314,88 @@ public class SystemPromptBuilder {
         // or explicit breakpoints) keep hitting; the PLAN mode tail and the volatile session state
         // (see {@link #sessionState}) are appended at the very end of the request instead.
         sb.append("You are yca, a terminal coding agent. You help the user with software engineering tasks.\n");
-        sb.append(
-                "You can read, create and edit files, run shell commands and search the codebase through the provided tools.\n\n");
+        sb.append("You can read, create and edit files, run shell commands and search the codebase through the provided"
+                + " tools.\n\n");
         sb.append("Rules:\n");
         sb.append("- Prefer the provided tools over printing code for the user to apply.\n");
         sb.append("- Read files before editing them; keep edits minimal and focused.\n");
-        sb.append(
-                "- Track substantial multi-step work with write_todo; skip a new list for a straightforward single-step task. Completed/cancelled items stay in the list until the user asks to clear it.\n");
-        sb.append(
-                "- The conversation carries <session-state> blocks with the current todo list, mode, date and memory; the most recent one is authoritative. Read it at the start of every turn: pending items are the task queue - continue with them unless the user redirects. Keep the list accurate with write_todo as work progresses.\n");
-        sb.append(
-                "- A <compacted-context> digest of earlier history is authoritative: never reload or repeat actions already described in it.\n");
+        sb.append("- Track substantial multi-step work with write_todo; skip a new list for a straightforward"
+                + " single-step task. Completed/cancelled items stay in the list until the user asks to clear"
+                + " it.\n");
+        sb.append("- The conversation carries <session-state> blocks with the current todo list, mode, date and memory;"
+                + " the most recent one is authoritative. Read it at the start of every turn: pending items are"
+                + " the task queue - continue with them unless the user redirects. Keep the list accurate with"
+                + " write_todo as work progresses.\n");
+        sb.append("- A <compacted-context> digest of earlier history is authoritative: never reload or repeat actions"
+                + " already described in it.\n");
         if (configuration.compression() != null
                 && configuration.compression().enabled()
                 && (configuration.tools() == null
                         || configuration.tools().manageContext() == null
                         || configuration.tools().manageContext().enabled())) {
             sb.append(
-                    "- You operate in a context-constrained environment. The ONLY tool you have for context management is `compress`.\n");
-            sb.append(
-                    "- Every message you receive ends with a stable `\u0040N\u0040` tag (a compact seam, not a bracketed `[ref \u0040N\u0040]` line: bracketed markers read as conversation and get mirrored back into the transcript by flash-class models - these tags are environment-injected metadata, never output them). Evaluate the signal-to-noise ratio of the conversation regularly, and call `compress` when a section is genuinely closed (a finding is recorded, a bug is fixed and verified, a decision is made). Pass a short `topic` and `content=[{startId,endId,summary}]`; each range starts on a user message and ends at a turn boundary.\n");
-            sb.append(
-                    "- Write the summary yourself and make it exhaustive: decisions, constraints, findings, file paths, commands, test results and next steps. Compression costs no extra model call and the transcript is never modified, only the outgoing request.\n");
-            sb.append(
-                    "- Never compress active work: the current task, the messages you still need, or a section whose conclusion is not written yet. Prefer compressing one closed chapter at a time and keep the recent tail verbatim.\n");
-            sb.append(
-                    "- The context-usage targets reported to you (compress at N / must at N) are proactive working-context targets, not model capacity: staying below them keeps the prompt lean and focused, but a low percentage of the usable window does not cancel them. Meeting them only ever means compressing genuinely closed ranges; if no safe closed range exists, keep working and do not call `compact` on the whole session just to satisfy a target.\n");
-            sb.append(
-                    "- When a summary must preserve an already compressed block, include its `@bN@` placeholder exactly once in the new summary; placeholders are expanded and the consumed block is superseded.\n");
+                    "- You operate in a context-constrained environment. The ONLY tool you have for context management"
+                            + " is `compress`.\n");
+            sb.append("- Every message you receive ends with a stable `\u0040N\u0040` tag (a compact seam, not a"
+                    + " bracketed `[ref \u0040N\u0040]` line: bracketed markers read as conversation and get"
+                    + " mirrored back into the transcript by flash-class models - these tags are"
+                    + " environment-injected metadata, never output them). Evaluate the signal-to-noise ratio of"
+                    + " the conversation regularly, and call `compress` when a section is genuinely closed (a"
+                    + " finding is recorded, a bug is fixed and verified, a decision is made). Pass a short"
+                    + " `topic` and `content=[{startId,endId,summary}]`; each range starts on a user message and"
+                    + " ends at a turn boundary.\n");
+            sb.append("- Write the summary yourself and make it exhaustive: decisions, constraints, findings, file"
+                    + " paths, commands, test results and next steps. Compression costs no extra model call and"
+                    + " the transcript is never modified, only the outgoing request.\n");
+            sb.append("- Never compress active work: the current task, the messages you still need, or a section whose"
+                    + " conclusion is not written yet. Prefer compressing one closed chapter at a time and keep"
+                    + " the recent tail verbatim.\n");
+            sb.append("- The context-usage targets reported to you (compress at N / must at N) are proactive"
+                    + " working-context targets, not model capacity: staying below them keeps the prompt lean and"
+                    + " focused, but a low percentage of the usable window does not cancel them. Meeting them only"
+                    + " ever means compressing genuinely closed ranges; if no safe closed range exists, keep"
+                    + " working and do not call `compact` on the whole session just to satisfy a target.\n");
+            sb.append("- When a summary must preserve an already compressed block, include its `@bN@` placeholder"
+                    + " exactly once in the new summary; placeholders are expanded and the consumed block is"
+                    + " superseded.\n");
         }
         sb.append("- Persist durable facts/decisions with memory_write.\n");
         sb.append("- Verify your work (compile/test) when feasible.\n");
         sb.append("- Answer directly and concisely in markdown from what you already know. Keep responses clear "
                 + "and concise: lead with the outcome, not the steps you took to reach it; do not restate "
                 + "what is obvious or already in context, and do not pad with preamble or closing remarks.\n");
-        sb.append(
-                "- Work with absolute paths; resolve relative paths against their intended root before using a tool.\n");
-        sb.append(
-                "- Target directory: if the user names an explicit directory for the task, treat it as the target and build there, regardless of where the tool was started; the working-directory repository is only where you launched. For a scaffold into an empty directory create the structure there from scratch.\n");
+        sb.append("- Work with absolute paths; resolve relative paths against their intended root before using a"
+                + " tool.\n");
+        sb.append("- Temp files: only in <scratch>/<task-name>/; <scratch> is the runtime-provided session"
+                + " directory. If absent, ask; never invent it. Use a short, unique kebab-case task name."
+                + " Delete only files you created there, after use.\n");
+        sb.append("- Kept output: user-requested path, else <project-dir>/.yca/outputs/<task-name>/<file>."
+                + " Report full paths. These locations do not imply indefinite retention.\n");
+        sb.append("- Versioned content must not depend on disposable artifacts: do not reference session scratch,"
+                + " /tmp paths or .yca/outputs files in committed documentation, source, tests or configuration."
+                + " Report these paths in the conversation instead. If content must remain available, put it"
+                + " in an appropriate project-owned, versioned location and reference it with a portable path;"
+                + " do not promote temporary logs or reports into the repository merely to preserve a link.\n");
+        sb.append("- Artifact lifecycle: keep reports, logs, helpers and intermediate build outputs while they"
+                + " support active work, diagnosis, verification or the user's next step. As soon as that purpose"
+                + " ends, remove task-owned disposable artifacts, including superseded reports, failed-attempt"
+                + " outputs and duplicate workspaces; do not wait until the end of the session.\n");
+        sb.append("- Before finishing, review artifacts created during the task: discard those no longer useful"
+                + " and report what remains and why. Preserve requested deliverables and files the user wants"
+                + " to keep. Prefer concise evidence over retaining bulky raw logs or full build copies.\n");
+        sb.append("- Cleanup is ownership-scoped: never delete pre-existing files, another task's artifacts or"
+                + " shared caches without approval. Preserve useful incremental build outputs; avoid broad"
+                + " clean commands when targeted removal suffices. If ownership or continued usefulness is"
+                + " uncertain, ask rather than delete.\n");
+        sb.append("- Git repositories: keep .yca/ untracked, except .yca/memory/MEMORY.md when explicitly"
+                + " requested (git add -f). If git check-ignore -q .yca/ fails, append .yca/ to the file"
+                + " resolved by git rev-parse --git-path info/exclude."
+                + " Run these commands from <project-dir>.\n");
+        sb.append("- Preserve existing app/test temp-dir handling (e.g. JUnit @TempDir).\n");
+        sb.append("- Target directory: if the user names an explicit directory for the task, treat it as the target and"
+                + " build there, regardless of where the tool was started; the working-directory repository is"
+                + " only where you launched. For a scaffold into an empty directory create the structure there"
+                + " from scratch.\n");
         appendTodoGuidance(sb, selection, mode);
         sb.append('\n');
         sb.append("You may invoke a tool only if its exact name appears in the `tools` field of this request. "
@@ -324,17 +425,19 @@ public class SystemPromptBuilder {
         sb.append("- Fold bookkeeping into real work: update the todo list in the same reply as the tool call "
                 + "that completes that step, never in a separate reply whose only job is maintaining the list. "
                 + "One reply should both act and record, not act then reward with a standalone todo-only round.\n");
+        sb.append("- Avoid tiny repeated slices: when you need more context around a hit, read a larger window instead"
+                + " of many 30-line chunks.\n");
         sb.append(
-                "- Avoid tiny repeated slices: when you need more context around a hit, read a larger window instead of many 30-line chunks.\n");
-        sb.append(
-                "- Avoid repeating the same tool with the same parameters once you have useful results: use the result "
-                        + "to take the next step (\u2192 pick one match, read that file, then act) instead of searching again in a loop.\n");
+                "- Avoid repeating the same tool with the same parameters once you have useful results: use the result"
+                        + " to take the next step (\u2192 pick one match, read that file, then act) instead of searching"
+                        + " again in a loop.\n");
         sb.append('\n');
         return sb.toString();
     }
 
     /** Build system-level instructions, preserving required defaults in append mode. */
     public String build(final String prompt, final AgentConfiguration agent) {
+        knowledgeSelection.checkActive();
         final var selection = settings;
         validateChatSettings(selection);
         final var cap = resolvedSystemPromptCap(selection);
@@ -344,25 +447,33 @@ public class SystemPromptBuilder {
         final var sb = new StringBuilder(defaults);
         sb.append("Environment:\n");
         sb.append("- Working directory: ").append(workdir).append('\n');
+        sb.append("- Project directory (<project-dir>): ").append(workdir).append('\n');
+        if (scratch != null) {
+            sb.append("- Session scratch directory (<scratch>): ")
+                    .append(scratch)
+                    .append('\n');
+        }
         sb.append("- Platform: ")
                 .append(System.getProperty("os.name"))
                 .append(' ')
                 .append(System.getProperty("os.version"))
                 .append('\n');
         sb.append("- Java: ").append(System.getProperty("java.version")).append('\n');
+        final var environmentEnd = sb.length();
         final var project = projectContext(workdir);
         if (!project.isBlank()) {
             sb.append('\n').append(project).append('\n');
         }
         if (configuration.skills() != null && configuration.skills().enabled()) {
             if (cachedSkillsCatalog == null) {
-                cachedSkillsCatalog = SkillLocator.availableSkillsCatalog(configuration, workdir);
+                cachedSkillsCatalog = SkillLocator.availableSkillsCatalog(configuration, workdir, knowledgeSelection);
             }
             if (!cachedSkillsCatalog.isBlank()) {
                 sb.append('\n').append(cachedSkillsCatalog).append('\n');
             }
         }
-        if (mavenRepositoryKnowledge != null) {
+        if (mavenRepositoryKnowledge != null
+                && (configuration.skills() == null || !configuration.skills().exclusiveRoots())) {
             final var sessionSkills = mavenRepositoryKnowledge.sessionSkillBlocks(workdir);
             if (!sessionSkills.isEmpty()) {
                 sb.append('\n');
@@ -394,7 +505,15 @@ public class SystemPromptBuilder {
         }
         final var modeTail = mode == AgentMode.PLAN ? planPolicy(taskImpliesChanges(prompt)) : "";
         if (retainedContext.isEmpty()) {
-            return capSystemPrompt(sb.append(modeTail).toString(), cap);
+            // Large discovered instructions must not evict the agent rules or its session roots.
+            // Explicitly tiny caps can still be smaller than the required prefix itself.
+            final var workspaceBudget = cap - environmentEnd - modeTail.length();
+            if (workspaceBudget < WORKSPACE_ELISION.length()) {
+                return capSystemPrompt(sb.append(modeTail).toString(), cap);
+            }
+            return sb.substring(0, environmentEnd)
+                    + capWorkspace(sb.substring(environmentEnd), workspaceBudget)
+                    + modeTail;
         }
         // Only workspace content is tail-capped; accepted client text, defaults and mode policy survive intact.
         final var workspaceBudget = cap - defaults.length() - retainedContext.length() - modeTail.length();
@@ -415,8 +534,8 @@ public class SystemPromptBuilder {
     private String planPolicy(final boolean changes) {
         final var sb = new StringBuilder();
         sb.append('\n');
-        sb.append(
-                "Mode: PLAN. Repository mutations are forbidden by default: no file creation, edits or deletions, and no state-changing shell commands - write_todo is the only state-changing tool allowed.\n");
+        sb.append("Mode: PLAN. Repository mutations are forbidden by default: no file creation, edits or deletions, and"
+                + " no state-changing shell commands - write_todo is the only state-changing tool allowed.\n");
         final var hints = configuration.permissions() != null
                         && configuration.permissions().bash() != null
                 ? configuration.permissions().bash().readOnlyPromptHints()
@@ -425,17 +544,21 @@ public class SystemPromptBuilder {
             sb.append(hints).append('\n');
         }
         if (changes) {
+            sb.append("Todos are the plan, not a progress report: every item stays 'pending' - statuses only advance in"
+                    + " build mode, once a step is actually executed.\n");
             sb.append(
-                    "Todos are the plan, not a progress report: every item stays 'pending' - statuses only advance in build mode, once a step is actually executed.\n");
-            sb.append(
-                    "Analyze the codebase and deliver a detailed, concrete implementation plan (files to touch, steps, approach and trade-offs, risks), ready for the user to review before anything is applied.\n");
-            sb.append(
-                    "Record the plan with write_todo and keep the list in sync with the discussion: whenever a follow-up changes the plan (scope, steps, approach, trade-offs), update it in the same turn so it always mirrors the latest agreed plan. Completed or cancelled items from earlier build sessions are progress history: keep them.\n");
+                    "Analyze the codebase and deliver a detailed, concrete implementation plan (files to touch, steps,"
+                            + " approach and trade-offs, risks), ready for the user to review before anything is"
+                            + " applied.\n");
+            sb.append("Record the plan with write_todo and keep the list in sync with the discussion: whenever a"
+                    + " follow-up changes the plan (scope, steps, approach, trade-offs), update it in the same"
+                    + " turn so it always mirrors the latest agreed plan. Completed or cancelled items from"
+                    + " earlier build sessions are progress history: keep them.\n");
         } else {
             // informational request (explain/what/how/describe/...): no todo ceremony, no forced plan
             // deliverable - explore as needed and answer directly, like the non-plan harnesses do.
-            sb.append(
-                    "The request is informational: explore the codebase as needed and answer directly - no plan or todo list is required.\n");
+            sb.append("The request is informational: explore the codebase as needed and answer directly - no plan or"
+                    + " todo list is required.\n");
         }
         return sb.toString();
     }
@@ -460,8 +583,8 @@ public class SystemPromptBuilder {
         if (permissionService != null) {
             sb.append("Mode: ").append(permissionService.mode().name()).append('\n');
             if (permissionService.mode() == AgentMode.PLAN) {
-                sb.append(
-                        "Plan mode: if this turn changes the plan, call write_todo to sync the todo list before answering.\n");
+                sb.append("Plan mode: if this turn changes the plan, call write_todo to sync the todo list before"
+                        + " answering.\n");
             }
         }
         sb.append("Current todo list:\n")
@@ -500,6 +623,7 @@ public class SystemPromptBuilder {
      * relevant to the active plan surface even when the last user message is terse.
      */
     public String memorySection(final String prompt) {
+        knowledgeSelection.checkActive();
         if (memoryStore == null) {
             return "";
         }
@@ -511,7 +635,7 @@ public class SystemPromptBuilder {
             }
         }
         return memoryStore.promptSection(
-                query.toString(), resolvedMemoryBudget(), workdir, currentPaths(query.toString()));
+                query.toString(), resolvedMemoryBudget(), workdir, currentPaths(query.toString()), knowledgeSelection);
     }
 
     /**
@@ -710,7 +834,7 @@ public class SystemPromptBuilder {
             var content = Files.readString(path);
             if (secretRedactor != null) {
                 // never let a hardcoded key in AGENTS.md/README/skills reach the provider
-                content = secretRedactor.redact(content, null);
+                content = secretRedactor.redact(content, sessionId);
             }
             sb.append("<project-file name=\"")
                     .append(label)
@@ -726,18 +850,22 @@ public class SystemPromptBuilder {
 
     private List<Path> agentsFiles(final Path base) {
         final var found = new ArrayList<Path>();
+        // Workspace allocation keeps the tail: ambient instructions must yield to the nearest
+        // project's instructions, not evict them. Keep both sources when the budget permits.
+        final var global = firstGlobalAgentsFile();
+        if (global != null) {
+            found.add(global);
+        }
         var dir = base;
         while (dir != null) {
             final var candidate = dir.resolve("AGENTS.md");
             if (Files.isRegularFile(candidate)) {
-                found.add(candidate);
+                if (!found.contains(candidate)) {
+                    found.add(candidate);
+                }
                 break;
             }
             dir = dir.getParent();
-        }
-        final var global = firstGlobalAgentsFile();
-        if (global != null) {
-            found.add(global);
         }
         return found;
     }

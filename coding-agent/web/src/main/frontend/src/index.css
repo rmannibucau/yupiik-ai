@@ -709,3 +709,79 @@ select option {
   background: var(--yca-panel);
   color: var(--yca-text);
 }
+
+/* Local Markdown destinations are actions, never browser navigation. */
+.aui-md .yca-local-file-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--yca-accent);
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.aui-md .yca-local-file-link:hover { color: var(--yca-heading); }
+.yca-file-preview-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgb(0 0 0 / 55%);
+}
+.yca-file-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  width: min(72rem, 100%);
+  max-height: 90dvh;
+  min-width: 0;
+  padding: 1rem;
+  overflow: auto;
+  border: 1px solid var(--yca-border);
+  border-radius: var(--yca-radius);
+  background: var(--yca-panel);
+  color: var(--yca-text);
+  box-shadow: var(--yca-shadow-md);
+}
+.yca-file-preview header, .yca-file-preview nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.yca-file-preview h2 { overflow-wrap: anywhere; font-weight: 600; }
+.yca-file-preview button {
+  flex-shrink: 0;
+  padding: .25rem .75rem;
+  border: 1px solid var(--yca-border);
+  border-radius: var(--yca-radius-sm);
+  cursor: pointer;
+}
+.yca-file-preview button:disabled { opacity: .5; cursor: default; }
+.yca-file-preview-source {
+  min-height: 0;
+  overflow: auto;
+  white-space: pre;
+  tab-size: 4;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: .8125rem;
+  line-height: 1.6;
+}
+.yca-file-preview-source:focus-visible { outline: 3px solid var(--yca-ring); outline-offset: 2px; }
+.yca-file-preview-line { display: flex; min-width: max-content; }
+.yca-file-preview-line[data-selected] { background: color-mix(in srgb, var(--yca-ring) 20%, transparent); }
+.yca-file-preview-number {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 5rem;
+  padding-right: 1rem;
+  color: var(--yca-muted);
+  text-align: right;
+  user-select: none;
+}

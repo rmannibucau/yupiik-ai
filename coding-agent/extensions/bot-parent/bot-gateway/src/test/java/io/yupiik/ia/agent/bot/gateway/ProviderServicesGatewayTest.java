@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.sun.net.httpserver.Headers;
 import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.ia.agent.core.configuration.ProviderBudgetConfiguration;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
@@ -248,7 +248,7 @@ class ProviderServicesGatewayTest {
 
     @Test
     void settingsJsonRoundTripIncludesExplicitLocalConcurrencyLimit() {
-        try (final var json = JsonMappers.create(ignored -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(ignored -> Optional.empty())) {
             final var settings = settings("http://10.0.0.1:8080/v1/chat/completions", ROUTE, 3);
             final var encoded = json.toString(settings);
             assertEquals(settings, json.fromString(ProviderServicesGateway.Settings.class, encoded));

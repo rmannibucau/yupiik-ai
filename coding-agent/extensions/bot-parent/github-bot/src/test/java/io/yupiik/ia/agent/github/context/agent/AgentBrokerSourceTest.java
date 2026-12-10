@@ -20,10 +20,14 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.internal.JsonMapperImpl;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.github.support.TestJava;
+import io.yupiik.ia.agent.gitproxy.Gits;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -41,6 +45,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -52,6 +57,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class AgentBrokerSourceTest {
+    private static final String GIT = Gits.resolve(System.getenv("PATH")).toString();
     private static final Pattern REJECTED_GIT_OPERATION =
             Pattern.compile("Broker source operation failed: stage=git_[a-z_]+ code=REJECTED"
                     + " processors=[0-9]+ commonPoolParallelism=[0-9]+\\n");
@@ -71,11 +77,12 @@ class AgentBrokerSourceTest {
         for (final var mode : List.of("stall", "inherited-pipe")) {
             final var workspace = Files.createDirectory(temporary.resolve(mode));
             final var flags = fixtureFlags(workspace, mode);
-            final var started = System.nanoTime();
-            final var result = launch(workspace, flags, List.of("init"));
+            final var result = launch(workspace, flags, List.of("init"), workspace.resolve("child.ready"));
             assertNotEquals(0, result.exit());
             assertTrue(result.error().contains("stage=git_init code=DEADLINE_EXCEEDED"), result.error());
-            assertTrue(Duration.ofNanos(System.nanoTime() - started).compareTo(Duration.ofSeconds(5)) < 0);
+            assertTrue(
+                    result.supervisedElapsed().compareTo(Duration.ofSeconds(5)) < 0,
+                    mode + " supervised elapsed: " + result.supervisedElapsed());
             assertDead(workspace.resolve("git.pid"));
             assertDead(workspace.resolve("child.pid"));
         }
@@ -234,14 +241,16 @@ class AgentBrokerSourceTest {
             final var parse = type.getDeclaredMethod("parse", String[].class);
             parse.setAccessible(true);
             final var options = parse.invoke(null, (Object) args);
-            final var constructor =
-                    AgentBrokerSource.class.getDeclaredConstructor(type, JsonMapper.class, Configuration.class);
+            final var constructor = AgentBrokerSource.class.getDeclaredConstructor(
+                    type, JsonMapper.class, Configuration.class, Stdout.class);
             constructor.setAccessible(true);
             final var run = AgentBrokerSource.class.getDeclaredMethod("run");
             run.setAccessible(true);
             final var result = new AtomicReference<String>();
-            try (final var json = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
-                final var source = constructor.newInstance(options, json, Configuration.of(Map.of()));
+            try (final var json = new JsonMapperImpl(List.of(), ignored -> Optional.empty());
+                    final var output = new PrintStream(OutputStream.nullOutputStream())) {
+                final var source =
+                        constructor.newInstance(options, json, Configuration.of(Map.of()), new Stdout(output));
                 final var thread = new Thread(() -> {
                     try {
                         run.invoke(source);
@@ -318,7 +327,7 @@ class AgentBrokerSourceTest {
             assertFalse(helper.contains(runtimeOption), helper);
         }
         final var command = List.of(
-                "/usr/bin/git",
+                GIT,
                 "-c",
                 "credential.helper=",
                 "-c",
@@ -548,13 +557,14 @@ class AgentBrokerSourceTest {
         final var arguments = new ArrayList<>(flags);
         arguments.addAll(args);
         final var options = parse.invoke(null, (Object) arguments.toArray(String[]::new));
-        final var constructor =
-                AgentBrokerSource.class.getDeclaredConstructor(type, JsonMapper.class, Configuration.class);
+        final var constructor = AgentBrokerSource.class.getDeclaredConstructor(
+                type, JsonMapper.class, Configuration.class, Stdout.class);
         constructor.setAccessible(true);
         final var run = AgentBrokerSource.class.getDeclaredMethod("run");
         run.setAccessible(true);
-        try (final var json = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
-            run.invoke(constructor.newInstance(options, json, Configuration.of(Map.of())));
+        try (final var json = new JsonMapperImpl(List.of(), ignored -> Optional.empty());
+                final var output = new PrintStream(OutputStream.nullOutputStream())) {
+            run.invoke(constructor.newInstance(options, json, Configuration.of(Map.of()), new Stdout(output)));
         }
     }
 
@@ -664,14 +674,34 @@ class AgentBrokerSourceTest {
         final var args = new ArrayList<>(flags(head));
         args.add("tags");
         final var options = parse.invoke(null, (Object) args.toArray(String[]::new));
-        final Constructor<AgentBrokerSource> constructor =
-                AgentBrokerSource.class.getDeclaredConstructor(type, JsonMapper.class, Configuration.class);
+        final Constructor<AgentBrokerSource> constructor = AgentBrokerSource.class.getDeclaredConstructor(
+                type, JsonMapper.class, Configuration.class, Stdout.class);
         constructor.setAccessible(true);
-        try (final var json = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
-            final var source = constructor.newInstance(options, json, Configuration.of(Map.of()));
+        try (final var json = new JsonMapperImpl(List.of(), ignored -> Optional.empty());
+                final var output = new PrintStream(OutputStream.nullOutputStream())) {
+            final var source = constructor.newInstance(options, json, Configuration.of(Map.of()), new Stdout(output));
             final var helper = AgentBrokerSource.class.getDeclaredMethod("helper");
             helper.setAccessible(true);
             return (String) helper.invoke(source);
+        }
+    }
+
+    @Test
+    void credentialNotificationsDoNotDiscoverFusionOrJson() throws Exception {
+        final var descriptor =
+                temporary.resolve("META-INF/services/io.yupiik.fusion.framework.api.container.FusionModule");
+        Files.createDirectories(descriptor.getParent());
+        // Any attempted JSON/application discovery would fail on this deliberately invalid provider.
+        Files.writeString(descriptor, "unavailable.MustNotBeLoaded\n");
+        for (final var notification : List.of("store", "erase")) {
+            final var command = TestJava.javaCommand(
+                    "-cp", temporary + File.pathSeparator + classpath(), AgentBrokerSource.class.getName());
+            command.addAll(flags("a".repeat(40)));
+            command.addAll(List.of("credential", notification));
+            final var result = process(temporary, command, "", Map.of());
+            assertEquals(0, result.exit(), result.error());
+            assertEquals("", result.output());
+            assertEquals("", result.error());
         }
     }
 
@@ -696,10 +726,15 @@ class AgentBrokerSourceTest {
     }
 
     private static Result launch(final Path cwd, final List<String> flags, final List<String> args) throws Exception {
+        return launch(cwd, flags, args, null);
+    }
+
+    private static Result launch(
+            final Path cwd, final List<String> flags, final List<String> args, final Path readiness) throws Exception {
         final var command = TestJava.javaCommand("-cp", classpath(), AgentBrokerSource.class.getName());
         command.addAll(flags);
         command.addAll(args);
-        return process(cwd, command, "", Map.of());
+        return process(cwd, command, "", Map.of(), readiness);
     }
 
     private static String classpath() {
@@ -710,7 +745,7 @@ class AgentBrokerSourceTest {
     }
 
     private static String git(final Path cwd, final String... args) throws Exception {
-        final var command = new ArrayList<>(List.of("/usr/bin/git"));
+        final var command = new ArrayList<>(List.of(GIT));
         command.addAll(List.of(args));
         final var result = process(cwd, command, "", Map.of());
         assertEquals(0, result.exit(), result.error());
@@ -719,6 +754,16 @@ class AgentBrokerSourceTest {
 
     private static Result process(
             final Path cwd, final List<String> command, final String input, final Map<String, String> extra)
+            throws Exception {
+        return process(cwd, command, input, extra, null);
+    }
+
+    private static Result process(
+            final Path cwd,
+            final List<String> command,
+            final String input,
+            final Map<String, String> extra,
+            final Path readiness)
             throws Exception {
         final var builder = new ProcessBuilder(command).directory(cwd.toFile());
         builder.environment().clear();
@@ -738,14 +783,23 @@ class AgentBrokerSourceTest {
                         "C"));
         builder.environment().putAll(extra);
         final var process = builder.start();
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         final var out = CompletableFuture.supplyAsync(() -> read(process.getInputStream()));
         final var err = CompletableFuture.supplyAsync(() -> read(process.getErrorStream()));
         try {
             try (final var stdin = process.getOutputStream()) {
                 stdin.write(input.getBytes(StandardCharsets.UTF_8));
             }
-            assertTrue(process.waitFor(15, TimeUnit.SECONDS), "Subprocess deadline");
-            return new Result(process.exitValue(), out.get(1, TimeUnit.SECONDS), err.get(1, TimeUnit.SECONDS));
+            final var supervisedStarted = readiness == null
+                    ? System.nanoTime()
+                    : awaitReadiness(process, readiness, Duration.ofSeconds(10), deadline);
+            assertTrue(
+                    process.waitFor(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS),
+                    "Subprocess deadline");
+            final var output = out.get(1, TimeUnit.SECONDS);
+            final var error = err.get(1, TimeUnit.SECONDS);
+            return new Result(
+                    process.exitValue(), output, error, Duration.ofNanos(System.nanoTime() - supervisedStarted));
         } finally {
             process.descendants().forEach(ProcessHandle::destroyForcibly);
             process.destroyForcibly();
@@ -760,5 +814,67 @@ class AgentBrokerSourceTest {
         }
     }
 
-    private record Result(int exit, String output, String error) {}
+    private static long awaitReadiness(
+            final Process process, final Path readiness, final Duration startupBudget, final long deadline)
+            throws InterruptedException {
+        final var startupDeadline = Math.min(deadline, System.nanoTime() + startupBudget.toNanos());
+        while (true) {
+            if (Files.exists(readiness)) {
+                return System.nanoTime();
+            }
+            assertTrue(process.isAlive(), "Subprocess exited before readiness: " + readiness);
+            final var remaining = startupDeadline - System.nanoTime();
+            assertTrue(remaining > 0, "Subprocess readiness deadline: " + readiness);
+            // Wait on the direct child so even an exit with status zero wakes us promptly.
+            if (process.waitFor(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(10)), TimeUnit.NANOSECONDS)) {
+                assertTrue(Files.exists(readiness), "Subprocess exited before readiness: " + readiness);
+                return System.nanoTime();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void exitBeforeReadinessFailsPromptly(final int exit) throws Exception {
+        readinessFailure(exit, Duration.ofSeconds(10), "exited before readiness");
+    }
+
+    @Test
+    void zeroStartupBudgetDoesNotAcceptMissingReadiness() throws Exception {
+        readinessFailure(0, Duration.ZERO, "readiness deadline");
+    }
+
+    private void readinessFailure(final int exit, final Duration budget, final String diagnostic) throws Exception {
+        final var child = new ProcessBuilder("/bin/sh", "-c", "printf x; read release; exit " + exit).start();
+        final var executor = Executors.newSingleThreadExecutor();
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        try {
+            final var started = executor.submit(() -> child.getInputStream().read());
+            assertEquals((int) 'x', started.get(2, TimeUnit.SECONDS));
+            final var awaited = executor.submit(() -> assertThrows(
+                    AssertionError.class,
+                    () -> awaitReadiness(child, temporary.resolve("missing.ready"), budget, deadline)));
+            if (!budget.isZero()) {
+                child.getOutputStream().write('\n');
+                child.getOutputStream().flush();
+            }
+            assertTrue(awaited.get(2, TimeUnit.SECONDS).getMessage().contains(diagnostic));
+            if (!budget.isZero()) {
+                assertTrue(child.waitFor(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS));
+                assertEquals(exit, child.exitValue());
+            }
+        } finally {
+            final var cleanupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            child.destroyForcibly();
+            executor.shutdownNow();
+            assertTrue(child.waitFor(Math.max(0, cleanupDeadline - System.nanoTime()), TimeUnit.NANOSECONDS));
+            child.getOutputStream().close();
+            child.getInputStream().close();
+            child.getErrorStream().close();
+            assertTrue(
+                    executor.awaitTermination(Math.max(0, cleanupDeadline - System.nanoTime()), TimeUnit.NANOSECONDS));
+        }
+    }
+
+    private record Result(int exit, String output, String error, Duration supervisedElapsed) {}
 }

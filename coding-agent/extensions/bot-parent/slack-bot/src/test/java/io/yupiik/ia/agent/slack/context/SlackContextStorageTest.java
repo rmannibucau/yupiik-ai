@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bot.runtime.AttemptPreparation;
 import io.yupiik.ia.agent.bot.runtime.configuration.ExecutorConfiguration;
 import io.yupiik.ia.agent.bot.runtime.model.AgentConfigurationDocument;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -179,7 +179,7 @@ class SlackContextStorageTest {
 
     @Test
     void sanitizesWrappedAndPlainTrustedConfigurationWithoutChangingProviderOrPaths() throws Exception {
-        try (final var json = JsonMappers.create(ignored -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(ignored -> Optional.empty())) {
             for (final var wrapped : List.of(true, false)) {
                 final var source = "\"provider\":\"openai\",\"home\":\"/attempt/storage\","
                         + "\"workingDir\":\"/attempt/workspace\",\"model\":\"trusted\","
@@ -299,7 +299,7 @@ class SlackContextStorageTest {
 
     @Test
     void preservesTrustedIntegrationsAcrossSerializedPreparationAndSanitization() throws Exception {
-        try (final var json = JsonMappers.create(ignored -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(ignored -> Optional.empty())) {
             for (final var wrapped : List.of(true, false)) {
                 final var source = """
                         "provider":{"type":"openai","apiKey":"configured-provider-key"},
@@ -349,7 +349,7 @@ class SlackContextStorageTest {
 
     @Test
     void preservesAbsentNullPartialAndDisabledToolPoliciesInSerializedChain() throws Exception {
-        try (final var json = JsonMappers.create(ignored -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(ignored -> Optional.empty())) {
             for (final var source : List.of(
                     "{}",
                     "{\"tools\":null,\"mcp\":null}",
@@ -420,7 +420,7 @@ class SlackContextStorageTest {
 
     @Test
     void preservesOrdinaryToolDefaultsAndRejectsConfigurationSymlinks() throws Exception {
-        try (final var json = JsonMappers.create(ignored -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(ignored -> Optional.empty())) {
             final var file = Files.writeString(home.resolve("config.json"), "{}");
             final var link = Files.createSymbolicLink(home.resolve("config-link.json"), file);
             final var helper = new SlackContextStorage();

@@ -28,24 +28,25 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record ProviderModelConfiguration(
         @Property(
                 documentation =
-                        "Model id matched exactly, then as a substring of the actual model name (eg. claude matches claude-sonnet-5). The entry applies to the first matching model: an exact id wins over a substring match. The list order also defines the implicit display scheme within the provider (the first two listed models are bold).")
+                        "Model ID or substring, for example claude to match claude-sonnet-5. YCA looks for an exact match first,"
+                                + " then uses the first matching substring in list order.")
         String model,
 
-        @Property(documentation = "Display style (color and/or bold) override for this model. Nullable facets.")
+        @Property(
+                documentation =
+                        "Display color and bold setting for this model. Options left unset use the normal provider or list"
+                                + " styling.")
         ModelStyleConfiguration style,
 
         @Property(
                 documentation =
-                        "Tuning defaults (reasoning effort, output token budget, variants and provider specific options) for this model. Nullable facets keep the provider defaults.")
+                        "Reasoning effort, output token limit, variants and extra request options for this model. Options left"
+                                + " unset use provider or built-in defaults.")
         ModelTuningConfiguration behavior,
 
         @Property(
                 defaultValue = "0",
                 documentation =
-                        "Context window size in tokens for this model, overriding the provider contextWindow value. "
-                                + "Zero or negative (the default) continues the resolution chain: provider contextWindow, "
-                                + "then the value detected from the provider /v1/models (context_length, max_model_len, ...), "
-                                + "then the conservative 32000 baseline. Useful on providers serving models of very different "
-                                + "windows (eg. a 32k qwen and a 1M deepseek on one base URL). Detected values are totals "
-                                + "(prompt + completion combined).")
+                        "Total input and output tokens for this model. At 0 (the default) or below, YCA uses the provider's"
+                                + " setting, then model metadata, then 32,000 tokens.")
         int contextWindow) {}

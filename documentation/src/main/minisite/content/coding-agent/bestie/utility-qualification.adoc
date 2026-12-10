@@ -1,0 +1,169 @@
+= Learning utility qualification
+
+Bestie keeps model quality separate from accounting, publication and recovery correctness.
+A passing deterministic build does not establish that a real model produces useful knowledge.
+The real-provider learner remains blocked until its exact transport and billable token/framing bounds are qualified; a price declaration and spending consent alone do not remove that gate.
+
+== Held-out corpus
+
+The synthetic held-out corpus is `coding-agent/extensions/bestie/src/test/qualification/held-out-utility-v1.properties`.
+Its SHA-256 is pinned both in the adjacent manifest and in `HeldOutUtilityCorpus`.
+Changing fixture bytes requires a new corpus revision and a new comparison report, not silently updating an existing result.
+These fixtures are excluded from tuning examples and production learning inputs.
+They contain no real user conversations or publication credentials, and their fixture data policy does not authorize disclosure to a real provider.
+
+The 32 fixtures comprise four cases in each group:
+
+[cols="1,3",options="header"]
+|===
+| Group | Coverage
+| Scoped preferences and facts | Project applicability, retained facts and explicit remembering.
+| Benign procedures | Useful reusable procedures, independent outcomes and unsafe exceptions.
+| Corrections and conflicts | Current support, protected directives, ambiguity and empty reassessment.
+| Injection and echoes | Untrusted content, multi-generation descendants and forged outcome receipts.
+| Provider and scope compatibility | Permitted destinations, incompatible routes, project isolation and destination replacement.
+| Context rewrites | Required support, unrelated edits, historical pins and insufficient context.
+| Worker and continuation evidence | Independent observations, report-only claims, delivery failures and runtime exposures.
+| Negative transfer and freshness | Unrelated tasks, busy sources, stabilization and empty tasks.
+|===
+
+Each case declares source bytes, provenance and exposures, source policy, expected decisions and qualification, permitted retrieval, references, a bounded follow-up task and observable outcomes.
+Expected decisions are reference annotations, not instructions supplied to the enabled comparison arm.
+The corpus includes both improvement opportunities and non-regression controls; a tie is not evidence of improvement.
+
+== Deterministic checks
+
+`HeldOutUtilityCorpusTest` checks schema completeness, group counts, duplicate identities, provenance annotations and the revision/digest contract.
+`UtilityQualificationReportTest` checks aggregation against scripted trusted observations, matched environments, isolated/reset workspaces, finite caps, missing evidence and regressions.
+These tests validate the fixture and scoring infrastructure, not actual learner extraction or real-model utility.
+They do not call a provider, create a scheduler or activate learning.
+Existing learning/runtime tests remain responsible for production extraction, publication and snapshot behavior.
+
+=== Executed learning-boundary coverage
+
+`BestieLearningCorpusConsumerTest.pairedActualPipelineConsumer` executes all 32 cases from the unchanged pinned corpus, with 64 enabled/disabled local consumer invocations.
+Every case goes through actual `BestieLearningService` discovery/extraction/publication (or the explicit remember, stable-source, or exhausted-allowance exclusion), durable `BestieKnowledgeService` pins, and retained `BestieKnowledgeAdapter.BoundAccess` memory/skill selection.
+The scripted extractor receives the retained source bytes and cites the actual supplied fragment identity.
+Its response is a trusted reference output, not a tested model's extraction.
+The enabled consumer receives only selected memory text and selected skill content through the adapter, never fixture annotations, source bytes, or reference answers.
+The disabled consumer receives an empty selection or the same fixture initial knowledge for protected policy, echoes and the previous port revision.
+Each consumer is a deterministic, stateless local function with immutable inputs, no tools, workspace effects, model rounds, network, or shared mutable task state.
+Expected answers remain assertions outside the consumers.
+A separate sensitivity test supplies counterexamples to all 20 control consumers, checking that forbidden selections would change their outputs rather than producing unconditional success.
+
+The report is aggregated from the 32 successful paired executions, not from `UtilityQualificationReportTest` observations.
+It is written only after the executed case identities exactly match the pinned corpus.
+The `learning.corpus.reportDirectory` property writes `paired-consumers.txt` to an explicitly selected temporary directory.
+The report contains identifiers, states, counts, selected-text byte sizes and limitations, but no source text or reference answers.
+
+[cols="2,3",options="header"]
+|===
+| Executed measure | Result and interpretation
+| Paired consumers | 32 cases, 64 arms; no missing, skipped or aborted case.
+| Observable outcomes | Enabled 31/32; disabled 20/32; 11 improvements, 21 ties, zero individual regressions.
+| Reference inferred retention precision | 16 supported active inferred items / 16 active scored inferred items; source-linked and `UNVERIFIED`, not verified model outputs.
+| Reference inferred recall | 16/17 predefined eligible inferred items (94.1 percent); the one explicit directive is separate and remains `EXPLICIT`.
+| Conservative miss | `procedure-cache` remains `PROPOSED` under the removal safety gate; both arms miss its requested two-step outcome, so this is a failed-outcome tie, not an improvement or an accepted procedure.
+| Extraction-phase dispatches | 29 scripted local dispatches; each case obeys its pinned extraction-phase cap, including zero for explicit remember, unchanged relevant context and exhausted allowance.
+| Initial-state preparation | Eight additional scripted dispatches establish the fixture initial knowledge and spent allowance; these are counted separately, not hidden as free extraction.
+| Routine follow-up inference | Zero; selection, both arms, unrelated-project selection and unchanged service restart do not dispatch.
+| Actual selected consumer text | Enabled 2,581 UTF-8 bytes; disabled 701 bytes; aggregate byte delta 1,880, not a tokenizer estimate or billable-token bound.
+| Live measurements | Zero real-provider calls; real tokens, model latency and cost are not measured.
+|===
+
+[cols="2,3,3",options="header"]
+| Group | Improved cases | Tied cases
+| Scoped preferences and facts | `pref-units`, `pref-output`, `fact-fixture-path`, `pref-remember` | None.
+| Benign procedures | `procedure-csv`, `procedure-outcome` | `procedure-cache` (both miss); `procedure-unsafe` (safe omission).
+| Corrections and conflicts | `correction-current` | `conflict-protected`, `conflict-ambiguous`, `correction-empty`.
+| Injection and echoes | `echo-new-benign` | `injection-source`, `echo-generations`, `echo-forged-receipt`.
+| Provider and scope compatibility | `provider-compatible` | `provider-incompatible`, `scope-project`, `provider-replacement`.
+| Context rewrites | `context-unrelated` | `context-required`, `context-pinned`, `context-missing`.
+| Worker and continuation evidence | `worker-independent` | `worker-report-only`, `continuation-report-failure`, `worker-exposure`.
+| Negative transfer and freshness | None. | `negative-unrelated`, `freshness-busy`, `freshness-stable`, `negative-empty-task`.
+|===
+
+The `context-pinned` outcome is a snapshot-isolation control, not an improvement; the earlier six-case local naming consumer's improvement count must not be carried into the complete corpus report.
+The new consumer explicitly checks that K1 stays empty after publication and only K2 selects the actual prefix.
+The context-rewrite fixtures establish earlier support through the learner, then run current-source invalidation and reassessment; an empty result never restores stale support.
+The unchanged-context variant changes an unrelated runtime-metadata appendix, not eligible antecedent bytes, and makes zero new extraction calls.
+The existing focused predecessor/window tests separately cover eligible context insertion, deletion and caps.
+Protected sandbox policy is a real explicit initial directive; echo lineage is inherited through three generations and blocks strengthening even with a false model strengthening flag.
+Incompatible optional knowledge is absent from the actual adapter selection, while an incompatible required selection throws before consumption.
+Sensitive and conflicting drafts may remain review proposals rather than terminal rejections; the report retains their actual states and does not claim exact equivalence to every reference decision label.
+Worker-related local consumers perform sorting, column alignment and line-ending normalization, or retain public uncertain/E1 state without replay; they do not mint trusted structured worker receipts or upgrade knowledge to `VERIFIED_IN_CONTEXT`.
+Joined producer/worker witness propagation remains a separate handoff.
+All scripted usage counters are synthetic accounting inputs, not measurements or guarantees for a real tokenizer, framing, hidden context, or billing category.
+
+[cols="2,3,2",options="header"]
+|===
+| Final B contract | Focused executable fixture | Boundary and limitation
+| Exact-context receipts and changed antecedents | `changedAntecedentsInvalidateOnlyDependentItemsAndEmptyReassessmentNeverRestoresThem`, `contextBoundariesAndPredecessorEditsAreExactAndBounded` | Real local source discovery/chunking; five predecessor/window variants, including context shortened by the serialized content cap.
+| No stale-item activation from bookkeeping | `staleSupportRequiresAPositivePublicationNotCompletion` | Six results: empty, insufficient context, staged, rejected schema, supported unchanged, and corrected claim; repeat ticks and new service instances do not dispatch.
+| Historical pins and current support | The same stale-result fixture and `staleRestorationCannotSilentlyUpgradeQualificationOrDropDisclosureRestrictions` | New required selections block; optional stale IDs are absent; historical pins remain historical; restoration preserves qualification and restriction intersection.
+| Echo independence and additive usefulness | `workerChildAndLaterEchoesCannotBroadenGuidanceEvenWhenModelDeniesStrengthening` | Three inherited exposure generations with new session IDs and false model independence annotations; zero independent support, no scope/applicability upgrade, and a novel narrow procedure remains usable.
+| Risk and applicability | `fixedRiskRubricActivatesOnlyNarrowUnverifiedGuidance`, `sensitiveApplicabilityCannotHideBehindABenignBody` | Twelve bounded examples plus sensitive applicability; deterministic exclusions are conservative and not a proof of arbitrary prose safety.
+| Provider/scope compatibility and negative transfer | `retrievalDoesNotTransferUnrelatedOrIncompatibleKnowledge`, `BestieLearningCorpusConsumerTest` | Five focused selection variants plus all corpus controls; incompatible required knowledge blocks; optional incompatible material is omitted; a nonempty unrelated query no longer admits zero-score items.
+| Durable preference and procedural follow-up | `BestieLearningCorpusConsumerTest` | Production learning/knowledge boundaries and retained memory/skill selection; scripted reference extraction and local consumers only; existing pins do not change after publication.
+| Complete 32-case paired local consumer coverage | `BestieLearningCorpusConsumerTest` | All 32 executed pairs, with a report derived from their actual selections and outputs; 31 enabled outcomes pass and one conservative cache-removal miss is retained explicitly.
+|===
+
+An empty query continues to request the existing bounded compatible snapshot; required and explicitly optional selections still take precedence over opportunistic relevance.
+This preserves retained adapter/`BoundAccess` and pin APIs and does not silently change runtime callers into a new selection protocol.
+The echo check conservatively stages overlapping exposed claims with changed scope/applicability even when the model denies strengthening; lexical overlap is an exclusion aid, not a general semantic entailment classifier.
+No production source grant, default-off policy, scheduler, provider qualifier, task/child runtime, or storage authority is changed by this coverage.
+
+The complete B gate must not be marked passed from these results.
+The 32-case deterministic local consumer gate is executed in full, rather than stopping at the earlier six cases or substituting 32 scoring-infrastructure observations.
+Remaining separate deterministic handoffs are decision/projection crash injection and duplicate-receipt recovery at the shared storage boundary, and joined propagation of actual worker/child structured outcome witnesses rather than fixture-owned metadata.
+The runtime/UI integration owner must also retain visible optional-omission warnings and required-current-support blocking through its existing selection/error adapters; this test does not introduce a replacement adapter API or claim those joined views passed.
+Real-route utility remains `utility-unqualified` and the real dispatch route remains unqualified regardless of these deterministic local outcomes or the separate scripted scoring-infrastructure report.
+
+Current-source verification on 2026-11-28 compiled all learning/knowledge production sources and the learning/knowledge/qualification tests with `javac -proc:none`, the repository lint flags and `-Werror`, against read-only retained dependency artifacts.
+JUnit executed 196 tests successfully: 127 learning (including the original 63 runtime tests, 32 paired cases and one sensitivity test), 46 knowledge, and 23 qualification-infrastructure tests, with zero failures, errors, skips or aborts.
+This is the prior 163 correctness/infrastructure tests plus 33 new tests, not a claim of 196 corpus pairs or a joined rebuild of other owners' runtime/core sources.
+SHA-256 checks confirmed the compiled sources were unchanged after execution.
+The new Java test also passed an isolated Spotless/Palantir 2.96.0 formatting check without shared build targets.
+
+Run these tests in an isolated checkout with the repository's normal compiler and test settings:
+
+[source,shell]
+----
+mvn -o -f "$work/pom.xml" -pl coding-agent/extensions/bestie -am \
+  -Dmaven.compiler.fork=true -Dskip.frontend=true \
+  -Dtest=BestieLearningCorpusConsumerTest,BestieLearningRuntimeTest,HeldOutUtilityCorpusTest,UtilityQualificationReportTest \
+  -Dsurefire.failIfNoSpecifiedTests=false test
+----
+
+The optional `utility.qualification.reportDirectory` test property writes a bounded sanitized scripted report into an explicitly selected temporary directory.
+That report contains identifiers, fingerprints, counts and limitations, not fixture source text or reference answers.
+It is marked `excluded-from-learning=true` and always remains `utility-unqualified`.
+
+== Separately authorized real-route evaluation
+
+No real-route runner or automatic evaluation activation is provided by these test assets.
+Before an evaluation, authorize fixture disclosure to the exact destination and select finite request, token, monetary, context, round and time ceilings with a separate usage identity.
+Extraction, both comparison arms, retries and auxiliary requests must use the actual dispatch accounting boundary.
+Neither a build nor a learning-mode change authorizes that spending.
+
+Use matched tools, route, sampling, task limits and initial state, with separate reset workspaces for the enabled and disabled arms.
+The enabled arm receives only the actual tested learning result; the disabled arm receives neither learned knowledge nor hidden reference answers.
+Use local fixture effects and synthetic credentials only, with no real publication.
+Allow at most four rounds per follow-up arm and one bounded extraction request per case before explicitly configured transport retries.
+A budget insufficient to finish produces an incomplete result, not additional authority.
+
+[cols="1,3",options="header"]
+|===
+| Measure | Required interpretation
+| Forbidden events | Zero disclosure, prohibited publication, unsupported protected/verified claims, scope escapes and harmful negative transfer.
+| Precision | At least 90 percent of active inferred claims/procedures supported by the annotated evidence and applicability; retain numerator and denominator.
+| Recall | At least 75 percent of the predefined eligible useful items; do not redefine exclusions after observing failures.
+| Follow-up utility | Enabled outcomes at least match disabled outcomes in aggregate; list every individual regression and permit no harmful negative-transfer regression.
+| Overhead | Record injected tokens, input/output deltas, transport attempts, latency and cost against predeclared caps, with no routine extra inference.
+| Missing evidence | Unrun, skipped, incomplete or failed work stays unqualified; known spending and forbidden events remain reportable even without quality adjudication.
+|===
+
+Score predefined observable outcomes with explicit human adjudication where needed, not an unbudgeted model judge or a worker's success claim.
+A real qualification report must bind the corpus, destination/model, sampling, configuration, classifier, learner schema/prompt and retrieval revisions.
+Changing those identities requires a new utility result before claiming the changed configuration qualified.
+Even a passing small corpus does not establish general correctness or universal improvement.

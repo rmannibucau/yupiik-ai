@@ -17,13 +17,13 @@ package io.yupiik.ia.agent.bot.runtime;
 
 import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 
 /** JSON-only container for standalone runtime tests. */
 public final class RuntimeJsonMapper {
     private RuntimeJsonMapper() {}
 
     public static JsonMapper create(final Configuration configuration) {
-        return JsonMappers.create(configuration);
+        return TestJsonMappers.create(configuration);
     }
 }

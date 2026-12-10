@@ -20,5 +20,6 @@ public enum ToolCategory {
     EDIT,
     BASH,
     AGENT,
-    MCP
+    MCP,
+    CUSTOM
 }

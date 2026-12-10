@@ -17,12 +17,20 @@ package io.yupiik.ia.agent.core.shell;
 
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.logging.Formatter;
+import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
 
 /**
  * Headless frontend of the {@code run} command. Discrete events (tool
@@ -32,13 +40,49 @@ import java.util.logging.Logger;
  * command product) and the reasoning stream on stderr when enabled.
  */
 public class RunShellFrontend implements ShellFrontend {
+    // Intentionally spans turns/replays: children can finish after the parent's turn ends.
+    private final SubagentLifecycle subagentLifecycle = new SubagentLifecycle();
+    private final Stdout stdout;
+    private final Stderr stderr;
+
     private static final Logger LOGGER = Logger.getLogger(RunShellFrontend.class.getName());
+    private static final ReentrantLock FORMATTER_LOCK = new ReentrantLock();
 
     private final boolean showThinking;
     private final ToolOutputVisibility showToolOutput;
     private final ToolPresenter presenter;
     private final ToolInvocations toolCalls = new ToolInvocations();
     private boolean stderrNeedsNewline;
+    private SubagentOutputMode subagentOutput = SubagentOutputMode.SEPARATE;
+    private final SubagentFeedbackBuffer childFeedback =
+            new SubagentFeedbackBuffer(this::feedbackPrefix, this::renderChildBlock);
+
+    /** Command-local presentation; never reads the global TUI/web activity limit. */
+    public synchronized void subagentOutput(final SubagentOutputMode mode) {
+        childFeedback.flushAll();
+        subagentOutput = Objects.requireNonNull(mode, "mode");
+    }
+
+    private void renderChildBlock(final SubagentFeedbackBuffer.Block block) {
+        ensureStderrNewline();
+        log(
+                Level.INFO,
+                subagentPrefix(block.event()) + block.label() + block.kind() + ":\n" + block.text(),
+                block.at());
+    }
+
+    private volatile BiFunction<AgentEvent, Long, String> eventFeedbackLabel;
+
+    /** Labels discrete feedback logs only; the stdout product remains raw. */
+    public void eventFeedbackLabel(final BiFunction<AgentEvent, Long, String> renderer) {
+        eventFeedbackLabel = renderer;
+    }
+
+    private String feedbackPrefix(final AgentEvent event, final Long at) {
+        final var renderer = eventFeedbackLabel;
+        final var label = renderer == null ? "" : renderer.apply(event, at);
+        return label.isBlank() ? "" : label + " ";
+    }
     /**
      * Actor owning the open (newline-less) stderr line, {@code null} when none:
      * a spawned sub-agent streams on its own thread while the parent turn keeps
@@ -48,7 +92,13 @@ public class RunShellFrontend implements ShellFrontend {
     private String stderrLineOwner;
 
     public RunShellFrontend(
-            final boolean showThinking, final ToolOutputVisibility showToolOutput, final ToolPresenter presenter) {
+            final boolean showThinking,
+            final ToolOutputVisibility showToolOutput,
+            final ToolPresenter presenter,
+            final Stdout stdout,
+            final Stderr stderr) {
+        this.stdout = stdout;
+        this.stderr = stderr;
         this.presenter = presenter;
         this.showThinking = showThinking;
         this.showToolOutput = showToolOutput;
@@ -74,7 +124,7 @@ public class RunShellFrontend implements ShellFrontend {
 
     @Override
     public void transcript(final String markdown) {
-        System.out.print(markdown);
+        stdout.stream().print(markdown);
     }
 
     @Override
@@ -94,26 +144,83 @@ public class RunShellFrontend implements ShellFrontend {
     }
 
     @Override
+    public synchronized Consumer<AgentEvent> bindSession(final String sessionId) {
+        childFeedback.flushAll();
+        subagentLifecycle.reset();
+        final var generation = subagentLifecycle.generation();
+        return event -> {
+            synchronized (this) {
+                if (generation == subagentLifecycle.generation() && sessionId.equals(event.sessionId())) {
+                    onEvent(event);
+                }
+            }
+        };
+    }
+
+    /** Releases a session's lifecycle tuples and fences future late events for it. */
+    @Override
+    public synchronized void disposeSession(final String sessionId) {
+        childFeedback.flushSession(sessionId);
+        subagentLifecycle.disposeSession(sessionId);
+    }
+
+    @Override
     public synchronized void onEvent(final AgentEvent event) {
+        if (!subagentLifecycle.accept(event)) {
+            return;
+        }
+        if (subagentOutput == SubagentOutputMode.GROUPED && childFeedback.accept(event, showThinking)) {
+            return;
+        }
         final var prefix = subagentPrefix(event);
-        if (event instanceof AgentEvent.FeedbackStarted started) {
+        if (event instanceof AgentEvent.SubagentInvocationChanged changed) {
+            ensureStderrNewline();
+            log(
+                    "failed".equals(changed.state()) ? Level.WARNING : Level.INFO,
+                    prefix + feedbackPrefix(event, changed.occurredAt()) + "[subagent] " + changed.state()
+                            + " (invocation " + changed.invocation()
+                            + ", " + (changed.resumable() ? "resumable" : "not resumable") + ")"
+                            + (changed.summary() == null
+                                    ? ""
+                                    : ": " + ConversationTranscript.firstLine(changed.summary())),
+                    changed.occurredAt());
+        } else if (event instanceof AgentEvent.SubagentCompleted completed && eventFeedbackLabel != null) {
+            ensureStderrNewline();
+            log(
+                    completed.success() || completed.cancelled() ? Level.INFO : Level.WARNING,
+                    prefix + feedbackPrefix(event, completed.occurredAt()) + "[subagent] "
+                            + (completed.success() ? "completed" : completed.cancelled() ? "cancelled" : "failed")
+                            + (completed.summary() == null
+                                    ? ""
+                                    : ": " + ConversationTranscript.firstLine(completed.summary())),
+                    completed.occurredAt());
+        } else if (event instanceof AgentEvent.FeedbackStarted started) {
             if ("text".equals(started.kind()) || showThinking) {
                 ensureStderrNewline();
-                final var record = new LogRecord(Level.INFO, prefix + started.kind() + " response started");
-                record.setInstant(Instant.ofEpochMilli(started.startedAt()));
-                record.setLoggerName(LOGGER.getName());
-                LOGGER.log(record);
+                log(
+                        Level.INFO,
+                        prefix + feedbackPrefix(event, started.startedAt()) + started.kind() + " response started",
+                        started.startedAt());
             }
         } else if (event instanceof final AgentEvent.TextDelta t) {
-            System.out.print(prefix + t.delta());
+            if (t.subagentId() == null) {
+                stdout.stream().print(t.delta());
+            } else {
+                // Child answers are diagnostics, never part of the command's stdout product.
+                ensureStderrNewline();
+                log(Level.INFO, prefix + t.delta());
+            }
         } else if (event instanceof final AgentEvent.ThinkingDelta t) {
-            if (showThinking) {
+            if (showThinking && t.subagentId() != null) {
+                ensureStderrNewline();
+                log(Level.INFO, prefix + t.delta());
+            } else if (showThinking) {
                 // a second voice must not splice into the line the current one left
                 // open: close it so both thoughts stay readable
                 if (stderrNeedsNewline && !Objects.equals(stderrLineOwner, t.subagentId())) {
                     ensureStderrNewline();
                 }
-                System.err.print(prefix + t.delta());
+                stderr.stream().print(prefix + t.delta());
                 stderrNeedsNewline = !t.delta().endsWith("\n");
                 stderrLineOwner = t.subagentId();
             }
@@ -140,7 +247,7 @@ public class RunShellFrontend implements ShellFrontend {
             ensureStderrNewline();
             final var call = toolCalls.find(t.name(), t.ordinal(), t.sessionId(), t.subagentId());
             // Private display data: bypass JUL and never append to the call's output buffer.
-            System.err.println(prefix + call.header() + " diagnostic:\n" + t.detail());
+            stderr.stream().println(prefix + call.header() + " diagnostic:\n" + t.detail());
         } else if (event instanceof final AgentEvent.ToolFinished t) {
             final var call = toolCalls.find(t.name(), t.ordinal(), t.sessionId(), t.subagentId());
             final var failure = !t.success() && !t.pending();
@@ -216,6 +323,7 @@ public class RunShellFrontend implements ShellFrontend {
 
     @Override
     public synchronized void endTurn() {
+        childFeedback.flushAvailable();
         if (showToolOutput.shown()) {
             for (final var call : toolCalls.active()) {
                 final var rest = call.flush();
@@ -232,6 +340,79 @@ public class RunShellFrontend implements ShellFrontend {
         LOGGER.log(level, message);
     }
 
+    private void log(final Level level, final String message, final Long at) {
+        final var record =
+                eventFeedbackLabel == null ? new LogRecord(level, message) : new LabeledFeedbackRecord(level, message);
+        if (at != null) {
+            record.setInstant(Instant.ofEpochMilli(at));
+        }
+        record.setLoggerName(LOGGER.getName());
+        if (eventFeedbackLabel != null) {
+            configureFeedbackFormatters();
+        }
+        LOGGER.log(record);
+    }
+
+    // Keep JUL records (including their original time) available to file/telemetry handlers.
+    // Only the stock presentation of labeled records omits its redundant wall-clock prefix.
+    private static void configureFeedbackFormatters() {
+        if (System.getProperty("java.util.logging.config.file") != null
+                || System.getProperty("java.util.logging.config.class") != null) {
+            return;
+        }
+        FORMATTER_LOCK.lock();
+        try {
+            for (Logger logger = LOGGER;
+                    logger != null;
+                    logger = logger.getUseParentHandlers() ? logger.getParent() : null) {
+                for (final var handler : logger.getHandlers()) {
+                    final var formatter = handler.getFormatter();
+                    if (formatter != null
+                            && (formatter.getClass() == SimpleFormatter.class
+                                    || formatter
+                                            .getClass()
+                                            .getName()
+                                            .equals("io.yupiik.logging.jul.formatter.InlineFormatter"))) {
+                        handler.setFormatter(new FeedbackFormatter(formatter));
+                    }
+                }
+            }
+        } finally {
+            FORMATTER_LOCK.unlock();
+        }
+    }
+
+    private static final class LabeledFeedbackRecord extends LogRecord {
+        private LabeledFeedbackRecord(final Level level, final String message) {
+            super(level, message);
+        }
+    }
+
+    private static final class FeedbackFormatter extends Formatter {
+        private final Formatter delegate;
+
+        private FeedbackFormatter(final Formatter delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public String format(final LogRecord record) {
+            return record instanceof LabeledFeedbackRecord
+                    ? formatMessage(record) + System.lineSeparator()
+                    : delegate.format(record);
+        }
+
+        @Override
+        public String getHead(final Handler handler) {
+            return delegate.getHead(handler);
+        }
+
+        @Override
+        public String getTail(final Handler handler) {
+            return delegate.getTail(handler);
+        }
+    }
+
     /**
      * The reasoning stream writes to stderr without a trailing newline; before a
      * discrete event line is emitted, terminate the open thought line so tool/status
@@ -239,54 +420,15 @@ public class RunShellFrontend implements ShellFrontend {
      */
     private void ensureStderrNewline() {
         if (stderrNeedsNewline) {
-            System.err.println();
+            stderr.stream().println();
             stderrNeedsNewline = false;
             stderrLineOwner = null;
         }
     }
 
     private String subagentPrefix(final AgentEvent event) {
-        String subagentId = null;
-        String subagentName = null;
-        if (event instanceof AgentEvent.TextDelta(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ThinkingDelta(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ToolStarted(var _, var _, var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ToolStream(var _, var _, var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof
-                AgentEvent.ToolFinished(var _, var _, var _, var _, var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ToolDiagnostic t) {
-            subagentId = t.subagentId();
-            subagentName = t.subagentName();
-        } else if (event instanceof AgentEvent.Compacted(var _, var _, var _, String id, String name, var _, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof AgentEvent.Notice(var _, var _, var _, var _, String id, String name, var _, var _, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.Status(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof
-                AgentEvent.Pause(var _, String message, long durationMs, String _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.Error(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        }
+        final var subagentId = event.subagentId();
+        final var subagentName = event.subagentName();
         if (subagentId != null) {
             final var displayName =
                     subagentName != null ? subagentName : subagentId.substring(0, Math.min(8, subagentId.length()));

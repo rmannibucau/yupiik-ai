@@ -40,6 +40,7 @@ import io.yupiik.ia.agent.core.shell.ShellSession;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
+import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ShellInputRouting;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -229,7 +230,8 @@ public class WebSessionManager implements AutoCloseable {
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, sessionId);
         final var runtime = sessionRuntimeFactory.create(sessionId, workdir, sandboxOverride);
         final var transcript = new ConversationTranscript();
-        final var frontend = new WebShellFrontend(sessionId, broker, transcript, mapper);
+        final var frontend = new WebShellFrontend(sessionId, broker, transcript, mapper, speakerLabels);
+        frontend.restoreSubagentInvocations(sessionStore.subagentInvocations(sessionId));
         final var session = new ShellSession()
                 .sessionId(sessionId)
                 .runtime(runtime)
@@ -310,6 +312,9 @@ public class WebSessionManager implements AutoCloseable {
     private CompletableFuture<Boolean> submitPrompt(
             final WebSession session, final String prompt, final String agentName) {
         final var sessionId = session.sessionId;
+        if (prompt != null && !prompt.isBlank()) {
+            SessionPreview.onUserPrompt(configuration, sessionId);
+        }
         // a prompt arriving while a turn is running is queued (never starts a concurrent turn): the
         // running loop picks it up at its next checkpoint via the queuedPrompt supplier, mirroring
         // the TUI's pending-prompts queue. Slash commands above always run immediately.
@@ -529,10 +534,16 @@ public class WebSessionManager implements AutoCloseable {
      * the next connect, so nothing is ever lost.
      */
     private void broadcastUserPrompt(final String sessionId, final String text) {
+        final var session = sessions.get(sessionId);
+        final var data = new LinkedHashMap<String, Object>();
+        data.put("pendingIntegration", true);
+        if (session != null) {
+            data.put("speakerLabel", session.transcript().feedbackLabel(null, true, null));
+        }
         broker.broadcast(
                 sessionId,
                 "event: agent\ndata: "
-                        + mapper.toString(new WebEventDto("user", sessionId, null, null, text, Map.of()))
+                        + mapper.toString(new WebEventDto("user", sessionId, null, null, text, data))
                         + "\n\n");
     }
 
@@ -629,6 +640,15 @@ public class WebSessionManager implements AutoCloseable {
         sessions.clear();
     }
 
+    /** Returns an existing runtime without attaching or reopening the session. */
+    public SessionRuntime attachedRuntime(final String sessionId) {
+        final var existing = sessionId == null ? null : sessions.get(sessionId);
+        if (existing == null || existing.closed) {
+            throw new IllegalArgumentException("Session is not attached");
+        }
+        return existing.runtime;
+    }
+
     /** Returns the attached session's runtime, attaching it first if needed. */
     public SessionRuntime runtime(final String sessionId) {
         final var existing = sessions.get(sessionId);
@@ -650,7 +670,16 @@ public class WebSessionManager implements AutoCloseable {
      * @return the replayed {@link WebEventDto}s in conversation order
      */
     public List<WebEventDto> replay(final String sessionId, final List<Message> messages) {
-        return WebReplay.replay(sessionId, messages, speakerLabels);
+        final var invocations = sessionStore.subagentInvocations(sessionId);
+        // Replay owns a local ordering guard. Persisted events can precede their live delivery;
+        // seeding the attached frontend here would consume that delivery for every other tab.
+        final var replay = WebReplay.replay(sessionId, messages, speakerLabels, invocations);
+        // Restore only the persisted explicit title, never the first-user summary fallback or a new generation.
+        final var title = sessionStore.title(sessionId);
+        if (title != null && !title.isBlank()) {
+            replay.add(new WebEventDto("title-changed", sessionId, null, null, title, Map.of()));
+        }
+        return replay;
     }
 
     public List<WebEventDto> snapshotFor(final String sessionId) {
@@ -678,7 +707,8 @@ public class WebSessionManager implements AutoCloseable {
                         null,
                         null,
                         null,
-                        WebSlashCommands.displaySettings(webSession.env.session())));
+                        WebSlashCommands.displaySettings(webSession.env.session(), configuration, (WebShellFrontend)
+                                webSession.env.frontend())));
                 final var btw = webSession.btw;
                 if (btw != null) {
                     replay.add(btwEvent(sessionId, btw));
@@ -1070,14 +1100,16 @@ public class WebSessionManager implements AutoCloseable {
                                 title,
                                 (String) params.get("tool"),
                                 source,
-                                ApprovalGate.Origin.valueOf((String) params.get("origin")));
+                                ApprovalGate.Origin.valueOf((String) params.get("origin")),
+                                () -> attached != null && attached.closed);
                     } else {
                         final var questions = params.get("questions");
                         notifications.onInputRequired(
                                 session.sessionId(),
                                 title,
                                 questions instanceof List<?> list ? list.size() : 1,
-                                source);
+                                source,
+                                () -> attached != null && attached.closed);
                     }
                 }
             } finally {

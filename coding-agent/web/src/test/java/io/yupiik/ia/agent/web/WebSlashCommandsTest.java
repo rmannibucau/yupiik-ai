@@ -29,6 +29,7 @@ import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.CliCommands;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
+import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.MetricsConfiguration;
 import io.yupiik.ia.agent.core.configuration.MetricsDisplayMode;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
@@ -58,6 +59,7 @@ import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.shell.slash.UsageCommands;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -118,7 +120,7 @@ class WebSlashCommandsTest {
                 return true;
             }
         };
-        commands = new WebSlashCommands(shared, subagents, store);
+        commands = new WebSlashCommands(shared, subagents, store, null, null);
         final var broker = new SseBroker(mapper) {
             @Override
             public void broadcastDroppable(final String sessionId, final String frame) {
@@ -142,7 +144,7 @@ class WebSlashCommandsTest {
     }
 
     @Test
-    void containerInjectsCommandsWithSharedCallbacksAndWebOverrides() {
+    void containerInjectsCommandsWithSharedCallbacksAndWebOverrides(final JsonMapper mapper) {
         final var shared = commands.registry();
         final var store = new SessionStore() {
             @Override
@@ -166,7 +168,12 @@ class WebSlashCommandsTest {
                                 new ProvidedInstanceBean<>(DefaultScoped.class, SlashRegistry.class, () -> shared),
                                 new ProvidedInstanceBean<>(
                                         DefaultScoped.class, SubagentRegistry.class, () -> subagents),
-                                new ProvidedInstanceBean<>(DefaultScoped.class, SessionStore.class, () -> store))
+                                new ProvidedInstanceBean<>(DefaultScoped.class, SessionStore.class, () -> store),
+                                new ProvidedInstanceBean<>(
+                                        DefaultScoped.class,
+                                        CodingAgentConfiguration.class,
+                                        () -> mapper.fromString(CodingAgentConfiguration.class, "{}")),
+                                new ProvidedInstanceBean<>(DefaultScoped.class, JsonMapper.class, () -> mapper))
                         .start();
                 final var instance = container.lookup(WebSlashCommands.class)) {
             final var injected = instance.instance();
@@ -280,6 +287,59 @@ class WebSlashCommandsTest {
     }
 
     @Test
+    void htmlPreviewOptsInAndDeliversSessionScopedHtml() {
+        final var frontend = assertInstanceOf(WebShellFrontend.class, env.frontend());
+        assertTrue(frontend.supportsHtmlPreview());
+        final var file = Path.of("session", "diff.html");
+        final var html = "<html><script>highlight()</script><body>diff</body></html>";
+        frontend.renderHtmlPreview(file, html);
+        assertEquals(1, events.size());
+        final var event = events.getFirst();
+        assertEquals("web-command", event.type());
+        assertEquals("parent", event.sessionId());
+        assertEquals(Map.of("command", "opendiff", "html", html, "path", file.toString()), event.data());
+    }
+
+    @Test
+    void subagentOutputIsAWebOnlySessionOverride() {
+        final var frontend = assertInstanceOf(WebShellFrontend.class, env.frontend());
+        assertEquals("rolling", frontend.subagentOutputMode());
+        assertInstanceOf(ShellOutcome.None.class, dispatch("/subagent-output separate"));
+        assertEquals("separate", frontend.subagentOutputMode());
+        assertEquals("separate", events.getLast().data().get("subagentOutputMode"));
+        assertEquals(4, ((Number) events.getLast().data().get("subagentActivityVisibleAgents")).intValue());
+        assertInstanceOf(ShellOutcome.Error.class, dispatch("/subagent-output invalid"));
+        assertEquals("separate", frontend.subagentOutputMode());
+        assertInstanceOf(ShellOutcome.None.class, dispatch("/subagent-output rolling"));
+        assertEquals("rolling", frontend.subagentOutputMode());
+        assertTrue(new CliCommands(null)
+                .commands().stream()
+                        .noneMatch(command ->
+                                "subagent-output".equals(command.spec().command())));
+        assertTrue(events.stream().noneMatch(event -> "transcript".equals(event.type())));
+        final var completion = new CompletionEngine(commands.registry(), new ArgCompletion.Env() {});
+        assertEquals(
+                List.of("rolling", "separate"),
+                completion.suggest("/subagent-output ", 17).items());
+    }
+
+    @Test
+    void subagentActivitySettingsPreserveEveryConfiguredCount(final JsonMapper mapper) {
+        final var frontend = assertInstanceOf(WebShellFrontend.class, env.frontend());
+        for (final var count : List.of(0, 1, 2, 10)) {
+            final var configuration = mapper.fromString(
+                    CodingAgentConfiguration.class, "{\"subagents\":{\"activity\":{\"visibleAgents\":" + count + "}}}");
+            assertEquals(
+                    count,
+                    WebSlashCommands.displaySettings(env.session(), configuration, frontend)
+                            .get("subagentActivityVisibleAgents"));
+        }
+        assertEquals(
+                4,
+                WebSlashCommands.displaySettings(env.session(), null, frontend).get("subagentActivityVisibleAgents"));
+    }
+
+    @Test
     void subagentsEmptyStateIsAModalEventNotATuiCallbackOrTranscript() {
         assertInstanceOf(ShellOutcome.None.class, dispatch("/subagents"));
         final var event = events.getFirst();
@@ -324,6 +384,9 @@ class WebSlashCommandsTest {
                 .diffViewMode(DiffViewMode.SIMPLE)
                 .metrics(new MetricsConfiguration(false, false, MetricsDisplayMode.FULL));
         dispatch("/help");
+        final var settings = new HashMap<>(events.getLast().data());
+        assertEquals(4, ((Number) settings.remove("subagentActivityVisibleAgents")).intValue());
+        assertEquals("rolling", settings.remove("subagentOutputMode"));
         assertEquals(
                 Map.of(
                         "showThinking",
@@ -338,7 +401,7 @@ class WebSlashCommandsTest {
                         false,
                         "metricsMode",
                         "full"),
-                events.getLast().data());
+                settings);
         ((WebShellFrontend) env.frontend()).clear();
         assertEquals("clear", events.getLast().data().get("command"));
     }

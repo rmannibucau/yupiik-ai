@@ -55,6 +55,7 @@ public final class KeymapCatalog {
                 new Binding("Alt+O", "open last surfaced link (e.g. login URL)", "View", false),
                 new Binding("PgUp/PgDn", "scroll", "View", false),
                 new Binding("Mouse wheel", "scroll (view and overlays)", "View", false),
+                new Binding("Ctrl+click", "open local Markdown file link in system application", "View", false),
                 new Binding("Ctrl+Home/End", "jump top/bottom", "View", false),
                 new Binding("Ctrl+Shift+C", "copy selection", "View", false),
                 new Binding("Ctrl+T", "toggle thinking", "View", false),

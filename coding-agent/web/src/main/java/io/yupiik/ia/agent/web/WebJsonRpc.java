@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.framework.build.api.jsonrpc.JsonRpc;
 import io.yupiik.fusion.framework.build.api.jsonrpc.JsonRpcParam;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.codegraph.GraphModel;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
@@ -32,6 +33,8 @@ import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.shell.links.LocalFileLink;
+import io.yupiik.ia.agent.core.shell.links.LocalFilePreview;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.CompletionEngine;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
@@ -171,6 +174,39 @@ public class WebJsonRpc {
     }
 
     @JsonRpc(
+            value = "session.filePreview",
+            documentation = "Reads a bounded local source preview for an attached session.")
+    public FilePreview filePreview(
+            @JsonRpcParam(required = true, documentation = "Attached session id.") final String id,
+            @JsonRpcParam(required = true, documentation = "Local Markdown link destination.") final String target,
+            @JsonRpcParam(documentation = "Optional zero-based line offset.") final Integer offset) {
+        final var runtime = sessions.attachedRuntime(id);
+        final var link = LocalFileLink.parse(target)
+                .orElseThrow(() -> new IllegalArgumentException("Invalid local file target"));
+        final var preview = new LocalFilePreview().read(runtime, link, offset);
+        return new FilePreview(
+                preview.path(),
+                preview.offset(),
+                preview.lines(),
+                preview.startLine(),
+                preview.endLine(),
+                preview.hasPrevious(),
+                preview.hasNext(),
+                preview.error());
+    }
+
+    @JsonModel
+    public record FilePreview(
+            String path,
+            int offset,
+            List<String> lines,
+            Integer startLine,
+            Integer endLine,
+            boolean hasPrevious,
+            boolean hasNext,
+            String error) {}
+
+    @JsonRpc(
             value = "sessions.list",
             documentation = "Lists the persisted sessions with id, title, modifiedAt and size.")
     public List<SessionSummary> listSessions(
@@ -212,8 +248,7 @@ public class WebJsonRpc {
                             + " (the snapshot tail plus anything loaded so far); the returned list is the chunk of up to"
                             + " windowBlocks events immediately before that, plus the new cumulative loaded count the"
                             + " client should treat as the refreshed cursor. The full replay is cached per session and"
-                            + " only rebuilt when the persisted message count changes, so paginating a long session is"
-                            + " O(window) per page after the first.")
+                            + " rebuilt when the persisted message count or latest invocation markers change.")
     public Map<String, Object> loadEarlier(
             @JsonRpcParam(required = true, documentation = "Session id.") final String sessionId,
             @JsonRpcParam(
@@ -229,11 +264,12 @@ public class WebJsonRpc {
         return Map.of("events", slice, "loaded", total - from);
     }
 
-    /** Full replay of a session's persisted history, cached per session id and invalidated when the store grows. */
+    /** Full replay cached by message count and display lifecycle state, including event-only appends. */
     private List<WebEventDto> replayedCache(final String sessionId) {
         final var current = sessionStore.count(sessionId);
+        final var invocations = sessionStore.subagentInvocations(sessionId);
         final var cached = replayCache.get(sessionId);
-        if (cached != null && cached.count() == current) {
+        if (cached != null && cached.count() == current && cached.invocations().equals(invocations)) {
             return cached.events();
         }
         final var events = sessions.replay(sessionId, sessionStore.load(sessionId));
@@ -241,11 +277,12 @@ public class WebJsonRpc {
         if (replayCache.size() > 64) {
             replayCache.clear();
         }
-        replayCache.put(sessionId, new CachedReplay(current, events));
+        replayCache.put(sessionId, new CachedReplay(current, invocations, events));
         return events;
     }
 
-    private record CachedReplay(int count, List<WebEventDto> events) {}
+    private record CachedReplay(
+            int count, List<AgentEvent.SubagentInvocationChanged> invocations, List<WebEventDto> events) {}
 
     private final ConcurrentHashMap<String, CachedReplay> replayCache = new ConcurrentHashMap<>();
 

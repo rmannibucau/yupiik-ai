@@ -28,25 +28,23 @@ import java.util.List;
 public record NotificationsConfiguration(
         @Property(
                 defaultValue = "false",
-                documentation = "Send OS notifications for enabled events (turn end, input and approval requests)."
-                        + " Disabled by default; when enabled the notification is best-effort and never"
-                        + " fails or slows the turn.")
+                documentation =
+                        "Send desktop notifications for enabled turn, feedback, and approval events. Off by default. Notification "
+                                + "failures do not interrupt the turn.")
         boolean enabled,
 
         @Property(
-                documentation = "Optional custom program run instead of the built-in OS integration. Each entry is one"
-                        + " argument (command and its args). The program receives the notification data as"
-                        + " environment variables: YCA_NOTIFICATION_SESSION, YCA_NOTIFICATION_TITLE,"
-                        + " YCA_NOTIFICATION_MODEL, YCA_NOTIFICATION_PROVIDER, YCA_NOTIFICATION_SUCCESS and"
-                        + " YCA_NOTIFICATION_BODY and YCA_NOTIFICATION_TYPE (turn_end, input_required or approval_required)."
-                        + " Interactions also set YCA_NOTIFICATION_TOOL and YCA_NOTIFICATION_SOURCE (main or btw),"
-                        + " with empty SUCCESS/MODEL/PROVIDER while awaiting input. When non-empty it replaces the default"
-                        + " OS integration.")
+                documentation =
+                        "Optional program and arguments to run instead of the built-in desktop notifier. It receives environment "
+                                + "variables with the `YCA_NOTIFICATION_` prefix: `SESSION`, `TITLE`, `MODEL`, `PROVIDER`, `SUCCESS`, `BODY`, and "
+                                + "`TYPE` (`turn_end`, `input_required`, or `approval_required`). Feedback and approval also set `TOOL` and "
+                                + "`SOURCE` (`main` or `btw`); `SUCCESS`, `MODEL`, and `PROVIDER` are empty while waiting for input.")
         List<String> command,
 
         @Property(
                 documentation =
-                        "Independent switches grouped under event (turnEnd, approval) and tools (ask_user, btw), all true by default. Only the enabled master switch applies globally.")
+                        "Choose which events and tool requests can notify you. All individual switches default to on, but notifications "
+                                + "are only sent when `enabled` is on.")
         NotificationsOnConfiguration on) {
     public NotificationsConfiguration {
         on = on == null ? new NotificationsOnConfiguration(null, null) : on;

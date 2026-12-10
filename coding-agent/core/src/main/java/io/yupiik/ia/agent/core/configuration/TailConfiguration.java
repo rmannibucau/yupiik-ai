@@ -28,26 +28,23 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record TailConfiguration(
         @Property(
                 defaultValue = "0",
-                documentation = "Token budget of the verbatim recent tail kept by compaction (0 = auto: 25% of the "
-                        + "usable window clamped to [2000, 15000]). The tail is extended or reduced at "
-                        + "whole conversation turns and never splits an assistant tool call from its "
-                        + "results.")
+                documentation =
+                        "Approximate token budget for recent history kept verbatim. `0` (default) uses 25% of the usable window, "
+                                + "bounded to 2,000-15,000 tokens. YCA keeps whole turns and does not separate tool calls from their results.")
         int budgetTokens,
 
         @Property(
                 defaultValue = "800",
-                documentation = "Character cap (head and tail) applied to tool call arguments when the compaction "
-                        + "summarizer serializes assistant history for summarization (0 disables the cap "
-                        + "and keeps arguments verbatim). Large arguments (bash scripts, big JSON "
-                        + "payloads) dominate the summarizer input and multiply the number of "
-                        + "rolling-summary LLM calls.")
+                documentation =
+                        "Maximum characters retained from the beginning and end of each tool call's arguments in the summarizer input. "
+                                + "Defaults to 800. Set to `0` to keep full arguments, which can increase the number of summary requests.")
         int toolArgumentsCapChars,
 
         @Property(
                 defaultValue = "500",
                 documentation =
-                        "Character cap (head and tail) applied to kept-tail messages when the compacted context "
-                                + "still exceeds the provider window after compaction.")
+                        "Maximum characters retained from the beginning and end of messages in the recent history if it still exceeds "
+                                + "the provider's context window after compaction. Defaults to 500.")
         int overflowSpliceChars) {
 
     /** Default tail budget: 0 means auto-derived from the usable window. */

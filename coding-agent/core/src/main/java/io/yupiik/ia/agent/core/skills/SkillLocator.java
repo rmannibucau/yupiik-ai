@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.skills;
 
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -34,12 +35,54 @@ public final class SkillLocator {
 
     private SkillLocator() {}
 
+    public static List<Path> skillDirectories(
+            final CodingAgentConfiguration configuration,
+            final Path workingDir,
+            final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        if (selection.canonicalRequired()) {
+            throw new UnsupportedOperationException("Canonical skills have no filesystem directory");
+        }
+        return skillDirectories(configuration, workingDir);
+    }
+
+    public static Path find(
+            final CodingAgentConfiguration configuration,
+            final String name,
+            final Path workingDir,
+            final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        if (selection.canonicalRequired()) {
+            throw new UnsupportedOperationException(
+                    "Canonical skills have no filesystem path; load their body explicitly");
+        }
+        return find(configuration, name, workingDir);
+    }
+
+    public static List<String> skillNames(
+            final CodingAgentConfiguration configuration,
+            final Path workingDir,
+            final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        return selection.canonicalRequired()
+                ? selection.access().skills(workingDir).stream()
+                        .map(CanonicalKnowledgeAccess.Skill::id)
+                        .toList()
+                : skillNames(configuration, workingDir);
+    }
+
     /** Uses the required session working directory, normalized before walking its ancestors. */
     public static List<Path> skillDirectories(final CodingAgentConfiguration configuration, final Path workingDir) {
+        if (CanonicalKnowledgeAccess.resolve(configuration) != null) {
+            return List.of();
+        }
         final var list = new ArrayList<Path>();
         final var base = Objects.requireNonNull(workingDir, "workdir").normalize();
         if (!base.isAbsolute()) {
             throw new IllegalArgumentException("workdir must be absolute: " + workingDir);
+        }
+        if (configuration.skills() != null && configuration.skills().exclusiveRoots()) {
+            return configuration.skills().roots().stream().map(Path::of).toList();
         }
         final var walk = new ArrayList<Path>();
         var dir = base;
@@ -62,6 +105,12 @@ public final class SkillLocator {
     }
 
     public static List<String> skillNames(final CodingAgentConfiguration configuration, final Path workingDir) {
+        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
+        if (canonical != null) {
+            return canonical.skills(workingDir).stream()
+                    .map(CanonicalKnowledgeAccess.Skill::id)
+                    .toList();
+        }
         final var out = new ArrayList<String>();
         for (final var dir : skillDirectories(configuration, workingDir)) {
             if (!Files.isDirectory(dir)) {
@@ -118,6 +167,12 @@ public final class SkillLocator {
      */
     public static List<SkillDescriptor> availableSkills(
             final CodingAgentConfiguration configuration, final Path workingDir) {
+        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
+        if (canonical != null) {
+            return canonical.skills(workingDir).stream()
+                    .map(s -> new SkillDescriptor(s.id(), s.description()))
+                    .toList();
+        }
         final var out = new ArrayList<SkillDescriptor>();
         final var seen = new HashSet<String>();
         for (final var dir : skillDirectories(configuration, workingDir)) {
@@ -169,6 +224,55 @@ public final class SkillLocator {
                     .append("</description></skill>\n");
         }
         return sb.append("</available_skills>").toString();
+    }
+
+    public static List<SkillDescriptor> availableSkills(
+            final CodingAgentConfiguration configuration,
+            final Path workingDir,
+            final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        return selection.canonicalRequired()
+                ? selection.access().skills(workingDir).stream()
+                        .map(s -> new SkillDescriptor(s.id(), s.description()))
+                        .toList()
+                : availableSkills(configuration, workingDir);
+    }
+
+    public static String availableSkillsCatalog(
+            final CodingAgentConfiguration configuration,
+            final Path workingDir,
+            final CanonicalKnowledgeAccess.Selection selection) {
+        final var skills = availableSkills(configuration, workingDir, selection);
+        if (skills.isEmpty()) {
+            return "";
+        }
+        final var sb = new StringBuilder("<available_skills>\n");
+        for (final var skill : skills) {
+            sb.append("<skill><name>")
+                    .append(skill.name())
+                    .append("</name><description>")
+                    .append(skill.description() == null ? "" : skill.description())
+                    .append("</description></skill>\n");
+        }
+        return sb.append("</available_skills>").toString();
+    }
+
+    public static String skill(
+            final CodingAgentConfiguration configuration,
+            final String name,
+            final Path workingDir,
+            final CanonicalKnowledgeAccess.Selection selection)
+            throws IOException {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        if (selection.canonicalRequired()) {
+            return selection.access().skill(name, workingDir);
+        }
+        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
+        if (canonical != null) {
+            return canonical.skill(name, workingDir);
+        }
+        final var file = find(configuration, name, workingDir);
+        return file == null ? null : Files.readString(file);
     }
 
     private static final String FRONTMATTER_START = "---\n";

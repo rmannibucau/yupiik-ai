@@ -15,19 +15,28 @@
  */
 package io.yupiik.ia.agent.core.session;
 
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.lifecycle.Start;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.deserialization.AvailableCharArrayReader;
+import io.yupiik.fusion.json.internal.parser.BufferProvider;
+import io.yupiik.fusion.json.internal.parser.JsonParser;
+import io.yupiik.fusion.json.spi.Parser;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.llm.Message;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
@@ -38,24 +47,34 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 @ApplicationScoped
 public class FileSessionStore implements SessionStore {
+    private Emitter observationEmitter;
     private final CodingAgentConfiguration configuration;
     private final JsonMapper mapper;
     private final Clock clock;
@@ -75,7 +94,8 @@ public class FileSessionStore implements SessionStore {
         this.clock = null;
     }
 
-    public void onStart(@OnEvent final Start start) {
+    public void onStart(@OnEvent final Start start, final Emitter emitter) {
+        observationEmitter = emitter;
         if (configuration.sessions() != null && !configuration.sessions().startupCleanup()) {
             return;
         }
@@ -243,6 +263,472 @@ public class FileSessionStore implements SessionStore {
     }
 
     /**
+     * Explicit privacy rewrite for an externally proven, closed, exclusively owned session.
+     * The caller MUST exclude cross-process writers (including resume) for the entire operation.
+     * This method only excludes this store's local writers; it does not establish ownership or
+     * termination. Digests are lowercase SHA-256 of UTF-8 {@code role + "\n" + content}.
+     * Unknown layouts, unsafe inodes and invalid/over-limit data throw IOException, never success.
+     * Partial multi-file progress is safe to retry: only filtered bytes are staged, no backup is made.
+     * No ordinary store operation invokes this method or incurs its validation/durability cost.
+     */
+    public void redactClosedSession(final String id, final String directoryKey, final Set<String> recordDigests)
+            throws IOException {
+        redactClosedSession(id, directoryKey, recordDigests, Map.of());
+    }
+
+    /**
+     * Read-only byte projection using the exact redaction codec. Caller supplies creation/closure,
+     * lineage and retention authority; this method never asserts it or performs a rewrite.
+     * Sizes are file lengths, not allocated blocks, and include controlled gzip/backup copies.
+     */
+    public RedactionPreview previewClosedSessionRedaction(
+            final String id, final String directoryKey, final Set<String> recordDigests, final int maximumDecodedBytes)
+            throws IOException {
+        fileLock.lock();
+        try {
+            if (!SessionStorageLayout.isGeneratedSessionId(id)
+                    || directoryKey == null
+                    || recordDigests.size() > 4096
+                    || maximumDecodedBytes < 0
+                    || maximumDecodedBytes > REDACTION_LIMIT
+                    || recordDigests.stream()
+                            .anyMatch(d -> !REDACTION_DIGEST.matcher(d).matches())) {
+                throw new IOException("Unqualified redaction preview");
+            }
+            final var folder = sessionDir(id).toAbsolutePath().normalize();
+            requireRedactionPath(folder, true);
+            if (!directoryKey.equals(attributes(folder).fileKey().toString())) {
+                throw new IOException("Session directory identity changed");
+            }
+            // Bound directory enumeration BEFORE the existing representation validator collects it.
+            for (final var root : Set.of(folder, dir())) {
+                try (final var entries = Files.list(root)) {
+                    if (entries.limit(1001).count() > 1000) {
+                        throw new IOException("Redaction preview directory ceiling");
+                    }
+                }
+            }
+            final var copies = redactionCopies(id, folder);
+            if (copies.isEmpty()) {
+                throw new IOException("Missing transcript representation");
+            }
+            long before = 0;
+            long after = 0;
+            long decoded = 0;
+            final var budget = new long[] {maximumDecodedBytes};
+            for (final var copy : copies) {
+                before = Math.addExact(before, Files.size(copy));
+                if (before > REDACTION_LIMIT) {
+                    throw new IOException("Redaction preview aggregate ceiling");
+                }
+                if (copy.getFileName().toString().contains(".redact-")) {
+                    continue;
+                }
+                final var filtered = filteredRedactionCopy(copy, id, recordDigests, Map.of(), budget);
+                decoded = Math.addExact(decoded, filtered.length);
+                if (decoded > REDACTION_LIMIT) {
+                    throw new IOException("Redaction preview output ceiling");
+                }
+                if (redactionGzip(copy, id)) {
+                    final var compressed = new ByteArrayOutputStream();
+                    try (final var gzip = new GZIPOutputStream(compressed)) {
+                        gzip.write(filtered);
+                    }
+                    after = Math.addExact(after, compressed.size());
+                } else {
+                    after = Math.addExact(after, filtered.length);
+                }
+            }
+            return new RedactionPreview(before, after, copies.size(), maximumDecodedBytes - budget[0]);
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    public record RedactionPreview(long beforeBytes, long afterBytes, int copies, long decodedBytes) {}
+
+    /** Exact event-line dispositions from an external trusted lineage manifest, never transcript fields.
+     * Every encountered event needs a disposition. False preserves its original bytes; true removes
+     * the whole derived display event. Unknown/ambiguous records remain unsupported.
+     */
+    public void redactClosedSession(
+            final String id,
+            final String directoryKey,
+            final Set<String> recordDigests,
+            final Map<String, Boolean> eventDispositions)
+            throws IOException {
+        fileLock.lock();
+        try {
+            if (!SessionStorageLayout.isGeneratedSessionId(id)
+                    || directoryKey == null
+                    || recordDigests.size() > 4096
+                    || eventDispositions.size() > 4096
+                    || eventDispositions.entrySet().stream()
+                            .anyMatch(e -> e.getValue() == null
+                                    || !REDACTION_DIGEST.matcher(e.getKey()).matches())
+                    || recordDigests.stream()
+                            .anyMatch(value -> !REDACTION_DIGEST.matcher(value).matches())) {
+                throw new IOException("Unqualified session redaction");
+            }
+            final var folder = sessionDir(id).toAbsolutePath().normalize();
+            requireRedactionPath(folder, true);
+            if (!directoryKey.equals(attributes(folder).fileKey().toString())) {
+                throw new IOException("Session directory identity changed");
+            }
+            final var copies = redactionCopies(id, folder);
+            if (copies.isEmpty()) {
+                throw new IOException("Missing transcript representation");
+            }
+            // Validate every representation before modifying any. Keep an aggregate memory bound.
+            final var filtered = new LinkedHashMap<Path, byte[]>();
+            var total = 0L;
+            for (final var copy : copies) {
+                if (copy.getFileName().toString().contains(".redact-")) {
+                    continue; // Discardable filtered staging, including a partial crash write.
+                }
+                final var bytes = filteredRedactionCopy(copy, id, recordDigests, eventDispositions);
+                total += bytes.length;
+                if (total > REDACTION_LIMIT) {
+                    throw new IOException("Aggregate redaction size limit");
+                }
+                filtered.put(copy, bytes);
+            }
+            if (filtered.isEmpty()) {
+                throw new IOException("Missing authoritative transcript representation");
+            }
+            for (final var copy : copies) {
+                if (copy.getFileName().toString().contains(".redact-")) {
+                    Files.delete(copy);
+                    forceRedactionDirectory(copy.getParent());
+                }
+            }
+            for (final var copy : filtered.entrySet()) {
+                final var target = copy.getKey();
+                final var stage = target.resolveSibling(id + JSONL_SUFFIX + ".redact-" + UUID.randomUUID());
+                // A crash can leave this discardable staging file. It contains ONLY filtered bytes.
+                try {
+                    final byte[] output;
+                    if (redactionGzip(target, id)) {
+                        final var compressed = new ByteArrayOutputStream();
+                        try (final var gzip = new GZIPOutputStream(compressed)) {
+                            gzip.write(copy.getValue());
+                        }
+                        output = compressed.toByteArray();
+                    } else {
+                        output = copy.getValue();
+                    }
+                    final var permissions = Files.getPosixFilePermissions(target, LinkOption.NOFOLLOW_LINKS);
+                    final var modified = Files.getLastModifiedTime(target, LinkOption.NOFOLLOW_LINKS);
+                    try (final var channel = FileChannel.open(
+                            stage,
+                            Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),
+                            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(permissions))) {
+                        final var buffer = java.nio.ByteBuffer.wrap(output);
+                        while (buffer.hasRemaining()) {
+                            channel.write(buffer);
+                        }
+                        Files.setLastModifiedTime(stage, modified);
+                        channel.force(true);
+                    }
+                    Files.move(stage, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    forceRedactionDirectory(target.getParent());
+                } finally {
+                    if (Files.deleteIfExists(stage)) {
+                        forceRedactionDirectory(stage.getParent());
+                    }
+                }
+            }
+            forceRedactionDirectory(folder);
+            forceRedactionDirectory(folder.getParent());
+        } catch (final RuntimeException invalid) {
+            throw new IOException("Unsupported session redaction representation", invalid);
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    private List<Path> redactionCopies(final String id, final Path folder) throws IOException {
+        final var copies = new ArrayList<Path>();
+        for (final var directory : List.of(folder.getParent(), folder)) {
+            requireRedactionPath(directory, true);
+            try (final var children = Files.list(directory)) {
+                for (final var child : children.sorted().toList()) {
+                    final var name = child.getFileName().toString();
+                    if (directory.equals(folder.getParent()) && !name.startsWith(id + ".")) {
+                        continue;
+                    }
+                    requireRedactionPath(child, false);
+                    if (Files.size(child) > REDACTION_LIMIT) {
+                        // Crash staging is discardable, but still subject to the controlled-copy bound.
+                        throw new IOException("Transcript size limit");
+                    }
+                    if (directory.equals(folder) && name.equals("preset.json")) {
+                        // Known non-transcript metadata is retained verbatim, never reserialized.
+                        if (Files.size(child) > 65536
+                                || mapper.fromString(SessionMetadata.class, Files.readString(child)) == null) {
+                            throw new IOException("Invalid preset representation");
+                        }
+                        continue;
+                    }
+                    if (!name.startsWith(id + ".")
+                            || !REDACTION_COPY
+                                    .matcher(name.substring(id.length()))
+                                    .matches()) {
+                        throw new IOException("Unknown session representation");
+                    }
+                    if (copies.size() >= 32) {
+                        throw new IOException("Too many transcript copies");
+                    }
+                    copies.add(child);
+                }
+            }
+        }
+        return copies;
+    }
+
+    private byte[] filteredRedactionCopy(
+            final Path copy, final String id, final Set<String> digests, final Map<String, Boolean> eventDispositions)
+            throws IOException {
+        return filteredRedactionCopy(copy, id, digests, eventDispositions, new long[] {REDACTION_LIMIT});
+    }
+
+    private byte[] filteredRedactionCopy(
+            final Path copy,
+            final String id,
+            final Set<String> digests,
+            final Map<String, Boolean> eventDispositions,
+            final long[] decodedBudget)
+            throws IOException {
+        if (Files.size(copy) > REDACTION_LIMIT) {
+            throw new IOException("Transcript size limit");
+        }
+        final byte[] bytes;
+        try (final var input = Files.newInputStream(copy, LinkOption.NOFOLLOW_LINKS);
+                final var decoded = redactionGzip(copy, id) ? new GZIPInputStream(input) : input) {
+            bytes = decoded.readNBytes((int) Math.min(REDACTION_LIMIT + 1L, decodedBudget[0] + 1));
+        }
+        decodedBudget[0] -= bytes.length;
+        if (decodedBudget[0] < 0
+                || bytes.length > REDACTION_LIMIT
+                || bytes.length > 0 && bytes[bytes.length - 1] != '\n') {
+            throw new IOException("Incomplete or oversized transcript");
+        }
+        final var text = new String(bytes, StandardCharsets.UTF_8);
+        if (!Arrays.equals(bytes, text.getBytes(StandardCharsets.UTF_8))) {
+            throw new IOException("Invalid transcript encoding");
+        }
+        final var result = new ByteArrayOutputStream();
+        var start = 0;
+        var count = 0;
+        for (var end = 0; end < bytes.length; end++) {
+            if (bytes[end] != '\n') {
+                continue;
+            }
+            if (end - start > 65536 || ++count > 4096) {
+                throw new IOException("Transcript record limit");
+            }
+            final var line = new String(bytes, start, end - start, StandardCharsets.UTF_8);
+            var remove = false;
+            if (!line.isBlank()) {
+                requireUnambiguousRedactionRecord(line);
+                final var entry = mapper.fromString(SessionEntry.class, line);
+                if (entry != null && entry.event() != null) {
+                    requireKnownRedactionEvent(id, entry);
+                    final var disposition = eventDispositions.get(redactionDigest("event-v1\n" + line));
+                    if (disposition == null) {
+                        throw new IOException("Unresolved transcript event exposure");
+                    }
+                    if (!disposition) {
+                        result.write(bytes, start, end + 1 - start);
+                    }
+
+                    start = end + 1;
+                    continue;
+                }
+                if (entry == null || entry.role() == null) {
+                    throw new IOException("Unknown transcript record");
+                }
+                if (entry.content() != null && !(entry.content() instanceof String)) {
+                    throw new IOException("Unsupported structured transcript content");
+                }
+                if (entry.content() instanceof final String content) {
+                    try {
+                        remove = digests.contains(HexFormat.of()
+                                .formatHex(MessageDigest.getInstance("SHA-256")
+                                        .digest((entry.role() + "\n" + content).getBytes(StandardCharsets.UTF_8))));
+                    } catch (final NoSuchAlgorithmException impossible) {
+                        throw new IllegalStateException(impossible);
+                    }
+                }
+            }
+            if (!remove) {
+                result.write(bytes, start, end + 1 - start);
+            }
+            start = end + 1;
+        }
+        return result.toByteArray();
+    }
+
+    private static String redactionDigest(final String text) {
+        try {
+            return HexFormat.of()
+                    .formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (final NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private void requireKnownRedactionEvent(final String id, final SessionEntry entry) throws IOException {
+        if (!"subagent-invocation-changed".equals(entry.event())) {
+            throw new IOException("Unknown transcript record");
+        }
+        final var payload = entry.others();
+        if (entry.role() != null
+                || entry.content() != null
+                || entry.toolCalls() != null
+                || entry.toolCallId() != null
+                || entry.name() != null
+                || payload == null
+                || !Set.of(
+                                "state",
+                                "invocation",
+                                "resumable",
+                                "summary",
+                                "sessionId",
+                                "subagentId",
+                                "subagentName",
+                                "workdir",
+                                "occurredAt",
+                                "identity")
+                        .containsAll(payload.keySet())
+                || !(payload.get("state") instanceof String state)
+                || !(payload.get("invocation") instanceof Number invocation)
+                || !(payload.get("resumable") instanceof Boolean resumable)
+                || !id.equals(payload.get("sessionId"))
+                || !(payload.get("subagentId") instanceof String child)
+                || child.isBlank()
+                || !(payload.get("workdir") instanceof String workdir)
+                || payload.get("occurredAt") != null && !(payload.get("occurredAt") instanceof Number)
+                || !validInvocationIdentity(payload.get("identity"))
+                || payload.get("summary") != null && !(payload.get("summary") instanceof String)
+                || payload.get("subagentName") != null && !(payload.get("subagentName") instanceof String)) {
+            // Do not treat nested content or unrecognized extension fields as harmless metadata.
+            throw new IOException("Invalid transcript event record");
+        }
+        try {
+            if (payload.get("occurredAt") instanceof Number at) {
+                new BigDecimal(at.toString()).longValueExact();
+            }
+            new AgentEvent.SubagentInvocationChanged(
+                    state,
+                    new BigDecimal(invocation.toString()).longValueExact(),
+                    resumable,
+                    (String) payload.get("summary"),
+                    id,
+                    child,
+                    (String) payload.get("subagentName"),
+                    Path.of(workdir));
+        } catch (final RuntimeException invalid) {
+            throw new IOException("Invalid transcript event record");
+        }
+    }
+
+    private boolean validInvocationIdentity(final Object value) {
+        if (value == null) {
+            return true;
+        }
+        return value instanceof Map<?, ?> identity
+                && Set.of("provider", "model", "agent").containsAll(identity.keySet())
+                && identity.values().stream().allMatch(it -> it == null || it instanceof String);
+    }
+
+    private void requireUnambiguousRedactionRecord(final String line) throws IOException {
+        // A typed codec can stop at the first object and accept duplicate fields (last value wins).
+        // Validate the complete record first: otherwise a hidden selected value could survive verbatim.
+        try (final var reader = new AvailableCharArrayReader(line.toCharArray());
+                final var parser = new JsonParser(reader, 65536, new BufferProvider(65536, 2), false)) {
+            parser.enforceNext(Parser.Event.START_OBJECT);
+            final var keys = new ArrayDeque<Set<String>>();
+            keys.push(new HashSet<>());
+            var depth = 1;
+            while (parser.hasNext()) {
+                switch (parser.next()) {
+                    case START_OBJECT -> {
+                        keys.push(new HashSet<>());
+                        depth++;
+                    }
+                    case START_ARRAY -> depth++;
+                    case KEY_NAME -> {
+                        if (!keys.getFirst().add(parser.getString())) {
+                            throw new IOException("Ambiguous transcript fields");
+                        }
+                    }
+                    case END_OBJECT -> {
+                        keys.pop();
+                        depth--;
+                    }
+                    case END_ARRAY -> depth--;
+                    default -> {
+                        /* Values are decoded only by the typed SessionEntry mapper. */
+                    }
+                }
+                if (depth > 64) {
+                    throw new IOException("Transcript nesting limit");
+                }
+                if (depth == 0) {
+                    if (parser.hasNext()) {
+                        throw new IOException("Trailing transcript value");
+                    }
+                    return;
+                }
+            }
+            throw new IOException("Incomplete transcript object");
+        }
+    }
+
+    private boolean redactionGzip(final Path copy, final String id) {
+        return copy.getFileName().toString().startsWith(id + GZ_SUFFIX);
+    }
+
+    private void requireRedactionPath(final Path path, final boolean directory) throws IOException {
+        if (!path.toRealPath().equals(path.toAbsolutePath().normalize())) {
+            throw new IOException("Aliased redaction path");
+        }
+        final var stat = attributes(path);
+        final var owner = path.getFileSystem()
+                .getUserPrincipalLookupService()
+                .lookupPrincipalByName(System.getProperty("user.name"));
+        final var permissions = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS);
+        if (stat == null
+                || stat.fileKey() == null
+                || directory != stat.isDirectory()
+                || !directory
+                        && (!stat.isRegularFile()
+                                || !Integer.valueOf(1)
+                                        .equals(Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS)))
+                || !Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).equals(owner)
+                || (permissions.contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE)
+                                || permissions.contains(java.nio.file.attribute.PosixFilePermission.OTHERS_WRITE))
+                        && (directory
+                                || !Files.getPosixFilePermissions(path.getParent())
+                                        .equals(java.nio.file.attribute.PosixFilePermissions.fromString(
+                                                "rwx------")))) {
+            throw new IOException("Unsafe redaction inode");
+        }
+    }
+
+    private void forceRedactionDirectory(final Path directory) throws IOException {
+        try (final var channel = FileChannel.open(directory, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            channel.force(true);
+        }
+    }
+
+    private static final int REDACTION_LIMIT = 8 * 1024 * 1024;
+    private static final Pattern REDACTION_DIGEST = Pattern.compile("[0-9a-f]{64}");
+    private static final Pattern REDACTION_COPY =
+            Pattern.compile("\\.jsonl(?:\\.gz)?(?:\\.bak|\\.tmp--?[0-9]+|\\.redact-[0-9a-f-]{36})?");
+
+    /**
      * Enumerates every stored session, in both layouts: a session folder
      * ({@code sessions/<id>/}) or a legacy flat file ({@code sessions/<id>.jsonl[.gz]}).
      */
@@ -275,7 +761,41 @@ public class FileSessionStore implements SessionStore {
     public String create() {
         fileLock.lock();
         try {
-            return doCreate();
+            final var id = doCreate();
+            TurnObservation.emit(observationEmitter, new SessionCreated(id));
+            return id;
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    /** Fresh private, durably installed session for an external whole-runtime owner. */
+    public String createOwned() {
+        fileLock.lock();
+        try {
+            final var root = writableDir().toAbsolutePath().normalize();
+            if (!root.toRealPath().equals(root)
+                    || !Files.getOwner(root, LinkOption.NOFOLLOW_LINKS)
+                            .equals(root.getFileSystem()
+                                    .getUserPrincipalLookupService()
+                                    .lookupPrincipalByName(System.getProperty("user.name")))) {
+                throw new IOException("Owned session root must be unaliased and owner-controlled");
+            }
+            Files.setPosixFilePermissions(root, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+            final var id = doCreate();
+            final var folder = sessionDir(id);
+            Files.setPosixFilePermissions(folder, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+            Files.setPosixFilePermissions(
+                    path(id), java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            try (final var channel = FileChannel.open(path(id), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                channel.force(true);
+            }
+            forceRedactionDirectory(folder);
+            forceRedactionDirectory(folder.getParent());
+            TurnObservation.emit(observationEmitter, new SessionCreated(id));
+            return id;
+        } catch (final IOException failure) {
+            throw new UncheckedIOException("Cannot create private owned session", failure);
         } finally {
             fileLock.unlock();
         }
@@ -292,7 +812,17 @@ public class FileSessionStore implements SessionStore {
                 continue;
             }
             try {
-                Files.createDirectory(sessionDir(id));
+                if (Files.getFileStore(dir()).supportsFileAttributeView("posix")
+                        && Files.getPosixFilePermissions(dir())
+                                .equals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))) {
+                    // Descendant histories in an explicitly private owned root stay private too.
+                    Files.createDirectory(
+                            sessionDir(id),
+                            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+                } else {
+                    Files.createDirectory(sessionDir(id));
+                }
                 Files.writeString(path(id), "", StandardOpenOption.CREATE_NEW);
                 return id;
             } catch (final FileAlreadyExistsException collision) {
@@ -362,6 +892,40 @@ public class FileSessionStore implements SessionStore {
         }
     }
 
+    /** Durable append for an externally owned directory. The caller excludes cross-process writers.
+     * Uses the normal codec/append path; a return from ordinary append alone is NOT durability proof.
+     */
+    public void appendForced(final String id, final String directoryKey, final SessionEntry entry) {
+        fileLock.lock();
+        try {
+            final var folder = sessionDir(id).toAbsolutePath().normalize();
+            if (!folder.toRealPath().equals(folder)
+                    || !directoryKey.equals(
+                            Files.readAttributes(folder, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+                                    .fileKey()
+                                    .toString())) {
+                throw new IOException("Owned session directory changed");
+            }
+            final var target = path(id);
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+                    && (!target.toRealPath().equals(target)
+                            || !Integer.valueOf(1)
+                                    .equals(Files.getAttribute(target, "unix:nlink", LinkOption.NOFOLLOW_LINKS)))) {
+                throw new IOException("Aliased owned session transcript");
+            }
+            append(id, entry);
+            try (final var channel = FileChannel.open(target, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                channel.force(true);
+            }
+            forceRedactionDirectory(folder);
+            forceRedactionDirectory(folder.getParent());
+        } catch (final IOException failure) {
+            throw new UncheckedIOException("Cannot force owned session append", failure);
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
     @Override
     public List<Message> load(final String id) {
         // resolve the source file: the session folder first (jsonl or gz), then the legacy flat
@@ -384,6 +948,46 @@ public class FileSessionStore implements SessionStore {
         }
     }
 
+    private boolean isMessageLine(final String line) {
+        if (line.isBlank()) {
+            return false;
+        }
+        try {
+            return mapper.fromString(SessionEntry.class, line).role() != null;
+        } catch (final RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    @Override
+    public List<AgentEvent.SubagentInvocationChanged> subagentInvocations(final String id) {
+        try (final var in = openReader(id)) {
+            if (in == null) {
+                return List.of();
+            }
+            final var entries = new ArrayList<SessionEntry>();
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                try {
+                    final var entry = mapper.fromString(SessionEntry.class, line);
+                    if (entry.role() == null && entry.event() != null) {
+                        entries.add(entry);
+                    }
+                } catch (final RuntimeException invalid) {
+                    // A malformed line must not hide later valid lifecycle markers.
+                }
+            }
+            return SubagentInvocationHistory.latest(entries).stream()
+                    .filter(event -> id.equals(event.sessionId()))
+                    .toList();
+        } catch (final IOException e) {
+            throw new UncheckedIOException("Cannot read invocation history for '" + id + "'", e);
+        }
+    }
+
     @Override
     public List<Message> tail(final String id, final int count) {
         if (count <= 0) {
@@ -393,70 +997,18 @@ public class FileSessionStore implements SessionStore {
         if (source == null) {
             return List.of();
         }
-        try {
-            final var lines = new ArrayList<String>();
-            if (!source.gz()) {
-                // reverse line scan on the plain file: read only the last `count` non-blank lines
-                final var path = source.path();
-                final var size = Files.size(path);
-                final var raf = new RandomAccessFile(path.toFile(), "r");
-                try {
-                    long pos = size;
-                    var pending = new StringBuilder();
-                    while (pos > 0 && lines.size() < count) {
-                        final var chunk = Math.min(64 * 1024, pos);
-                        pos -= chunk;
-                        final var bytes = new byte[(int) chunk];
-                        raf.seek(pos);
-                        raf.readFully(bytes);
-                        // prepend the chunk to the pending buffer (we scan backwards)
-                        pending.insert(0, new String(bytes, StandardCharsets.UTF_8));
-                        final var text = pending.toString();
-                        pending.setLength(0);
-                        // split the buffer: complete lines are between the last '\n' and the end
-                        final var lastNl = text.lastIndexOf('\n');
-                        if (lastNl >= 0) {
-                            // tail of this chunk (after the last \n) is a complete line
-                            final var tailPart = text.substring(lastNl + 1);
-                            if (!tailPart.isBlank()) {
-                                lines.add(0, tailPart);
-                            }
-                            // the head (before the last \n) may hold more complete lines
-                            final var head = text.substring(0, lastNl);
-                            if (!head.isEmpty()) {
-                                pending.insert(0, head);
-                            }
-                        } else {
-                            // no newline: the whole chunk is partial, keep it pending
-                            pending.insert(0, text);
-                        }
-                    }
-                    // handle the very first pending buffer (file start, no leading newline)
-                    if (lines.size() < count && pending.length() > 0) {
-                        final var tailPart = pending.toString();
-                        if (!tailPart.isBlank()) {
-                            lines.add(0, tailPart);
-                        }
-                    }
-                } finally {
-                    raf.close();
-                }
-            } else {
-                // gz: fall back to a full read and take the last lines (compressed sessions are
-                // usually compacted/old, so reading them fully is acceptable)
-                try (final var in = source.reader()) {
-                    String line;
-                    while ((line = in.readLine()) != null) {
-                        if (!line.isBlank()) {
-                            lines.add(line);
-                            if (lines.size() > count) {
-                                lines.remove(0);
-                            }
-                        }
+        try (final var in = source.reader()) {
+            final var lines = new ArrayDeque<String>();
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (isMessageLine(line)) {
+                    lines.addLast(line);
+                    if (lines.size() > count) {
+                        lines.removeFirst();
                     }
                 }
             }
-            return mapLines(lines);
+            return mapLines(new ArrayList<>(lines));
         } catch (final IOException e) {
             return List.of();
         }
@@ -468,37 +1020,15 @@ public class FileSessionStore implements SessionStore {
         if (source == null) {
             return 0;
         }
-        try {
-            if (!source.gz()) {
-                // cheap line count: scan the file counting '\n' (JSONL lines; a trailing missing
-                // newline still counts as one line when the file is non-empty)
-                final var size = Files.size(source.path());
-                if (size == 0) {
-                    return 0;
-                }
-                try (final var in = Files.newInputStream(source.path())) {
-                    var count = 0;
-                    final var buffer = new byte[64 * 1024];
-                    int read;
-                    var last = (byte) -1;
-                    while ((read = in.read(buffer)) > 0) {
-                        for (var i = 0; i < read; i++) {
-                            if (buffer[i] == '\n') {
-                                count++;
-                            }
-                            last = buffer[i];
-                        }
-                    }
-                    return last == '\n' ? count : count + 1;
-                }
-            }
-            try (final var in = source.reader()) {
-                var count = 0;
-                while (in.readLine() != null) {
+        try (final var in = source.reader()) {
+            var count = 0;
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (isMessageLine(line)) {
                     count++;
                 }
-                return count;
             }
+            return count;
         } catch (final IOException e) {
             return 0;
         }
@@ -590,7 +1120,7 @@ public class FileSessionStore implements SessionStore {
             // safety net: never overwrite a session that holds content with an empty history -
             // a transient read error must not be able to wipe a good file (load-then-replace
             // call sites all pass through here)
-            if (messages.isEmpty() && hasStoredContent(id)) {
+            if (messages.isEmpty() && hasStoredContent(id) && !hasOnlyEventEntries(id)) {
                 throw new UncheckedIOException(new IOException(
                         "Refusing to replace session '" + id + "' with an empty history: the stored session "
                                 + "has content and the in-memory copy may be incomplete"));
@@ -613,6 +1143,10 @@ public class FileSessionStore implements SessionStore {
                 }
                 sb.append(mapper.toString(SessionEntry.of(
                                 stamp, m.role(), m.content(), m.toolCalls(), m.toolCallId(), m.name(), others)))
+                        .append('\n');
+            }
+            for (final var event : subagentInvocations(id)) {
+                sb.append(mapper.toString(SubagentInvocationHistory.entry(now(), event)))
                         .append('\n');
             }
             final var target = path(id);
@@ -645,6 +1179,27 @@ public class FileSessionStore implements SessionStore {
             }
         } finally {
             fileLock.unlock();
+        }
+    }
+
+    private boolean hasOnlyEventEntries(final String id) {
+        try (final var in = openReader(id)) {
+            if (in == null) {
+                return false;
+            }
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                final var entry = mapper.fromString(SessionEntry.class, line);
+                if (entry.role() != null || entry.event() == null) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (final IOException | RuntimeException unreadable) {
+            return false; // never weaken the empty-history safety net on an incomplete read
         }
     }
 
@@ -987,7 +1542,95 @@ public class FileSessionStore implements SessionStore {
     }
 
     @Override
+    public String title(final String id) {
+        fileLock.lock();
+        try {
+            final var target = sessionDir(id).resolve("title.txt");
+            if (resolveLoadSource(id) == null || !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                return "";
+            }
+            try {
+                if (Files.size(target) > 65536) {
+                    return "";
+                }
+                final var title = Files.readString(target);
+                return title.isBlank() ? "" : title;
+            } catch (final IOException failure) {
+                return "";
+            }
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    @Override
+    public void title(final String id, final String title) {
+        fileLock.lock();
+        try {
+            if (resolveLoadSource(id) == null) {
+                return; // A late asynchronous title must not resurrect a deleted session.
+            }
+            final var target = sessionDir(id).resolve("title.txt");
+            Path tmp = null;
+            try {
+                if (title == null || title.isBlank()) {
+                    Files.deleteIfExists(target);
+                    return;
+                }
+                if (title.getBytes(StandardCharsets.UTF_8).length > 65536) {
+                    throw new IllegalArgumentException("Session title exceeds storage limit");
+                }
+                // Legacy transcripts may not yet have a session folder.
+                Files.createDirectories(target.getParent());
+                tmp = Files.getFileStore(target.getParent()).supportsFileAttributeView("posix")
+                        ? Files.createTempFile(
+                                target.getParent(),
+                                "title-",
+                                ".tmp",
+                                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+                        : Files.createTempFile(target.getParent(), "title-", ".tmp");
+                Files.writeString(tmp, title);
+                // Never expose partial metadata or write through an existing title symlink.
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (final IOException failure) {
+                throw new UncheckedIOException("Cannot persist session title", failure);
+            } finally {
+                if (tmp != null) {
+                    try {
+                        Files.deleteIfExists(tmp);
+                    } catch (final IOException ignored) {
+                        // Best effort; session deletion also removes incomplete writes.
+                    }
+                }
+            }
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    @Override
+    public boolean titleIfAbsent(final String id, final String title) {
+        if (title == null || title.isBlank()) {
+            return false;
+        }
+        fileLock.lock();
+        try {
+            if (resolveLoadSource(id) == null || !title(id).isEmpty()) {
+                return false;
+            }
+            title(id, title);
+            return true;
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
+    @Override
     public String summary(final String id) {
+        final var title = title(id);
+        if (!title.isEmpty()) {
+            return title;
+        }
         // the home-page listing calls summary once per session; loading and parsing the whole file
         // for each of them is O(total bytes). The title is the first line of the first real user
         // message, which sits near the top (after the leading system markers), so stream the JSONL
@@ -1011,7 +1654,8 @@ public class FileSessionStore implements SessionStore {
                         || !(entry.content() instanceof final String text)
                         || text.isBlank()
                         || text.startsWith("<compacted-context>")
-                        || text.startsWith("<pruned-context>")) {
+                        || text.startsWith("<pruned-context>")
+                        || text.startsWith("<subagent ")) {
                     continue;
                 }
                 return AgentSessionService.firstLine(text);

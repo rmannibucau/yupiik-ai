@@ -17,11 +17,47 @@ package io.yupiik.ia.agent.core.configuration;
 
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import java.nio.file.Path;
+import java.util.List;
 
 @JsonModel
 public record SkillsConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Load skills from the project (.opencode/skills, .claude/skills, .yca/skills, searched hierarchically up from the working directory) and from the global directories (~/.yupiik/coding-agent/skills, ~/.config/opencode/skills, ~/.claude/skills, ~/.agents/skills).")
-        boolean enabled) {}
+                        "Discover reusable instructions from project and user skill directories. On by default. For project skills, "
+                                + "search `.opencode/skills`, `.claude/skills`, and `.yca/skills` upward from the working directory. User roots "
+                                + "are `~/.yupiik/coding-agent/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, and `~/.agents/skills`.")
+        boolean enabled,
+
+        @Property(
+                defaultValue = "false",
+                documentation =
+                        "Use only `roots` for skill names, metadata, and contents. Off by default. When on, YCA skips ancestor and user "
+                                + "directories and Maven-generated skills; an empty `roots` list makes no skills available. This controls "
+                                + "discovery, not filesystem access.")
+        boolean exclusiveRoots,
+
+        @Property(
+                documentation =
+                        "Absolute skill directories to search in order. Each skill lives at `<name>/SKILL.md` under a root. Used only "
+                                + "when `exclusiveRoots` is on; YCA adds no implicit directories.")
+        List<String> roots) {
+    public SkillsConfiguration {
+        roots = roots == null
+                ? List.of()
+                : roots.stream()
+                        .map(root -> {
+                            final var path = Path.of(root);
+                            if (!path.isAbsolute()) {
+                                throw new IllegalArgumentException("skills.roots must be absolute: " + root);
+                            }
+                            return path.normalize().toString();
+                        })
+                        .toList();
+    }
+
+    public SkillsConfiguration(final boolean enabled) {
+        this(enabled, false, List.of());
+    }
+}

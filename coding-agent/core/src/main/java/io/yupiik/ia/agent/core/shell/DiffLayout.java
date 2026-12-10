@@ -24,6 +24,7 @@ public final class DiffLayout {
     public static final int MAX_CHARS = 131_072;
     public static final int MAX_LINES = 2_000;
     public static final int MAX_OUTPUT_LINES = 240;
+    private static final int MAX_PREVIEW_CHARS = 262_144;
     private static final Pattern HUNK =
             Pattern.compile("@@ -[0-9]+(?:,([0-9]{1,9}))? \\+[0-9]+(?:,([0-9]{1,9}))? @@.*");
 
@@ -65,6 +66,130 @@ public final class DiffLayout {
         return hunks(edits(oldLines, newLines, prefix, oldEnd, newEnd));
     }
 
+    /**
+     * Best-effort preview of captured text (at most 256 Ki characters per side).
+     * Common lines are removed before comparison limits are applied. Oversized changed
+     * regions are shown as explicitly partial, exact source excerpts, not a diff of clipped inputs.
+     * Null inputs have the same meaning as in {@link #between(String, String)}.
+     */
+    public static List<String> preview(final String oldText, final String newText) {
+        if (newText == null) {
+            return List.of("(content unavailable)");
+        }
+        final var before = oldText == null ? "" : oldText;
+        if (before.length() > MAX_PREVIEW_CHARS || newText.length() > MAX_PREVIEW_CHARS) {
+            return List.of("... partial: preview omitted: capture character limit (262144 per side)");
+        }
+        final var oldSource = source(before);
+        final var newSource = source(newText);
+        var prefix = 0;
+        while (prefix < oldSource.size() && prefix < newSource.size() && oldSource.same(prefix, newSource, prefix)) {
+            prefix++;
+        }
+        if (prefix == oldSource.size() && prefix == newSource.size()) {
+            return List.of("(no text changes)");
+        }
+        var oldEnd = oldSource.size();
+        var newEnd = newSource.size();
+        while (oldEnd > prefix && newEnd > prefix && oldSource.same(oldEnd - 1, newSource, newEnd - 1)) {
+            oldEnd--;
+            newEnd--;
+        }
+        final var lineLimit = oldEnd - prefix > MAX_LINES || newEnd - prefix > MAX_LINES;
+        final var charLimit = oldSource.offsets()[oldEnd] - oldSource.offsets()[prefix] > MAX_CHARS
+                || newSource.offsets()[newEnd] - newSource.offsets()[prefix] > MAX_CHARS;
+        if (lineLimit || charLimit) {
+            final var out = new ArrayList<String>();
+            out.add("... partial: changed region exceeds "
+                    + (lineLimit ? "line/work limit (2000 per side)" : "character limit (131072 per side)")
+                    + (lineLimit && charLimit ? " and character limit (131072 per side)" : "")
+                    + "; exact before/after excerpts only, not a complete diff");
+            excerpt(out, oldSource, prefix, oldEnd, "before", "-");
+            excerpt(out, newSource, prefix, newEnd, "after", "+");
+            return List.copyOf(out);
+        }
+        // Materialize only the changed region and three real context lines on each side.
+        final var start = Math.max(0, prefix - 3);
+        final var oldLines = oldSource.lines(start, Math.min(oldSource.size(), oldEnd + 3));
+        final var newLines = newSource.lines(start, Math.min(newSource.size(), newEnd + 3));
+        return hunks(edits(oldLines, newLines, prefix - start, oldEnd - start, newEnd - start), start);
+    }
+
+    private static void excerpt(
+            final List<String> out,
+            final Source source,
+            final int start,
+            final int end,
+            final String label,
+            final String marker) {
+        if (start == end) {
+            out.add("... partial " + label + ": no lines in changed region");
+            return;
+        }
+        var remaining = MAX_CHARS / 2;
+        for (var i = start; i < end; i++) {
+            if (i == start + 3 && end - i > 3) {
+                out.add("... partial " + label + ": lines " + (i + 1) + "-" + (end - 3) + " omitted");
+                i = end - 3;
+            }
+            final var length = source.offsets()[i + 1] - source.offsets()[i];
+            out.add("... partial " + label + " line " + (i + 1)
+                    + (length > remaining ? " omitted: excerpt character limit" : " (exact)"));
+            if (length <= remaining) {
+                append(out, marker, source.line(i));
+                remaining -= length;
+            }
+        }
+    }
+
+    // Index only bounded captured input, without split arrays or a String per unchanged line.
+    private static Source source(final String text) {
+        var count = 0;
+        for (var i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') {
+                count++;
+            }
+        }
+        if (!text.isEmpty() && !text.endsWith("\n")) {
+            count++;
+        }
+        final var offsets = new int[count + 1];
+        var line = 0;
+        for (var i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') {
+                offsets[++line] = i + 1;
+            }
+        }
+        offsets[count] = text.length();
+        return new Source(text, offsets);
+    }
+
+    private record Source(String text, int[] offsets) {
+        private int size() {
+            return offsets.length - 1;
+        }
+
+        private boolean same(final int index, final Source other, final int otherIndex) {
+            final var length = offsets[index + 1] - offsets[index];
+            return length == other.offsets[otherIndex + 1] - other.offsets[otherIndex]
+                    && text.regionMatches(offsets[index], other.text, other.offsets[otherIndex], length);
+        }
+
+        private Line line(final int index) {
+            final var end = offsets[index + 1];
+            final var terminated = end > offsets[index] && text.charAt(end - 1) == '\n';
+            return new Line(text.substring(offsets[index], end - (terminated ? 1 : 0)), terminated);
+        }
+
+        private List<Line> lines(final int start, final int end) {
+            final var result = new ArrayList<Line>(end - start);
+            for (var i = start; i < end; i++) {
+                result.add(line(i));
+            }
+            return result;
+        }
+    }
+
     private static List<Edit> edits(
             final List<Line> before, final List<Line> after, final int prefix, final int oldEnd, final int newEnd) {
         final var oldSize = oldEnd - prefix;
@@ -104,10 +229,14 @@ public final class DiffLayout {
     }
 
     private static List<String> hunks(final List<Edit> edits) {
+        return hunks(edits, 0);
+    }
+
+    private static List<String> hunks(final List<Edit> edits, final int offset) {
         final var out = new ArrayList<String>();
         var cursor = 0;
-        var old = 0;
-        var next = 0;
+        var old = offset;
+        var next = offset;
         while (cursor < edits.size()) {
             var change = cursor;
             while (change < edits.size() && edits.get(change).kind() == ' ') {

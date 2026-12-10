@@ -24,7 +24,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpServer;
+import io.yupiik.fusion.framework.api.container.FusionBean;
+import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
@@ -85,8 +88,9 @@ import io.yupiik.ia.agent.core.tools.builtin.MemoryWriteTool;
 import io.yupiik.ia.agent.core.usage.QuotaSnapshotStore;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.LlmHttpFailureException;
+import io.yupiik.llm.client.LlmProtocolException;
 import io.yupiik.llm.client.codex.CodexOAuthConfig;
 import io.yupiik.llm.client.codex.model.CodexTokenStore;
 import io.yupiik.llm.client.model.LlmStreamEvent;
@@ -126,6 +130,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -137,6 +142,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 @ExtendWith(TestJsonMapper.class)
 class AgentLoopTest {
+    private final SubagentDeliveryBus deliveryBus = new SubagentDeliveryBus();
+
     @TempDir
     private static Path testWorkdir;
 
@@ -697,6 +704,11 @@ class AgentLoopTest {
     private ToolRegistry wireToolsRegistry() {
         return new ToolRegistry(null) {
             @Override
+            public List<EmbeddedTool> tools() {
+                return List.of();
+            }
+
+            @Override
             public List<Tool> toWireTools(final Path workdir) {
                 return List.of(Tool.function(
                         "read",
@@ -1092,6 +1104,36 @@ class AgentLoopTest {
             final SystemPromptBuilder promptBuilder,
             final QuotaSnapshotStore quotaStore,
             final String sessionId) {
+        return loop(
+                client,
+                todoStore,
+                config,
+                contextManager,
+                sessionStore,
+                contextView,
+                registry,
+                executions,
+                executor,
+                promptBuilder,
+                quotaStore,
+                sessionId,
+                deliveryBus);
+    }
+
+    private AgentLoop loop(
+            final ChatClient client,
+            final TodoStore todoStore,
+            final CodingAgentConfiguration config,
+            final ContextManager contextManager,
+            final SessionStore sessionStore,
+            final ContextView contextView,
+            final ToolRegistry registry,
+            final ToolExecutionService executions,
+            final ExecutorService executor,
+            final SystemPromptBuilder promptBuilder,
+            final QuotaSnapshotStore quotaStore,
+            final String sessionId,
+            final SubagentDeliveryBus deliveryBus) {
         events.clear();
         final var resolvedRegistry = registry == null
                 ? new ToolRegistry(null) {
@@ -1109,6 +1151,7 @@ class AgentLoopTest {
         final var resolvedExecutions =
                 executions == null ? new ToolExecutionService(null, null, null, null, null, null) {} : executions;
         return new AgentLoop(
+                deliveryBus,
                 client,
                 resolvedRegistry,
                 resolvedExecutions,
@@ -1449,6 +1492,481 @@ class AgentLoopTest {
     }
 
     @Nested
+    @FusionSupport(modules = SingleRequestWindowSource.class)
+    class SingleRequestWindowScenario {
+        @Test
+        void rootCloseOwnsInstalledChildExecutionEvenBeforeFirstTurn() {
+            final var client = new ChatClient() {};
+            final var service = new ToolExecutionService(baseline, null, List.of());
+            final var loop =
+                    loop(client, null, baseline, null, null, null, null, service, EXECUTOR, null, null, null, null);
+            final var execution = new SubagentExecution(
+                    client, service, loop.usageTracker, loop.systemPromptBuilder.knowledgeSelection(), loop.sandbox());
+            loop.subagentExecution(execution);
+            final var state = new SubagentRegistry.SubagentState("owned", "parent", "child", 0);
+            final var context = new ToolContext(
+                    "parent",
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    loop.usageTracker,
+                    null,
+                    () -> false,
+                    ChatSettings.EMPTY,
+                    () -> false,
+                    testWorkdir,
+                    loop.sandbox(),
+                    -1,
+                    null,
+                    null,
+                    null,
+                    null,
+                    loop.systemPromptBuilder.knowledgeSelection(),
+                    null,
+                    null);
+            final var child = execution.prepareChild(context, state, entry -> {});
+            assertThrows(IllegalStateException.class, loop::close);
+            assertTrue(state.isCancelled());
+            assertFalse(child.terminated(), "Cancellation must not retire a live child");
+            child.completed();
+            loop.close();
+            loop.close();
+            assertThrows(IllegalStateException.class, () -> execution.prepareChild(context, state, entry -> {}));
+        }
+
+        @TempDir
+        private static Path storageHome;
+
+        @BeforeEach
+        void configure(@Fusion final CodingAgentConfiguration configuration) {
+            bindConfiguration(configuration);
+        }
+
+        @Test
+        void queuedInputDoesNotSpendTheOnlyRequest() {
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(List.of(new ScriptedReply("done", "stop", false)));
+            final var queued = new ArrayDeque<>(List.of("first follow up", "second follow up"));
+            final var loop = loop(chatClient(replies, requests), null, baseline);
+            try {
+                assertEquals("done", loop.run("do it", null, "s1", null, () -> false, queued::poll));
+            } finally {
+                loop.close();
+            }
+            assertEquals(1, requests.size());
+            for (final var prompt : List.of("first follow up", "second follow up")) {
+                assertTrue(requests.getFirst().stream().anyMatch(m -> prompt.equals(m.content())));
+            }
+            assertFalse(events.stream().anyMatch(e -> e instanceof AgentEvent.Error));
+        }
+
+        @Test
+        void finalResponseSpendsTheOnlyRequestEvenWithMoreQueuedInput() {
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(List.of(
+                    new ScriptedReply("first answer", "stop", false),
+                    new ScriptedReply("must not run", "stop", false)));
+            final var polls = new AtomicInteger();
+            final var loop = loop(chatClient(replies, requests), null, baseline);
+            try {
+                loop.run(
+                        "do it",
+                        null,
+                        "s1",
+                        null,
+                        () -> false,
+                        () -> polls.getAndIncrement() == 1 ? "follow up" : null);
+            } finally {
+                loop.close();
+            }
+            assertEquals(1, requests.size(), "a final response is not a free request");
+            assertEquals(1, replies.size());
+            assertTrue(events.stream().anyMatch(e -> e instanceof AgentEvent.PromptIntegrated));
+            assertTrue(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.Error error
+                            && error.message().contains("Maximum iterations reached (1)")));
+        }
+
+        @Test
+        void emptyResponseSpendsTheOnlyRequest() {
+            assertContinuationCannotExceedWindow(new ScriptedReply("", "stop", false));
+        }
+
+        @Test
+        void truncatedResponseSpendsTheOnlyRequest() {
+            assertContinuationCannotExceedWindow(new ScriptedReply("partial", "length", false));
+        }
+
+        private void assertContinuationCannotExceedWindow(final ScriptedReply first) {
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(List.of(first, new ScriptedReply("must not run", "stop", false)));
+            final var loop = loop(chatClient(replies, requests), null, baseline);
+            try {
+                loop.run("do it", null, "s1", null, () -> false);
+            } finally {
+                loop.close();
+            }
+            assertEquals(1, requests.size());
+            assertEquals(1, replies.size());
+            assertTrue(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.Error error
+                            && error.message().contains("Maximum iterations reached (1)")));
+        }
+
+        @Test
+        void internalStreamRetrySharesTheOnlyRequest() {
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(
+                    List.of(new ScriptedReply(new IOException("retry me")), new ScriptedReply("done", "stop", false)));
+            final var loop = loop(chatClient(replies, requests), null, baseline);
+            try {
+                assertEquals("done", loop.run("do it", null, "s1", null, () -> false));
+            } finally {
+                loop.close();
+            }
+            assertEquals(2, requests.size(), "internal retries stay in the same request charge");
+            assertFalse(events.stream().anyMatch(e -> e instanceof AgentEvent.Error));
+        }
+
+        @Test
+        void childRecoveryCannotCreateAnotherParentRequestWindow() {
+            final var requests = new ArrayList<List<Message>>();
+            final var resumes = new AtomicInteger();
+            final var replies = new ArrayDeque<>(List.of(
+                    new ScriptedReply("premature final", "stop", false),
+                    new ScriptedReply("must not run", "stop", false)));
+            final var delegate = chatClient(replies, requests);
+            final var client = new ChatClient() {
+                @Override
+                public Message stream(
+                        final ChatCompletionRequest request,
+                        final Consumer<PauseEvent> pause,
+                        final Consumer<LlmStreamEvent> delta,
+                        final BooleanSupplier cancelled)
+                        throws IOException, InterruptedException {
+                    final var result = delegate.stream(request, pause, delta, cancelled);
+                    deliveryBus.deliver(
+                            "s1",
+                            new SubagentDeliveryBus.Delivery(
+                                    "child",
+                                    "worker",
+                                    SubagentRegistry.SubagentResult.budgetExhausted(
+                                            "partial implementation", "", List.of("src/Partial.java"), "cap"),
+                                    () -> {
+                                        resumes.incrementAndGet();
+                                        return true;
+                                    },
+                                    () -> false));
+                    return result;
+                }
+            };
+            final var loop = loop(client, null, baseline);
+            try {
+                loop.run("do it", null, "s1", null, Cancellations.NEVER);
+            } finally {
+                loop.close();
+            }
+            assertEquals(1, requests.size(), "child recovery shares the exhausted parent cap");
+            assertEquals(1, replies.size());
+            assertEquals(0, resumes.get(), "no child is readmitted without parent budget to process its outcome");
+            assertTrue(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.SubagentInvocationChanged changed
+                            && "taken_over".equals(changed.state())));
+            assertTrue(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.Error error
+                            && error.message().contains("Maximum iterations reached (1)")));
+            assertFalse(events.stream().anyMatch(e -> e instanceof AgentEvent.PromptIntegrated));
+        }
+
+        @Test
+        void pairingRejectionSpendsTheOnlyRequest() {
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(List.of(
+                    new ScriptedReply(new LlmHttpFailureException(
+                            400, "{\"error\":{\"message\":\"No tool output found for function call call_1.\"}}", null)),
+                    new ScriptedReply("must not run", "stop", false)));
+            final var history = List.of(new Message(
+                    "assistant",
+                    null,
+                    null,
+                    List.of(new ToolCall("call_1", "function", new ToolCall.FunctionCall("grep", "{}"), 0)),
+                    null,
+                    null));
+            final var loop = loop(chatClient(replies, requests), null, baseline);
+            try {
+                loop.run("do it", null, "s1", history, () -> false);
+            } finally {
+                loop.close();
+            }
+            assertEquals(1, requests.size(), "unchanged history must not be resent after rejection");
+            assertEquals(1, replies.size());
+            assertEquals(
+                    1,
+                    events.stream().filter(AgentEvent.Error.class::isInstance).count());
+            assertFalse(
+                    events.stream()
+                            .anyMatch(e -> e instanceof AgentEvent.Notice notice
+                                    && notice.message().contains("retrying")),
+                    "unchanged repair must not announce a retry");
+        }
+    }
+
+    public static class SingleRequestWindowSource extends ConfigurationTestModule {
+        public SingleRequestWindowSource() {
+            super(sourceValues(
+                    SingleRequestWindowScenario.storageHome,
+                    true,
+                    true,
+                    Map.of(
+                            "yca.llm.maxIterations",
+                            "1",
+                            "yca.llm.streamRetriesMaxAttempts",
+                            "1",
+                            "yca.llm.retriesBaseDelayMs",
+                            "0",
+                            "yca.llm.emptyCompletionRetriesMax",
+                            "2")));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = ParentRecoverySource.class)
+    class ParentRecoveryScenario {
+        @TempDir
+        private static Path storageHome;
+
+        @BeforeEach
+        void configure(@Fusion final CodingAgentConfiguration configuration) {
+            bindConfiguration(configuration);
+        }
+
+        @Test
+        void finalTextWaitsForLateChildAndUsesItsResultWithoutAnotherPrompt() throws Exception {
+            final var waiting = new CountDownLatch(1);
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(List.of(
+                    new ScriptedReply("premature final", "stop", false),
+                    new ScriptedReply("final with child verification", "stop", false)));
+            try (final var registry = new SubagentRegistry(baseline, null);
+                    final var bus = waitingBus(registry, waiting)) {
+                final var loop = recoveryLoop(chatClient(replies, requests), bus);
+                try {
+                    final var child = registry.start("s1", "verify", "verifier").orElseThrow();
+                    final var result = EXECUTOR.submit(() -> loop.run("do it", null, "s1", null, Cancellations.NEVER));
+                    try {
+                        assertTrue(
+                                waiting.await(5, TimeUnit.SECONDS),
+                                "the final-text gate must observe the active child");
+                        assertFalse(result.isDone(), "a candidate final must not abandon active delegation");
+                        registry.complete(
+                                child.id(),
+                                child.invocation(),
+                                SubagentRegistry.SubagentResult.success(
+                                        "late verification passed", "", List.of("reports/verification.txt")));
+                        assertEquals("final with child verification", result.get(5, TimeUnit.SECONDS));
+                    } finally {
+                        result.cancel(true);
+                    }
+                } finally {
+                    loop.close();
+                }
+            }
+            assertEquals(2, requests.size());
+            assertTrue(requests.get(1).stream()
+                    .anyMatch(m -> "user".equals(m.role())
+                            && m.content() instanceof String text
+                            && text.contains("late verification passed")
+                            && text.contains("reports/verification.txt")));
+            assertFalse(events.stream().anyMatch(e -> e instanceof AgentEvent.PromptIntegrated));
+            assertEquals(
+                    1,
+                    events.stream()
+                            .filter(AgentEvent.TurnDone.class::isInstance)
+                            .count());
+        }
+
+        @Test
+        void exhaustedChildResumesWithoutTodosAndParentConsumesFinalInvocation() {
+            final var requests = new ArrayList<List<Message>>();
+            final var resumes = new AtomicInteger();
+            final var replies = new ArrayDeque<>(List.of(
+                    new ScriptedReply("candidate", "stop", false), new ScriptedReply("verified final", "stop", false)));
+            try (final var registry = new SubagentRegistry(baseline, null);
+                    final var bus = new SubagentDeliveryBus(registry)) {
+                final var loop = recoveryLoop(chatClient(replies, requests), bus);
+                try {
+                    final var child =
+                            registry.start("s1", "implement", "worker").orElseThrow();
+                    registry.retain(
+                            child.id(),
+                            child.invocation(),
+                            () -> {
+                                resumes.incrementAndGet();
+                                registry.complete(
+                                        child.id(),
+                                        child.invocation(),
+                                        SubagentRegistry.SubagentResult.success(
+                                                "child finished and verified", "", List.of("src/Finished.java")));
+                            },
+                            () -> {});
+                    registry.complete(child.id(), child.invocation(), partial("partial implementation"));
+                    assertEquals("verified final", loop.run("do it", null, "s1", null, Cancellations.NEVER));
+                    assertEquals(2, child.invocation());
+                } finally {
+                    loop.close();
+                }
+            }
+            assertEquals(1, resumes.get());
+            assertEquals(2, requests.size());
+            assertTrue(requests.getLast().stream()
+                    .anyMatch(m -> m.content() instanceof String text
+                            && text.contains("child finished and verified")
+                            && text.contains("invocation=\"2\"")));
+            assertFalse(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.SubagentInvocationChanged changed
+                            && "taken_over".equals(changed.state())));
+            assertFalse(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.SubagentDelivered delivered && !delivered.success()));
+            assertFalse(events.stream().anyMatch(e -> e instanceof AgentEvent.PromptIntegrated));
+        }
+
+        @ParameterizedTest
+        @CsvSource({"false,1", "true,2"})
+        void refusalOrContinuationLimitHandsPartialWorkToParent(
+                final boolean exhaustContinuationLimit, final long expectedInvocation) {
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(List.of(
+                    new ScriptedReply("parent takes over", "stop", false),
+                    new ScriptedReply("parent completed and verified", "stop", false)));
+            final var resumes = new AtomicInteger();
+            try (final var registry = new SubagentRegistry(baseline, null);
+                    final var bus = new SubagentDeliveryBus(registry)) {
+                final var loop = recoveryLoop(chatClient(replies, requests), bus);
+                try {
+                    final var child =
+                            registry.start("s1", "implement", "worker").orElseThrow();
+                    if (exhaustContinuationLimit) {
+                        registry.retain(
+                                child.id(),
+                                child.invocation(),
+                                () -> {
+                                    resumes.incrementAndGet();
+                                    registry.complete(child.id(), child.invocation(), partial("remaining parser work"));
+                                },
+                                () -> {});
+                    }
+                    registry.complete(child.id(), child.invocation(), partial("remaining parser work"));
+                    final var result = loop.run("do it", null, "s1", null, Cancellations.NEVER);
+                    assertEquals(
+                            exhaustContinuationLimit ? "parent completed and verified" : "parent takes over", result);
+                    assertEquals(expectedInvocation, child.invocation());
+                } finally {
+                    loop.close();
+                }
+            }
+            assertEquals(exhaustContinuationLimit ? 1 : 0, resumes.get());
+            assertTrue(requests.getLast().stream()
+                    .anyMatch(m -> m.content() instanceof String text
+                            && text.contains("Take over")
+                            && text.contains("remaining parser work")
+                            && text.contains("src/Partial.java")
+                            && text.contains("Verify the result")
+                            && text.contains("invocation=\"" + expectedInvocation + "\"")));
+            assertEquals(
+                    1,
+                    events.stream()
+                            .filter(e -> e instanceof AgentEvent.SubagentInvocationChanged changed
+                                    && "taken_over".equals(changed.state())
+                                    && changed.invocation() == expectedInvocation)
+                            .count());
+            assertFalse(
+                    events.stream()
+                            .anyMatch(e -> e instanceof AgentEvent.SubagentDelivered delivered && !delivered.success()),
+                    "a partial budget stop is not a failed-delivery card");
+            assertFalse(events.stream().anyMatch(e -> e instanceof AgentEvent.PromptIntegrated));
+        }
+
+        @Test
+        void cancellationInterruptsFinalizationWaitWithoutAnotherModelRequest() throws Exception {
+            final var waiting = new CountDownLatch(1);
+            final var cancelled = new AtomicBoolean();
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(List.of(new ScriptedReply("candidate", "stop", false)));
+            try (final var registry = new SubagentRegistry(baseline, null);
+                    final var bus = waitingBus(registry, waiting)) {
+                final var loop = recoveryLoop(chatClient(replies, requests), bus);
+                try {
+                    registry.start("s1", "slow verification", "verifier").orElseThrow();
+                    final var result = EXECUTOR.submit(() -> loop.run("do it", null, "s1", null, cancelled::get));
+                    try {
+                        assertTrue(waiting.await(5, TimeUnit.SECONDS));
+                        assertFalse(result.isDone());
+                        cancelled.set(true);
+                        result.get(5, TimeUnit.SECONDS);
+                    } finally {
+                        cancelled.set(true);
+                        result.cancel(true);
+                    }
+                } finally {
+                    loop.close();
+                }
+            }
+            assertEquals(1, requests.size());
+            assertTrue(events.stream().anyMatch(AgentEvent.TurnCancelled.class::isInstance));
+            assertFalse(events.stream().anyMatch(AgentEvent.TurnDone.class::isInstance));
+            assertFalse(events.stream().anyMatch(AgentEvent.Error.class::isInstance));
+        }
+
+        private SubagentRegistry.SubagentResult partial(final String summary) {
+            return SubagentRegistry.SubagentResult.budgetExhausted(
+                    summary, "private child history", List.of("src/Partial.java"), "iteration cap");
+        }
+
+        private SubagentDeliveryBus waitingBus(final SubagentRegistry registry, final CountDownLatch waiting) {
+            return new SubagentDeliveryBus(registry) {
+                @Override
+                public boolean hasActive(final String sessionId) {
+                    final var active = super.hasActive(sessionId);
+                    if (active) {
+                        waiting.countDown();
+                    }
+                    return active;
+                }
+            };
+        }
+
+        private AgentLoop recoveryLoop(final ChatClient client, final SubagentDeliveryBus bus) {
+            return loop(
+                    client,
+                    null,
+                    baseline,
+                    noContextManager(),
+                    noSessionStore(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    "s1",
+                    bus);
+        }
+    }
+
+    public static class ParentRecoverySource extends ConfigurationTestModule {
+        public ParentRecoverySource() {
+            super(sourceValues(
+                    ParentRecoveryScenario.storageHome,
+                    true,
+                    true,
+                    Map.of("yca.subagents.maxContinues", "1", "yca.llm.maxConcurrent", "0")));
+        }
+    }
+
+    @Nested
     @FusionSupport(modules = LifecycleSource.class)
     class LifecycleScenario {
         @TempDir
@@ -1459,8 +1977,9 @@ class AgentLoopTest {
             bindConfiguration(configuration);
         }
 
-        @Test
-        void userTurnAcknowledgesSessionBeforePublishingTurnEnd() {
+        @ParameterizedTest
+        @CsvSource({"false", "true"})
+        void sessionCloseClearsRemindersAndSuppressesInFlightTurnEnd(final boolean closeDuringTurn) {
             final var calls = new ArrayList<String>();
             notifications = new NotificationService(baseline, null) {
                 @Override
@@ -1475,27 +1994,43 @@ class AgentLoopTest {
                         final String model,
                         final String provider,
                         final boolean success,
-                        final String body) {
+                        final String body,
+                        final BooleanSupplier closed) {
                     calls.add("turn_end:" + sessionId);
                 }
             };
             final var replies = new ArrayDeque<>(List.of(new ScriptedReply("done", "stop", false)));
-            final var loop = loop(
-                    chatClient(replies, new ArrayList<>()),
-                    null,
-                    baseline,
-                    noContextManager(),
-                    noSessionStore(),
-                    null,
-                    registryOf(),
-                    null,
-                    null);
+            final var delegate = chatClient(replies, new ArrayList<>());
+            final var active = new AtomicReference<AgentLoop>();
+            final var client = new ChatClient() {
+                @Override
+                public Message stream(
+                        final ChatCompletionRequest request,
+                        final Consumer<PauseEvent> pauseListener,
+                        final Consumer<LlmStreamEvent> onDelta,
+                        final BooleanSupplier cancelled)
+                        throws IOException, InterruptedException {
+                    if (closeDuringTurn) {
+                        active.get().close();
+                    }
+                    return delegate.stream(request, pauseListener, onDelta, cancelled);
+                }
+            };
+            final var loop =
+                    loop(client, null, baseline, noContextManager(), noSessionStore(), null, registryOf(), null, null);
+            active.set(loop);
             try {
-                assertEquals("done", loop.run("check", null, "session", null, () -> false));
+                assertEquals(closeDuringTurn ? null : "done", loop.run("check", null, "session", null, () -> false));
             } finally {
                 loop.close();
             }
-            assertEquals(List.of("ack:session", "turn_end:session"), calls);
+            loop.close();
+            final var expected = closeDuringTurn
+                    ? List.of("ack:session", "ack:session")
+                    : List.of("ack:session", "turn_end:session", "ack:session");
+            assertEquals(expected, calls);
+            loop.emitTurnEndNotification("session", List.of(Message.assistant("late", List.of())));
+            assertEquals(expected, calls, "closed loops must not emit late turn notifications");
         }
 
         @Test
@@ -1796,6 +2331,11 @@ class AgentLoopTest {
             final var candidates = List.of(allowedTool, blockedTool);
             final var registry = new ToolRegistry(null) {
                 @Override
+                public List<EmbeddedTool> tools() {
+                    return candidates;
+                }
+
+                @Override
                 public List<Tool> toWireTools(final Path workdir) {
                     return candidates.stream().map(this::wireTool).toList();
                 }
@@ -1862,6 +2402,11 @@ class AgentLoopTest {
             final var executed = new ArrayList<String>();
             final var tool = testTool("crashy", executed);
             final var registry = new ToolRegistry(null) {
+                @Override
+                public List<EmbeddedTool> tools() {
+                    return List.of(tool);
+                }
+
                 @Override
                 public List<Tool> toWireTools(final Path workdir) {
                     return List.of(Tool.function(tool.name(), tool.description(storageHome), tool.schema()));
@@ -1961,9 +2506,8 @@ class AgentLoopTest {
             // request (as a user-role <subagent> message), so the parent never has to poll for it.
             final var replies = new ArrayDeque<>(List.of(new ScriptedReply("ok done", "stop", false)));
             final var requests = new ArrayList<List<Message>>();
-            SubagentDeliveryBus.get()
-                    .deliver(
-                            "s1", new SubagentDeliveryBus.Delivery("child-1", "childName", "the summary", true, false));
+            deliveryBus.deliver(
+                    "s1", new SubagentDeliveryBus.Delivery("child-1", "childName", "the summary", true, false));
             try {
                 final var result =
                         loop(chatClient(replies, requests), null, baseline).run("do it", null, "s1", null, () -> false);
@@ -1976,15 +2520,194 @@ class AgentLoopTest {
                 assertTrue(injected.get().content().toString().contains("the summary"));
                 assertTrue(injected.get().content().toString().contains("child-1"));
             } finally {
-                SubagentDeliveryBus.get().drain("s1"); // keep the static bus clean for other tests
+                deliveryBus.close();
+            }
+        }
+
+        @Test
+        void userIntegrationCapturesOneTimeForInitialAndIdenticalQueuedMessages() {
+            throughputClock = new FakeClock();
+            final var requests = new ArrayList<List<Message>>();
+            final var persisted = new ArrayList<SessionEntry>();
+            final var store = new SessionStore() {
+                @Override
+                public void append(final String id, final SessionEntry entry) {
+                    persisted.add(entry);
+                }
+            };
+            final var queued = new ArrayDeque<>(List.of("same", "same"));
+            throughputClock.advance(5_000);
+            final var initialAt = throughputClock.millis();
+            final var loop = loop(
+                    chatClient(new ArrayDeque<>(List.of(new ScriptedReply("ok", "stop", false))), requests),
+                    null,
+                    baseline,
+                    noContextManager(),
+                    store,
+                    null);
+            try {
+                assertEquals("ok", loop.run("same", null, "s1", null, () -> false, () -> {
+                    final var text = queued.poll();
+                    if (text != null) {
+                        throughputClock.advance(100);
+                    }
+                    return text;
+                }));
+                final var integrated = events.stream()
+                        .filter(AgentEvent.UserIntegrated.class::isInstance)
+                        .map(AgentEvent.UserIntegrated.class::cast)
+                        .toList();
+                assertEquals(
+                        List.of(initialAt, initialAt + 100, initialAt + 200),
+                        integrated.stream()
+                                .map(AgentEvent.UserIntegrated::occurredAt)
+                                .toList());
+                final var live = requests.getFirst().stream()
+                        .filter(message -> "user".equals(message.role()) && "same".equals(message.content()))
+                        .toList();
+                final var entries = persisted.stream()
+                        .filter(entry -> "user".equals(entry.role()) && "same".equals(entry.content()))
+                        .toList();
+                assertEquals(3, live.size());
+                assertEquals(3, entries.size());
+                assertEquals(
+                        2,
+                        events.stream()
+                                .filter(AgentEvent.PromptIntegrated.class::isInstance)
+                                .count());
+                for (int i = 0; i < 3; i++) {
+                    final var event = integrated.get(i);
+                    assertEquals(event.occurredAt(), entries.get(i).at());
+                    assertEquals(event.occurredAt(), FeedbackTiming.startedAt(live.get(i), "user"));
+                    assertEquals(event.identity(), Message.identityOf(live.get(i)));
+                    assertEquals(live.get(i).others(), entries.get(i).others());
+                    assertEquals("s1", event.sessionId());
+                    assertEquals(testWorkdir, event.workdir());
+                }
+            } finally {
+                loop.close();
+            }
+        }
+
+        @Test
+        void subagentDeliveryStampsIntegrationTimeAndChildIdentityInLiveAndPersistedMessages() {
+            throughputClock = new FakeClock();
+            final var requests = new ArrayList<List<Message>>();
+            final var persisted = new ArrayList<SessionEntry>();
+            final var store = new SessionStore() {
+                @Override
+                public void append(final String id, final SessionEntry entry) {
+                    persisted.add(entry);
+                }
+            };
+            final var childIdentity = new Message.Identity("child-provider", "child-model", "reviewer");
+            deliveryBus.deliver(
+                    "s1",
+                    new SubagentDeliveryBus.Delivery(
+                            "child",
+                            "Worker",
+                            SubagentRegistry.SubagentResult.success("done", "", List.of()),
+                            null,
+                            null,
+                            childIdentity));
+            deliveryBus.deliver("s1", new SubagentDeliveryBus.Delivery("legacy", "Unknown", "done", true, false));
+            throughputClock.advance(5_000);
+            final var integrationAt = throughputClock.millis();
+            final var loop = loop(
+                    chatClient(new ArrayDeque<>(List.of(new ScriptedReply("ok", "stop", false))), requests),
+                    null,
+                    baseline,
+                    noContextManager(),
+                    store,
+                    null);
+            try {
+                assertEquals("ok", loop.run("do it", null, "s1", null, () -> false));
+                final var delivered = requests.getFirst().stream()
+                        .filter(m -> m.content() instanceof String text && text.startsWith("<subagent "))
+                        .toList();
+                assertEquals(2, delivered.size());
+                assertEquals(childIdentity, Message.identityOf(delivered.getFirst()));
+                final var legacyIdentity = Message.identityOf(delivered.getLast());
+                assertTrue(
+                        legacyIdentity == null
+                                || legacyIdentity.provider() == null
+                                        && legacyIdentity.model() == null
+                                        && legacyIdentity.agent() == null,
+                        "unknown child must not acquire parent identity");
+                for (final var live : delivered) {
+                    assertEquals(integrationAt, FeedbackTiming.startedAt(live, "user"));
+                    final var entry = persisted.stream()
+                            .filter(it -> live.content().equals(it.content()))
+                            .findFirst()
+                            .orElseThrow();
+                    assertEquals(integrationAt, entry.at());
+                    assertEquals(live.others(), entry.others());
+                }
+            } finally {
+                loop.close();
+            }
+        }
+
+        @Test
+        void loopsWithTheSameSessionIdDrainOnlyTheirInjectedBus() {
+            final var firstRequests = new ArrayList<List<Message>>();
+            final var secondRequests = new ArrayList<List<Message>>();
+            try (final var firstBus = new SubagentDeliveryBus();
+                    final var secondBus = new SubagentDeliveryBus()) {
+                final var first = loop(
+                        chatClient(new ArrayDeque<>(List.of(new ScriptedReply("first", "stop", false))), firstRequests),
+                        null,
+                        baseline,
+                        noContextManager(),
+                        noSessionStore(),
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        "same-session",
+                        firstBus);
+                final var second = loop(
+                        chatClient(
+                                new ArrayDeque<>(List.of(new ScriptedReply("second", "stop", false))), secondRequests),
+                        null,
+                        baseline,
+                        noContextManager(),
+                        noSessionStore(),
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        "same-session",
+                        secondBus);
+                try {
+                    firstBus.deliver(
+                            "same-session",
+                            new SubagentDeliveryBus.Delivery("child", "worker", "first bus only", true, false));
+                    assertEquals("second", second.run("do it", null, "same-session", null, () -> false));
+                    assertTrue(secondRequests.getFirst().stream()
+                            .noneMatch(m -> m.content() instanceof String s && s.startsWith("<subagent ")));
+                    assertEquals("first", first.run("do it", null, "same-session", null, () -> false));
+                    assertTrue(firstRequests.getFirst().stream()
+                            .anyMatch(m -> m.content() instanceof String s
+                                    && s.startsWith("<subagent ")
+                                    && s.contains("first bus only")));
+                    assertTrue(firstBus.drain("same-session").isEmpty());
+                } finally {
+                    first.close();
+                    second.close();
+                }
             }
         }
 
         @Test
         void deliveryMessageShapeAndIdempotency() {
-            final var d = SubagentDeliveryBus.get();
+            final var d = deliveryBus;
             final var normal = new SubagentDeliveryBus.Delivery("c", "name", "sum", true, false).message();
-            assertTrue(normal.contains("<subagent sessionID=\"c\" state=\"completed\""));
+            assertTrue(normal.contains("<subagent sessionID=\"c\" invocation=\"1\" state=\"completed\""));
             assertTrue(normal.contains("sum"));
             final var cancelled = new SubagentDeliveryBus.Delivery("c", "n", "sum", false, true).message();
             assertTrue(cancelled.contains("state=\"cancelled\""));
@@ -2604,6 +3327,83 @@ class AgentLoopTest {
                     persistedThinking,
                     "the persisted thinking must keep the prose-glued seam");
         }
+
+        @Test
+        void persistedReasoningFeedbackUsesTrimmedCoordinates() {
+            assertPersistedReasoningFeedback(false);
+        }
+
+        @Test
+        void persistedReasoningFeedbackDoesNotGuessAcrossInlineSeamScrubbing() {
+            assertPersistedReasoningFeedback(true);
+        }
+
+        private void assertPersistedReasoningFeedback(final boolean inlineWithSeam) {
+            final var persisted = new ArrayList<SessionEntry>();
+            final var first = " ".repeat(600) + "first " + (inlineWithSeam ? "\n@42@\n" : "");
+            final var client = new ChatClient() {
+                @Override
+                public Message stream(
+                        final ChatCompletionRequest request,
+                        final Consumer<PauseEvent> pauseListener,
+                        final Consumer<LlmStreamEvent> onDelta,
+                        final BooleanSupplier cancelled) {
+                    if (inlineWithSeam) {
+                        onDelta.accept(new TextDelta("<think>" + first + "</think>one"));
+                        onDelta.accept(new TextDelta("<think>second\n </think>two"));
+                    } else {
+                        onDelta.accept(new LlmStreamEvent.ReasoningDelta(first));
+                        onDelta.accept(new TextDelta("one"));
+                        onDelta.accept(new LlmStreamEvent.ReasoningDelta("second\n "));
+                        onDelta.accept(new TextDelta("two"));
+                    }
+                    onDelta.accept(new End("stop", null));
+                    return Message.assistant("onetwo", null);
+                }
+            };
+            final var store = new SessionStore() {
+                @Override
+                public void append(final String id, final SessionEntry entry) {
+                    persisted.add(entry);
+                }
+            };
+            assertEquals(
+                    "onetwo",
+                    loop(client, null, baseline, noContextManager(), store, null)
+                            .run("do it", null, "s1", null, () -> false));
+            final var assistant = persisted.stream()
+                    .filter(entry -> "assistant".equals(entry.role()))
+                    .findFirst()
+                    .orElseThrow();
+            final var thinking = (String) assistant.others().get("thinking");
+            final var message = new Message("assistant", assistant.content(), null, null, null, assistant.others());
+            final var segments = FeedbackTiming.segments(message, String.valueOf(assistant.content()), thinking);
+            if (inlineWithSeam) {
+                assertEquals("first \nsecond", thinking);
+                assertNull(FeedbackTiming.startedAt(message, "thinking"));
+                assertEquals(
+                        List.of(
+                                new FeedbackTiming.Segment("thinking", null, thinking),
+                                new FeedbackTiming.Segment("text", null, "onetwo")),
+                        segments);
+            } else {
+                assertEquals("first second", thinking);
+                final var starts = events.stream()
+                        .filter(AgentEvent.FeedbackStarted.class::isInstance)
+                        .map(AgentEvent.FeedbackStarted.class::cast)
+                        .toList();
+                assertEquals(
+                        List.of(
+                                new FeedbackTiming.Segment(
+                                        "thinking", starts.get(0).startedAt(), "first "),
+                                new FeedbackTiming.Segment("text", starts.get(1).startedAt(), "one"),
+                                new FeedbackTiming.Segment(
+                                        "thinking", starts.get(2).startedAt(), "second"),
+                                new FeedbackTiming.Segment("text", starts.get(3).startedAt(), "two")),
+                        segments);
+            }
+        }
+
         /**
          * P1: the doom-loop breaker is per signature and the arguments are normalized (JSON keys sorted)
          * so cosmetic spelling variants of the same call do not bypass it:
@@ -4422,6 +5222,10 @@ class AgentLoopTest {
         @Test
         void sessionRootSelectsWireDeclarationsAndServedTools(@TempDir final Path root) {
             final var registry = new ToolRegistry(null) {
+                @Override
+                public List<EmbeddedTool> tools() {
+                    return List.of();
+                }
 
                 @Override
                 public List<Tool> toWireTools(final Path projectRoot) {
@@ -5478,6 +6282,30 @@ class AgentLoopTest {
         }
 
         @Test
+        void protocolFailureEndsTurnWithoutRetryOrUnexpectedFailureWrapper() {
+            final var protocol = new LlmProtocolException("Mixed response protocols");
+            for (final var wrapped : List.of(false, true)) {
+                events.clear();
+                final var reply = wrapped
+                        ? new ScriptedReply(new MidStreamFailureException("partial stream", protocol, "partial", null))
+                        : new ScriptedReply(null, null, protocol);
+                final var replies =
+                        new ArrayDeque<>(List.of(reply, new ScriptedReply("must not retry", "stop", false)));
+                final var requests = new ArrayList<List<Message>>();
+                final var result =
+                        loop(chatClient(replies, requests), null, baseline).run("do it", null, "s1", null, () -> false);
+                assertNull(result);
+                assertEquals(1, requests.size());
+                final var errors = events.stream()
+                        .filter(AgentEvent.Error.class::isInstance)
+                        .map(AgentEvent.Error.class::cast)
+                        .toList();
+                assertEquals(1, errors.size());
+                assertEquals(protocol.getMessage(), errors.getFirst().message());
+            }
+        }
+
+        @Test
         void midStreamFailureExhaustsRetriesAndEndsWithAnError() {
             final var replies = new ArrayDeque<>(List.of(
                     new ScriptedReply(failure("stream interrupted after 3 chars of partial content: reset")),
@@ -5502,6 +6330,375 @@ class AgentLoopTest {
                     true,
                     true,
                     Map.of("yca.llm.streamRetriesMaxAttempts", "1")));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = HttpRecoverySource.class)
+    class HttpRecoveryScenario {
+        @TempDir
+        private static Path storageHome;
+
+        private static HttpServer sharedServer;
+
+        @BeforeEach
+        void configure(@Fusion final CodingAgentConfiguration configuration, @Fusion final HttpServer server) {
+            bindConfiguration(configuration);
+            sharedServer = server;
+        }
+
+        @AfterAll
+        static void stopServer() {
+            if (sharedServer != null) {
+                sharedServer.stop(0);
+                sharedServer = null;
+            }
+        }
+
+        @ParameterizedTest
+        @CsvSource({"false", "true"})
+        void emptyToolCallRetryDiscardsProvisionalStateWithoutReexecutingCompletedTool(
+                final boolean failAfterTool, @Fusion final HttpServer server) throws Exception {
+            final var requests = Collections.synchronizedList(new ArrayList<String>());
+            final var replies = failAfterTool
+                    ? List.of(completedToolStream(), emptyToolCallStream(), completedTextStream())
+                    : List.of(emptyToolCallStream(), completedToolStream(), completedTextStream());
+            serve(server, requests, replies);
+            final var persisted = new ArrayList<SessionEntry>();
+            final var executed = new ArrayList<String>();
+            providerManagerOverride = new ProviderManager(baseline, mapper);
+            try (final var http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
+                            .setDelegate(HttpClient.newBuilder().build()));
+                    final var client =
+                            new ChatClient(baseline, mapper, providerManagerOverride, Clock.systemUTC(), http)) {
+                final var loop = recoveryLoop(client, persisted, executed);
+                try {
+                    assertEquals("clean answer", loop.run("do it", null, "s1", null, () -> false));
+                    assertEquals(3, requests.size(), "one completed tool round, one failed attempt and one retry");
+                    assertEquals(List.of("diagnostic_echo"), executed, "completed tools must never be replayed");
+                    assertEquals(
+                            requests.get(failAfterTool ? 1 : 0),
+                            requests.get(failAfterTool ? 2 : 1),
+                            "retry must resend the same logical request without provisional output");
+                    assertTrue(
+                            requests.stream().noneMatch(body -> body.contains("provisional")),
+                            "failed text and reasoning must not enter any subsequent model request");
+                    assertEquals(
+                            1,
+                            persisted.stream()
+                                    .filter(entry -> "tool".equals(entry.role()))
+                                    .count(),
+                            "the completed tool result must be persisted exactly once");
+                    assertEquals(
+                            0,
+                            events.stream()
+                                    .filter(AgentEvent.Error.class::isInstance)
+                                    .count());
+                    assertCleanDurableAssistant(persisted);
+                } finally {
+                    loop.close();
+                }
+            } finally {
+                providerManagerOverride = null;
+                server.removeContext("/");
+            }
+        }
+
+        @Test
+        void emptyToolCallExhaustionDiscardsProvisionalStateAndNextTurnIsUsable(@Fusion final HttpServer server)
+                throws Exception {
+            final var requests = Collections.synchronizedList(new ArrayList<String>());
+            serve(server, requests, List.of(emptyToolCallStream(), emptyToolCallStream(), completedTextStream()));
+            final var persisted = new ArrayList<SessionEntry>();
+            final var executed = new ArrayList<String>();
+            providerManagerOverride = new ProviderManager(baseline, mapper);
+            try (final var http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
+                            .setDelegate(HttpClient.newBuilder().build()));
+                    final var client =
+                            new ChatClient(baseline, mapper, providerManagerOverride, Clock.systemUTC(), http)) {
+                final var loop = recoveryLoop(client, persisted, executed);
+                try {
+                    assertNull(loop.run("do it", null, "s1", null, () -> false));
+                    assertEquals(2, requests.size(), "configured budget permits exactly one retry");
+                    assertEquals(
+                            1,
+                            events.stream()
+                                    .filter(AgentEvent.Error.class::isInstance)
+                                    .count());
+                    assertTrue(
+                            persisted.stream().noneMatch(entry -> "assistant".equals(entry.role())),
+                            "exhausted provisional output must not become a durable assistant reply: " + persisted);
+                    assertEquals("clean answer", loop.run("try another turn", null, "s1", null, () -> false));
+                    assertEquals(3, requests.size(), "the next successful turn uses just one request");
+                    assertFalse(requests.getLast().contains("provisional"));
+                    assertTrue(executed.isEmpty(), "missing tool payloads must never synthesize an execution");
+                    assertCleanDurableAssistant(persisted);
+                } finally {
+                    loop.close();
+                }
+            } finally {
+                providerManagerOverride = null;
+                server.removeContext("/");
+            }
+        }
+
+        @Test
+        void successfulToolRoundDoesNotAddProviderRequests(@Fusion final HttpServer server) throws Exception {
+            final var requests = Collections.synchronizedList(new ArrayList<String>());
+            serve(server, requests, List.of(completedToolStream(), completedTextStream()));
+            final var executed = new ArrayList<String>();
+            providerManagerOverride = new ProviderManager(baseline, mapper);
+            try (final var http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
+                            .setDelegate(HttpClient.newBuilder().build()));
+                    final var client =
+                            new ChatClient(baseline, mapper, providerManagerOverride, Clock.systemUTC(), http)) {
+                final var loop = recoveryLoop(client, new ArrayList<>(), executed);
+                try {
+                    assertEquals("clean answer", loop.run("do it", null, "s1", null, () -> false));
+                    assertEquals(2, requests.size(), "successful path needs only tool round plus final answer");
+                    assertEquals(List.of("diagnostic_echo"), executed);
+                    assertEquals(0, pauseEvents());
+                } finally {
+                    loop.close();
+                }
+            } finally {
+                providerManagerOverride = null;
+                server.removeContext("/");
+            }
+        }
+
+        @ParameterizedTest
+        @CsvSource({"false", "true"})
+        void streamedResponsesPairingFailureRetriesOnlyAnActuallyCorrectedRequest(
+                final boolean repairable, @Fusion final HttpServer server) throws Exception {
+            final var requests = Collections.synchronizedList(new ArrayList<String>());
+            serve(server, requests, List.of("""
+                    event: error
+                    data: {"type":"error","status":400,"error":{"type":"validation_error","code":"validation_error","message":"No tool call found for function call output with call_id call_missing."}}
+
+                    """, """
+                    event: response.output_text.delta
+                    data: {"type":"response.output_text.delta","delta":"clean answer"}
+
+                    event: response.completed
+                    data: {"type":"response.completed","response":{"id":"resp_clean","status":"completed","output":[]}}
+
+                    """));
+            final var calls = new ArrayList<ToolCall>();
+            calls.add(new ToolCall("call_valid", "function", new ToolCall.FunctionCall("diagnostic_echo", "{}"), 0));
+            if (repairable) {
+                // Neutral history is paired, but a legacy call lacking its function is omitted by Responses.
+                calls.add(new ToolCall("call_missing", "function", null, 1));
+            }
+            final var history = new ArrayList<Message>();
+            history.add(Message.assistant(null, calls));
+            history.add(Message.tool("call_valid", "previous valid result", false));
+            if (repairable) {
+                history.add(Message.tool("call_missing", "previous orphan result", false));
+            }
+            final var executed = new ArrayList<String>();
+            final var persisted = new ArrayList<SessionEntry>();
+            providerManagerOverride = new ProviderManager(baseline, mapper);
+            providerManagerOverride.setProvider("responses");
+            try (final var http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
+                            .setDelegate(HttpClient.newBuilder().build()));
+                    final var client =
+                            new ChatClient(baseline, mapper, providerManagerOverride, Clock.systemUTC(), http)) {
+                final var loop = recoveryLoop(client, persisted, executed);
+                try {
+                    final var result = loop.run("continue", null, "s1", history, () -> false);
+                    assertEquals(repairable ? "clean answer" : null, result);
+                    assertEquals(
+                            repairable ? 2 : 1,
+                            requests.size(),
+                            "validation_error must not consume the generic empty-completion retry budget");
+                    assertEquals(
+                            repairable ? 1 : 0,
+                            events.stream()
+                                    .filter(AgentEvent.Notice.class::isInstance)
+                                    .map(AgentEvent.Notice.class::cast)
+                                    .filter(notice -> notice.message().contains("retrying"))
+                                    .count(),
+                            "only an actual correction may produce a retry notice");
+                    assertEquals(
+                            repairable ? 0 : 1,
+                            events.stream()
+                                    .filter(AgentEvent.Error.class::isInstance)
+                                    .count());
+                    assertTrue(executed.isEmpty(), "repair must never execute tools from a previous round");
+                    final var firstInput = responseInput(requests.getFirst());
+                    assertEquals(1, countInput(firstInput, "function_call", "call_valid"));
+                    assertEquals(1, countInput(firstInput, "function_call_output", "call_valid"));
+                    if (repairable) {
+                        assertEquals(0, countInput(firstInput, "function_call", "call_missing"));
+                        assertEquals(1, countInput(firstInput, "function_call_output", "call_missing"));
+                        final var repairedInput = responseInput(requests.getLast());
+                        final var expectedInput = firstInput.stream()
+                                .filter(item -> !"call_missing".equals(item.get("call_id")))
+                                .toList();
+                        assertEquals(
+                                expectedInput,
+                                repairedInput,
+                                "only the rejected orphan output is removed; the valid call/result and messages survive");
+                        assertTrue(
+                                persisted.stream().noneMatch(entry -> "tool".equals(entry.role())),
+                                "wire repair must not repersist or synthesize old tool results");
+                    }
+                } finally {
+                    loop.close();
+                }
+            } finally {
+                providerManagerOverride = null;
+                server.removeContext("/");
+            }
+        }
+
+        private AgentLoop recoveryLoop(
+                final ChatClient client, final List<SessionEntry> persisted, final List<String> executed) {
+            return loop(
+                    client,
+                    null,
+                    baseline,
+                    noContextManager(),
+                    new SessionStore() {
+                        @Override
+                        public void append(final String id, final SessionEntry entry) {
+                            persisted.add(entry);
+                        }
+                    },
+                    null,
+                    registryOf(testTool("diagnostic_echo", executed)),
+                    directExecutions(),
+                    null);
+        }
+
+        private void assertCleanDurableAssistant(final List<SessionEntry> persisted) {
+            final var assistants = persisted.stream()
+                    .filter(entry -> "assistant".equals(entry.role()))
+                    .toList();
+            assertFalse(assistants.isEmpty());
+            assertEquals("clean answer", assistants.getLast().content());
+            assertFalse(
+                    mapper.toString(assistants).contains("provisional"),
+                    "failed text and reasoning must not leak into durable assistant state: " + assistants);
+        }
+
+        @SuppressWarnings("unchecked")
+        private List<Map<String, Object>> responseInput(final String body) {
+            return (List<Map<String, Object>>)
+                    mapper.fromString(Map.class, body).get("input");
+        }
+
+        private long countInput(final List<Map<String, Object>> input, final String type, final String id) {
+            return input.stream()
+                    .filter(item -> type.equals(item.get("type")) && id.equals(item.get("call_id")))
+                    .count();
+        }
+
+        private void serve(final HttpServer server, final List<String> requests, final List<String> replies) {
+            server.createContext("/", exchange -> {
+                try (exchange) {
+                    final var method = exchange.getRequestMethod();
+                    final var path = exchange.getRequestURI().getPath();
+                    if ("GET".equals(method) && "/v1/models".equals(path)) {
+                        final var bytes =
+                                "{\"object\":\"list\",\"data\":[{\"id\":\"test-model\",\"object\":\"model\"}]}"
+                                        .getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", "application/json");
+                        exchange.sendResponseHeaders(200, bytes.length);
+                        exchange.getResponseBody().write(bytes);
+                        return;
+                    }
+                    if (!"POST".equals(method)
+                            || !("/v1/chat/completions".equals(path) || "/v1/responses".equals(path))) {
+                        exchange.sendResponseHeaders(404, -1);
+                        return;
+                    }
+                    requests.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                    final var index = requests.size() - 1;
+                    final var bytes = (index < replies.size() ? replies.get(index) : completedTextStream())
+                            .getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                    exchange.sendResponseHeaders(200, bytes.length);
+                    exchange.getResponseBody().write(bytes);
+                }
+            });
+        }
+
+        private String emptyToolCallStream() {
+            return """
+                    data: {"choices":[{"index":0,"delta":{"content":"provisional text","reasoning_content":"provisional reasoning"}}]}
+
+                    data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+                    data: [DONE]
+
+                    """;
+        }
+
+        private String completedToolStream() {
+            return """
+                    data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_completed","type":"function","function":{"name":"diagnostic_echo","arguments":"{}"}}]}}]}
+
+                    data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+                    data: [DONE]
+
+                    """;
+        }
+
+        private String completedTextStream() {
+            return """
+                    data: {"choices":[{"index":0,"delta":{"content":"clean answer"}}]}
+
+                    data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+                    data: [DONE]
+
+                    """;
+        }
+    }
+
+    public static class HttpRecoverySource extends ConfigurationTestModule {
+        private final HttpServer server;
+
+        public HttpRecoverySource() throws IOException {
+            this(HttpServer.create(new InetSocketAddress("localhost", 0), 0));
+        }
+
+        private HttpRecoverySource(final HttpServer server) {
+            super(sourceValues(HttpRecoveryScenario.storageHome, true, false, httpRecoveryValues(server)));
+            this.server = server;
+            server.start();
+        }
+
+        @Override
+        public Stream<FusionBean<?>> beans() {
+            return Stream.concat(
+                    super.beans(),
+                    Stream.of(new ProvidedInstanceBean<>(DefaultScoped.class, HttpServer.class, () -> server)));
+        }
+
+        private static Map<String, String> httpRecoveryValues(final HttpServer server) {
+            final var values = new HashMap<String, String>();
+            values.put("yca.provider.providers.length", "2");
+            for (var i = 0; i < 2; i++) {
+                final var prefix = "yca.provider.providers." + i + ".";
+                values.put(prefix + "id", i == 0 ? "default" : "responses");
+                values.put(
+                        prefix + "baseUrl",
+                        "http://localhost:" + server.getAddress().getPort() + "/v1");
+                values.put(prefix + "apiKey", "test-key");
+                values.put(prefix + "model", "test-model");
+                values.put(prefix + "api", i == 0 ? "completions" : "responses");
+                values.put(prefix + "contextWindow", "128000");
+                values.put(prefix + "timeoutSeconds", "5");
+            }
+            values.put("yca.permissions.mode", "yolo");
+            values.put("yca.llm.streamRetriesMaxAttempts", "1");
+            values.put("yca.llm.retriesBaseDelayMs", "0");
+            values.put("yca.llm.rateLimitRequestsPerMinute", "0");
+            return values;
         }
     }
 
@@ -8998,13 +10195,9 @@ class AgentLoopTest {
         }
 
         @Test
-        void toolPairing400IsRepairedAndRetriedOnce() {
-            // Azure/litellm strict validation rejects an assistant message whose tool_calls have no matching
-            // tool response ("An assistant message with 'tool_calls' must be followed by tool messages
-            // responding to each 'tool_call_id'. The following tool_call_ids did not have response messages: ...").
-            // When that hard 400 hits a history with a dangling (interrupted/cancelled) tool call, the loop must
-            // notice it, heal the history, and retry once instead of killing the turn. streamRetriesMaxAttempts=0
-            // so the 400 propagates to the loop (ModelRoundProcessor would otherwise swallow it internally).
+        void toolPairing400DoesNotResendHistoryAlreadyHealedAtLoopEntry() {
+            // Loop entry already heals this interrupted call. A subsequent provider rejection cannot be
+            // corrected again, so it must end the turn rather than resend an identical request.
             final var requests = new ArrayList<List<Message>>();
             final var persisted = new ArrayList<SessionEntry>();
             final var replied = new ArrayDeque<ScriptedReply>(List.of(
@@ -9033,17 +10226,21 @@ class AgentLoopTest {
             final var loop = loop(client, new TodoStore() {}, baseline, noPruningManager(), store, null);
             final var result = loop.run("do it", null, "s1", history, () -> false);
 
-            assertEquals("done", result, "the repaired retry must complete the turn instead of failing it");
-            assertEquals(2, requests.size(), "initial request (400) plus the repaired retry");
-            // the retried request carries valid pairing: call_1 is answered by its lost-result marker
-            assertAllToolCallsAreAnsweredByContiguousResults(requests.get(1));
+            assertNull(result, "an uncorrectable rejection must end the turn");
+            assertEquals(1, requests.size(), "already-healed history must not be resent unchanged");
+            assertEquals(1, replied.size(), "the scripted successful retry must remain unused");
+            assertEquals(
+                    1,
+                    events.stream().filter(AgentEvent.Error.class::isInstance).count());
+            // The first request already carries valid pairing from loop-entry repair.
+            assertAllToolCallsAreAnsweredByContiguousResults(requests.getFirst());
             assertTrue(
-                    requests.get(1).stream()
+                    requests.getFirst().stream()
                             .anyMatch(m -> "tool".equals(m.role())
                                     && "call_1".equals(m.toolCallId())
                                     && m.content() != null
                                     && String.valueOf(m.content()).contains("tool result lost")),
-                    "the retried request must answer call_1 with the lost-result marker: " + requests.get(1));
+                    "the first request must answer call_1 with the lost-result marker: " + requests.getFirst());
             // the repair is persisted as an error tool entry for the interrupted call
             assertTrue(
                     persisted.stream()
@@ -9052,13 +10249,13 @@ class AgentLoopTest {
                                     && e.others() != null
                                     && Boolean.TRUE.equals(e.others().get("is_error"))),
                     "the lost-result marker must be persisted as an is_error tool entry: " + persisted);
-            // a repair/retry notice must be surfaced on the 400
-            assertTrue(
+            // No notice may claim that an unchanged rejected request was repaired and retried.
+            assertFalse(
                     events.stream()
                             .anyMatch(candidate -> candidate instanceof AgentEvent.Notice n
                                     && AgentEvent.Notice.Level.INFO == n.level()
                                     && n.message().contains("no matching tool result")),
-                    "an INFO notice explaining the tool-pairing repair must be emitted: "
+                    "no repair/retry notice is expected when the history is unchanged: "
                             + events.stream()
                                     .filter(AgentEvent.Notice.class::isInstance)
                                     .toList());
@@ -9348,9 +10545,8 @@ class AgentLoopTest {
             // Regression: previously a tool-pairing 400 only reached the AgentLoop repair after ModelRoundProcessor
             // had burned its whole generic retry budget re-sending the SAME broken history ("retrying (1/3)",
             // "(2/3)", "(3/3)") with backoff sleeps. With a positive streamRetriesMaxAttempts the pairing 400 must
-            // short-circuit on the first attempt, so exactly two requests reach the client: the failing 400 and the
-            // single restored retry. Distinguishes this from the existing toolPairing400IsRepairedAndRetriedOnce,
-            // which forces streamRetriesMaxAttempts=0 to bypass the retry storm.
+            // short-circuit on the first attempt. Loop entry already repaired the dangling call, so the
+            // rejection cannot trigger either a corrective resend or a generic transport retry.
             final var requests = new ArrayList<List<Message>>();
             // Boolean gate: null = not yet attempted, FALSE = the pairing-400 was thrown, TRUE = answered.
             final var replied = new AtomicReference<Boolean>(null);
@@ -9396,9 +10592,14 @@ class AgentLoopTest {
             final var loop = loop(client, new TodoStore() {}, baseline, noPruningManager(), store, null);
             final var result = loop.run("do it", null, "s1", history, () -> false);
 
-            assertEquals("done", result, "the repaired retry must complete the turn instead of failing it");
-            assertEquals(2, requests.size(), "pairing 400 must short-circuit and retry exactly once, no (1/N) storm");
-            assertAllToolCallsAreAnsweredByContiguousResults(requests.get(1));
+            assertNull(result, "the already-healed request cannot be corrected further");
+            assertEquals(1, requests.size(), "pairing 400 must fail immediately without an unchanged resend");
+            assertEquals(Boolean.FALSE, replied.get(), "the successful retry branch must remain unused");
+            assertAllToolCallsAreAnsweredByContiguousResults(requests.getFirst());
+            assertEquals(
+                    1,
+                    events.stream().filter(AgentEvent.Error.class::isInstance).count());
+            assertEquals(0, pauseEvents(), "pairing rejection must bypass generic retry backoff");
         }
     }
 

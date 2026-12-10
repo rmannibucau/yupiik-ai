@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.github.command;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.github.model.TaskDocument;
 import io.yupiik.ia.agent.github.service.TaskDiagnostics;
 import io.yupiik.ia.agent.github.store.TaskStore;
@@ -39,7 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 
-// Capture stdout and JUL in-process without other test classes writing into the capture.
+// Isolate changes to the command JUL logger; stdout is explicitly injected.
 // CommandMetadataTest separately verifies the generated CLI registration.
 @Isolated
 class ShowCommandTest {
@@ -111,7 +112,6 @@ class ShowCommandTest {
     }
 
     private Output invoke(final JsonMapper json, final TaskStore store, final String id, final boolean diagnostics) {
-        final var originalOut = System.out;
         final var logger = Logger.getLogger(ShowCommand.class.getName());
         final var originalLevel = logger.getLevel();
         final var originalParentHandlers = logger.getUseParentHandlers();
@@ -121,7 +121,6 @@ class ShowCommandTest {
         handler.setLevel(Level.ALL);
         try (final var stdout = new PrintStream(output, true, StandardCharsets.UTF_8)) {
             try {
-                System.setOut(stdout);
                 logger.setLevel(Level.ALL);
                 logger.setUseParentHandlers(false);
                 logger.addHandler(handler);
@@ -129,12 +128,12 @@ class ShowCommandTest {
                                 new ShowCommand.Options(id, diagnostics),
                                 json,
                                 store,
-                                new TaskDiagnostics(home, json, BotTestConfiguration.CLOCK))
+                                new TaskDiagnostics(home, json, BotTestConfiguration.CLOCK),
+                                new Stdout(stdout))
                         .run();
                 handler.flush();
                 return new Output(output.toString(StandardCharsets.UTF_8), logs.toString(StandardCharsets.UTF_8));
             } finally {
-                System.setOut(originalOut);
                 logger.removeHandler(handler);
                 logger.setLevel(originalLevel);
                 logger.setUseParentHandlers(originalParentHandlers);

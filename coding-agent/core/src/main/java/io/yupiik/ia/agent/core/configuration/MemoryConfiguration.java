@@ -17,99 +17,140 @@ package io.yupiik.ia.agent.core.configuration;
 
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import java.nio.file.Path;
 
 @JsonModel
 public record MemoryConfiguration(
         @Property(
                 defaultValue = "true",
-                documentation = "Automatically extract durable knowledge from conversations into memory files.")
+                documentation =
+                        "Learn reusable information from conversations and save it for future sessions. On by default.")
         boolean enabled,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.MemoryMode.AUTO",
-                documentation = "When the durable memory is flushed to disk for the next session. AUTO picks from the "
-                        + "routing: the memory model resolving to the same model as the current turn selects "
-                        + "LAZY (extraction is expensive: only at a todo milestone or session close), a "
-                        + "distinct/cheaper memory model selects FULL (the every-N-turns cadence plus the "
-                        + "todo-completion flush). FULL and LAZY force either extreme. The prompt prefix is "
-                        + "built once per session and never re-read mid-session, so this governs only the "
-                        + "durability cadence, not what the current turn sees.")
+                documentation =
+                        "When to write newly learned information to disk. `auto` (default) chooses `lazy` if extraction uses the same "
+                                + "model as the current turn, else `full`. `lazy` writes at task milestones or session close; `full` also runs "
+                                + "periodically. Writes affect future sessions, not the current session's system instructions.")
         MemoryMode mode,
 
         @Property(
                 defaultValue = "2000",
-                documentation = "Maximum number of characters of memory injected in the system prompt.")
+                documentation =
+                        "Maximum characters of saved memory included in system instructions. Defaults to 2,000, subject to `maxRatio` "
+                                + "and the minimum effective size.")
         int maxChars,
 
         @Property(
                 defaultValue = "0.2",
                 documentation =
-                        "Fraction of the resolved system prompt budget (provider/model aware) used as the memory "
-                                + "injection budget: the effective budget is min(maxChars, resolvedSystemPromptCap * maxRatio). "
-                                + "0 disables the ratio (plain maxChars). When the resolved budget falls below 1000 characters "
-                                + "the memory section is auto-disabled (and extraction is skipped) so a small context window "
-                                + "is never consumed by low-value memory.")
+                        "Maximum fraction of the effective system prompt budget reserved for memory. Defaults to `0.2` (20%), subject "
+                                + "to `maxChars`. `0` uses `maxChars` alone. If fewer than 1,000 characters are available, YCA skips both memory "
+                                + "inclusion and extraction.")
         double maxRatio,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Periodically rewrite the project memory with an LLM call (compact model) when it grows past "
-                                + "64 KiB: near-duplicates are merged, superseded and one-off facts dropped. A "
-                                + "backup (MEMORY.md.bak) is kept and rewrites reducing the file by less than 20% are "
-                                + "discarded.")
+                        "Periodically ask the compaction model to consolidate project memory after it exceeds 64 KiB. On by default. "
+                                + "YCA keeps `MEMORY.md.bak` and discards rewrites that save less than 20%.")
         boolean compactEnabled,
 
         @Property(
                 defaultValue = "1000",
                 documentation =
-                        "Minimum number of characters of new (not yet extracted) user/assistant text required to "
-                                + "trigger an end-of-turn memory extraction. Chit-chat below this threshold is skipped: it "
-                                + "would only produce an empty facts array while still costing an LLM call. The forced "
-                                + "extraction at session close ignores this threshold (but still honors the per-session "
-                                + "watermark, so it never re-processes already extracted messages).")
+                        "Minimum characters of new user and assistant text before end-of-turn extraction. Defaults to 1,000. "
+                                + "Session-close extraction ignores the minimum but still skips text already processed.")
         int extractMinChars,
 
         @Property(
                 defaultValue = "200",
                 documentation =
-                        "Deterministic per-scope memory cap (number of bullets). Beyond it, older bullets are dropped "
-                                + "on write - a cheap, model-free floor that prevents unbounded growth even when the "
-                                + "LLM-based compaction (compactEnabled) is disabled or below its size threshold. The "
-                                + "selection ranker still picks the most relevant bullets for the prompt, so a full "
-                                + "cap does not mean the model sees everything - only that the store does not grow "
-                                + "forever. Applies to the global memory file and to the project memory file.")
+                        "Maximum saved bullets per memory file. Defaults to 200 for each of the user and project files. YCA trims the "
+                                + "file without a model call and includes only relevant bullets in system instructions.")
         int maxLines,
 
         @Property(
                 defaultValue = "50",
                 documentation =
-                        "Per-scope cap on the number of `p==5` \"keep\" bullets (explicit directives). Keeps the "
-                                + "protected tier bounded: when the keep count exceeds this, the oldest keep bullet is "
-                                + "demoted to p4 (not dropped) before the normal eviction runs. 0 disables the cap.")
+                        "Maximum protected priority-5 bullets per memory file. Defaults to 50. Above the limit, YCA lowers the oldest "
+                                + "protected bullet to priority 4 before normal trimming. `0` removes this protected-bullet limit.")
         int maxKeepLines,
 
         @Property(
                 defaultValue = "2",
                 documentation =
-                        "Default importance weight (1..5, 5 = explicit keep directive) assigned to a memory bullet "
-                                + "when it carries no metadata (plain extracted facts, hand-written lines). The selection "
-                                + "ranker multiplies relevance by this weight, and pruning evicts lowest-weight first.")
+                        "Importance of a bullet with no recorded priority. Defaults to 2 on a scale of 1-5, with 5 reserved for "
+                                + "explicit keep directives. Priority affects selection and which bullets are removed first.")
         int defaultPriority,
 
         @Property(
                 defaultValue = "3",
-                documentation = "Run the end-of-turn memory extraction only every N completed user turns "
-                        + "(0 or negative disables the periodic extraction entirely: extraction then runs "
-                        + "only on the todo-completion flush or the forced session-close pass). Skipped turns "
-                        + "do not advance the extraction watermark, so their delta is picked up by the next "
-                        + "eligible turn - nothing is lost, extraction never re-processes already-mined text.")
+                documentation =
+                        "Completed user turns between periodic extraction runs in `full` mode. Defaults to 3. `0` or less disables "
+                                + "periodic extraction, not task milestones or session-close extraction. Skipped text remains eligible next time.")
         int extractEveryTurns,
 
         @Property(
                 defaultValue = "true",
-                documentation = "Additionally run the end-of-turn memory extraction when a todo item transitions into "
-                        + "completed/cancelled during the turn (a natural milestone flush), even when the "
-                        + "extractEveryTurns cadence has not been reached. The finished-set comparison is "
-                        + "membership-based, so todos added mid-turn cannot fake a completion.")
-        boolean extractOnTodosDone) {}
+                documentation =
+                        "Extract memory when a task item becomes complete or cancelled, even before the periodic interval elapses. On "
+                                + "by default.")
+        boolean extractOnTodosDone,
+
+        @Property(
+                defaultValue = "true",
+                documentation =
+                        "Allow automatic model calls to extract memory, including at session close. On by default. Turning off still "
+                                + "allows reads and explicit writes; `/memory` cannot override this runtime restriction.")
+        boolean automaticExtractionEnabled,
+
+        @Property(
+                defaultValue = "\"\"",
+                documentation =
+                        "Optional absolute directory for storing project memory outside the project. Each working directory gets a "
+                                + "separate child named by its SHA-256 hash, holding `MEMORY.md`, backups, and compaction state. Blank keeps "
+                                + "project-local storage under `.yca/memory`. This changes storage only; it does not restrict filesystem access "
+                                + "or publish knowledge.")
+        String projectMemoryRoot) {
+    public MemoryConfiguration {
+        projectMemoryRoot = projectMemoryRoot == null ? "" : projectMemoryRoot;
+        if (!projectMemoryRoot.isBlank()) {
+            final var path = Path.of(projectMemoryRoot);
+            if (!path.isAbsolute()) {
+                throw new IllegalArgumentException("memory.projectMemoryRoot must be absolute");
+            }
+            projectMemoryRoot = path.normalize().toString();
+        }
+    }
+
+    /** Source-compatible coding defaults for integrations constructing the legacy configuration. */
+    public MemoryConfiguration(
+            final boolean enabled,
+            final MemoryMode mode,
+            final int maxChars,
+            final double maxRatio,
+            final boolean compactEnabled,
+            final int extractMinChars,
+            final int maxLines,
+            final int maxKeepLines,
+            final int defaultPriority,
+            final int extractEveryTurns,
+            final boolean extractOnTodosDone) {
+        this(
+                enabled,
+                mode,
+                maxChars,
+                maxRatio,
+                compactEnabled,
+                extractMinChars,
+                maxLines,
+                maxKeepLines,
+                defaultPriority,
+                extractEveryTurns,
+                extractOnTodosDone,
+                true,
+                "");
+    }
+}

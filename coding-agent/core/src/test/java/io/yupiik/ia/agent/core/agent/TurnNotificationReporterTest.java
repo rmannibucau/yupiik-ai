@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -229,7 +230,8 @@ class TurnNotificationReporterTest {
                     final String model,
                     final String provider,
                     final boolean success,
-                    final String body) {
+                    final String body,
+                    final BooleanSupplier closed) {
                 sent.add(title + "|" + model + "|" + provider + "|" + success + "|" + body);
             }
         };
@@ -251,7 +253,7 @@ class TurnNotificationReporterTest {
                 b -> {},
                 e -> {},
                 eventWorkdir);
-        reporter.emitTurnEndNotification("s1", List.of(Message.assistant("done", List.of())));
+        reporter.emitTurnEndNotification("s1", List.of(Message.assistant("done", List.of())), () -> false);
         assertEquals(1, sent.size());
         final var payload = sent.get(0);
         assertTrue(payload.startsWith("s1 - my summary|gpt-9|p1|true|"), payload);
@@ -274,7 +276,7 @@ class TurnNotificationReporterTest {
                 b -> {},
                 e -> {},
                 eventWorkdir);
-        reporter.emitTurnEndNotification("s1", List.of());
+        reporter.emitTurnEndNotification("s1", List.of(), () -> false);
         // nothing to assert beyond no NPE
     }
 

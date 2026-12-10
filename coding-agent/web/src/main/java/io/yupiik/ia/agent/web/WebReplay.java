@@ -15,11 +15,13 @@
  */
 package io.yupiik.ia.agent.web;
 
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.FeedbackTiming;
 import io.yupiik.ia.agent.core.context.CompactionCoordinator;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.shell.SubagentDeliveryView;
+import io.yupiik.ia.agent.core.shell.SubagentLifecycle;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -94,21 +96,33 @@ final class WebReplay {
                     final var id = delivery.subagentId();
                     final var state = delivery.state();
                     final var name = delivery.name();
-                    out.add(new WebEventDto(
-                            "subagent-completed",
-                            sessionId,
-                            id,
-                            name,
-                            delivery.summary(),
-                            Map.of(
-                                    "subagentId",
-                                    id,
-                                    "subagentName",
-                                    name,
-                                    "success",
-                                    "completed".equals(state),
-                                    "cancelled",
-                                    "cancelled".equals(state))));
+                    final var data = new LinkedHashMap<String, Object>();
+                    data.put("subagentId", id);
+                    data.put("subagentName", name);
+                    data.put("success", "completed".equals(state));
+                    data.put("cancelled", "cancelled".equals(state));
+                    final var integratedAt = FeedbackTiming.startedAt(message, "user");
+                    // Legacy deliveries stored the parent's identity without integration timing.
+                    final var identity = integratedAt == null ? null : Message.identityOf(message);
+                    if (integratedAt != null) {
+                        data.put("startedAt", integratedAt);
+                    }
+                    if (identity != null && identity.model() != null) {
+                        data.put("model", identity.model());
+                    }
+                    if (labels != null) {
+                        data.put(
+                                "speakerLabel",
+                                labels.assistantLabel(new SpeakerLabels.Ctx(
+                                                identity == null ? null : identity.model(),
+                                                identity == null ? null : identity.provider(),
+                                                identity == null ? null : identity.agent(),
+                                                null,
+                                                sessionId,
+                                                null)
+                                        .at(integratedAt)));
+                    }
+                    out.add(new WebEventDto("subagent-completed", sessionId, id, name, delivery.summary(), data));
                 } else {
                     out.add(new WebEventDto(
                             "user",
@@ -116,7 +130,8 @@ final class WebReplay {
                             null,
                             null,
                             text,
-                            feedbackData(message, "user", FeedbackTiming.startedAt(message, "user"), labels)));
+                            feedbackData(
+                                    sessionId, message, "user", FeedbackTiming.startedAt(message, "user"), labels)));
                 }
                 continue;
             }
@@ -134,7 +149,7 @@ final class WebReplay {
                             null,
                             null,
                             segment.text(),
-                            feedbackData(message, segment.kind(), segment.startedAt(), labels)));
+                            feedbackData(sessionId, message, segment.kind(), segment.startedAt(), labels)));
                 }
                 if (message.toolCalls() != null) {
                     for (final var call : message.toolCalls()) {
@@ -197,8 +212,35 @@ final class WebReplay {
         return out;
     }
 
+    /**
+     * Overlays persisted invocation markers without converting display-only events into provider messages.
+     * The store must supply these separately from its conversation messages. Legacy deliveries remain a
+     * fallback only for children without invocation-aware history.
+     */
+    static List<WebEventDto> replay(
+            final String sessionId,
+            final List<Message> messages,
+            final SpeakerLabels labels,
+            final List<AgentEvent.SubagentInvocationChanged> invocations) {
+        final var out = replay(sessionId, messages, labels);
+        final var lifecycle = new SubagentLifecycle();
+        final var latest = new LinkedHashMap<String, WebEventDto>();
+        for (final var invocation : invocations) {
+            if (sessionId.equals(invocation.sessionId()) && lifecycle.accept(invocation)) {
+                latest.put(invocation.subagentId(), WebEventDto.withSpeakerLabels(invocation, labels));
+            }
+        }
+        out.removeIf(event -> "subagent-completed".equals(event.type()) && latest.containsKey(event.subagentId()));
+        out.addAll(latest.values());
+        return out;
+    }
+
     private static Map<String, Object> feedbackData(
-            final Message message, final String kind, final Long at, final SpeakerLabels labels) {
+            final String sessionId,
+            final Message message,
+            final String kind,
+            final Long at,
+            final SpeakerLabels labels) {
         final var data = new LinkedHashMap<String, Object>();
         if (at != null) {
             data.put("startedAt", at);
@@ -211,7 +253,7 @@ final class WebReplay {
                             identity == null ? null : identity.provider(),
                             identity == null ? null : identity.agent(),
                             null,
-                            null,
+                            sessionId,
                             null)
                     .at(at);
             data.put("speakerLabel", "user".equals(kind) ? labels.userLabel(ctx) : labels.assistantLabel(ctx));

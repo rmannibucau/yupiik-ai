@@ -22,7 +22,7 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record TuiThemeConfiguration(
         @Property(
                 documentation =
-                        "UI theme name: dark, light or auto. auto (default when unset) detects the OS light/dark "
-                                + "preference (best effort, falls back to the persisted /theme selection, then legacy tui.theme); "
-                                + "an explicit dark or light overrides the persisted /theme selection at startup.")
+                        "Choose dark, light or auto at startup. Dark and light override the saved /theme choice. Auto tries the"
+                                + " OS appearance first. If auto cannot detect it, or this setting is blank or unset, YCA uses the saved"
+                                + " /theme choice, then tui.theme (dark by default).")
         String name) {}

@@ -17,6 +17,7 @@ Choose a task below, or open the xref:cli.adoc[command directory] to find a comm
 |===
 |Guide |What you will learn
 |xref:features/ui.adoc[Interfaces and headless mode] |Choose between `cli`, `tui`, `web` and `run`.
+|xref:features/opendiff.adoc[Review local changes (/opendiff)] |Inspect unstaged Git changes in CLI, TUI or web, or export a standalone HTML review.
 |xref:features/modes.adoc[Plan and build modes] |Explore read-only before making changes.
 |xref:features/streaming.adoc[Streaming and reasoning] |Read responses and reasoning as they arrive.
 |xref:features/prompt.adoc[Prompt templates] |Customize the terminal prompt and labels.

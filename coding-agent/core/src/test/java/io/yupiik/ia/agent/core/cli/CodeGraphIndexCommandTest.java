@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.codegraph.index.CodeGraphIndex;
 import io.yupiik.ia.agent.core.cli.CodeGraphIndexCommand.CodeGraphIndexConf;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.testutil.JavacWarmup;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -35,15 +37,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import javax.tools.JavaFileObject;
 import javax.tools.SimpleJavaFileObject;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 
-@ResourceLock(Resources.SYSTEM_OUT)
-@ResourceLock(Resources.SYSTEM_ERR)
 class CodeGraphIndexCommandTest {
 
     static {
@@ -55,18 +51,6 @@ class CodeGraphIndexCommandTest {
     Path tmp;
 
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
-    private PrintStream previousOut;
-
-    @BeforeEach
-    void captureOut() {
-        previousOut = System.out;
-        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
-    }
-
-    @AfterEach
-    void restoreOut() {
-        System.setOut(previousOut);
-    }
 
     private String source(final String pkg, final String className, final String body) {
         return "package " + pkg + "; public class " + className + " { " + body + " }";
@@ -109,7 +93,7 @@ class CodeGraphIndexCommandTest {
                 "com.example.keep.Keeper",
                 source("com.example.keep", "Keeper", "public String hello() { return \"hi\"; }")));
         final var output = tmp.resolve("out.bin");
-        new CodeGraphIndexCommand(new CodeGraphIndexConf(jar.toString(), output.toString(), "")).run();
+        new CodeGraphIndexCommand(new CodeGraphIndexConf(jar.toString(), output.toString(), ""), stdout).run();
         assertTrue(Files.isRegularFile(output), "output index must exist");
         final var idx = CodeGraphIndex.load(output);
         assertTrue(idx.indexOfFqn("com.example.keep.Keeper") >= 0);
@@ -125,7 +109,8 @@ class CodeGraphIndexCommandTest {
                 "com.example.internal.Hidden", source("com.example.internal", "Hidden", "public void b() {}"),
                 "com.example.internal.Sub", source("com.example.internal", "Sub", "public void c() {}")));
         final var output = tmp.resolve("out.bin");
-        new CodeGraphIndexCommand(new CodeGraphIndexConf(jar.toString(), output.toString(), "com.example.internal"))
+        new CodeGraphIndexCommand(
+                        new CodeGraphIndexConf(jar.toString(), output.toString(), "com.example.internal"), stdout)
                 .run();
         final var idx = CodeGraphIndex.load(output);
         assertTrue(idx.indexOfFqn("com.example.keep.Keeper") >= 0);
@@ -138,8 +123,14 @@ class CodeGraphIndexCommandTest {
         final var output = tmp.resolve("out.bin");
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new CodeGraphIndexCommand(new CodeGraphIndexConf(
-                                tmp.resolve("missing.jar").toString(), output.toString(), ""))
+                () -> new CodeGraphIndexCommand(
+                                new CodeGraphIndexConf(
+                                        tmp.resolve("missing.jar").toString(), output.toString(), ""),
+                                stdout)
                         .run());
     }
+
+    private final ByteArrayOutputStream stdioErr = new ByteArrayOutputStream();
+    private final Stdout stdout = new Stdout(new PrintStream(out, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(stdioErr, true, StandardCharsets.UTF_8));
 }

@@ -39,20 +39,31 @@ public class ContextManager {
     private final CodingAgentConfiguration configuration;
     private final UsageTracker usageTracker;
     private final CompactionCoordinator coordinator;
+    private final boolean allowSpeculation;
 
     public ContextManager(
             final CodingAgentConfiguration configuration,
             final UsageTracker usageTracker,
             final CompactionCoordinator coordinator) {
+        this(configuration, usageTracker, coordinator, true);
+    }
+
+    public ContextManager(
+            final CodingAgentConfiguration configuration,
+            final UsageTracker usageTracker,
+            final CompactionCoordinator coordinator,
+            final boolean allowSpeculation) {
         this.configuration = configuration;
         this.usageTracker = usageTracker;
         this.coordinator = coordinator;
+        this.allowSpeculation = allowSpeculation;
     }
 
     protected ContextManager() {
         this.configuration = null;
         this.usageTracker = null;
         this.coordinator = null;
+        this.allowSpeculation = false;
     }
 
     public boolean pruneNeeded(final List<Message> messages) {
@@ -346,7 +357,8 @@ public class ContextManager {
     private volatile SpeculativeCompactionManager speculation;
 
     public boolean speculationEnabled() {
-        return configuration != null
+        return allowSpeculation
+                && configuration != null
                 && configuration.compaction() != null
                 && configuration.compaction().enabled()
                 && configuration.compaction().mode() != CompactionLlmMode.NO_LLM

@@ -94,6 +94,27 @@ class SlashRegistryTest {
     }
 
     @Test
+    void frontendCatalogExtensionPreservesCustomHelpAndRefreshesDefaultHelp() {
+        final SlashCommandSet extra = () -> List.of(SlashCommand.of(
+                new SlashCommandSpec("/gamma", null, "extra command", SlashGroup.INSPECT),
+                SlashAction.sync((arg, env) -> ShellOutcome.none())));
+        final var extended = registry().with(extra);
+        assertTrue(((ShellOutcome.Transcript)
+                        extended.dispatch("/help", env()).toCompletableFuture().join())
+                .markdown()
+                .contains("/gamma"));
+        final var custom = new SlashRegistry(List.of(() -> List.of(SlashCommand.of(
+                new SlashCommandSpec("/help", null, "custom help", SlashGroup.OTHER),
+                SlashAction.sync((arg, env) -> ShellOutcome.status("custom"))))));
+        assertEquals(
+                ShellOutcome.status("custom"),
+                custom.with(extra)
+                        .dispatch("/help", env())
+                        .toCompletableFuture()
+                        .join());
+    }
+
+    @Test
     void namesAndCompletionComeFromSpecs() {
         final var registry = registry();
         assertTrue(registry.names().containsAll(List.of("/alpha", "/beta", "/help")));

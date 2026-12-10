@@ -24,30 +24,74 @@ public record ProviderSubagentConfiguration(
         @Property(
                 defaultValue = "null",
                 documentation =
-                        "Allow automatic alternative-model routing only with a nonempty effective exact includes list; empty grants no additional autonomy. Null inherits yca.subagents.allowModelOverride (false by default). The effective same-provider default remains authorized when false; discovery is not authorization.")
+                        "Allow automatic selection of an alternative model only when the effective includes list authorizes it."
+                                + " If unset, uses yca.subagents.allowModelOverride (false by default). Turning this off does not block the"
+                                + " allowed same-provider default model or hide models from discovery.")
         Boolean allowModelOverride,
 
         @Property(
                 documentation =
-                        "Exact $provider/model alternatives authorized only when overrides are enabled and this list is nonempty. Null inherits global includes; empty grants no additional autonomy. Does not restrict discovery of configured models on the session provider or an explicitly filtered provider.")
+                        "Exact $provider/model routes that a sub-agent can select automatically when model overrides are enabled."
+                                + " If unset, uses the global includes list. An empty list authorizes no alternatives. This list does not"
+                                + " filter model discovery.")
         List<String> includes,
 
         @Property(
                 documentation =
-                        "Exact routed $provider/model hard denies, additive with global, source-provider and destination-provider excludes for discovery and spawning. Applies even to inherited parents and defaults; neither user approval nor exact-route session grants can override these.")
+                        "Exact $provider/model routes to block from discovery and sub-agent use. These are added to the global"
+                                + " and other applicable providers' exclusions. The block applies even to default models and cannot be"
+                                + " bypassed by approval or session grants.")
         List<String> excludes,
 
         @Property(
                 documentation =
-                        "Same-provider default sub-agent route, authorized even when overrides are disabled, subject to hard denies and administrative restrictions. Null inherits the global defaultModel; blank inherits the parent route. A different default removes the parent's automatic exemption. Bare names are pinned to the session provider; profiles/defaults cannot implicitly cross providers or initiate approvals. Cross-provider selection requires explicit $other/model routing and authorization.")
+                        "Default sub-agent model on this provider, subject to exclusions and administrative limits. If unset,"
+                                + " uses the global defaultModel; blank keeps the parent model. Setting a different default removes the"
+                                + " parent's automatic allowance. Bare names stay on this provider. Choosing another provider requires an"
+                                + " explicit $other/model route and authorization.")
         String defaultModel,
 
         @Property(
                 defaultValue = "1",
                 documentation =
-                        "Maximum sub-agent depth on this provider: 1 allows only direct children of the main agent. "
-                                + "Nested agents stay on this provider and inherit their parent's permission and tool ceilings.")
-        Integer maxDepth) {
+                        "Maximum nesting depth of sub-agents. The default, 1, allows only direct children of the main agent."
+                                + " Nested agents stay on this provider and cannot gain permissions or tools beyond their parent's limits.")
+        Integer maxDepth,
+
+        @Property(
+                defaultValue = "-1",
+                documentation =
+                        "Default max_turns for sub-agents started by a caller on this provider, regardless of the child's"
+                                + " destination provider. Use 0 or a negative value (default -1) to inherit yca.subagents.maxTurns. This"
+                                + " does not change the child's hard iteration limit.")
+        int maxTurns,
+
+        @Property(
+                defaultValue = "null",
+                documentation =
+                        "Maximum sub-agents running at once across a root session and all its descendants. Use 0 to disable"
+                                + " sub-agents, a positive number to set the cap, or leave it unset or negative to inherit"
+                                + " yca.subagents.maxConcurrent. This is separate from the destination provider's request limit.")
+        Integer maxConcurrent) {
+    public ProviderSubagentConfiguration(
+            final Boolean allowModelOverride,
+            final List<String> includes,
+            final List<String> excludes,
+            final String defaultModel,
+            final Integer maxDepth,
+            final int maxTurns) {
+        this(allowModelOverride, includes, excludes, defaultModel, maxDepth, maxTurns, null);
+    }
+
+    public ProviderSubagentConfiguration(
+            final Boolean allowModelOverride,
+            final List<String> includes,
+            final List<String> excludes,
+            final String defaultModel,
+            final Integer maxDepth) {
+        this(allowModelOverride, includes, excludes, defaultModel, maxDepth, -1);
+    }
+
     public ProviderSubagentConfiguration {
         maxDepth = maxDepth == null ? 1 : maxDepth;
         if (maxDepth < 1) {

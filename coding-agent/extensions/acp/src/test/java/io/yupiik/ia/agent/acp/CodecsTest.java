@@ -18,49 +18,109 @@ package io.yupiik.ia.agent.acp;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ai.acp.protocol.*;
-import io.yupiik.ai.acp.protocol.AcpProtocolModule;
-import io.yupiik.ai.mcp.protocol.McpProtocolModule;
-import io.yupiik.fusion.json.internal.JsonMapperImpl;
+import io.yupiik.fusion.framework.api.ConfiguringContainer;
+import io.yupiik.fusion.framework.api.RuntimeContainer;
+import io.yupiik.fusion.framework.api.configuration.Configuration;
+import io.yupiik.fusion.framework.api.container.FusionBean;
+import io.yupiik.fusion.framework.api.container.FusionListener;
+import io.yupiik.fusion.framework.api.container.FusionModule;
+import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.mapper.DelegatingMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.fusion.mcp.model.Content;
 import io.yupiik.fusion.mcp.model.ToolResponse;
-import io.yupiik.ia.agent.core.YcaCoreModule;
+import io.yupiik.llm.client.codex.model.CodexTokenStore;
 import java.lang.reflect.ParameterizedType;
-import java.util.ArrayList;
+import java.lang.reflect.Type;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.stream.Stream;
+import java.util.function.BiPredicate;
 import org.junit.jupiter.api.Test;
 
 class CodecsTest {
-    private static List<JsonCodec<?>> acpCodecs() {
-        return Stream.concat(
-                        new McpProtocolModule().beans(),
-                        Stream.concat(new AcpProtocolModule().beans(), new AcpModule().beans()))
-                .filter(b -> (b.type() instanceof Class<?> c && JsonCodec.class.isAssignableFrom(c))
-                        || (b.type() instanceof ParameterizedType type
-                                && type.getRawType() instanceof Class<?> raw
-                                && JsonCodec.class.isAssignableFrom(raw)))
-                .<JsonCodec<?>>map(b -> (JsonCodec<?>) b.create(null, new ArrayList<>()))
-                .toList();
+    static JsonMapper acpMapper() {
+        return mapper(true);
     }
 
-    static JsonMapperImpl acpMapper() {
-        return new JsonMapperImpl(acpCodecs(), key -> Optional.empty());
+    static JsonMapper mapper() {
+        return mapper(false);
     }
 
-    static JsonMapperImpl mapper() {
-        // Production generated module beans, without starting application services/listeners.
-        final var all = new ArrayList<JsonCodec<?>>(acpCodecs());
-        new YcaCoreModule()
-                .beans()
-                .filter(b -> (b.type() instanceof Class<?> c && JsonCodec.class.isAssignableFrom(c))
-                        || (b.type() instanceof ParameterizedType type
-                                && type.getRawType() instanceof Class<?> raw
-                                && JsonCodec.class.isAssignableFrom(raw)))
-                .forEach(b -> all.add((JsonCodec<?>) b.create(null, new ArrayList<>())));
-        return new JsonMapperImpl(all, key -> Optional.empty());
+    private static JsonMapper mapper(final boolean protocolOnly) {
+        final var container = ConfiguringContainer.of()
+                .register(new FusionModule() {
+                    @Override
+                    public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
+                        return (runtime, bean) -> {
+                            final var type = rawType(bean.type());
+                            if (JsonCodec.class.isAssignableFrom(type)) {
+                                final var model = bean.type() instanceof ParameterizedType parameterized
+                                        ? parameterized.getActualTypeArguments()[0].getTypeName()
+                                        : type.getName();
+                                // Keep protocol-only fixtures independent of core model serialization.
+                                return !protocolOnly
+                                        || model.startsWith("io.yupiik.ai.acp.")
+                                        || model.startsWith("io.yupiik.ai.mcp.")
+                                        || model.startsWith("io.yupiik.fusion.mcp.")
+                                        || model.startsWith("io.yupiik.ia.agent.acp.");
+                            }
+                            return JsonMapper.class.isAssignableFrom(type)
+                                    || Configuration.class.isAssignableFrom(type)
+                                    || Emitter.class.isAssignableFrom(type)
+                                    || RuntimeContainer.class.isAssignableFrom(type);
+                        };
+                    }
+
+                    @Override
+                    public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
+                        return (runtime, listener) -> false;
+                    }
+                })
+                .start();
+        try {
+            final var lookup = container.lookup(JsonMapper.class);
+            try {
+                return new DelegatingMapper(lookup.instance()) {
+                    @Override
+                    public void close() {
+                        try (container;
+                                lookup) {
+                            // The lookup owns the mapper; do not also close the borrowed delegate.
+                        }
+                    }
+                };
+            } catch (final RuntimeException | Error e) {
+                try (lookup) {
+                    throw e;
+                }
+            }
+        } catch (final RuntimeException | Error e) {
+            try (container) {
+                throw e;
+            }
+        }
+    }
+
+    private static Class<?> rawType(final Type type) {
+        return (Class<?>) (type instanceof ParameterizedType parameterized ? parameterized.getRawType() : type);
+    }
+
+    @Test
+    void discoveredCodecsIncludeDurableLoginModelsAndStayFixtureLocal() {
+        final var token =
+                new CodexTokenStore("fixture-access", "fixture-refresh", "fixture-account", 1234L, "fixture-id");
+        try (final var first = mapper();
+                final var second = mapper()) {
+            assertNotSame(first, second);
+            assertEquals(token, first.fromString(CodexTokenStore.class, first.toString(token)));
+            try (final var protocol = acpMapper()) {
+                assertEquals(
+                        new Initialize(1, null, null),
+                        protocol.fromString(Initialize.class, "{\"protocolVersion\":1}"));
+            }
+            assertEquals(token, second.fromString(CodexTokenStore.class, second.toString(token)));
+        }
     }
 
     @Test

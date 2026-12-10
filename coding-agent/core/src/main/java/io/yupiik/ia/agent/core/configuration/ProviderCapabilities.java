@@ -25,21 +25,20 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
  */
 @JsonModel
 public record ProviderCapabilities(
-        @Property(documentation = "Codex-flavored capability knobs (client version, reasoning include, usage quota).")
+        @Property(documentation = "Settings for Codex model availability, encrypted reasoning and account usage.")
         CodexCapabilities codex,
 
         @Property(
                 documentation =
-                        "OpenAI-flavored capability knobs (shared by the responses and codex flavors): session affinity keys and "
-                                + "the per-request x-client-request-id marker.")
+                        "Settings for OpenAI-style APIs, including session cache keys, request IDs and Chat Completions behavior.")
         OpenAICapabilities openai,
 
-        @Property(documentation = "Experimental OpenCode free inference transport settings.")
+        @Property(documentation = "TLS settings for the experimental OpenCode free inference API.")
         OpenCodeCapabilities opencode,
 
         @Property(
                 documentation =
-                        "Concurrency budget knobs: sharing the provider budget across the yca processes of the machine.")
+                        "Settings for sharing this provider's concurrent request limit across local YCA processes.")
         ConcurrencyCapabilities concurrency) {
     public ProviderCapabilities(final CodexCapabilities codex, final OpenAICapabilities openai) {
         this(codex, openai, null, null);

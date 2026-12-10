@@ -17,6 +17,7 @@ package io.yupiik.llm.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -49,6 +50,42 @@ import org.junit.jupiter.api.Timeout;
 /** Hardening coverage: permit acquire/release pairing, retry-after floor, legacy retryable classification. */
 @Timeout(20)
 class LlmClientResilienceWrapperHardeningTest {
+    @Test
+    void protocolFailureNeverRetriesEvenWithATransientLookingMessage() {
+        final var protocol = new LlmProtocolException("Connection reset by peer");
+        assertEquals("Connection reset by peer", protocol.getMessage());
+        for (final var failure : List.of(protocol, new IOException("Connection reset by peer", protocol))) {
+            final var chat = new ScriptedDialect(failure);
+            final var pauses = new CopyOnWriteArrayList<PauseEvent>();
+            final var wrapper = new LlmClientResilienceWrapper(config(3, 0, 1), pauses::add);
+            final var chatError = assertThrows(
+                    CompletionException.class,
+                    () -> wrapper.chat(chat, null, () -> false)
+                            .toCompletableFuture()
+                            .join());
+            assertSame(failure, chatError.getCause());
+            assertEquals(1, chat.calls.get());
+
+            final var streamCalls = new AtomicInteger();
+            final var streaming = new ScriptedDialect() {
+                @Override
+                public CompletionStage<Flow.Publisher<LlmStreamEvent>> stream(
+                        final LlmRequest request, final BooleanSupplier cancelled) {
+                    streamCalls.incrementAndGet();
+                    return failed(new CompletionException(failure));
+                }
+            };
+            final var streamError = assertThrows(
+                    CompletionException.class,
+                    () -> wrapper.stream(streaming, null, () -> false)
+                            .toCompletableFuture()
+                            .join());
+            assertSame(failure, streamError.getCause());
+            assertEquals(1, streamCalls.get());
+            assertTrue(pauses.isEmpty(), "no retry/backoff for a protocol violation");
+        }
+    }
+
     @Test
     void anInitiallyUnboundedPeerUsesTheBudgetLearnedByAnotherClient() {
         final var gate = new InMemoryGate(0);

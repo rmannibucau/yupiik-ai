@@ -1,0 +1,3 @@
+= Bestie
+
+See the link:../../../documentation/src/main/minisite/content/coding-agent/bestie/index.adoc[Bestie documentation] for implementation status, bootstrap and configuration ownership, maintainer guidance and qualification limits.

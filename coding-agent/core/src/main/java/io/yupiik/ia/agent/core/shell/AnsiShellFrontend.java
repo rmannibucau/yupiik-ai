@@ -26,6 +26,8 @@ import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
 import io.yupiik.ia.agent.core.context.ContextCompression;
 import io.yupiik.ia.agent.core.context.MarkdownFence;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.util.OpenBrowser;
@@ -35,6 +37,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -45,6 +49,11 @@ import java.util.function.Function;
  * {@link CliVerbosity}.
  */
 public class AnsiShellFrontend implements ShellFrontend {
+    // Intentionally spans turns/replays: children can finish after the parent's turn ends.
+    private final SubagentLifecycle subagentLifecycle = new SubagentLifecycle();
+    private final Stdout stdout;
+    private final Stderr stderr;
+
     private static final int DIFF_MAX_LINES = 5;
 
     private final MarkdownColorizer colorizer;
@@ -61,7 +70,49 @@ public class AnsiShellFrontend implements ShellFrontend {
     private String thinkingPrefix = "";
     private String answerPrefix = "";
     private final TurnStats stats = new TurnStats();
+    private SubagentOutputMode subagentOutput = SubagentOutputMode.SEPARATE;
+    private final SubagentFeedbackBuffer childFeedback =
+            new SubagentFeedbackBuffer(this::feedbackLabel, this::renderChildBlock);
+
+    /** Selects command-local append-only presentation, without registering a slash command. */
+    public void subagentOutput(final SubagentOutputMode mode) {
+        eventLock.lock();
+        try {
+            childFeedback.flushAll();
+            subagentOutput = Objects.requireNonNull(mode, "mode");
+        } finally {
+            eventLock.unlock();
+        }
+    }
+
+    private void renderChildBlock(final SubagentFeedbackBuffer.Block block) {
+        stopSpinner();
+        closeThinkingRound();
+        ensureStderrNewline();
+        final var heading = subagentPrefix(block.event()) + (block.label().isBlank() ? "" : block.label() + " ")
+                + block.kind() + ":\n";
+        final var buffer = new StreamTextBuffer(colorizer::colorizeLine);
+        buffer.bindCompression(compression);
+        final var body = buffer.append(block.text()) + buffer.flush();
+        // A whole attributed block uses a single write through the prompt-aware sink.
+        printErr(heading + ("thinking".equals(block.kind()) ? MarkdownColorizer.thinking(body) : body));
+    }
+
     private volatile Function<Long, String> feedbackLabel;
+    private volatile BiFunction<AgentEvent, Long, String> eventFeedbackLabel;
+
+    /** Resolves the actor as well as the captured feedback/lifecycle time. */
+    public void eventFeedbackLabel(final BiFunction<AgentEvent, Long, String> renderer) {
+        eventFeedbackLabel = renderer;
+    }
+
+    private String feedbackLabel(final AgentEvent event, final Long at) {
+        final var renderer = eventFeedbackLabel;
+        if (renderer != null) {
+            return renderer.apply(event, at);
+        }
+        return feedbackLabel == null ? "" : feedbackLabel.apply(at);
+    }
 
     public void feedbackLabel(final Function<Long, String> renderer) {
         feedbackLabel = renderer;
@@ -106,7 +157,9 @@ public class AnsiShellFrontend implements ShellFrontend {
      */
     private final ReentrantLock spinnerLock = new ReentrantLock();
 
-    private final ArrayDeque<AgentEvent> pendingEvents = new ArrayDeque<>();
+    private final ArrayDeque<PendingEvent> pendingEvents = new ArrayDeque<>();
+
+    private record PendingEvent(AgentEvent event, long generation) {}
     /** Guards {@link #pendingEvents}, {@link #suspended} and the suspension bookkeeping flags. */
     private final ReentrantLock pendingLock = new ReentrantLock();
 
@@ -139,7 +192,7 @@ public class AnsiShellFrontend implements ShellFrontend {
      * The single write path for every chunk this frontend renders: it routes
      * through jline's {@code printAbove} while a prompt is live and writes to
      * the raw streams otherwise, atomically with the read lifecycle. Never
-     * {@code null} - {@code null} is normalized to {@link PromptOutput#raw()}
+     * {@code null} - {@code null} is normalized to {@link PromptOutput#raw(Stdout, Stderr)}
      * so no caller needs a fallback branch.
      */
     private final PromptOutput promptOutput;
@@ -156,8 +209,21 @@ public class AnsiShellFrontend implements ShellFrontend {
             final CliVerbosity verbosity,
             final boolean tty,
             final boolean showThinking,
-            final ToolOutputVisibility showToolOutput) {
-        this(colorizer, secretRedactor, symbols, presenter, verbosity, tty, showThinking, showToolOutput, null);
+            final ToolOutputVisibility showToolOutput,
+            final Stdout stdout,
+            final Stderr stderr) {
+        this(
+                colorizer,
+                secretRedactor,
+                symbols,
+                presenter,
+                verbosity,
+                tty,
+                showThinking,
+                showToolOutput,
+                null,
+                stdout,
+                stderr);
     }
 
     public AnsiShellFrontend(
@@ -169,7 +235,11 @@ public class AnsiShellFrontend implements ShellFrontend {
             final boolean tty,
             final boolean showThinking,
             final ToolOutputVisibility showToolOutput,
-            final PromptOutput promptOutput) {
+            final PromptOutput promptOutput,
+            final Stdout stdout,
+            final Stderr stderr) {
+        this.stdout = stdout;
+        this.stderr = stderr;
         this.colorizer = colorizer;
         this.secretRedactor = secretRedactor;
         this.symbols = symbols;
@@ -178,12 +248,52 @@ public class AnsiShellFrontend implements ShellFrontend {
         this.tty = tty;
         this.showThinking = showThinking;
         this.showToolOutput = showToolOutput;
-        this.promptOutput = promptOutput == null ? PromptOutput.raw() : promptOutput;
+        this.promptOutput = promptOutput == null ? PromptOutput.raw(stdout, stderr) : promptOutput;
         this.textBuffer = new StreamTextBuffer(line -> answerPrefix + colorizer.colorizeLine(line));
     }
 
     public TurnStats stats() {
         return stats;
+    }
+
+    @Override
+    public Consumer<AgentEvent> bindSession(final String sessionId) {
+        eventLock.lock();
+        try {
+            childFeedback.flushAll();
+            subagentLifecycle.reset();
+            final var generation = subagentLifecycle.generation();
+            return event -> {
+                eventLock.lock();
+                try {
+                    if (generation == subagentLifecycle.generation() && sessionId.equals(event.sessionId())) {
+                        applyEvent(event, generation);
+                    }
+                } finally {
+                    eventLock.unlock();
+                }
+            };
+        } finally {
+            eventLock.unlock();
+        }
+    }
+
+    /** Releases a session's lifecycle tuples and fences queued and future late events for it. */
+    @Override
+    public void disposeSession(final String sessionId) {
+        pendingLock.lock();
+        try {
+            pendingEvents.removeIf(pending -> sessionId.equals(pending.event().sessionId()));
+        } finally {
+            pendingLock.unlock();
+        }
+        eventLock.lock();
+        try {
+            childFeedback.flushSession(sessionId);
+            subagentLifecycle.disposeSession(sessionId);
+        } finally {
+            eventLock.unlock();
+        }
     }
 
     @Override
@@ -319,6 +429,16 @@ public class AnsiShellFrontend implements ShellFrontend {
         }
     }
 
+    @Override
+    public boolean supportsHtmlPreview() {
+        return true;
+    }
+
+    @Override
+    public void renderHtmlPreview(final java.nio.file.Path file, final String html) {
+        OpenBrowser.open(file.toUri().toString());
+    }
+
     public Symbols symbols() {
         return symbols;
     }
@@ -434,7 +554,7 @@ public class AnsiShellFrontend implements ShellFrontend {
 
     /** Resumes rendering and replays the events buffered while suspended. */
     public void resumeOutput() {
-        final List<AgentEvent> queued;
+        final List<PendingEvent> queued;
         final boolean turnEnded;
         final boolean separate;
         pendingLock.lock();
@@ -443,7 +563,8 @@ public class AnsiShellFrontend implements ShellFrontend {
             pendingEvents.clear();
             suspended = false;
             turnEnded = queued.stream()
-                    .anyMatch(e -> e instanceof AgentEvent.TurnDone || e instanceof AgentEvent.TurnCancelled);
+                    .anyMatch(e ->
+                            e.event() instanceof AgentEvent.TurnDone || e.event() instanceof AgentEvent.TurnCancelled);
             separate = pendingInteractionSeparation;
             pendingInteractionSeparation = false;
         } finally {
@@ -452,7 +573,7 @@ public class AnsiShellFrontend implements ShellFrontend {
         if (tty && separate) {
             println();
         }
-        queued.forEach(this::onEvent);
+        queued.forEach(pending -> applyEvent(pending.event(), pending.generation()));
         // Restart the thinking spinner only when the turn is still genuinely
         // active and no buffered event ended it: an unconditional restart here
         // would otherwise leave the spinner spinning forever over the freshly
@@ -525,6 +646,7 @@ public class AnsiShellFrontend implements ShellFrontend {
         stopSpinner();
         eventLock.lock();
         try {
+            childFeedback.flushAvailable();
             if (showToolOutput.shown() && verbosity != CliVerbosity.COMPACT) {
                 for (final var call : toolCalls.active()) {
                     final var rest = call.flush();
@@ -537,16 +659,20 @@ public class AnsiShellFrontend implements ShellFrontend {
             eventLock.unlock();
         }
         print(textBuffer.flush());
-        System.out.flush();
-        System.err.flush();
+        stdout.stream().flush();
+        stderr.stream().flush();
     }
 
     @Override
     public void onEvent(final AgentEvent event) {
+        applyEvent(event, subagentLifecycle.generation());
+    }
+
+    private void applyEvent(final AgentEvent event, final long generation) {
         pendingLock.lock();
         try {
             if (suspended) {
-                pendingEvents.add(event);
+                pendingEvents.add(new PendingEvent(event, generation));
                 return;
             }
         } finally {
@@ -555,20 +681,43 @@ public class AnsiShellFrontend implements ShellFrontend {
         // one event at a time: the parent turn and its sub-agents emit concurrently
         eventLock.lock();
         try {
-            renderEvent(event, subagentPrefix(event));
+            if (generation == subagentLifecycle.generation()) {
+                renderEvent(event, subagentPrefix(event));
+            }
         } finally {
             eventLock.unlock();
         }
     }
 
     private void renderEvent(final AgentEvent event, final String prefix) {
-        if (event instanceof AgentEvent.FeedbackStarted started) {
-            if (feedbackLabel != null && ("text".equals(started.kind()) || showThinking)) {
+        if (!subagentLifecycle.accept(event)) {
+            return;
+        }
+        if (subagentOutput == SubagentOutputMode.GROUPED && childFeedback.accept(event, showThinking)) {
+            return;
+        }
+        if (event instanceof AgentEvent.SubagentInvocationChanged changed) {
+            stopSpinner();
+            closeThinkingRound();
+            final var label = feedbackLabel(event, changed.occurredAt());
+            final var line = prefix + (label.isBlank() ? "" : label + " ") + "[subagent] " + changed.state()
+                    + " (invocation " + changed.invocation()
+                    + ", " + (changed.resumable() ? "resumable" : "not resumable") + ")"
+                    + (changed.summary() == null ? "" : ": " + ConversationTranscript.firstLine(changed.summary()));
+            printlnErr(
+                    "failed".equals(changed.state())
+                            ? MarkdownColorizer.error(line)
+                            : "succeeded".equals(changed.state())
+                                    ? MarkdownColorizer.success(line)
+                                    : MarkdownColorizer.status(line));
+        } else if (event instanceof AgentEvent.FeedbackStarted started) {
+            if ((feedbackLabel != null || eventFeedbackLabel != null)
+                    && ("text".equals(started.kind()) || showThinking)) {
                 stopSpinner();
                 print(textBuffer.flush());
                 textBuffer.reset();
                 closeThinkingRound();
-                final var heading = prefix + feedbackLabel.apply(started.startedAt());
+                final var heading = prefix + feedbackLabel(event, started.startedAt());
                 if ("thinking".equals(started.kind())) {
                     printlnErr(MarkdownColorizer.thinking(heading));
                 } else {
@@ -708,24 +857,20 @@ public class AnsiShellFrontend implements ShellFrontend {
             closeThinkingRound();
             printlnErr(
                     MarkdownColorizer.status(prefix + "[subagent] started: " + ConversationTranscript.firstLine(task)));
-        } else if (event
-                instanceof
-                AgentEvent.SubagentCompleted(
-                        String summary,
-                        boolean success,
-                        boolean cancelled,
-                        String sessionId,
-                        String subagentId,
-                        String subagentName,
-                        String model,
-                        var _)) {
+        } else if (event instanceof AgentEvent.SubagentCompleted completed) {
             stopSpinner();
             closeThinkingRound();
+            final var summary = completed.summary();
+            final var success = completed.success();
+            final var cancelled = completed.cancelled();
+            final var model = completed.model();
             final var state = success ? "completed" : cancelled ? "cancelled" : "failed";
             final var modelSuffix = model == null || model.isBlank() ? "" : " (" + model + ")";
             final var detail =
                     summary == null || summary.isBlank() ? "" : " — " + ConversationTranscript.firstLine(summary);
-            final var line = prefix + "[subagent] " + state + modelSuffix + detail;
+            final var label = feedbackLabel(event, completed.occurredAt());
+            final var line =
+                    prefix + (label.isBlank() ? "" : label + " ") + "[subagent] " + state + modelSuffix + detail;
             if (success) {
                 printlnErr(MarkdownColorizer.success(line));
             } else if (cancelled) {
@@ -755,85 +900,8 @@ public class AnsiShellFrontend implements ShellFrontend {
     }
 
     private String subagentPrefix(final AgentEvent event) {
-        String subagentId = null;
-        String subagentName = null;
-        if (event instanceof AgentEvent.TextDelta(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.TextReset(var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ThinkingDelta(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ToolStarted(var _, var _, var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ToolStream(var _, var _, var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof
-                AgentEvent.ToolFinished(var _, var _, var _, var _, var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.ToolDiagnostic t) {
-            subagentId = t.subagentId();
-            subagentName = t.subagentName();
-        } else if (event instanceof AgentEvent.ToolFilesChanged t) {
-            subagentId = t.subagentId();
-            subagentName = t.subagentName();
-        } else if (event instanceof AgentEvent.Compacted(var _, var _, var _, String id, String name, var _, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof AgentEvent.Notice(var _, var _, var _, var _, String id, String name, var _, var _, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.Status(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.SubagentStarted(var _, var _, String id, String name, var _, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof
-                AgentEvent.SubagentCompleted(var _, var _, var _, var _, String id, String name, var _, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.Error(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof
-                AgentEvent.Pause(var _, String message, long durationMs, String _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof
-                AgentEvent.TurnMetrics(
-                        var _,
-                        var _,
-                        var _,
-                        var _,
-                        var _,
-                        var _,
-                        var _,
-                        var _,
-                        String id,
-                        String name,
-                        var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event instanceof AgentEvent.TurnDone(var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        } else if (event
-                instanceof
-                AgentEvent.ToolTimingEvent(var _, var _, var _, var _, var _, String id, String name, var _)) {
-            subagentId = id;
-            subagentName = name;
-        }
+        final var subagentId = event.subagentId();
+        final var subagentName = event.subagentName();
         if (subagentId != null) {
             final var displayName =
                     subagentName != null ? subagentName : subagentId.substring(0, Math.min(8, subagentId.length()));

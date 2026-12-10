@@ -40,6 +40,8 @@ import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
+import io.yupiik.ia.agent.core.sandbox.Sandbox;
+import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
@@ -52,8 +54,9 @@ import io.yupiik.ia.agent.core.tools.builtin.BashTool;
 import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -63,6 +66,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Assumptions;
@@ -83,6 +87,138 @@ class SubagentWorkingDirectoryTest {
     class Configured {
         @TempDir
         static Path tmp;
+
+        @Test
+        void failedChildStartupClosesOnlyOwnedSandbox(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration configuration) throws Exception {
+            final var root = Files.createDirectories(tmp.resolve("child-startup"));
+            final var providers = new ProviderManager(configuration, mapper);
+            for (final var owned : List.of(false, true)) {
+                final var closed = new AtomicBoolean();
+                final var policy = owned
+                        ? new TaskSandboxPolicy(
+                                "startup-test",
+                                AgentMode.PLAN,
+                                root,
+                                root,
+                                Files.createTempDirectory(
+                                        Files.createDirectories(tmp.resolve("scratch-root")), "child-scratch-"),
+                                Set.of(),
+                                List.of(),
+                                List.of(),
+                                false)
+                        : null;
+                final Sandbox boundary = new Sandbox() {
+                    @Override
+                    public Sandbox approvalView(final PermissionService permissions) {
+                        return this;
+                    }
+
+                    @Override
+                    public TaskSandboxPolicy taskPolicy() {
+                        return policy;
+                    }
+
+                    @Override
+                    public boolean enabled() {
+                        return false;
+                    }
+
+                    @Override
+                    public Path tempDir() {
+                        return root;
+                    }
+
+                    @Override
+                    public void requireRead(final Path path) {}
+
+                    @Override
+                    public void requireWrite(final Path path) {}
+
+                    @Override
+                    public void requireNetwork(final URI uri) {}
+
+                    @Override
+                    public void request(final String kind, final String target, final boolean write) {}
+
+                    @Override
+                    public Command launch(final ProcessBuilder builder) {
+                        throw new AssertionError("No command");
+                    }
+
+                    @Override
+                    public void revoke() {}
+
+                    @Override
+                    public void close() {
+                        closed.set(true);
+                    }
+                };
+                final var bus = new SubagentDeliveryBus() {
+                    @Override
+                    public void open(final String id) {
+                        throw new IllegalStateException("startup rejected");
+                    }
+                };
+                final var registry = new SubagentRegistry(configuration, providers);
+                final var emitter = new Emitter() {
+                    @Override
+                    public <T> void emit(final T event) {}
+                };
+                final var client = new ChatClient() {
+                    @Override
+                    public Message stream(
+                            final ChatCompletionRequest request,
+                            final Consumer<PauseEvent> pause,
+                            final Consumer<LlmStreamEvent> delta,
+                            final BooleanSupplier cancelled) {
+                        throw new AssertionError("No model dispatch");
+                    }
+                };
+                try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                    final var runner = new SubagentRunner(
+                            bus,
+                            List.of(),
+                            client,
+                            ToolRegistry.isolated(List.of()),
+                            new ToolExecutionService(configuration, emitter, List.of()),
+                            configuration,
+                            null,
+                            new MemoryStore(configuration),
+                            emitter,
+                            mapper,
+                            null,
+                            providers,
+                            null,
+                            new AgentProvider(configuration),
+                            new TodoPromptResolver(),
+                            null,
+                            Clock.systemUTC(),
+                            executor,
+                            registry,
+                            new PrecisionDurationMarkerProvider(),
+                            new BackoffSleeper(),
+                            null,
+                            null);
+                    final var state = registry.start(new AgentRunSpec(
+                                    "startup-parent", "Never dispatched", null, null, null, 1, Set.of(), Set.of()))
+                            .orElseThrow();
+                    runner.runAsync(
+                            state,
+                            new InMemorySessionStore(Clock.systemUTC()),
+                            new SnapshotStore(configuration),
+                            new InMemoryTodoStore(),
+                            ToolContext.empty(root, boundary),
+                            () -> false);
+                    state.awaitResult();
+                    assertFalse(state.result().success());
+                    assertTrue(
+                            state.result().error().contains("startup rejected"),
+                            state.result().error());
+                    assertEquals(owned, closed.get(), "Only a task-owned sandbox may be closed by the child");
+                }
+            }
+        }
 
         @Test
         void childrenInheritSessionRootsWithoutChangingSharedServices(
@@ -178,6 +314,8 @@ class SubagentWorkingDirectoryTest {
             final var clock = Clock.systemUTC();
             try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 final var runner = new SubagentRunner(
+                        new SubagentDeliveryBus(),
+                        List.of(),
                         client,
                         toolRegistry,
                         executions,

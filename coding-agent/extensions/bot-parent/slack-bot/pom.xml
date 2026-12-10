@@ -15,6 +15,12 @@
   </properties>
   <dependencies>
     <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>testing</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
       <groupId>io.yupiik.fusion</groupId>
       <artifactId>fusion-testing</artifactId>
       <scope>test</scope>
@@ -117,7 +123,6 @@
         <slack-bot.images.goal>dockerBuild</slack-bot.images.goal>
         <slack-bot.controller.image>yca-slack-controller:local</slack-bot.controller.image>
         <slack-bot.agent.image>yca-slack-agent:local</slack-bot.agent.image>
-        <slack-bot.services.image>yca-services:local</slack-bot.services.image>
         <slack-bot.egress.image>yca-egress:local</slack-bot.egress.image>
       </properties>
       <build>
@@ -143,11 +148,6 @@
                     <requireProperty>
                       <property>slack-bot.agent.base-image</property>
                       <message>Supply an operator-vetted credential-free JDK 25 and development toolchain base, pinned by sha256 digest.</message>
-                      <regex>[^\s]+@sha256:[a-f0-9]{64}</regex>
-                    </requireProperty>
-                    <requireProperty>
-                      <property>slack-bot.services.base-image</property>
-                      <message>Supply an operator-vetted JDK/JRE 25 services base, pinned by sha256 digest.</message>
                       <regex>[^\s]+@sha256:[a-f0-9]{64}</regex>
                     </requireProperty>
                     <requireProperty>
@@ -216,33 +216,6 @@
                     <tar>${project.build.directory}/jib-agent-image.tar</tar>
                     <digest>${project.build.directory}/jib-agent-image.digest</digest>
                     <imageId>${project.build.directory}/jib-agent-image.id</imageId>
-                  </outputPaths>
-                </configuration>
-              </execution>
-              <execution>
-                <id>services-image</id>
-                <goals>
-                  <goal>${slack-bot.images.goal}</goal>
-                </goals>
-                <phase>package</phase>
-                <configuration>
-                  <from>
-                    <image>${slack-bot.services.base-image}</image>
-                  </from>
-                  <to>
-                    <image>${slack-bot.services.image}</image>
-                  </to>
-                  <container>
-                    <mainClass>io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway</mainClass>
-                    <user>10001:10001</user>
-                    <jvmFlags combine.children="append">
-                      <jvmFlag>-Xmx128m</jvmFlag>
-                    </jvmFlags>
-                  </container>
-                  <outputPaths>
-                    <tar>${project.build.directory}/jib-services-image.tar</tar>
-                    <digest>${project.build.directory}/jib-services-image.digest</digest>
-                    <imageId>${project.build.directory}/jib-services-image.id</imageId>
                   </outputPaths>
                 </configuration>
               </execution>

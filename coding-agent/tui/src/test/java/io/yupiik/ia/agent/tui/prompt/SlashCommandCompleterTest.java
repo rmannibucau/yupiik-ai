@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
@@ -174,6 +175,7 @@ class SlashCommandCompleterTest {
             Files.writeString(a.resolve("entry-a"), "a");
             Files.writeString(b.resolve("entry-b"), "b");
             final var factory = new SessionRuntimeFactory(
+                    new SubagentDeliveryBus(),
                     null,
                     null,
                     null,

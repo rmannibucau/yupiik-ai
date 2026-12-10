@@ -18,6 +18,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -36,8 +38,19 @@ import java.util.concurrent.locks.ReentrantLock;
 /** Session-owned policy, grants, process and egress lifetime; no ambient/thread-local policy. */
 public final class SessionSandbox implements Sandbox {
     private final boolean enabled;
+    private final TaskSandboxPolicy task;
+    private final SandboxConfiguration configuration;
+    private final Set<SessionSandbox> children = ConcurrentHashMap.newKeySet();
+    private volatile Set<SessionSandbox> ownerChildren;
+    private final Set<Path> childScratchReservations = ConcurrentHashMap.newKeySet();
+    private final Set<AutoCloseable> resources = ConcurrentHashMap.newKeySet();
+    private volatile boolean revoked;
+    private volatile boolean resourceCloseFailed;
+    // Proxy close currently requests shutdown but does not expose a positive tunnel-drain receipt.
+    private boolean commandEgressAttempted;
     private final SandboxPaths paths;
     private final Path scratch;
+    private final boolean ownedScratch;
     private final Path control;
     private final Path project;
     private final Path workdir;
@@ -67,15 +80,85 @@ public final class SessionSandbox implements Sandbox {
             final Path projectDir,
             final PermissionService permissions,
             final Path tempDir) {
+        this(configuration, workdir, projectDir, permissions, tempDir, null, false);
+    }
+
+    /** Allocates ordinary session scratch; only the returned owner (not its approval views) removes it. */
+    public static SessionSandbox forSession(
+            final SandboxConfiguration configuration,
+            final Path configuredWorkdir,
+            final Path projectDir,
+            final PermissionService permissions,
+            final String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        final var base = tempDirFor(configuredWorkdir);
+        final Path allocated;
+        try {
+            // The shared base is never exposed as ${tempdir}. Reject symlinked ancestors before
+            // creating anything, and require private, user-owned allocation directories.
+            for (var ancestor = base; ancestor != null; ancestor = ancestor.getParent()) {
+                if (Files.isSymbolicLink(ancestor)) {
+                    throw new IOException("Symlink in sandbox scratch base: " + ancestor);
+                }
+            }
+            secureDirectory(base.getParent());
+            secureDirectory(base);
+            allocated = Files.createTempDirectory(
+                    base,
+                    "session-" + identityId(sessionId) + "-",
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        } catch (final IOException error) {
+            throw new IllegalStateException("Cannot allocate private session scratch", error);
+        }
+        try {
+            return new SessionSandbox(configuration, configuredWorkdir, projectDir, permissions, allocated, null, true);
+        } catch (final RuntimeException | Error failure) {
+            deletePrivateTree(allocated);
+            throw failure;
+        }
+    }
+
+    /** Mandatory headless boundary. The supplied root must already contain profile-specific defaults and owner denies. */
+    public SessionSandbox(
+            final SandboxConfiguration root, final PermissionService permissions, final TaskSandboxPolicy task) {
+        this(
+                new SandboxPolicyResolver().resolve(root, task),
+                task.taskDirectory(),
+                task.workspace(),
+                permissions,
+                task.scratch(),
+                task,
+                false);
+    }
+
+    private SessionSandbox(
+            final SandboxConfiguration configuration,
+            final Path workdir,
+            final Path projectDir,
+            final PermissionService permissions,
+            final Path tempDir,
+            final TaskSandboxPolicy task,
+            final boolean ownedScratch) {
         Objects.requireNonNull(configuration, "sandbox configuration");
+        this.configuration = configuration;
+        this.task = task;
+        this.ownedScratch = ownedScratch;
+        if (task != null) {
+            validateRepository();
+        }
         this.permissions = Objects.requireNonNull(permissions, "permissions");
+        if (task != null) {
+            permissions.constrain(new ExecutionConstraints(task.scopeId(), task.mode(), task.tools()));
+        }
         this.project = projectDir;
         this.workdir = workdir.toAbsolutePath().normalize();
         enabled = configuration.enabled();
         helperExecutable = Objects.requireNonNull(configuration.helper().executable(), "helper.executable");
         experimentalMacOs = configuration.macOs().experimental();
         environment = Objects.requireNonNull(configuration.environment(), "environment");
-        socketBridges = List.copyOf(configuration.unix().socketBridges());
+        socketBridges = task != null && task.git() != null
+                ? List.of(task.git().bridge())
+                : List.copyOf(configuration.unix().socketBridges());
         scratch = Objects.requireNonNull(tempDir, "tempDir").toAbsolutePath().normalize();
         final var fs = configuration.filesystem();
         paths = new SandboxPaths(
@@ -121,9 +204,10 @@ public final class SessionSandbox implements Sandbox {
 
     private boolean enabled(final PermissionService approvalPermissions) {
         // A borrowed view may narrow, but must never widen, its owner's boundary.
-        return enabled
-                && (permissions.permissionMode() != PermissionMode.FULL_YOLO
-                        || approvalPermissions.permissionMode() != PermissionMode.FULL_YOLO);
+        return task != null
+                || enabled
+                        && (permissions.permissionMode() != PermissionMode.FULL_YOLO
+                                || approvalPermissions.permissionMode() != PermissionMode.FULL_YOLO);
     }
 
     @Override
@@ -183,6 +267,9 @@ public final class SessionSandbox implements Sandbox {
             ensureOpen();
             if (!enabled(approvalPermissions)) {
                 return;
+            }
+            if (task != null && !new SandboxDestinations(domains).allows(uri)) {
+                throw denied("network-ceiling", uri.toString());
             }
             requestedGeneration = generation;
             domain = SandboxDestinations.host(uri) + ":" + SandboxDestinations.port(uri);
@@ -266,6 +353,9 @@ public final class SessionSandbox implements Sandbox {
             revoke();
             return;
         }
+        if (task != null) {
+            throw denied("approval-required", kind + ": " + target);
+        }
         final var requestedGeneration = currentGeneration();
         if ("filesystem".equals(kind)) {
             final var path = (Path.of(target).isAbsolute() ? Path.of(target) : project.resolve(target)).normalize();
@@ -313,6 +403,9 @@ public final class SessionSandbox implements Sandbox {
 
     private ApprovalGate.Result approve(
             final String kind, final String target, final boolean write, final PermissionService approvalPermissions) {
+        if (task != null) {
+            throw denied("approval-required", kind + ": " + target);
+        }
         final var result = approvalPermissions.approveSandbox(
                 "Open sandbox " + (write ? "read/write" : "read") + " access?",
                 kind + ": " + target + ". Tool consent and permission bypass do not grant sandbox access.",
@@ -399,6 +492,12 @@ public final class SessionSandbox implements Sandbox {
         try {
             ensureOpen();
             requestedGeneration = generation;
+            if (task != null) {
+                if (task.mode() == io.yupiik.ia.agent.core.configuration.AgentMode.PLAN) {
+                    throw denied("plan-command", builder.command().getFirst());
+                }
+                validateRepository();
+            }
             if (!enabled(approvalPermissions)) {
                 return launchUnconfined(builder);
             }
@@ -414,6 +513,7 @@ public final class SessionSandbox implements Sandbox {
                 return launchUnconfined(builder);
             }
             final var snapshot = snapshot();
+            commandEgressAttempted |= !snapshot.domains().isEmpty();
             final var reference = new AtomicReference<Command>();
             final Runnable released = () -> {
                 final var current = reference.get();
@@ -427,7 +527,16 @@ public final class SessionSandbox implements Sandbox {
                 if (linux == null) {
                     linux = new LinuxSandbox(control, helperExecutable);
                 }
-                handle = linux.launch(builder, snapshot, scratch, released, environment, socketBridges);
+                handle = linux.launch(
+                        builder,
+                        snapshot,
+                        scratch,
+                        released,
+                        commandEnvironment(),
+                        socketBridges,
+                        task != null,
+                        task,
+                        task == null ? null : task.git());
             } else if (List.of("Mac OS X", "Darwin").contains(os)) {
                 if (!experimentalMacOs) {
                     throw new IOException("Native macOS sandbox requires explicit sandbox.macOs.experimental=true; "
@@ -513,7 +622,8 @@ public final class SessionSandbox implements Sandbox {
         write.addAll(writes);
         write.addAll(onceWrites);
         final var denyWrite = new ArrayList<>(expanded.get("denyWrite"));
-        if (Files.exists(project.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) {
+        if ((task == null || !task.repositoryControl())
+                && Files.exists(project.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) {
             denyWrite.add(project.resolve(".git"));
         }
         final var rules = new java.util.HashMap<>(paths.rules());
@@ -524,7 +634,9 @@ public final class SessionSandbox implements Sandbox {
             rules.put(entry.getKey(), List.copyOf(grantedRules));
         }
         final var deniedWrites = new ArrayList<>(rules.get("denyWrite"));
-        deniedWrites.add(project.resolve(".git").toString());
+        if (task == null || !task.repositoryControl()) {
+            deniedWrites.add(project.resolve(".git").toString());
+        }
         rules.put("denyWrite", List.copyOf(deniedWrites));
         return new Snapshot(read, write, expanded.get("denyRead"), denyWrite, combinedDomains(true), Map.copyOf(rules));
     }
@@ -547,8 +659,15 @@ public final class SessionSandbox implements Sandbox {
         lock.lock();
         try {
             generation++;
+            if (task != null) {
+                revoked = true;
+            }
+            children.forEach(SessionSandbox::revoke);
+            cleanupReservations();
+            resources.forEach(this::closeResource);
+            // A close request is not completion. Registrations remain until their owner releases
+            // them (HTTP does this in its worker's finally block, after closing the exchange).
             commands.forEach(Command::close);
-            commands.clear();
             reads.clear();
             writes.clear();
             network.clear();
@@ -570,6 +689,8 @@ public final class SessionSandbox implements Sandbox {
             }
             closed = true;
             revoke();
+            children.forEach(SessionSandbox::close);
+            retireChildren();
             if (control != null) {
                 try (final var files = Files.walk(control)) {
                     files.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
@@ -583,6 +704,9 @@ public final class SessionSandbox implements Sandbox {
                     // Already removed.
                 }
             }
+            if (ownedScratch && (task == null || resourcesDrained())) {
+                deletePrivateTree(scratch);
+            }
         } finally {
             lock.unlock();
         }
@@ -590,7 +714,346 @@ public final class SessionSandbox implements Sandbox {
 
     @Override
     public Sandbox approvalView(final PermissionService approvalPermissions) {
+        if (task != null) {
+            final var childScratch = createChildScratch();
+            try {
+                final var childMode = task.mode() == io.yupiik.ia.agent.core.configuration.AgentMode.PLAN
+                                || approvalPermissions.mode() == io.yupiik.ia.agent.core.configuration.AgentMode.PLAN
+                        ? io.yupiik.ia.agent.core.configuration.AgentMode.PLAN
+                        : task.mode();
+                return child(
+                        new TaskSandboxPolicy(
+                                java.util.UUID.randomUUID().toString(),
+                                childMode,
+                                task.taskDirectory(),
+                                task.workspace(),
+                                childScratch,
+                                task.tools(),
+                                List.of(),
+                                task.allowedDomains(),
+                                task.repositoryControl()
+                                        && childMode != io.yupiik.ia.agent.core.configuration.AgentMode.PLAN,
+                                task.credentials(),
+                                task.credentialResolver(),
+                                null),
+                        approvalPermissions);
+            } catch (final java.io.UncheckedIOException error) {
+                throw new IllegalStateException("Cannot provision private child scratch", error);
+            } finally {
+                lock.lock();
+                try {
+                    cleanupReservation(childScratch);
+                } finally {
+                    lock.unlock();
+                }
+            }
+        }
         return new ApprovalView(Objects.requireNonNull(approvalPermissions, "permissions"));
+    }
+
+    @Override
+    public TaskSandboxPolicy taskPolicy() {
+        return task;
+    }
+
+    private SandboxEnvironmentConfiguration commandEnvironment() {
+        if (task == null || (task.credentials().isEmpty() && task.git() == null)) {
+            return environment;
+        }
+        // Launch holds the scope lock; resolved values never enter the retained configuration.
+        final var values = new java.util.HashMap<String, String>();
+        if (task.git() != null) {
+            values.putAll(task.git().environment());
+        }
+        for (final var grant : task.credentials()) {
+            if (values.containsKey(grant.environment())) {
+                throw new SecurityException("Credential binding conflicts with private Git environment");
+            }
+            values.put(grant.environment(), task.credentialResolver().resolve(grant));
+        }
+        return new SandboxEnvironmentConfiguration(List.of(), values);
+    }
+
+    /** Controller-owned, single-use child scratch reservation; arbitrary sibling paths are never accepted. */
+    public Path createChildScratch() {
+        lock.lock();
+        try {
+            ensureOpen();
+            if (task == null) {
+                throw new IllegalStateException("Child scratch reservations require a mandatory task scope");
+            }
+            retireChildren();
+            final var directory = Files.createTempDirectory(
+                    scratch.getParent(),
+                    "child-",
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            childScratchReservations.add(directory);
+            return directory;
+        } catch (final IOException error) {
+            throw new java.io.UncheckedIOException("Cannot provision private child scratch", error);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** A child gets independent grants/lifetime and a concrete immediate-parent ceiling. */
+    public SessionSandbox child(final TaskSandboxPolicy restriction, final PermissionService childPermissions) {
+        lock.lock();
+        var transferred = false;
+        try {
+            ensureOpen();
+            if (task == null
+                    || restriction.git() != null
+                    || !restriction.tools().stream().allMatch(task.tools()::contains)
+                    || (restriction.mode() == io.yupiik.ia.agent.core.configuration.AgentMode.BUILD
+                            && task.mode() == io.yupiik.ia.agent.core.configuration.AgentMode.PLAN)
+                    || !restriction.workspace().equals(task.workspace())
+                    || !restriction.taskDirectory().equals(task.taskDirectory())
+                    || restriction.scratch().equals(scratch)
+                    || !restriction.scratch().getParent().equals(scratch.getParent())
+                    || (restriction.repositoryControl() && !task.repositoryControl())
+                    || !task.credentials().containsAll(restriction.credentials())
+                    || (!restriction.credentials().isEmpty()
+                            && restriction.credentialResolver() != task.credentialResolver())) {
+                throw new SecurityException("Child task exceeds immediate parent authority");
+            }
+            new SandboxPolicyResolver().requireNetworkSubset(restriction.allowedDomains(), task.allowedDomains());
+            if (!childScratchReservations.contains(restriction.scratch())) {
+                throw new SecurityException("Child scratch was not freshly reserved by this immediate parent");
+            }
+            // Freeze the parent's already-expanded roots; never re-anchor its scratch to the child.
+            final var fs = configuration.filesystem();
+            final var parentRoot = new SandboxConfiguration(
+                    true,
+                    configuration.helper(),
+                    new io.yupiik.ia.agent.core.configuration.SandboxFilesystemConfiguration(
+                            fs.allowRead().stream()
+                                    .filter(p -> !p.equals(scratch.toString()))
+                                    .toList(),
+                            fs.allowWrite().stream()
+                                    .filter(p -> !p.equals(scratch.toString()))
+                                    .toList(),
+                            append(fs.denyRead(), scratch.toString()),
+                            fs.denyWrite()),
+                    configuration.network(),
+                    List.of(),
+                    configuration.macOs(),
+                    configuration.environment(),
+                    configuration.unix());
+            final var child = new SessionSandbox(
+                    new SandboxPolicyResolver().resolve(parentRoot, restriction),
+                    restriction.taskDirectory(),
+                    restriction.workspace(),
+                    childPermissions,
+                    restriction.scratch(),
+                    restriction,
+                    true);
+            child.ownerChildren = children;
+            children.add(child);
+            childScratchReservations.remove(restriction.scratch());
+            transferred = true;
+            return child;
+        } finally {
+            if (!transferred && restriction != null) {
+                cleanupReservation(restriction.scratch());
+            }
+            lock.unlock();
+        }
+    }
+
+    private void cleanupReservations() {
+        for (final var reservation : List.copyOf(childScratchReservations)) {
+            cleanupReservation(reservation);
+        }
+    }
+
+    private void cleanupReservation(final Path reservation) {
+        if (childScratchReservations.contains(reservation)) {
+            deletePrivateTree(reservation);
+            if (!Files.exists(reservation, LinkOption.NOFOLLOW_LINKS)) {
+                childScratchReservations.remove(reservation);
+            }
+        }
+    }
+
+    private void retireChildren() {
+        // Keep failed or still-running descendants as debt, never as a cancellation receipt.
+        children.removeIf(child -> {
+            child.lock.lock();
+            try {
+                return child.closed && child.resourcesDrained();
+            } finally {
+                child.lock.unlock();
+            }
+        });
+    }
+
+    private static List<String> append(final List<String> rules, final String rule) {
+        final var result = new ArrayList<>(rules);
+        result.add(rule);
+        return List.copyOf(result);
+    }
+
+    @Override
+    public AutoCloseable own(final AutoCloseable resource) {
+        lock.lock();
+        try {
+            try {
+                ensureOpen();
+            } catch (final RuntimeException failure) {
+                // A rejected registration has no owner release receipt. Closing it only requests
+                // shutdown, so this scope cannot subsequently certify positive drainage.
+                resourceCloseFailed = true;
+                closeResource(resource);
+                throw failure;
+            }
+
+            resources.add(resource);
+            return () -> {
+                lock.lock();
+                try {
+                    resources.remove(resource);
+                    if (closed) {
+                        resourcesDrained();
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            };
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void closeResource(final AutoCloseable resource) {
+        try {
+            resource.close();
+        } catch (final Exception ignored) {
+            resourceCloseFailed = true;
+            // Continue revoking the other resources; no claim of remote effect rollback.
+        }
+    }
+
+    /** Persistent mandatory scope idle proof: every derived child must be terminally drained. */
+    public boolean resourcesQuiescent() {
+        lock.lock();
+        try {
+            retireChildren();
+            return task != null
+                    && "Linux".equals(System.getProperty("os.name"))
+                    && !resourceCloseFailed
+                    && !commandEgressAttempted
+                    && commands.isEmpty()
+                    && resources.isEmpty()
+                    && childScratchReservations.isEmpty()
+                    && children.stream().allMatch(SessionSandbox::resourcesDrained);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean resourcesDrained() {
+        lock.lock();
+        try {
+            retireChildren();
+            // Linux command handles own a PID namespace and wait for its launcher on close.
+            // No such claim is made here for experimental or unknown process backends.
+            final var drained = task != null
+                    && (closed || revoked)
+                    && !resourceCloseFailed
+                    && !commandEgressAttempted
+                    && "Linux".equals(System.getProperty("os.name"))
+                    && commands.isEmpty()
+                    && resources.isEmpty()
+                    && childScratchReservations.isEmpty()
+                    && children.stream().allMatch(SessionSandbox::resourcesDrained);
+            if (drained && closed && ownedScratch) {
+                deletePrivateTree(scratch);
+                if (Files.exists(scratch, LinkOption.NOFOLLOW_LINKS)) {
+                    return false;
+                }
+                // Concurrent set removal needs no parent lock (parent -> child is the lock order).
+                final var owner = ownerChildren;
+                if (owner != null) {
+                    owner.remove(this);
+                    ownerChildren = null;
+                }
+            }
+            return drained;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private TaskSandboxDeniedException denied(final String reason, final String target) {
+        return new TaskSandboxDeniedException(task.scopeId(), reason, target);
+    }
+
+    /** Inspect metadata as data only: no git/config/helper execution in the controller. */
+    private void validateRepository() {
+        if (task == null) {
+            return;
+        }
+        final var git = task.workspace().resolve(".git");
+        try {
+            if (!Files.exists(git, LinkOption.NOFOLLOW_LINKS)) {
+                return;
+            }
+            var directory = git;
+            if (Files.isRegularFile(git, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.size(git) > 8192) {
+                    throw denied("git-indirection", git.toString());
+                }
+                final var text = Files.readString(git).strip();
+                if (!text.startsWith("gitdir: ")) {
+                    throw denied("git-indirection", git.toString());
+                }
+                directory = task.workspace().resolve(text.substring(8)).normalize();
+            }
+            requireRepositoryContained(directory);
+            validateGitMetadata(directory, false, 0);
+        } catch (final IOException error) {
+            throw new SecurityException("Cannot validate task Git metadata", error);
+        }
+    }
+
+    private void requireRepositoryContained(final Path path) {
+        if (!path.startsWith(task.workspace()) || !SandboxPaths.canonical(path).startsWith(task.workspace())) {
+            throw denied("git-indirection", path.toString());
+        }
+    }
+
+    private void validateGitMetadata(final Path directory, final boolean objects, final int depth) throws IOException {
+        requireRepositoryContained(directory);
+        if (depth > 8) {
+            throw denied("git-indirection", "Git metadata indirection is cyclic or too deep");
+        }
+        final var reference = directory.resolve(objects ? "info/alternates" : "commondir");
+        if (Files.exists(reference, LinkOption.NOFOLLOW_LINKS)) {
+            requireRepositoryContained(reference);
+            if (Files.size(reference) > 8192) {
+                throw denied("git-indirection", reference.toString());
+            }
+            for (final var line : Files.readAllLines(reference)) {
+                if (!line.isBlank()) {
+                    validateGitMetadata(directory.resolve(line).normalize(), objects, depth + 1);
+                }
+            }
+        }
+        if (!objects) {
+            validateGitMetadata(directory.resolve("objects"), true, depth + 1);
+        }
+    }
+
+    @Override
+    public void checkActive() {
+        lock.lock();
+        try {
+            ensureOpen();
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Borrows policy, grants and command lifetime; never owns the session. */
@@ -609,6 +1072,11 @@ public final class SessionSandbox implements Sandbox {
         @Override
         public boolean enabled() {
             return SessionSandbox.this.enabled(approvalPermissions);
+        }
+
+        @Override
+        public AutoCloseable own(final AutoCloseable resource) {
+            return SessionSandbox.this.own(resource);
         }
 
         @Override
@@ -653,7 +1121,9 @@ public final class SessionSandbox implements Sandbox {
     }
 
     private void ensureOpen() {
-
+        if (revoked) {
+            throw denied("revoked", task.scopeId());
+        }
         if (closed) {
             throw new IllegalStateException("Sandbox session is closed");
         }
@@ -664,13 +1134,13 @@ public final class SessionSandbox implements Sandbox {
     }
 
     private static String workspaceId(final Path workdir) {
+        return identityId(workdir.toAbsolutePath().normalize().toString());
+    }
+
+    private static String identityId(final String identity) {
         try {
             return HexFormat.of()
-                    .formatHex(MessageDigest.getInstance("SHA-256")
-                            .digest(workdir.toAbsolutePath()
-                                    .normalize()
-                                    .toString()
-                                    .getBytes(StandardCharsets.UTF_8)))
+                    .formatHex(MessageDigest.getInstance("SHA-256").digest(identity.getBytes(StandardCharsets.UTF_8)))
                     .substring(0, 24);
         } catch (final NoSuchAlgorithmException error) {
             throw new IllegalStateException(error);
@@ -693,6 +1163,34 @@ public final class SessionSandbox implements Sandbox {
         }
     }
 
+    private static void deletePrivateTree(final Path directory) {
+        // Descriptor-relative operations prevent a replaced child/symlink from redirecting
+        // recursive cleanup outside this leaf. Fail closed on filesystems without this support.
+        try (final var parent = Files.newDirectoryStream(directory.getParent())) {
+            if (parent instanceof SecureDirectoryStream<Path> secure) {
+                deletePrivateEntry(secure, directory.getFileName());
+            }
+        } catch (final IOException ignored) {
+            // Never broaden deletion to the shared base if private cleanup is unavailable.
+        }
+    }
+
+    private static void deletePrivateEntry(final SecureDirectoryStream<Path> parent, final Path name)
+            throws IOException {
+        final var attributes = parent.getFileAttributeView(
+                        name, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes();
+        if (attributes.isDirectory()) {
+            try (final var children = parent.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
+                for (final var child : children) {
+                    deletePrivateEntry(children, child.getFileName());
+                }
+            }
+            parent.deleteDirectory(name);
+        } else {
+            parent.deleteFile(name);
+        }
+    }
     /** Immutable per-command capability snapshot; changes never widen a running command. */
     public record Snapshot(
             List<Path> read,

@@ -22,6 +22,8 @@ import io.yupiik.ia.agent.core.codegraph.GraphModel;
 import io.yupiik.ia.agent.core.codegraph.GraphStore;
 import io.yupiik.ia.agent.core.codegraph.JavaGraphParser;
 import io.yupiik.ia.agent.core.codegraph.index.GraphToIndex;
+import io.yupiik.ia.agent.core.io.StandardStreamsProducer;
+import io.yupiik.ia.agent.core.io.Stderr;
 import java.io.DataOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,16 +58,17 @@ public final class StructuralCodeGraphHelperMain {
     }
 
     static void main(final String[] args) {
-        final int code = run(args);
+        // This standalone child JVM has no Fusion container; wire only its process boundary.
+        final int code = run(args, new StandardStreamsProducer().stderr());
         if (code != 0) {
             System.exit(code);
         }
     }
 
     /** Testable body; returns exit code (0 = ok). */
-    static int run(final String[] args) {
+    static int run(final String[] args, final Stderr stderr) {
         if (args.length < 2) {
-            System.err.println("usage: <out.bin> <file>...");
+            stderr.stream().println("usage: <out.bin> <file>...");
             return 2;
         }
         final Path out = Path.of(args[0]);
@@ -94,7 +97,7 @@ public final class StructuralCodeGraphHelperMain {
             }
             return 0;
         } catch (final Throwable t) {
-            t.printStackTrace(System.err);
+            t.printStackTrace(stderr.stream());
             return 1;
         }
     }

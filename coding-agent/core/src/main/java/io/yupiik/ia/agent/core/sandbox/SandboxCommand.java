@@ -14,6 +14,7 @@ public final class SandboxCommand implements Sandbox.Command {
     private final Runnable cleanup;
     private final ReentrantLock closeLock = new ReentrantLock();
     private boolean closed;
+    private Throwable cleanupFailure;
 
     public SandboxCommand(final Process process, final Runnable cleanup) {
         this.process = process;
@@ -32,10 +33,20 @@ public final class SandboxCommand implements Sandbox.Command {
         var interrupted = false;
         try {
             if (closed) {
+                if (cleanupFailure != null) {
+                    if (cleanupFailure instanceof RuntimeException failure) {
+                        throw failure;
+                    }
+                    throw (Error) cleanupFailure;
+                }
                 return;
             }
             final var descendants = process.descendants().toList();
-            process.destroyForcibly();
+            // Natural-exit cleanup must not destroy an already terminated Process: some JDK
+            // implementations close its buffered stdout/stderr, racing the caller's final drain.
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
             descendants.reversed().forEach(ProcessHandle::destroyForcibly);
             for (; ; ) {
                 try {
@@ -46,7 +57,12 @@ public final class SandboxCommand implements Sandbox.Command {
                 }
             }
             closed = true;
-            cleanup.run();
+            try {
+                cleanup.run();
+            } catch (final RuntimeException | Error failure) {
+                cleanupFailure = failure;
+                throw failure;
+            }
         } finally {
             closeLock.unlock();
             if (interrupted) {

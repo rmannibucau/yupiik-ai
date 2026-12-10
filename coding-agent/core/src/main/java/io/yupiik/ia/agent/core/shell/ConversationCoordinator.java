@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.core.shell;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import java.util.function.Consumer;
 
 /**
  * Single owner of the shared conversation state: it folds agent events into
@@ -32,9 +33,14 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 public class ConversationCoordinator {
     private final ConversationTranscript transcript = new ConversationTranscript();
     private final TurnStats stats = new TurnStats();
+    private ShellEnv owner;
+    private Consumer<AgentEvent> sink;
 
-    public void onEvent(@OnEvent final AgentEvent event) {
-        transcript.onEvent(event);
+    public synchronized void onEvent(@OnEvent final AgentEvent event) {
+        if (owner == null || !owner.session().sessionId().equals(event.sessionId())) {
+            return;
+        }
+        sink.accept(event);
         if (event instanceof final AgentEvent.UsageUpdated usage) {
             stats.recordUsage(usage);
         } else if (event instanceof final AgentEvent.TurnMetrics metrics) {
@@ -44,18 +50,26 @@ public class ConversationCoordinator {
         }
     }
 
-    public void onRegistered(@OnEvent final ShellRegistered event) {
-        reset();
+    public synchronized void onRegistered(@OnEvent final ShellRegistered event) {
+        if (event.env() != null && event.env().transcript() == transcript) {
+            owner = event.env();
+            reset();
+        }
     }
 
-    public void onUnregistered(@OnEvent final ShellUnregistered event) {
-        reset();
+    public synchronized void onUnregistered(@OnEvent final ShellUnregistered event) {
+        if (owner != null && owner.equals(event.env())) {
+            transcript.disposeSession(owner.session().sessionId());
+            owner = null;
+            reset();
+        }
     }
 
-    /** Clears the transcript and every stat counter. */
-    public void reset() {
+    /** Clears the transcript and every stat counter, rebinding the active owner to the new generation. */
+    public synchronized void reset() {
         transcript.reset();
         stats.reset();
+        sink = owner == null ? null : transcript.eventSink();
     }
 
     public ConversationTranscript transcript() {

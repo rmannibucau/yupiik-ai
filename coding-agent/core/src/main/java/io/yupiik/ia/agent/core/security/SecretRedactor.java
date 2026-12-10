@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -54,7 +55,8 @@ public class SecretRedactor {
     private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9._~+/=:@-]{4,}");
 
     private static final Pattern PEM_BLOCK = Pattern.compile(
-            "(-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY(?: BLOCK)?-----)([\\s\\S]*?)(-----END (?:[A-Z ]+ )?PRIVATE KEY(?: BLOCK)?-----)");
+            "(-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY(?: BLOCK)?-----)([\\s\\S]*?)(-----END (?:[A-Z ]+ )?PRIVATE KEY(?:"
+                    + " BLOCK)?-----)");
 
     private final SecretRegistry registry;
     private final SecretVault vault;
@@ -76,7 +78,8 @@ public class SecretRedactor {
 
     public void onOutbound(@OnEvent @Order(100) final OutboundLlmRequest event) {
         final var mode = modeFor(event.sessionId());
-        if (mode == null || mode == SecretRedactionMode.PASSTHROUGH) {
+        if ((mode == null || mode == SecretRedactionMode.PASSTHROUGH)
+                && (registry == null || registry.mandatoryValues().isEmpty())) {
             return; // disabled or per-session passthrough: send raw
         }
         final var messages = event.messages();
@@ -125,7 +128,7 @@ public class SecretRedactor {
                 calls = nc;
             }
         }
-        final var changed = !content.equals(msg.content()) || calls != msg.toolCalls();
+        final var changed = !Objects.equals(content, msg.content()) || calls != msg.toolCalls();
         if (changed) {
             out.add(new Message(msg.role(), content, msg.name(), calls, msg.toolCallId(), msg.others()));
         } else {
@@ -155,15 +158,30 @@ public class SecretRedactor {
      * request boundaries.
      */
     public String redact(final String text, final String sessionId) {
+        final var protectedText = redactMandatory(text);
         final var mode = modeFor(sessionId);
-        if (text == null || text.isBlank() || mode == null || mode == SecretRedactionMode.PASSTHROUGH) {
-            return text;
+        if (protectedText == null
+                || protectedText.isBlank()
+                || mode == null
+                || mode == SecretRedactionMode.PASSTHROUGH) {
+            return protectedText;
         }
-        String out = redactHarvested(text, sessionId);
+        String out = redactHarvested(protectedText, sessionId);
         out = redactCustomPatterns(out, sessionId);
         out = redactPem(out, sessionId);
         out = redactTokens(out, sessionId);
         return out;
+    }
+
+    private String redactMandatory(final String text) {
+        if (text == null || registry == null) {
+            return text;
+        }
+        var result = text;
+        for (final var value : registry.mandatoryValues()) {
+            result = result.replace(value, "[REDACTED]");
+        }
+        return result;
     }
 
     /** Restores only provenance-registry fakes found in {@code text}. */
@@ -193,7 +211,8 @@ public class SecretRedactor {
 
     public boolean enabled() {
         final var mode = mode();
-        return mode != null && mode != SecretRedactionMode.PASSTHROUGH;
+        return registry != null && !registry.mandatoryValues().isEmpty()
+                || mode != null && mode != SecretRedactionMode.PASSTHROUGH;
     }
 
     public SecretRedactionMode mode() {
@@ -204,7 +223,7 @@ public class SecretRedactor {
 
     /** Effective mode for a session: per-session override first, then the global config default. */
     public SecretRedactionMode modeFor(final String sessionId) {
-        if (sessionModes != null) {
+        if (sessionModes != null && sessionId != null && !sessionId.isBlank()) {
             final var perSession = sessionModes.of(sessionId);
             if (perSession != null) {
                 return perSession;
@@ -215,6 +234,26 @@ public class SecretRedactor {
 
     public SecretRegistry registry() {
         return registry;
+    }
+
+    /** Releases only the owning session's ephemeral provenance and mode override. */
+    public void closeSession(final String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        if (vault != null) {
+            vault.clear(sessionId);
+        }
+        if (sessionModes != null) {
+            sessionModes.clear(sessionId);
+        }
+    }
+
+    /** Authorize restoration only for placeholders in history explicitly passed to this child. */
+    public void inheritHistory(final String parentSessionId, final String childSessionId, final String history) {
+        if (vault != null) {
+            vault.inheritHistory(parentSessionId, childSessionId, history);
+        }
     }
 
     /* ---------------- internals ---------------- */

@@ -29,5 +29,7 @@ public record ConcurrencyCapabilities(
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Share the provider concurrency budget across the yca processes of this machine using file leases under the storage home, so several sessions honour one account-wide limit instead of multiplying it. Requires a local POSIX filesystem (record locks are unreliable on NFS/CIFS) and an explicit maxConcurrent > 0 for the provider or yca.llm; when the filesystem refuses the locks the gate silently degrades to a per-process budget.")
+                        "Share the provider's request limit across YCA processes on this machine. Off by default. Requires a"
+                                + " positive provider or yca.llm.maxConcurrent limit and a storage directory on a local filesystem that"
+                                + " supports POSIX record locks. If locking is unavailable, each process enforces its own limit.")
         boolean useFileLock) {}

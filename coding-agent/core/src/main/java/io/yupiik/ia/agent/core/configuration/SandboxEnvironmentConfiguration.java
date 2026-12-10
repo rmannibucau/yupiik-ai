@@ -15,17 +15,19 @@ import java.util.Map;
 public record SandboxEnvironmentConfiguration(
         @Property(
                 defaultValue = "java.util.List.of()",
-                documentation = "Exact ambient variable names to inherit when present. Launcher-owned variables are"
-                        + " forbidden.")
+                documentation =
+                        "Exact names of variables to copy from the parent process when present. Defaults to none. Variables reserved by "
+                                + "the launcher cannot be inherited.")
         List<String> inherit,
 
         @Property(
                 defaultValue = "java.util.Map.of()",
-                documentation = "Literal command environment values, overriding explicit inheritance. No"
-                        + " interpolation; launcher-owned variables are forbidden.")
+                documentation =
+                        "Literal variable values to set for the command, overriding inherited values with the same name. Defaults to "
+                                + "none. No substitution is performed; variables reserved by the launcher cannot be set.")
         Map<String, String> set) {
     public SandboxEnvironmentConfiguration {
-        inherit = List.copyOf(inherit);
-        set = Map.copyOf(set);
+        inherit = inherit == null ? List.of() : List.copyOf(inherit);
+        set = set == null ? Map.of() : Map.copyOf(set);
     }
 }

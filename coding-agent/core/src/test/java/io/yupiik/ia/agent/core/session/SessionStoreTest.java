@@ -30,7 +30,7 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCall.FunctionCall;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -40,6 +40,9 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.BeforeEach;
@@ -76,9 +79,176 @@ class SessionStoreTest {
         return new FileSessionStore(configuration, mapper, clock);
     }
 
+    @Nested
+    @FusionSupport(modules = StoreModule.class)
+    class SummarySkipsSubagentDeliveries {
+        @Test
+        void summarySkipsSubagentDeliveriesOnResume() {
+            final var store = newStore();
+            for (final var delivery : List.of(
+                    "<subagent sessionID=\"child\" state=\"completed\" description=\"review\">\nDone\n</subagent>",
+                    "<subagent sessionID=\"child\" state=\"completed\" description=\"review\">")) {
+                final var id = store.create();
+                store.replace(
+                        id,
+                        List.of(
+                                Message.user("<compacted-context>Earlier history</compacted-context>"),
+                                Message.user("<pruned-context>Earlier history</pruned-context>"),
+                                Message.user(delivery)));
+                assertEquals("", newStore().summary(id));
+
+                store.append(
+                        id,
+                        SessionEntry.of(
+                                4,
+                                "user",
+                                "Explain the <subagent sessionID=\"child\"> marker\nMore detail",
+                                null,
+                                null));
+                assertEquals(
+                        "Explain the <subagent sessionID=\"child\"> marker",
+                        newStore().summary(id));
+            }
+        }
+    }
+
     private static void setAge(final Path file, final long daysOld) throws Exception {
         Files.setLastModifiedTime(
                 file, FileTime.fromMillis(Instant.now().toEpochMilli() - daysOld * 24L * 60L * 60L * 1000L));
+    }
+
+    @Nested
+    @FusionSupport(modules = StoreModule.class)
+    class StableTitleMetadata {
+        @Test
+        void titleIfAbsentRejectsBlankPresentAndDeletedSessions() {
+            final var store = newStore();
+            final var id = store.create();
+            assertFalse(store.titleIfAbsent(id, null));
+            assertFalse(store.titleIfAbsent(id, " \n\t"));
+            assertEquals("", store.title(id));
+            assertTrue(store.titleIfAbsent(id, "Generated title"));
+            assertFalse(store.titleIfAbsent(id, "Another generated title"));
+            assertEquals("Generated title", newStore().title(id));
+            store.title(id, "Manual title");
+            assertFalse(store.titleIfAbsent(id, "Late generated title"));
+            assertFalse(store.titleIfAbsent(id, " "));
+            assertEquals("Manual title", newStore().title(id));
+            store.title(id, null);
+            assertTrue(store.titleIfAbsent(id, "After clearing"));
+            store.delete(id);
+            assertFalse(store.titleIfAbsent(id, "After deletion"));
+            assertFalse(newStore().titleIfAbsent(id, "After deletion on reload"));
+            assertFalse(store.titleIfAbsent("missing", "Missing title"));
+            assertEquals("", store.title(id));
+            assertFalse(Files.exists(store.sessionDir(id)));
+            assertFalse(Files.exists(store.sessionDir("missing")));
+            assertTrue(store.list().isEmpty());
+        }
+
+        @Test
+        void concurrentTitleIfAbsentHasOneWinner() throws Exception {
+            final var store = newStore();
+            final var id = store.create();
+            final var start = new CountDownLatch(1);
+            try (final var executor = Executors.newFixedThreadPool(2)) {
+                final var results = List.of(
+                        executor.submit(() -> {
+                            assertTrue(start.await(5, TimeUnit.SECONDS));
+                            return store.titleIfAbsent(id, "First");
+                        }),
+                        executor.submit(() -> {
+                            assertTrue(start.await(5, TimeUnit.SECONDS));
+                            return store.titleIfAbsent(id, "Second");
+                        }));
+                start.countDown();
+                final var first = results.getFirst().get(5, TimeUnit.SECONDS);
+                final var second = results.getLast().get(5, TimeUnit.SECONDS);
+                assertEquals(1, (first ? 1 : 0) + (second ? 1 : 0));
+                assertEquals(first ? "First" : "Second", newStore().title(id));
+            }
+        }
+
+        @Test
+        void persistsIndependentlyOfTranscriptAndCompaction() {
+            final var store = newStore();
+            final var id = store.create();
+            store.append(id, SessionEntry.of(1, "user", "First line\nSecond line", null, null));
+            assertEquals("", store.title(id));
+            assertEquals("First line", store.summary(id));
+
+            store.title(id, "Generated title");
+            final var reloaded = newStore();
+            assertEquals("Generated title", reloaded.title(id));
+            assertEquals("Generated title", reloaded.summary(id));
+            assertEquals(1, reloaded.count(id));
+            assertEquals("First line\nSecond line", reloaded.load(id).getFirst().content());
+
+            reloaded.replace(id, List.of(Message.user("<compacted-context>Earlier history</compacted-context>")));
+            assertEquals("Generated title", newStore().title(id));
+            assertEquals("Generated title", newStore().summary(id));
+            reloaded.title(id, "Manual title");
+            assertEquals("Manual title", newStore().summary(id));
+
+            reloaded.title(id, "  ");
+            assertEquals("", newStore().title(id));
+            assertEquals("", newStore().summary(id));
+            reloaded.replace(id, List.of(Message.user("New prompt\nDetails")));
+            assertEquals("New prompt", newStore().summary(id));
+            reloaded.title(id, "Another title");
+            reloaded.title(id, null);
+            assertEquals("", newStore().title(id));
+            assertEquals("New prompt", newStore().summary(id));
+        }
+
+        @Test
+        void compressionPreservesTitleAndRetentionRemovesIt() throws Exception {
+            final var store = newStore();
+            final var id = store.create();
+            store.append(id, SessionEntry.of(1, "user", "Original prompt", null, null));
+            store.title(id, "Stable title");
+            setAge(store.path(id), 20);
+            store.cleanup();
+            final var gz = store.sessionDir(id).resolve(id + ".jsonl.gz");
+            assertTrue(Files.exists(gz));
+            assertEquals("Stable title", newStore().title(id));
+            assertEquals("Stable title", newStore().summary(id));
+
+            setAge(gz, 40);
+            store.cleanup();
+            assertFalse(Files.exists(store.sessionDir(id)));
+            store.title(id, "Late result");
+            assertFalse(Files.exists(store.sessionDir(id)));
+            assertEquals("", newStore().title(id));
+        }
+
+        @Test
+        void lateWritesDoNotRecreateDeletedOrMissingSessions() {
+            final var store = newStore();
+            final var id = store.create();
+            store.title(id, "Original title");
+            store.delete(id);
+            newStore().title(id, "Late result");
+            store.title("missing", "Missing result");
+            assertFalse(Files.exists(store.sessionDir(id)));
+            assertFalse(Files.exists(store.sessionDir("missing")));
+            assertEquals("", store.title(id));
+            assertEquals("", store.summary(id));
+            assertTrue(store.list().isEmpty());
+        }
+
+        @Test
+        void emptySessionCleanupRemovesTitleToo() {
+            final var store = newStore();
+            final var id = store.create();
+            store.title(id, "Title without conversation");
+            assertTrue(store.isEmpty(id));
+            store.housekeeping(true);
+            assertFalse(Files.exists(store.sessionDir(id)));
+            store.title(id, "Late result");
+            assertFalse(Files.exists(store.sessionDir(id)));
+            assertEquals("", store.title(id));
+        }
     }
 
     @Nested
@@ -89,7 +259,7 @@ class SessionStoreTest {
             // Resolving any storage path, including for the last-session scan, would fail.
             final var store = new FileSessionStore(configuration, mapper, Clock.systemUTC());
 
-            assertDoesNotThrow(() -> store.onStart(null));
+            assertDoesNotThrow(() -> store.onStart(null, null));
         }
     }
 
@@ -109,7 +279,7 @@ class SessionStoreTest {
             Files.writeString(orphanTodos, "[]");
             Files.writeString(orphanSnap, "SUMMARY x\n");
 
-            store.onStart(null);
+            store.onStart(null, null);
 
             assertTrue(Files.exists(store.path(expired)));
             assertTrue(Files.exists(store.path(aged)));
@@ -131,7 +301,7 @@ class SessionStoreTest {
             setAge(store.path(expired), 20);
             setAge(store.path(aged), 10);
 
-            store.onStart(null);
+            store.onStart(null, null);
 
             assertFalse(Files.exists(store.path(expired)));
             assertFalse(Files.exists(store.path(aged)));
@@ -149,7 +319,7 @@ class SessionStoreTest {
             final var aged = store.create();
             setAge(store.path(expired), 40);
             setAge(store.path(aged), 20);
-            store.onStart(null);
+            store.onStart(null, null);
 
             store.cleanup();
 
@@ -595,7 +765,7 @@ class SessionStoreTest {
             final var aliveTodos = dir.resolve("todos-" + alive + ".json");
             Files.writeString(aliveTodos, "[]");
 
-            store.onStart(null);
+            store.onStart(null, null);
 
             assertFalse(Files.exists(orphanTodos), "orphaned root todos removed");
             assertFalse(Files.exists(orphanSnap), "orphaned snapshot removed");

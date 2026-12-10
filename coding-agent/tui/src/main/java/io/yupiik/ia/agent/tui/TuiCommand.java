@@ -85,7 +85,6 @@ import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.BusyLabels;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
-import io.yupiik.ia.agent.core.shell.DiffLayout;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.shell.DurationFormat;
 import io.yupiik.ia.agent.core.shell.InterruptCoordinator;
@@ -102,8 +101,12 @@ import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
+import io.yupiik.ia.agent.core.shell.links.LocalFileLink;
+import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.CompletionEngine;
+import io.yupiik.ia.agent.core.shell.slash.ExecutingToolsView;
+import io.yupiik.ia.agent.core.shell.slash.OpendiffCommands;
 import io.yupiik.ia.agent.core.shell.slash.ShellInputRouting;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.style.ModelStyleService;
@@ -139,6 +142,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -156,8 +160,8 @@ import java.util.regex.Pattern;
 @DefaultScoped
 @Command(
         name = "tui",
-        description =
-                "Interactive terminal UI session with the yca coding agent. All modes accept --sandbox true|false (yca.sandbox.enabled); sandbox policy is independent of tool permissions.")
+        description = "Interactive terminal UI session with the yca coding agent. All modes accept --sandbox true|false"
+                + " (yca.sandbox.enabled); sandbox policy is independent of tool permissions.")
 public class TuiCommand implements Runnable {
     private static final long DEFAULT_MAX_HISTORY_CHARACTERS = 10_000_000L;
     private static final String WELCOME = "# yca\n\nType a prompt and press Enter. `/help` lists the slash commands.";
@@ -209,11 +213,75 @@ public class TuiCommand implements Runnable {
     private final long heartbeatMillis;
     /** Open tabs, one per concurrent session; index 0 is the original tab. */
     private final TabManager tabManager;
+
+    private final Map<UiState, RegisteredShell> registeredShells = new ConcurrentHashMap<>();
+    // One terminal, one invisible interaction, including while its UI action is queued.
+    private final AtomicReference<HiddenInteraction> hiddenInteraction = new AtomicReference<>();
+    private final Set<UiState> hiddenInputOwners = ConcurrentHashMap.newKeySet();
+
+    private final class HiddenInteraction {
+        private final UiState owner;
+        private final HiddenInput input;
+        private final SecretFormInteraction form;
+        private boolean ready;
+
+        private HiddenInteraction(final UiState owner, final ShellIO.SecretForm spec) {
+            this.owner = owner;
+            this.input = new HiddenInput(() -> {
+                hiddenInteraction.compareAndSet(this, null);
+                owner.dirty = true;
+            });
+            this.form = spec == null ? null : new SecretFormInteraction(spec, input);
+        }
+
+        private UiState owner() {
+            return owner;
+        }
+
+        private HiddenInput input() {
+            return input;
+        }
+
+        private void accept(final Event event) {
+            // Reserve the terminal before queuing the UI action, but do not edit an unseen form.
+            if (ready) {
+                if (form == null) {
+                    input.accept(event);
+                } else {
+                    form.accept(event);
+                }
+            }
+        }
+    }
+
+    private final Map<UiState, TuiSessionLifecycle.Session> productSessions = new ConcurrentHashMap<>();
+    private final Map<UiState, List<CompletableFuture<Optional<String>>>> productInteractions =
+            new ConcurrentHashMap<>();
+    private TuiSessionLifecycle productLifecycle;
+    private TuiUiContribution productUi;
+
+    /** Run the existing full-screen engine with an explicit, non-ordinary session owner. */
+    public void run(final TuiSessionLifecycle lifecycle, final TuiUiContribution contribution) {
+        if (productLifecycle != null) {
+            throw new IllegalStateException("A product lifecycle is already installed");
+        }
+        final var owner = Objects.requireNonNull(lifecycle);
+        final var ui = Objects.requireNonNull(contribution);
+        productLifecycle = owner;
+        productUi = ui;
+        try {
+            run();
+        } finally {
+            productLifecycle = null;
+            productUi = null;
+        }
+    }
     /** Header hit-areas of the rendered tab bar, one per tab (empty while the bar is hidden). */
     private final List<Rect> tabRects = new CopyOnWriteArrayList<>();
 
     private final List<Rect> tabCloseRects = new CopyOnWriteArrayList<>();
     private volatile Rect tabAddRect;
+    private volatile Rect managementRect;
     /**
      * Content regions registered by the current frame's renderers, bottom to top.
      * Render-thread only, published to {@link UiState#paneZones} at the end of the frame.
@@ -288,7 +356,7 @@ public class TuiCommand implements Runnable {
             int width,
             boolean raw,
             DiffViewMode mode,
-            List<FileMutation> files,
+            List<ToolOutputStore.FilePreview> files,
             Text text) {}
     // incremental live-thinking memo: the flushed part of the growing stream is
     // rendered once per stable prefix and the last (still open) line re-rendered
@@ -450,7 +518,7 @@ public class TuiCommand implements Runnable {
                 ? DEFAULT_HEARTBEAT_RENDER_INTERVAL_MILLIS
                 : tuiConfiguration.heartbeatMillis();
         this.slashCommands = slashCommands;
-        this.slashRegistry = slashRegistry;
+        this.slashRegistry = slashRegistry.with(new OpendiffCommands(configuration, mapper, sessionStore));
         this.gitBranchPoller = scheduler == null ? null : new GitBranchPoller(scheduler, this::onBranchChanged);
         this.tabManager = tabManager;
         this.clock = clock;
@@ -467,7 +535,7 @@ public class TuiCommand implements Runnable {
         this.glyphs = Glyphs.of(tuiConfiguration.glyphs());
         this.costEstimator = CostEstimator.parse(tuiConfiguration.pricing());
         this.persistHistory = tuiConfiguration.history();
-        this.completionEngine = new CompletionEngine(slashRegistry, new ArgCompletion.Env() {
+        this.completionEngine = new CompletionEngine(this.slashRegistry, new ArgCompletion.Env() {
             @Override
             public List<String> models() {
                 ensureModelsLoaded();
@@ -566,47 +634,53 @@ public class TuiCommand implements Runnable {
     public record TuiConf(
             @Property(
                     defaultValue = "\"\"",
-                    documentation = "Resume an existing session by id; a new session is created when empty.")
+                    documentation =
+                            "ID of an existing session to resume. When blank and no context file is supplied, YCA starts a new"
+                                    + " session.")
             String session,
 
             @Property(
                     defaultValue = "\"\"",
                     documentation =
-                            "Session context file (a yca session JSONL). Its file name provides the session id to resume or create.")
+                            "Path to a YCA session JSONL file. YCA uses the file name as the session ID to resume or create.")
             String context,
 
             @Property(
                     defaultValue = "io.yupiik.ia.agent.tui.KeyBindingPreset.STANDARD",
-                    documentation = "Key binding preset: STANDARD, VIM, EMACS, INTELLIJ or VSCODE.")
+                    documentation = "Keyboard shortcut preset: STANDARD (default), VIM, EMACS, INTELLIJ or VSCODE.")
             KeyBindingPreset bindings,
 
-            @Property(defaultValue = "false", documentation = "Show the reasoning/thinking stream by default.")
+            @Property(
+                    defaultValue = "false",
+                    documentation = "Show the model's reasoning as it arrives. Hidden by default.")
             boolean showThinking,
 
             @Property(
                     defaultValue = "true",
-                    documentation = "Automatically open the system browser when a login/authorization URL is generated "
-                            + "(e.g. /codex login). Disable to only surface the link in the transcript, where "
-                            + "it stays clickable (OSC-8 autolink) and fully copyable even when it wraps.")
+                    documentation =
+                            "Open login or authorization links, such as those from /codex login, in the system browser. On by"
+                                    + " default. When turned off, the link is still shown in the transcript.")
             boolean autoOpenBrowser,
 
-            @Property(defaultValue = "\"dark\"", documentation = "UI theme: dark or light.")
+            @Property(
+                    defaultValue = "\"dark\"",
+                    documentation =
+                            "Fallback terminal UI theme: dark (default) or light. Used when yca.tui.theme.name and the saved /theme"
+                                    + " choice do not select a theme.")
             String theme,
 
             @Property(
                     defaultValue = "java.util.List.of()",
                     documentation =
-                            "Prompts submitted at startup, in order, through the same path as a typed line: use it to "
-                                    + "script a soft resume, e.g. continue re-runs the agent on the persisted history "
-                                    + "without sending any message. A slash-prefixed entry is dispatched as a usual "
-                                    + "slash command. Values are comma separated; prefix with "
-                                    + "sep=<char>, to split on another single character when a value itself contains "
-                                    + "commas.")
+                            "Prompts to submit in order when the terminal UI opens. None are submitted by default. Entries starting"
+                                    + " with / run as commands. Use commas to separate entries, or start with sep=<char>, to choose a different"
+                                    + " separator. Use continue to run on the saved conversation without adding a user message.")
             List<String> initialPrompt,
 
             @Property(
                     defaultValue = "null",
-                    documentation = "Enable or disable sandboxing for this session; defaults to yca.sandbox.enabled.")
+                    documentation =
+                            "Turn sandboxing on or off for this session. Leave unset to use yca.sandbox.enabled.")
             Boolean sandbox) {
 
         /**
@@ -739,7 +813,9 @@ public class TuiCommand implements Runnable {
 
     @Override
     public void run() {
-        mcpManager.start();
+        if (productLifecycle == null) {
+            mcpManager.start();
+        }
         slashCommands.bind(arg -> {
             final var current = active();
             if (current != null) {
@@ -750,8 +826,9 @@ public class TuiCommand implements Runnable {
             return ShellOutcome.none();
         });
         slashCommands.bindSubagents(this::openSubagents);
+        slashCommands.bindSubagentOutput(this::controlSubagentOutput);
         shellRegistry.bindSubagents(subagentRegistry);
-        if (persistHistory) {
+        if (persistHistory && productLifecycle == null) {
             this.promptHistory.replaceWith(PromptHistory.load(historyStoragePath(), promptHistory.capacity()));
         }
         // the sessions touched by this run are named once the terminal is released (see the
@@ -760,58 +837,84 @@ public class TuiCommand implements Runnable {
         try (final var tui = tuiRunnerFactory.create(conf, tuiConfiguration.hideCursor())) {
             // the manager is application-scoped: clear any state left by a previous run
             tabManager.reset();
-            final var initialSessionId = sessionLifecycle.resolveSessionId(conf.session(), conf.context());
-            if (conf.context() != null && !conf.context().isBlank()) {
-                final var contextPath = sessionStore.path(initialSessionId);
-                try {
-                    sessionLifecycle.prepareContextFile(contextPath, conf.context());
-                } catch (final IOException e) {
-                    LOG.severe(() -> "failed to prepare context file " + contextPath + ": " + e.getMessage());
-                }
-            }
-            newTab(tui, initialSessionId);
-            submitInitialPrompts();
-            if (gitBranchPoller != null) {
-                gitBranchPoller.start();
-            }
-            // while the TUI owns the terminal, stderr logging would corrupt the screen:
-            // route app and JLine INFO+ records into the content view (WARNING+ also into
-            // the status strip, SEVERE into the Alt+E error modal). The inline root handler
-            // installed by AutoLogConfigurer is detached first so nothing prints to the raw
-            // terminal, and re-attached on exit so headless/CLI runs keep their inline logs.
-            final var rootLogger = Logger.getLogger("");
-            final var inlineRootHandler = autoLogConfigurer.installedInlineHandler();
-            if (inlineRootHandler != null) {
-                rootLogger.removeHandler(inlineRootHandler);
-            }
-            final var rootFeedback = redirectLoggerToUi("", tui);
-            final var julFeedback = redirectLoggerToUi("io.yupiik", tui);
-            final var jlineFeedback = redirectLoggerToUi("org.jline", tui);
-            // yca enables ESC[?1003h (any-motion mouse tracking, see TuiRunnerFactory) on top
-            // of tamboui's own mouse modes. TamboUI's cleanup() disables only ?1000/?1002/
-            // ?1006/?1015, so on its own the terminal would keep reporting every mouse move
-            // after the TUI exits and the shell would print the SGR reports as garbage.
-            // Restore ?1003l on both exit paths: after the runner's close below (clean exit)
-            // and from the JVM shutdown hook (SIGTERM / Ctrl-C when the signal handler is not
-            // installed), mirroring CliCommand's shutdown-cleanup pattern. The same hook also
-            // surfaces the open persisted sessions on the abrupt path: the clean-exit final
-            // block (and its logOpenedSessions call) never runs when the JVM is killed, so
-            // without this the user would not see where their session went.
-            final var shutdownHook = new Thread(
-                    () -> {
-                        try {
-                            tui.backend().writeRaw(TuiRunnerFactory.MOUSE_MOTION_DISABLE);
-                            tui.backend().flush();
-                        } catch (final IOException e) {
-                            // best-effort restoration on the abrupt path, never mask the shutdown
-                        }
-                        logPersistedSessions(tabManager.list());
-                    },
-                    "yca-tui-shutdown");
-            Runtime.getRuntime().addShutdownHook(shutdownHook);
+            final var logCleanup = new ArrayList<Runnable>();
+            Thread shutdownHook = null;
+            Throwable runFailure = null;
             try {
+                final var initialSessionId = productLifecycle == null
+                        ? sessionLifecycle.resolveSessionId(conf.session(), conf.context())
+                        : null;
+                if (productLifecycle == null
+                        && conf.context() != null
+                        && !conf.context().isBlank()) {
+                    final var contextPath = sessionStore.path(initialSessionId);
+                    try {
+                        sessionLifecycle.prepareContextFile(contextPath, conf.context());
+                    } catch (final IOException e) {
+                        LOG.severe(() -> "failed to prepare context file " + contextPath + ": " + e.getMessage());
+                    }
+                }
+                newTab(tui, initialSessionId);
+                if (productLifecycle == null) {
+                    submitInitialPrompts();
+                }
+                if (gitBranchPoller != null && productLifecycle == null) {
+                    gitBranchPoller.start();
+                }
+                // while the TUI owns the terminal, stderr logging would corrupt the screen:
+                // route app and JLine INFO+ records into the content view (WARNING+ also into
+                // the status strip, SEVERE into the Alt+E error modal). The inline root handler
+                // installed by AutoLogConfigurer is detached first so nothing prints to the raw
+                // terminal, and re-attached on exit so headless/CLI runs keep their inline logs.
+                final var rootLogger = Logger.getLogger("");
+                final var inlineRootHandler = autoLogConfigurer.installedInlineHandler();
+                if (inlineRootHandler != null) {
+                    rootLogger.removeHandler(inlineRootHandler);
+                    logCleanup.add(() -> rootLogger.addHandler(inlineRootHandler));
+                }
+                final var rootFeedback = redirectLoggerToUi("", tui);
+                if (rootFeedback != null) {
+                    logCleanup.addFirst(rootFeedback);
+                }
+                final var julFeedback = redirectLoggerToUi("io.yupiik", tui);
+                if (julFeedback != null) {
+                    logCleanup.addFirst(julFeedback);
+                }
+                final var jlineFeedback = redirectLoggerToUi("org.jline", tui);
+                if (jlineFeedback != null) {
+                    logCleanup.addFirst(jlineFeedback);
+                }
+                // yca enables ESC[?1003h (any-motion mouse tracking, see TuiRunnerFactory) on top
+                // of tamboui's own mouse modes. TamboUI's cleanup() disables only ?1000/?1002/
+                // ?1006/?1015, so on its own the terminal would keep reporting every mouse move
+                // after the TUI exits and the shell would print the SGR reports as garbage.
+                // Restore ?1003l on both exit paths: before the runner's close below (clean exit)
+                // and from the JVM shutdown hook (SIGTERM / Ctrl-C when the signal handler is not
+                // installed), mirroring CliCommand's shutdown-cleanup pattern. The same hook also
+                // surfaces the open persisted sessions on the abrupt path: the clean-exit final
+                // block (and its logOpenedSessions call) never runs when the JVM is killed, so
+                // without this the user would not see where their session went.
+                shutdownHook = new Thread(
+                        () -> {
+                            for (final var state : tabManager.list()) {
+                                state.interrupted = true;
+                                cancelHidden(state);
+                            }
+                            try {
+                                tui.backend().writeRaw(TuiRunnerFactory.MOUSE_MOTION_DISABLE);
+                                tui.backend().flush();
+                            } catch (final IOException e) {
+                                // best-effort restoration on the abrupt path, never mask the shutdown
+                            }
+                            logPersistedSessions(tabManager.list());
+                        },
+                        "yca-tui-shutdown");
+                Runtime.getRuntime().addShutdownHook(shutdownHook);
                 final var repaint = new DragRepaint();
                 tui.run(repaint::handle, repaint::render);
+            } catch (final Exception | Error failure) {
+                runFailure = failure;
+                throw failure;
             } finally {
                 // quitting the app tears every tab down: interrupt each running turn, wait
                 // for the in-flight futures and release the per-session resources
@@ -821,53 +924,52 @@ public class TuiCommand implements Runnable {
                             + tabManager.list().size() + " open tab(s)");
                 }
                 openStates = List.copyOf(tabManager.list());
+                final var cleanup = new ArrayList<Runnable>();
                 for (final var state : openStates) {
-                    state.interrupted = true;
-                    awaitInFlight(state);
-                    disposeTab(state);
+                    cleanup.add(() -> {
+                        state.interrupted = true;
+                        try {
+                            awaitOwnedWork(state);
+                        } finally {
+                            disposeTab(state);
+                        }
+                    });
                 }
-                if (jlineFeedback != null) {
-                    jlineFeedback.run();
-                }
-                if (julFeedback != null) {
-                    julFeedback.run();
-                }
-                if (rootFeedback != null) {
-                    rootFeedback.run();
-                }
-                if (inlineRootHandler != null) {
-                    rootLogger.addHandler(inlineRootHandler);
-                }
-                if (persistHistory) {
-                    promptHistory.save(historyStoragePath());
+                cleanup.addAll(logCleanup);
+                if (persistHistory && productLifecycle == null) {
+                    cleanup.add(() -> promptHistory.save(historyStoragePath()));
                 }
                 if (gitBranchPoller != null) {
-                    gitBranchPoller.close();
+                    cleanup.add(gitBranchPoller::close);
                 }
-                if (LOG.isLoggable(Level.FINE)) {
-                    LOG.fine(() -> "[yca-shutdown] TUI teardown: closing shared executor after "
-                            + (System.nanoTime() - teardownStart) / 1_000_000L + " ms");
-                }
-                executor.shutdown();
-                if (LOG.isLoggable(Level.FINE)) {
-                    LOG.fine(() -> "[yca-shutdown] TUI teardown: done ("
-                            + (System.nanoTime() - teardownStart) / 1_000_000L + " ms)");
-                }
+                // The executor is borrowed from the application. Only per-tab work belongs to this run.
                 // clean-exit path of the ?1003l restore: the event loop has ended, so write
                 // the disable here while the terminal is still ours, then drop the shutdown
                 // hook (which exists only for the abrupt path). The try-with-resources closes
                 // the runner right after this block; tamboui's cleanup() then disables its own
                 // modes (?1000/?1002/?1006/?1015) after our write.
-                try {
-                    tui.backend().writeRaw(TuiRunnerFactory.MOUSE_MOTION_DISABLE);
-                    tui.backend().flush();
-                } catch (final IOException | RuntimeException e) {
-                    // best-effort restoration, never mask the normal teardown
+                cleanup.add(() -> {
+                    try {
+                        tui.backend().writeRaw(TuiRunnerFactory.MOUSE_MOTION_DISABLE);
+                        tui.backend().flush();
+                    } catch (final IOException | RuntimeException e) {
+                        // best-effort restoration, never mask the normal teardown
+                    }
+                });
+                if (shutdownHook != null) {
+                    final var hook = shutdownHook;
+                    cleanup.add(() -> {
+                        try {
+                            Runtime.getRuntime().removeShutdownHook(hook);
+                        } catch (final IllegalStateException e) {
+                            // the JVM is already shutting down: the hook runs or ran on its own
+                        }
+                    });
                 }
-                try {
-                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
-                } catch (final IllegalStateException e) {
-                    // the JVM is already shutting down: the hook runs or ran on its own
+                runCleanup(cleanup, runFailure);
+                if (LOG.isLoggable(Level.FINE)) {
+                    LOG.fine(() -> "[yca-shutdown] TUI teardown: done ("
+                            + (System.nanoTime() - teardownStart) / 1_000_000L + " ms)");
                 }
             }
         } catch (final RuntimeException e) {
@@ -878,6 +980,27 @@ public class TuiCommand implements Runnable {
         // the terminal is released here: tui.close() restored the main screen, so the lines
         // below reach the real terminal instead of the alternate-screen buffer the TUI left
         logOpenedSessions(openStates);
+    }
+
+    private void runCleanup(final List<Runnable> actions, final Throwable runFailure) {
+        Throwable failure = runFailure;
+        for (final var action : actions) {
+            try {
+                action.run();
+            } catch (final RuntimeException | Error error) {
+                if (failure == null) {
+                    failure = error;
+                } else if (failure != error) {
+                    failure.addSuppressed(error);
+                }
+            }
+        }
+        if (failure != runFailure && failure instanceof final RuntimeException error) {
+            throw error;
+        }
+        if (failure != runFailure && failure instanceof final Error error) {
+            throw error;
+        }
     }
 
     /** The tab currently rendered and receiving the keyboard. */
@@ -942,6 +1065,9 @@ public class TuiCommand implements Runnable {
      * closing stdout.
      */
     private void logPersistedSessions(final List<UiState> tabs) {
+        if (productLifecycle != null) {
+            return;
+        }
         for (final var state : tabs) {
             if (state.sessionId != null && !sessionStore.isEmpty(state.sessionId)) {
                 LOG.info(() -> "session " + state.sessionId + " (" + tabTitle(state) + ")");
@@ -1008,7 +1134,7 @@ public class TuiCommand implements Runnable {
      * becomes the active one; turns of the previous tabs keep running in the background.
      */
     private UiState newTab(final TuiRunner tui) {
-        return newTab(tui, sessionStore.create());
+        return newTab(tui, productLifecycle == null ? sessionStore.create() : null);
     }
 
     /**
@@ -1028,6 +1154,13 @@ public class TuiCommand implements Runnable {
         state.showThinking = conf.showThinking();
         state.runner = tui;
         state.session.sessionId(state.sessionId).activeAgent(state.activeAgent);
+        if (productLifecycle != null) {
+            final var session = productLifecycle.newSession(env(tui, state));
+            productSessions.put(state, Objects.requireNonNull(session));
+            state.model.status("ready - no prompt sent");
+            tabManager.add(state);
+            return state;
+        }
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, state.sessionId);
         final var runtime = sessionRuntimeFactory.create(state.sessionId, workdir, conf.sandbox());
         state.runtime(runtime);
@@ -1050,7 +1183,7 @@ public class TuiCommand implements Runnable {
         runtime.feedback().setGate(feedbackGate(tui, state));
         refreshLabels(state);
         state.model.status("ready");
-        shellRegistry.register(env(tui, state));
+        registerShell(tui, state);
         tabManager.add(state);
         // a new tab changed the resume-candidate set: the sessions slice must be re-fetched lazily
         completionCache.refreshSessions();
@@ -1066,13 +1199,23 @@ public class TuiCommand implements Runnable {
      * block the quit. Does not wait for turns: the caller does.
      */
     private void disposeTab(final UiState state) {
+        state.interrupted = true;
+        hiddenInputOwners.remove(state);
+        cancelHidden(state);
         clearRenderCaches();
         state.toolOutputs.clear();
         state.toolOverlay = null;
-        final var runner = state.runner;
-        if (runner != null) {
-            shellRegistry.unregister(env(runner, state));
+        final var product = productSessions.remove(state);
+        if (product != null) {
+            try {
+                product.close();
+            } finally {
+                productInteractions.remove(state);
+                tabManager.remove(state);
+            }
+            return;
         }
+        unregisterShell(state);
         final var runtime = state.runtime();
         if (runtime != null) {
             runtime.permissions().setGate(null);
@@ -1094,7 +1237,7 @@ public class TuiCommand implements Runnable {
      */
     private boolean closeTab(final UiState state, final TuiRunner tui) {
         state.interrupted = true;
-        awaitInFlight(state);
+        awaitOwnedWork(state);
         disposeTab(state);
         if (tabManager.isEmpty()) {
             tui.quit();
@@ -1110,9 +1253,7 @@ public class TuiCommand implements Runnable {
      */
     private void rebind(final UiState state) {
         final var tui = state.runner;
-        if (tui != null) {
-            shellRegistry.unregister(env(tui, state));
-        }
+        unregisterShell(state);
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, state.sessionId);
         final var runtime = sessionRuntimeFactory.create(state.sessionId, workdir, conf.sandbox());
         state.runtime(runtime);
@@ -1121,7 +1262,7 @@ public class TuiCommand implements Runnable {
         if (tui != null) {
             runtime.permissions().setGate(gate(tui, state));
             runtime.feedback().setGate(feedbackGate(tui, state));
-            shellRegistry.register(env(tui, state));
+            registerShell(tui, state);
         }
     }
 
@@ -1273,15 +1414,24 @@ public class TuiCommand implements Runnable {
             final var latch = new CountDownLatch(1);
             final var outcome = new AtomicReference<ApprovalGate.Result>();
             tui.runLater(() -> {
-                if (state.interrupted || !btwActive(state, btwOrdinal) || latch.getCount() == 0) {
+                if (state.interrupted
+                        || hiddenInteraction.get() != null
+                        || !btwActive(state, btwOrdinal)
+                        || latch.getCount() == 0) {
                     latch.countDown();
                     return;
                 }
                 state.dirty = true;
                 state.approvals.add(new Approval(title, detail, latch, outcome, btwOrdinal));
                 if (notifications != null) {
+                    final var runtime = state.runtime();
                     notifications.onApprovalRequired(
-                            state.sessionId, state.title, toolName, btwOrdinal == 0 ? "main" : "btw", request.origin());
+                            state.sessionId,
+                            state.title,
+                            toolName,
+                            btwOrdinal == 0 ? "main" : "btw",
+                            request.origin(),
+                            () -> runtime != null && runtime.isClosed());
                 }
             });
             try {
@@ -1331,7 +1481,10 @@ public class TuiCommand implements Runnable {
             final var answers = new ConcurrentHashMap<String, Object>();
             final var answered = new AtomicBoolean();
             tui.runLater(() -> {
-                if (state.interrupted || !btwActive(state, btwOrdinal) || latch.getCount() == 0) {
+                if (state.interrupted
+                        || hiddenInteraction.get() != null
+                        || !btwActive(state, btwOrdinal)
+                        || latch.getCount() == 0) {
                     latch.countDown();
                     return;
                 }
@@ -1344,8 +1497,13 @@ public class TuiCommand implements Runnable {
                     state.feedbackQueue.addLast(prompt);
                 }
                 if (notifications != null) {
+                    final var runtime = state.runtime();
                     notifications.onInputRequired(
-                            state.sessionId, state.title, questions.size(), btwOrdinal == 0 ? "main" : "btw");
+                            state.sessionId,
+                            state.title,
+                            questions.size(),
+                            btwOrdinal == 0 ? "main" : "btw",
+                            () -> runtime != null && runtime.isClosed());
                 }
             });
             try {
@@ -1564,7 +1722,7 @@ public class TuiCommand implements Runnable {
     private void interruptTurn(final UiState state) {
         state.interrupted = true;
         closeBtw(state);
-        if (subagentRegistry != null) {
+        if (subagentRegistry != null && productLifecycle == null) {
             subagentRegistry.cancelByParentSession(state.sessionId);
         }
         if (state.model.busy() || state.session.busy()) {
@@ -1614,6 +1772,18 @@ public class TuiCommand implements Runnable {
     }
 
     private void onEvent(final AgentEvent event, final UiState state) {
+        if (event instanceof AgentEvent.TitleChanged changed) {
+            if (state.sessionId != null && state.sessionId.equals(changed.sessionId())) {
+                state.title = changed.title();
+                state.dirty = true;
+                // A background session's title is also visible in the active tab strip.
+                final var visible = tabManager.active();
+                if (visible != null) {
+                    visible.dirty = true;
+                }
+            }
+            return;
+        }
         if (event instanceof AgentEvent.ToolFilesChanged changed) {
             state.toolOutputs.recordFiles(
                     changed.ordinal(),
@@ -1860,6 +2030,18 @@ public class TuiCommand implements Runnable {
                 || state.model.thinkingLength() > 0
                 || !state.pendingPrompts.isEmpty()
                 || !state.initialPrompts.isEmpty()
+                || state.subagentActivityVisible
+                || (subagentRegistry != null
+                        && activityVisibleAgents() > 0
+                        && activity(state).rolling()
+                        && !subagentRegistry.listActive(state.sessionId).isEmpty())
+                // Child streams update their shared capture, not the parent model.
+                || (state.subagentsOverlay != null
+                        && !state.subagentsOverlay.isEmpty()
+                        && subagentRegistry
+                                .get(state.subagentsOverlay)
+                                .map(sub -> !sub.isDone())
+                                .orElse(false))
                 || state.toast != null
                 || state.dirty;
     }
@@ -1878,6 +2060,11 @@ public class TuiCommand implements Runnable {
     }
 
     private boolean onKey(final Event event, final TuiRunner runner, final UiState state) {
+        final var hidden = hiddenInteraction.get();
+        if (hidden != null) {
+            hidden.accept(event);
+            return true;
+        }
         if (event instanceof final PasteEvent paste) {
             if (state.notificationDetail != null) {
                 return true;
@@ -1965,6 +2152,14 @@ public class TuiCommand implements Runnable {
         if (event instanceof final MouseEvent mouse) {
             // the wheel is already routed to the topmost scrollable view by scrollTopOverlay
             if (mouse.isPress() && mouse.isLeftButton()) {
+                if (mouse.modifiers().ctrl() && !fileLinksBlocked(state)) {
+                    final var link = state.fileLinkHitMap.at(mouse.x(), mouse.y());
+                    if (link.isPresent()) {
+                        state.selection.clear();
+                        openLocalFile(link.orElseThrow(), state);
+                        return true;
+                    }
+                }
                 // a press anywhere dismisses the tab tooltip (the click either acts or lands elsewhere)
                 if (state.hoverTitle != null) {
                     state.hoverTitle = null;
@@ -1982,6 +2177,10 @@ public class TuiCommand implements Runnable {
                     }
                 }
                 // the "+" cell at the end of the bar opens a new tab
+                if (managementRect != null && managementRect.contains(mouse.x(), mouse.y())) {
+                    slash("/manage", runner, state);
+                    return true;
+                }
                 if (tabAddRect != null && tabAddRect.contains(mouse.x(), mouse.y())) {
                     state.selection.clear();
                     newTab(runner);
@@ -2348,6 +2547,10 @@ public class TuiCommand implements Runnable {
             return true;
         }
         if (key.hasShift() && key.isKey(KeyCode.TAB)) {
+            if (productLifecycle != null) {
+                notify(state, "Mode changes belong to the session authority");
+                return true;
+            }
             // shift+tab flips plan/build like /mode (tab stays on completion)
             slash(
                     "/mode " + (state.session.runtime().permissions().mode() == AgentMode.BUILD ? "plan" : "build"),
@@ -2582,6 +2785,10 @@ public class TuiCommand implements Runnable {
     }
 
     private void submit(final String text, final TuiRunner runner, final UiState state, final boolean pinToBottom) {
+        if (productLifecycle != null) {
+            submitProduct(text, runner, state);
+            return;
+        }
         acknowledgeInteraction(state);
         dismissCompletion(state);
         state.inputRoutingPending = true;
@@ -2606,6 +2813,9 @@ public class TuiCommand implements Runnable {
                         slash(text, runner, state);
                     }
                     case PROMPT -> {
+                        if (!agentSessionService.isResumeAlias(text)) {
+                            SessionPreview.onUserPrompt(configuration, state.sessionId);
+                        }
                         clearError(state);
                         promptHistory.add(text);
                         submitPrompt(text, state, pinToBottom);
@@ -2627,6 +2837,70 @@ public class TuiCommand implements Runnable {
                 runLater(state, apply);
             }
         });
+    }
+
+    private void submitProduct(final String text, final TuiRunner runner, final UiState state) {
+        if (text.isBlank()) {
+            return;
+        }
+        if (text.equals("/btw") || text.startsWith("/btw ")) {
+            state.input.clear();
+            dismissCompletion(state);
+            btw(text.substring(4).strip(), runner, state);
+            return;
+        }
+        if (state.inFlight != null && !state.inFlight.isDone()) {
+            notify(state, "Session is busy; input was not queued or sent");
+            return;
+        }
+        state.interrupted = false;
+        state.input.clear();
+        dismissCompletion(state);
+        final var completion = new CompletableFuture<Boolean>();
+        state.inFlight = completion;
+        try {
+            final var operation = productSessions.get(state).submit(text, () -> state.interrupted);
+            syncSession(state);
+            operation.whenComplete((outcome, failure) -> {
+                // This is the owner's verified completion, not the earlier TurnDone event.
+                completion.complete(failure == null);
+                runLater(state, () -> {
+                    state.wait = null;
+                    if (failure != null) {
+                        modelError(state, "Session input failed: " + failure.getMessage(), failure);
+                    } else {
+                        apply(outcome, runner, state);
+                    }
+                });
+            });
+        } catch (final RuntimeException failure) {
+            completion.complete(false);
+            modelError(state, "Session input failed: " + failure.getMessage(), failure);
+        }
+    }
+
+    private void awaitOwnedWork(final UiState state) {
+        if (productLifecycle != null) {
+            state.interrupted = true;
+        }
+        cancelHidden(state);
+        if (productLifecycle == null) {
+            awaitInFlight(state);
+            return;
+        }
+        state.interrupted = true;
+        productInteractions.getOrDefault(state, List.of()).forEach(future -> future.complete(Optional.empty()));
+        if (state.picker != null) {
+            state.picker.onCancel.run();
+            state.picker = null;
+        }
+        if (state.pendingLine != null) {
+            state.pendingLine.complete(Optional.empty());
+            state.pendingLine = null;
+        }
+        if (state.inFlight != null) {
+            state.inFlight.join();
+        }
     }
 
     private void acknowledgeInteraction(final UiState state) {
@@ -2713,6 +2987,10 @@ public class TuiCommand implements Runnable {
     }
 
     private void slash(final String text, final TuiRunner runner, final UiState state) {
+        if (productLifecycle != null) {
+            submitProduct(text, runner, state);
+            return;
+        }
         // Includes modal-only commands and shortcut-generated commands, before any early return.
         promptHistory.add(text);
         final var parts = SPLIT_COMMAND.split(text.substring(1), 2);
@@ -2769,6 +3047,18 @@ public class TuiCommand implements Runnable {
         final var ordinal = state.btwOrdinal.incrementAndGet();
         final var cancelled = new AtomicBoolean(false);
         state.btw = new UiState.BtwOverlay(ordinal, question, "", null, true, false, 0, cancelled);
+        if (productLifecycle != null) {
+            try {
+                productSessions
+                        .get(state)
+                        .askBtw(question, cancelled::get)
+                        .whenComplete((answer, error) ->
+                                runLater(state, () -> onBtwAnswer(state, ordinal, answer, error, cancelled)));
+            } catch (final RuntimeException failure) {
+                onBtwAnswer(state, ordinal, null, failure, cancelled);
+            }
+            return;
+        }
         final var sessionId = state.session.sessionId();
         final var runtime = state.session.runtime();
         btwAnswerer
@@ -2883,24 +3173,8 @@ public class TuiCommand implements Runnable {
 
     /** Opens the /executing-tools modal overlay from the current running-tools snapshot. */
     private void openExecutingTools(final UiState state) {
-        final var running = state.model.runningToolsSnapshot();
-        state.executingTools = new UiState.ExecutingToolsOverlay(executingToolsMarkdown(running), 0);
-    }
-
-    private static String executingToolsMarkdown(final List<ConversationTranscript.RunningToolInfo> running) {
-        if (running.isEmpty()) {
-            return "(no tool executing)";
-        }
-        final var rows = running.stream()
-                .map(tool -> {
-                    final var command =
-                            tool.command() == null || tool.command().isBlank() ? tool.name() : tool.command();
-                    final var label = tool.ordinal() > 0 ? "#" + tool.ordinal() : "";
-                    return List.of(
-                            SlashRegistry.cell(tool.name()), SlashRegistry.cell(command), SlashRegistry.cell(label));
-                })
-                .toList();
-        return SlashRegistry.table(List.of("tool", "command", "ordinal"), rows);
+        state.executingTools = new UiState.ExecutingToolsOverlay(
+                ExecutingToolsView.markdown(state.model, subagentRegistry, state.sessionId), 0);
     }
 
     private void closeExecutingTools(final UiState state) {
@@ -2947,6 +3221,10 @@ public class TuiCommand implements Runnable {
     }
 
     private void syncSession(final UiState state) {
+        if (productLifecycle != null) {
+            state.sessionId = state.session.sessionId();
+            return;
+        }
         if (state.session.sessionId() != null && !state.session.sessionId().isBlank()) {
             final var switched = !state.session.sessionId().equals(state.sessionId);
             state.sessionId = state.session.sessionId();
@@ -2968,6 +3246,23 @@ public class TuiCommand implements Runnable {
         }
     }
 
+    private record RegisteredShell(String sessionId, ShellEnv environment) {}
+
+    private void registerShell(final TuiRunner runner, final UiState state) {
+        unregisterShell(state);
+        final var environment = env(runner, state);
+        final var registration = new RegisteredShell(state.sessionId, environment);
+        registeredShells.put(state, registration);
+        shellRegistry.register(registration.sessionId(), environment);
+    }
+
+    private void unregisterShell(final UiState state) {
+        final var registration = registeredShells.remove(state);
+        if (registration != null) {
+            shellRegistry.unregister(registration.sessionId(), registration.environment());
+        }
+    }
+
     private ShellEnv env(final TuiRunner runner, final UiState state) {
         refreshLabels(state);
         return new ShellEnv(frontend(runner, state), io(runner, state), state.session, state.model);
@@ -2981,6 +3276,9 @@ public class TuiCommand implements Runnable {
      * blocks keep the label they were written with.
      */
     private void refreshLabels(final UiState state) {
+        if (productLifecycle != null) {
+            return;
+        }
         final var settings = state.session.chatSettings();
         final var mode = state.session.runtime() == null
                 ? null
@@ -3008,7 +3306,15 @@ public class TuiCommand implements Runnable {
     }
 
     private ShellFrontend frontend(final TuiRunner runner, final UiState state) {
-        return new ShellFrontend() {
+        return new TuiUiContribution.ManagementFrontend() {
+            @Override
+            public void management(final String markdown) {
+                runLater(state, () -> {
+                    state.managementMarkdown = markdown;
+                    clearRenderCaches();
+                });
+            }
+
             @Override
             public void onEvent(final AgentEvent event) {
                 runLater(state, () -> TuiCommand.this.onEvent(event, state));
@@ -3038,6 +3344,17 @@ public class TuiCommand implements Runnable {
                 if (conf.autoOpenBrowser()) {
                     OpenBrowser.open(url);
                 }
+            }
+
+            @Override
+            public boolean supportsHtmlPreview() {
+                return true;
+            }
+
+            @Override
+            public void renderHtmlPreview(final Path file, final String html) {
+                state.lastExternalUrl = file.toUri().toString();
+                OpenBrowser.open(state.lastExternalUrl);
             }
 
             @Override
@@ -3080,19 +3397,121 @@ public class TuiCommand implements Runnable {
         };
     }
 
+    private CompletableFuture<Optional<String>> interaction(final UiState state) {
+        final var future = new CompletableFuture<Optional<String>>();
+        if (productLifecycle != null) {
+            final var pending = productInteractions.computeIfAbsent(state, ignored -> new CopyOnWriteArrayList<>());
+            pending.add(future);
+            future.whenComplete((value, failure) -> pending.remove(future));
+            if (state.interrupted) {
+                future.complete(Optional.empty());
+            }
+        }
+        return future;
+    }
+
     private ShellIO io(final TuiRunner runner, final UiState state) {
         return new ShellIO() {
             @Override
+            public boolean hiddenInputAvailable() {
+                return productLifecycle != null
+                        && state.runner != null
+                        && state.runner.isRunning()
+                        && (!(state.runner.backend() instanceof MouseReportCoalescingBackend backend)
+                                || backend.hiddenInputSafe())
+                        && hiddenInputOwners.contains(state)
+                        && productSessions.containsKey(state)
+                        && !state.interrupted;
+            }
+
+            @Override
+            public CompletionStage<Optional<char[]>> readHidden(final String prompt) {
+                if (!hiddenInputAvailable()) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("Hidden input unavailable"));
+                }
+                final var interaction = new HiddenInteraction(state, null);
+                return openHidden(interaction, interaction.input().result());
+            }
+
+            @Override
+            public boolean secretFormAvailable() {
+                return hiddenInputAvailable();
+            }
+
+            @Override
+            public CompletionStage<Optional<SecretDraft>> readSecretForm(final SecretForm form) {
+                if (!secretFormAvailable()) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("Secret form unavailable"));
+                }
+                final var interaction = new HiddenInteraction(state, Objects.requireNonNull(form));
+                return openHidden(interaction, interaction.form.result());
+            }
+
+            private <T> CompletionStage<Optional<T>> openHidden(
+                    final HiddenInteraction interaction, final CompletableFuture<Optional<T>> result) {
+                if (!hiddenInteraction.compareAndSet(null, interaction)) {
+                    interaction.input().close();
+                    return CompletableFuture.failedFuture(new IllegalStateException("An interaction is already open"));
+                }
+                try {
+                    runLater(state, () -> {
+                        if (result.isDone()) {
+                            return;
+                        }
+                        if (!hiddenInputAvailable()
+                                || tabManager.list().stream()
+                                        .anyMatch(owner -> owner.pendingLine != null
+                                                || owner.picker != null
+                                                || owner.feedbackPrompt != null
+                                                || !owner.approvals.isEmpty()
+                                                || owner.editPlan != null)
+                                || productInteractions.values().stream().anyMatch(pending -> !pending.isEmpty())) {
+                            interaction.input().close();
+                            return;
+                        }
+                        state.selection.clear();
+                        final var index = tabManager.indexOf(state);
+                        if (index >= 0) {
+                            activate(index);
+                        }
+                        interaction.ready = true;
+                    });
+                    if (state.interrupted) {
+                        interaction.input().close();
+                    }
+                } catch (final RuntimeException failure) {
+                    interaction.input().close();
+                }
+                return result;
+            }
+
+            @Override
             public CompletionStage<Optional<String>> readLine(final String prompt) {
+                if (hiddenInteraction.get() != null) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("An interaction is already open"));
+                }
                 focus(state, runner);
-                final var future = new CompletableFuture<Optional<String>>();
-                state.pendingLine = future;
+                final var future = interaction(state);
+                runLater(state, () -> {
+                    if (future.isDone()) {
+                        return;
+                    }
+                    if (hiddenInteraction.get() != null) {
+                        future.completeExceptionally(new IllegalStateException("An interaction is already open"));
+                    } else {
+                        state.pendingLine = future;
+                    }
+                });
                 return future;
             }
 
             @Override
             public CompletionStage<Boolean> confirm(final String question) {
                 focus(state, runner);
+                if (productLifecycle != null) {
+                    return pick(question, List.of("Yes", "No"))
+                            .thenApply(answer -> answer.filter("Yes"::equals).isPresent());
+                }
                 final var answers = state.session
                         .runtime()
                         .feedback()
@@ -3103,34 +3522,54 @@ public class TuiCommand implements Runnable {
 
             @Override
             public CompletionStage<Optional<String>> pick(final String title, final List<String> options) {
+                if (hiddenInteraction.get() != null) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("An interaction is already open"));
+                }
                 focus(state, runner);
-                final var future = new CompletableFuture<Optional<String>>();
-                runLater(
-                        state,
-                        () -> openPicker(
-                                state,
-                                title,
-                                options,
-                                0,
-                                value -> future.complete(Optional.of(value)),
-                                () -> future.complete(Optional.empty())));
+                final var future = interaction(state);
+                runLater(state, () -> {
+                    if (future.isDone()) {
+                        return;
+                    }
+                    if (hiddenInteraction.get() != null) {
+                        future.completeExceptionally(new IllegalStateException("An interaction is already open"));
+                        return;
+                    }
+                    openPicker(
+                            state,
+                            title,
+                            options,
+                            0,
+                            value -> future.complete(Optional.of(value)),
+                            () -> future.complete(Optional.empty()));
+                });
                 return future;
             }
 
             @Override
             public CompletionStage<Optional<String>> pick(
                     final String title, final List<String> options, final int pageSize) {
+                if (hiddenInteraction.get() != null) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("An interaction is already open"));
+                }
                 focus(state, runner);
-                final var future = new CompletableFuture<Optional<String>>();
-                runLater(
-                        state,
-                        () -> openPicker(
-                                state,
-                                title,
-                                options,
-                                pageSize,
-                                value -> future.complete(Optional.of(value)),
-                                () -> future.complete(Optional.empty())));
+                final var future = interaction(state);
+                runLater(state, () -> {
+                    if (future.isDone()) {
+                        return;
+                    }
+                    if (hiddenInteraction.get() != null) {
+                        future.completeExceptionally(new IllegalStateException("An interaction is already open"));
+                        return;
+                    }
+                    openPicker(
+                            state,
+                            title,
+                            options,
+                            pageSize,
+                            value -> future.complete(Optional.of(value)),
+                            () -> future.complete(Optional.empty()));
+                });
                 return future;
             }
 
@@ -3146,6 +3585,13 @@ public class TuiCommand implements Runnable {
                 return TuiCommand.this.feedbackGate(runner, state);
             }
         };
+    }
+
+    private void cancelHidden(final UiState state) {
+        final var hidden = hiddenInteraction.get();
+        if (hidden != null && hidden.owner() == state) {
+            hidden.input().close();
+        }
     }
 
     /**
@@ -3289,6 +3735,9 @@ public class TuiCommand implements Runnable {
      * row, and the highlight never advances by itself.
      */
     private void tabCompletion(final UiState state) {
+        if (productLifecycle != null && state.pendingLine != null) {
+            return;
+        }
         if (state.completion != null && !state.completion.empty()) {
             applyCompletion(state);
             dismissCompletion(state);
@@ -3298,7 +3747,7 @@ public class TuiCommand implements Runnable {
         final var row = state.input.cursorRow();
         final var line = state.input.getLine(row);
         final var cursor = state.input.cursorCol();
-        final var suggestion = completionEngine.suggest(line, cursor);
+        final var suggestion = suggestCompletion(state, line, cursor);
         if (suggestion.empty()) {
             dismissCompletion(state);
             return;
@@ -3322,22 +3771,42 @@ public class TuiCommand implements Runnable {
      * input unchanged) to avoid stale popups while typing fast.
      */
     private void liveComplete(final UiState state) {
+        if (productLifecycle != null && state.pendingLine != null) {
+            dismissCompletion(state);
+            return;
+        }
         final var line = state.input.getLine(state.input.cursorRow());
         final var cursor = state.input.cursorCol();
         final var gen = ++completionGeneration;
         // a fresh edit re-arms the popup after an explicit dismissal (the warm-up reopen checks
         // the flag before calling this method, so it can never re-arm itself this way)
         state.completionDismissed = false;
-        if (!line.startsWith("/") && !tokenAt(line, cursor).startsWith("@")) {
+        if (!line.startsWith("/")
+                && (productLifecycle != null || !tokenAt(line, cursor).startsWith("@"))) {
             dismissCompletion(state);
             return;
         }
+        if (productLifecycle != null) {
+            applyCompletionResult(state, gen, line, cursor, suggestCompletion(state, line, cursor));
+            return;
+        }
+
         final var reqLine = line;
         final var reqCursor = cursor;
         executor.execute(() -> {
             final var suggestion = completionEngine.suggest(reqLine, reqCursor);
             applyCompletionResult(state, gen, reqLine, reqCursor, suggestion);
         });
+    }
+
+    private CompletionEngine.Suggestion suggestCompletion(final UiState state, final String line, final int cursor) {
+        if (productLifecycle == null) {
+            return completionEngine.suggest(line, cursor);
+        }
+        final var product = productSessions.get(state);
+        return product == null || !line.startsWith("/")
+                ? CompletionEngine.Suggestion.none()
+                : product.complete(line, cursor);
     }
 
     /**
@@ -3354,7 +3823,9 @@ public class TuiCommand implements Runnable {
             final int reqCursor,
             final CompletionEngine.Suggestion suggestion) {
         final Runnable mutation = () -> {
-            if (gen != completionGeneration || !completionInputMatches(state, reqLine, reqCursor)) {
+            if (gen != completionGeneration
+                    || (productLifecycle != null && state.pendingLine != null)
+                    || !completionInputMatches(state, reqLine, reqCursor)) {
                 return;
             }
             if (suggestion.empty()) {
@@ -4123,9 +4594,10 @@ public class TuiCommand implements Runnable {
                 splits.get(1));
         frame.renderWidget(
                 Paragraph.builder()
-                        .text(Text.from(Line.from(Span.raw(
-                                        "Use `# Plan` for the plan text and `# Todos` for the todo list (one `- [ ]` / `- [>]` / `- [x]` item per line).")
-                                .style(Style.EMPTY.fg(muted)))))
+                        .text(Text.from(Line.from(
+                                Span.raw("Use `# Plan` for the plan text and `# Todos` for the todo list (one `- [ ]` /"
+                                                + " `- [>]` / `- [x]` item per line).")
+                                        .style(Style.EMPTY.fg(muted)))))
                         .build(),
                 splits.get(2));
         final var footer = splits.get(3);
@@ -4153,6 +4625,10 @@ public class TuiCommand implements Runnable {
     }
 
     private void compact(final TuiRunner runner, final UiState state) {
+        if (productLifecycle != null) {
+            notify(state, "Context operations are not available for this session owner");
+            return;
+        }
         if (state.model.busy()) {
             // deferred: the loop applies the operation at the next safe checkpoint, at most one per turn
             final var queued = state.session.runtime().loop().requestUserContextOperation("compact", null, 0, false);
@@ -4186,6 +4662,9 @@ public class TuiCommand implements Runnable {
     }
 
     private void render(final Frame frame, final UiState state) {
+        if (productLifecycle != null && state.runner != null && state.runner.isRunning() && !state.interrupted) {
+            hiddenInputOwners.add(state);
+        }
         if (state.toolOverlay == null) {
             if (toolOverlayLayout != null) {
                 toolBodyCache.clear();
@@ -4226,7 +4705,9 @@ public class TuiCommand implements Runnable {
                 && clock.millis() - state.toastShownAt > tuiConfiguration.toastDurationMillis()) {
             state.clearToast();
         }
-        final var todosRender = state.session.runtime().todos().render();
+        final var todosRender = state.session.runtime() == null
+                ? ""
+                : state.session.runtime().todos().render();
         if (!todosRender.equals(state.lastTodosRender)) {
             state.lastTodosRender = todosRender;
             if (!todosRender.isBlank() && !"(empty)".equals(todosRender) && !state.showTodos) {
@@ -4278,6 +4759,7 @@ public class TuiCommand implements Runnable {
         }
         // thinking streams inline in the conversation panel (dimmed, thin left bar),
         // gated by showThinking, so no dedicated stacked panel is needed anymore
+        chat = renderSubagentActivity(chat, frame, state);
         renderTranscript(chat, frame, state);
         // the copy-safe chat zone covers the mode gutter (column 0) and the per-region
         // role bar (every line starts with the 2-cell "│ "/"┃ " bar, the pane wall is
@@ -4349,9 +4831,25 @@ public class TuiCommand implements Runnable {
             renderExecutingTools(frame, state);
         }
         renderToast(frame, state);
+        final var hidden = hiddenInteraction.get();
+        if (hidden != null && hidden.form != null) {
+            hidden.form.render(frame, Color.hex(palette.accent()));
+        } else if (hidden != null) {
+            // Fixed labels only: neither the supplied prompt nor secret-derived length is rendered.
+            final var inner =
+                    Modal.box(frame, Modal.rect(frame, 60, 5, 0.5), "Hidden input", Color.hex(palette.accent()));
+            if (inner != null) {
+                frame.renderWidget(
+                        Paragraph.builder()
+                                .text(Text.raw("Input is invisible. Enter accepts; Escape cancels."))
+                                .build(),
+                        inner);
+            }
+        }
         // published before the highlight so both passes resolve a press against
         // the very same pane set; the frame freezes grid + boxes + row kinds together
         state.paneZones = List.copyOf(frameZones);
+        state.fileLinkHitMap = fileLinksBlocked(state) ? FileLinkHitMap.EMPTY : FileLinkHitMap.snapshot(frame.buffer());
         state.screenGrid = SelectionState.snapshot(frame.buffer());
         state.selectionFrame = new SelectionState.SelectionFrame(
                 state.screenGrid,
@@ -4382,7 +4880,51 @@ public class TuiCommand implements Runnable {
         return inner;
     }
 
+    private boolean fileLinksBlocked(final UiState state) {
+        return hiddenInteraction.get() != null
+                || state.toolOverlay != null
+                || tabManager.isListOpen()
+                || state.shortcutsOpen
+                || state.subagentsOverlay != null
+                || state.searchOpen
+                || (state.errorDetail != null && state.errorOpen)
+                || state.notificationDetail != null
+                || state.editPlan != null
+                || state.feedbackPrompt != null
+                || state.picker != null
+                || !state.approvals.isEmpty()
+                || state.btw != null
+                || state.executingTools != null;
+    }
+
+    private void openLocalFile(final LocalFileLink link, final UiState state) {
+        // Capture the tab runtime before dispatch: switching tabs must not change its boundary.
+        final var runtime = state.runtime;
+        if (runtime == null) {
+            notify(state, "Unable to open file: session is not ready");
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    new SystemFileOpener().open(link, runtime.workdir(), runtime.sandbox());
+                    runLater(state, () -> notify(state, "Requested file opening in system application"));
+                } catch (final InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    runLater(state, () -> notify(state, "Unable to open file: interrupted"));
+                } catch (final Exception failure) {
+                    runLater(state, () -> notify(state, "Unable to open file: " + failure.getMessage()));
+                }
+            });
+        } catch (final RejectedExecutionException rejected) {
+            notify(state, "Unable to open file: application is shutting down");
+        }
+    }
+
     private Style modelNameStyle(final ChatSettings settings, final String model) {
+        if (productLifecycle != null) {
+            return Style.EMPTY.fg(Color.hex(palette.accent()));
+        }
         final var style = modelStyleService.resolve(
                 chatClient.currentProvider(settings), model, !"light".equalsIgnoreCase(theme));
         final var base = Style.EMPTY.fg(Color.hex(style.hex()));
@@ -4397,6 +4939,8 @@ public class TuiCommand implements Runnable {
     private void renderTabBar(final Rect rect, final Frame frame) {
         tabRects.clear();
         tabCloseRects.clear();
+        managementRect = null;
+        tabAddRect = null;
         final var open = tabManager.list();
         if (open.isEmpty() || rect.isEmpty()) {
             return;
@@ -4405,8 +4949,21 @@ public class TuiCommand implements Runnable {
         final var activeStyle = Style.EMPTY.fg(Color.hex(palette.accent())).bold();
         // reserve 2 columns for the trailing "+" affordance so it always fits,
         // even with a single open tab
-        final var width = Math.max(4, Math.min(28, (rect.width() - 2) / open.size() - 1));
+        final var managementWidth =
+                contribution().filter(it -> !it.pages().isEmpty()).isPresent() ? Math.min(20, rect.width() / 3) : 0;
+        final var width = Math.max(4, Math.min(28, (rect.width() - managementWidth - 2) / open.size() - 1));
         var x = rect.x();
+        if (managementWidth > 0) {
+            managementRect = new Rect(x, rect.y(), managementWidth, rect.height());
+            frame.renderWidget(
+                    Paragraph.builder()
+                            .text(Text.from(Line.from(Span.styled(
+                                    ellipsize(contribution().orElseThrow().title() + " /manage", managementWidth),
+                                    activeStyle))))
+                            .build(),
+                    managementRect);
+            x += managementWidth;
+        }
         for (var i = 0; i < open.size(); i++) {
             final var state = open.get(i);
             final var selected = i == tabManager.activeTab();
@@ -4489,9 +5046,33 @@ public class TuiCommand implements Runnable {
         return title != null ? title : agent != null && !agent.isBlank() ? agent : "new session";
     }
 
+    private Optional<TuiUiContribution> contribution() {
+        return productUi != null
+                ? Optional.of(productUi)
+                : slashCommands == null ? Optional.empty() : slashCommands.contribution();
+    }
+
+    private String productTitle() {
+        return contribution().map(TuiUiContribution::title).orElse("yca");
+    }
+
     private void renderSidebar(final Rect rect, final Frame frame, final UiState state) {
-        final var title =
-                state.title == null || state.title.isBlank() ? " yca " : " " + ellipsize(state.title, 24) + " ";
+        if (productLifecycle != null) {
+            final var border = block(" " + productTitle() + " ");
+            frame.renderWidget(border, rect);
+            frame.renderWidget(
+                    Paragraph.builder()
+                            .text(Text.from(productSessions.get(state).status().stream()
+                                    .map(text -> Line.from(Span.raw(text)))
+                                    .toArray(Line[]::new)))
+                            .overflow(Overflow.WRAP_WORD)
+                            .build(),
+                    border.inner(rect));
+            return;
+        }
+        final var title = state.title == null || state.title.isBlank()
+                ? " " + productTitle() + " "
+                : " " + ellipsize(state.title, 24) + " ";
         final var block = block(title);
         frame.renderWidget(block, rect);
         final var inner = block.inner(rect);
@@ -4568,9 +5149,6 @@ public class TuiCommand implements Runnable {
                 Span.styled(
                         fullYolo ? "bypassed" : sandboxEnabled ? "enabled" : "disabled",
                         Style.EMPTY.fg(Color.hex(sandboxEnabled ? palette.success() : palette.yolo())))));
-        if (fullYolo) {
-            text.add(Line.from(Span.styled("not recommended", Style.EMPTY.fg(Color.hex(palette.yolo())))));
-        }
         text.add(Line.from(Span.styled("servers ", label)));
         for (final var status : mcpManager.serverStatuses()) {
             final var dotColor =
@@ -4759,10 +5337,20 @@ public class TuiCommand implements Runnable {
         // the conversation pane is open on the left: the pane wall is replaced by the
         // per-region role bar, so the content starts one column earlier than block.inner()
         final var content = new Rect(inner.x() - 1, inner.y(), inner.width() + 1, inner.height());
-        final var laidOut = layoutContent(state.model.markdown(RUNNING_TOOL_MARKER, WELCOME), content.width(), state);
+        final var welcome = slashCommands == null
+                ? WELCOME
+                : contribution().map(TuiUiContribution::welcome).orElse(WELCOME);
+        final var laidOut = layoutContent(
+                state.managementMarkdown == null
+                        ? state.model.markdown(RUNNING_TOOL_MARKER, welcome)
+                        : state.managementMarkdown,
+                content.width(),
+                state);
         final var tailChunks = new ArrayList<RenderedChunk>();
         final var tailRows = new ArrayList<String>();
-        appendLiveChunks(tailChunks, content.width(), state, tailRows);
+        if (state.managementMarkdown == null) {
+            appendLiveChunks(tailChunks, content.width(), state, tailRows);
+        }
         final var chunks = concat(laidOut.chunks(), tailChunks);
         final var toolTops = laidOut.toolTops();
         final var footerLinks = laidOut.footerLinks();
@@ -5366,7 +5954,7 @@ public class TuiCommand implements Runnable {
             }
             pendingRuns.clear();
         };
-        final var regions = TuiTranscriptModel.regions(md);
+        final var regions = TuiTranscriptModel.displayRegions(md, state.showThinking);
         final var toolSources = new HashSet<String>();
         if (state.toolOverlay != null) {
             final var overlayEntry = state.toolOverlay.entry();
@@ -6364,10 +6952,10 @@ public class TuiCommand implements Runnable {
 
     private List<Line> toolDiffLines(final ToolCard card, final UiState state, final int width) {
         final var files = state.toolOutputs.files(card.ordinal());
-        if (!files.isEmpty()) {
-            return appliedDiffLines(files, width, state.diffViewMode);
-        }
         final var entry = state.toolOutputs.get(card.ordinal());
+        if (!files.isEmpty()) {
+            return appliedDiffLines(files, width, state.diffViewMode, entry);
+        }
         if (entry != null && ("edit_file".equals(entry.name()) || "apply_patch".equals(entry.name()))) {
             final var preview =
                     toolArgsPreview.diffPreview(entry.name(), entry.args(), width, palette, state.diffViewMode);
@@ -6388,31 +6976,51 @@ public class TuiCommand implements Runnable {
         return List.of();
     }
 
-    private List<Line> appliedDiffLines(final List<FileMutation> files, final int width, final DiffViewMode mode) {
+    private List<Line> appliedDiffLines(
+            final List<ToolOutputStore.FilePreview> files,
+            final int width,
+            final DiffViewMode mode,
+            final ToolOutputStore.Entry entry) {
         final var lines = new ArrayList<Line>();
         lines.add(Line.from(Span.styled("Applied changes", palette.bold(palette.primary()))));
         for (final var file : files) {
-            lines.add(Line.from(Span.styled(file.kind().name() + " " + file.path(), palette.muted())));
-            final var content = file.content();
-            if (content == null) {
-                lines.add(Line.from(Span.styled("Exact applied diff unavailable", palette.muted())));
-                continue;
+            if (file.path() != null) {
+                lines.add(Line.from(Span.styled(file.kind().name() + " " + file.path(), palette.muted())));
             }
-            final var before = content.oldText() == null ? "" : content.oldText();
-            final var after = content.newText();
-            final var patch = new StringBuilder("--- ")
-                    .append(file.kind() == FileMutation.Kind.CREATE ? "/dev/null" : "a/" + file.path())
-                    .append("\n+++ ")
-                    .append(file.kind() == FileMutation.Kind.DELETE ? "/dev/null" : "b/" + file.path())
-                    .append('\n')
-                    .append(String.join("\n", DiffLayout.between(before, after)));
-            lines.addAll(diffRenderer.render(
-                    patch.toString(),
-                    width,
-                    palette,
-                    mode,
-                    syntaxHighlighter,
-                    SyntaxHighlighter.guessLanguage(file.path().toString())));
+            if (file.notice() != null) {
+                lines.addAll(MarkdownLines.wrapCode(
+                        List.of(Line.from(Span.styled(file.notice().text(), palette.muted()))), Math.max(1, width)));
+            }
+            if (!file.patch().isEmpty()) {
+                lines.addAll(diffRenderer.render(
+                        file.patch(),
+                        width,
+                        palette,
+                        mode,
+                        syntaxHighlighter,
+                        SyntaxHighlighter.guessLanguage(file.path().toString())));
+            }
+        }
+        if (entry != null
+                && files.stream().allMatch(ToolOutputStore.FilePreview::requestedFallbackAllowed)
+                && files.stream().anyMatch(file -> file.notice() == ToolOutputStore.Notice.CAPTURE_UNAVAILABLE)) {
+            final var writeReplacement = "write_file".equals(entry.name())
+                    && files.size() == 1
+                    && files.getFirst().kind() == FileMutation.Kind.UPDATE;
+            final var requested = writeReplacement
+                    ? toolArgsPreview.replacementPreview(entry.args(), width, palette, mode)
+                    : toolArgsPreview.diffPreview(entry.name(), entry.args(), width, palette, mode);
+            if (requested != null && !requested.isEmpty()) {
+                final var fallback = new ArrayList<>(requested);
+                fallback.set(
+                        0,
+                        Line.from(Span.styled(
+                                writeReplacement
+                                        ? "Replacement content - previous content not captured"
+                                        : "Requested patch - applied diff unavailable",
+                                palette.bold(palette.primary()))));
+                lines.addAll(fallback);
+            }
         }
         return lines;
     }
@@ -7039,9 +7647,11 @@ public class TuiCommand implements Runnable {
         } else {
             parts.add(Span.styled("working  ", Style.EMPTY.fg(statusColor)));
         }
-        final var statusModel = chatClient.model(state.session.chatSettings());
+        final var statusModel =
+                productLifecycle == null ? chatClient.model(state.session.chatSettings()) : "owned session";
         final var activeModel = ellipsize(statusModel, 40);
-        final var activeVariant = chatClient.resolvedVariant(state.session.chatSettings());
+        final var activeVariant =
+                productLifecycle == null ? chatClient.resolvedVariant(state.session.chatSettings()) : null;
         final var variantSuffix =
                 activeVariant == null || activeVariant.isBlank() ? " (default)" : " [" + activeVariant + "]";
         parts.add(Span.styled(modeWord() + " ", Style.EMPTY.fg(modeColor())));
@@ -7100,11 +7710,14 @@ public class TuiCommand implements Runnable {
                         muted));
             }
         }
-        if (metrics.showSessionTotals() && state.session.runtime().usage().requests() > 0) {
+        if (state.session.runtime() != null
+                && metrics.showSessionTotals()
+                && state.session.runtime().usage().requests() > 0) {
             parts.add(
                     Span.styled(" · session: " + state.session.runtime().usage().requests() + " LLM calls  ", muted));
         }
-        final var usage_ = state.session.runtime().usage();
+        final var usage_ =
+                state.session.runtime() == null ? null : state.session.runtime().usage();
         if (metrics.showSessionTotals() && usage_ != null && usage_.optimizedOutputs() > 0) {
             parts.add(Span.styled(
                     " · optimized " + usage_.optimizedOutputs() + " (~"
@@ -7540,6 +8153,111 @@ public class TuiCommand implements Runnable {
                 splits.get(1));
     }
 
+    private SubagentActivity activity(final UiState state) {
+        if (!Objects.equals(state.subagentActivitySessionId, state.sessionId)) {
+            state.subagentActivity = new SubagentActivity();
+            state.subagentActivitySessionId = state.sessionId;
+        }
+        return state.subagentActivity;
+    }
+
+    private int activityVisibleAgents() {
+        return configuration == null
+                        || configuration.subagents() == null
+                        || configuration.subagents().activity() == null
+                ? 4
+                : Math.max(0, configuration.subagents().activity().visibleAgents());
+    }
+
+    private ShellOutcome controlSubagentOutput(final String arg) {
+        final var state = active();
+        if (state == null || !activity(state).command(arg, clock.millis())) {
+            return ShellOutcome.status("usage: /subagent-output rolling|separate|previous|next|pause|resume");
+        }
+        state.dirty = true;
+        return ShellOutcome.none();
+    }
+
+    /** A clipped strip: the parent transcript and all detail modals stay independent. */
+    private Rect renderSubagentActivity(final Rect chat, final Frame frame, final UiState state) {
+        final var projection = activity(state);
+        final var children = subagentRegistry == null || state.sessionId == null || state.sessionId.isBlank()
+                ? List.<SubagentRegistry.SubagentState>of()
+                : subagentRegistry.listAll(state.sessionId).stream()
+                        .filter(sub -> !sub.isDone())
+                        .toList();
+        // Leave at least six transcript rows, and normally at least half the pane, for the parent.
+        final var budget = Math.max(0, Math.min(chat.height() / 2, chat.height() - 6));
+        final var interacting = !state.input.text().isEmpty()
+                || state.selection.hasSelection()
+                || state.subagentsOverlay != null
+                || state.toolOverlay != null
+                || state.shortcutsOpen
+                || state.searchOpen
+                || tabManager.isListOpen()
+                || state.picker != null
+                || !state.approvals.isEmpty()
+                || state.feedbackPrompt != null
+                || state.notificationDetail != null
+                || state.editPlan != null
+                || state.errorOpen
+                || state.btw != null
+                || state.executingTools != null
+                || hiddenInteraction.get() != null;
+        final var previews = new LinkedHashMap<String, List<String>>();
+        for (final var child : children) {
+            previews.put(
+                    child.id(),
+                    SubagentActivity.recentOutput(subagentRegistry.transcriptOf(child.id()), state.showThinking));
+        }
+        final var visible = projection.visible(
+                children.stream().map(SubagentRegistry.SubagentState::id).toList(),
+                activityVisibleAgents(),
+                budget,
+                id -> 1 + previews.get(id).size(),
+                clock.millis(),
+                interacting);
+        state.subagentActivityVisible = !visible.isEmpty();
+        if (visible.isEmpty()) {
+            return chat;
+        }
+        final var muted = Style.EMPTY.fg(Color.hex(palette.textMuted()));
+        final var accent = Style.EMPTY.fg(Color.hex(palette.accent()));
+        final var rows = new ArrayList<Line>();
+        rows.add(Line.from(Span.styled(
+                "Subagents: " + children.size() + " active, " + visible.size() + " shown | preview rotation: "
+                        + (projection.paused()
+                                ? "paused (manual)"
+                                : interacting
+                                        ? "paused (interaction)"
+                                        : visible.size() == children.size() ? "not needed" : "every 10s"),
+                muted)));
+        for (final var id : visible) {
+            final var child = children.stream()
+                    .filter(sub -> sub.id().equals(id))
+                    .findFirst()
+                    .orElseThrow();
+            rows.add(
+                    Line.from(Span.styled(child.name() == null || child.name().isBlank() ? id : child.name(), accent)));
+            final var output = previews.get(id);
+            final var count = Math.min(output.size(), budget - rows.size());
+            for (int i = output.size() - count; i < output.size(); i++) {
+                rows.add(Line.from(Span.styled("  " + output.get(i), muted)));
+            }
+        }
+        final var split = Layout.vertical()
+                .constraints(Constraint.fill(), Constraint.length(rows.size()))
+                .split(chat);
+        frame.renderWidget(
+                Paragraph.builder()
+                        .text(Text.from(rows.toArray(Line[]::new)))
+                        .overflow(Overflow.CLIP)
+                        .build(),
+                split.get(1));
+        frameZones.add(split.get(1));
+        return split.getFirst();
+    }
+
     /** Opens the subagents overlay: no arg = the list, an id or unique name = detail. */
     private ShellOutcome openSubagents(final String arg) {
         final var state = active();
@@ -7581,6 +8299,10 @@ public class TuiCommand implements Runnable {
                 || key.isKey(KeyCode.PAGE_UP)
                 || key.isKey(KeyCode.PAGE_DOWN))) {
             state.subagentsScroll = scrollService.apply(state.subagentsScroll, scrollService.keyDelta(key));
+        } else if (key.isKey(KeyCode.HOME)) {
+            state.subagentsScroll = 0;
+        } else if (key.isKey(KeyCode.END)) {
+            state.subagentsScroll = Integer.MAX_VALUE;
         } else if ((key.isLeft() || key.isKey(KeyCode.BACKSPACE)) && !state.subagentsOverlay.isEmpty()) {
             state.subagentsOverlay = "";
             state.subagentsScroll = 0;
@@ -7614,6 +8336,10 @@ public class TuiCommand implements Runnable {
             if (subOpt.isPresent() && subOpt.get().isDone() && subOpt.get().result() != null) {
                 final var sub = subOpt.get();
                 final var result = sub.result();
+                rows.add(turnHeader(
+                        false,
+                        Math.max(1, inner.width() - 2),
+                        captured.feedbackLabel(null, false, sub.completedAt() > 0 ? sub.completedAt() : null)));
                 subagentRegistry
                         .identityOf(state.subagentsOverlay)
                         .map(SubagentRegistry.TranscriptIdentity::model)
@@ -7651,14 +8377,20 @@ public class TuiCommand implements Runnable {
                     .filter(m -> m != null && !m.isBlank())
                     .ifPresent(m -> rows.add(Line.from(Span.styled("model: " + m, muted))));
             final var md = captured.markdown("|", "");
-            if (md.isBlank()) {
+            // Like the main pane, the modal must render the unflushed reasoning tail
+            // separately: markdown() only contains durable thoughts and pending text.
+            // Use the capture's frozen event-time label, never a parent/session label
+            // or a fresh template rendering during redraw.
+            final var liveThinking =
+                    state.showThinking ? captured.thinkingText().stripLeading() : "";
+            if (md.isBlank() && liveThinking.isBlank()) {
                 rows.add(Line.from(Span.styled("*still starting...*", muted)));
             } else {
                 // the per-subagent capture is a transcript like the main pane: split it into
                 // thought/tool/plain regions instead of rendering the raw marker markdown
                 // (markers are opaque to the markdown renderer and would show literally)
                 final var contentWidth = Math.max(1, inner.width() - 2);
-                for (final var region : TuiTranscriptModel.regions(md)) {
+                for (final var region : TuiTranscriptModel.displayRegions(md, state.showThinking)) {
                     if (region.thought()) {
                         if (state.showThinking) {
                             rows.addAll(thoughtLines(region.text(), contentWidth));
@@ -7674,6 +8406,10 @@ public class TuiCommand implements Runnable {
                     } else if (!region.text().isBlank()) {
                         appendModalRegion(rows, region.text(), contentWidth, textStyle);
                     }
+                }
+                if (!liveThinking.isBlank()) {
+                    rows.addAll(thoughtLines(
+                            "**" + captured.thinkingLabel() + "**\n\n" + liveThinking, Math.max(1, inner.width() - 2)));
                 }
             }
         } else {
@@ -7729,7 +8465,7 @@ public class TuiCommand implements Runnable {
         frame.renderWidget(
                 Paragraph.builder()
                         .text(Text.from(Line.from(Span.styled(
-                                "  Wheel/Up/Down scroll  Esc close  ",
+                                "  Wheel/Up/Down/PgUp/PgDn scroll  Home/End top/bottom  Esc close  ",
                                 Style.EMPTY.fg(Color.hex(palette.textMuted()))))))
                         .overflow(Overflow.CLIP)
                         .build(),
@@ -8392,7 +9128,8 @@ public class TuiCommand implements Runnable {
                     splits.getFirst());
         }
         final var hint = ("skill".equals(entry.name()) ? (state.toolOverlay.raw() ? "r rendered | " : "r raw | ") : "")
-                + "Ctrl+O/q/Esc close | Wheel/Up/Down scroll | c copy output | drag or Ctrl+Shift+C copies the selection ";
+                + "Ctrl+O/q/Esc close | Wheel/Up/Down scroll | c copy output | drag or Ctrl+Shift+C copies the"
+                + " selection ";
         final var footerRect = splits.get(1);
         state.toolOverlayFooter = footerRect;
         final var footer = " "
@@ -8413,7 +9150,7 @@ public class TuiCommand implements Runnable {
             final int width,
             final boolean raw,
             final DiffViewMode mode,
-            final List<FileMutation> files) {
+            final List<ToolOutputStore.FilePreview> files) {
         if (toolOverlayLayout != null
                 && toolOverlayLayout.entry() == entry
                 && toolOverlayLayout.width() == width
@@ -8436,7 +9173,7 @@ public class TuiCommand implements Runnable {
                     entry.name(), command, files.isEmpty() ? entry.args() : null, output, width, false, mode);
         }
         if (!files.isEmpty()) {
-            body.addAll(0, appliedDiffLines(files, width, mode));
+            body.addAll(0, appliedDiffLines(files, width, mode, entry));
         }
         if (command != null && !command.isBlank()) {
             body.addAll(0, toolCommandHeader(command, width));
@@ -8448,14 +9185,10 @@ public class TuiCommand implements Runnable {
         // The single overlay slot has the same source/layout budget as the body cache.
         long weight = 2L
                         * files.stream()
-                                .mapToLong(file -> file.content() == null
-                                        ? 0
-                                        : (file.content().oldText() == null
-                                                        ? 0L
-                                                        : file.content()
-                                                                .oldText()
-                                                                .length())
-                                                + file.content().newText().length())
+                                .mapToLong(file -> file.patch().length()
+                                        + (file.path() == null
+                                                ? 0
+                                                : file.path().toString().length()))
                                 .sum()
                 + 2L
                         * (entry.output().length()
@@ -8580,7 +9313,8 @@ public class TuiCommand implements Runnable {
         frame.renderWidget(
                 Paragraph.builder()
                         .text(Text.from(Line.from(Span.styled(
-                                " Esc close | Wheel/Up/Down scroll | c copy | drag or Ctrl+Shift+C copies the selection ",
+                                " Esc close | Wheel/Up/Down scroll | c copy | drag or Ctrl+Shift+C copies the"
+                                        + " selection ",
                                 Style.EMPTY.fg(Color.hex(palette.textMuted()))))))
                         .overflow(Overflow.CLIP)
                         .build(),
@@ -9609,7 +10343,7 @@ public class TuiCommand implements Runnable {
      * unmistakable on every terminal.
      */
     private Block modeGutter() {
-        final var build = active().session.runtime().permissions().mode() == AgentMode.BUILD;
+        final var build = tabBuildMode(active());
         return Block.builder()
                 .borders(Borders.LEFT_ONLY)
                 .borderStyle(build ? Style.EMPTY.fg(modeColor()).bold() : Style.EMPTY.fg(modeColor()))
@@ -9667,11 +10401,14 @@ public class TuiCommand implements Runnable {
     }
 
     private boolean planMode() {
-        return active().session.runtime().permissions().mode() == AgentMode.PLAN;
+        return active().session.runtime() != null
+                && active().session.runtime().permissions().mode() == AgentMode.PLAN;
     }
 
     private String modeName() {
-        return active().session.runtime().permissions().mode().name().toLowerCase(Locale.ROOT);
+        return productLifecycle == null
+                ? active().session.runtime().permissions().mode().name().toLowerCase(Locale.ROOT)
+                : "foreground";
     }
 
     /** Mode word shown in the status strip. */

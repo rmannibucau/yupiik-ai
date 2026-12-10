@@ -21,6 +21,8 @@ import io.yupiik.fusion.framework.api.main.Args;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.fusion.framework.build.api.order.Order;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.PrintStream;
 import java.util.List;
 import java.util.Optional;
@@ -29,22 +31,32 @@ import java.util.Optional;
 @ApplicationScoped
 public class AcpStdio {
     private final Optional<Args> args;
+    private final Stdout stdout;
+    private final Stderr stderr;
     private PrintStream protocol;
     private PrintStream redirected;
+    private PrintStream previous;
 
     protected AcpStdio() {
         this.args = Optional.empty();
+        this.stdout = null;
+        this.stderr = null;
     }
 
-    public AcpStdio(final Optional<Args> args) {
+    public AcpStdio(final Optional<Args> args, final Stdout stdout, final Stderr stderr) {
         this.args = args;
+        this.stdout = stdout;
+        this.stderr = stderr;
     }
 
     public void reserve(@OnEvent @Order(Integer.MIN_VALUE) final ConfigurationRegistration registration) {
         final var arguments = args.map(Args::args).orElseGet(List::of);
         if (!arguments.isEmpty() && "acp".equals(arguments.getFirst()) && protocol == null) {
-            protocol = System.out;
-            redirected = System.err;
+            protocol = stdout.stream();
+            redirected = stderr.stream();
+            // Libraries still write to process stdout. Reserve it for protocol traffic,
+            // but never derive the protocol destination from this mutable global boundary.
+            previous = System.out;
             System.setOut(redirected);
         }
     }
@@ -53,10 +65,11 @@ public class AcpStdio {
     public void restore(@OnEvent @Order(Integer.MAX_VALUE) final Stop stop) {
         if (protocol != null) {
             if (System.out == redirected) {
-                System.setOut(protocol);
+                System.setOut(previous);
             }
             protocol = null;
             redirected = null;
+            previous = null;
         }
     }
 

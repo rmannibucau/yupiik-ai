@@ -16,15 +16,18 @@
 package io.yupiik.ia.agent.core.tools;
 
 import io.yupiik.ia.agent.core.agent.SubagentBudget;
+import io.yupiik.ia.agent.core.agent.SubagentExecution;
 import io.yupiik.ia.agent.core.agent.SubagentScope;
 import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
+import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import java.nio.file.Path;
 import java.util.Objects;
@@ -33,9 +36,8 @@ import java.util.function.BooleanSupplier;
 
 /**
  * The per-session services a tool may need, passed explicitly down the call
- * chain (never looked up from a thread-local). Tools execute synchronously on
- * the turn thread, so the context the {@code AgentLoop} was created with is
- * simply forwarded to
+ * chain (never looked up from a thread-local). The immutable knowledge pin is
+ * retained across executor boundaries and parallel calls and forwarded to
  * {@link EmbeddedTool#execute(java.util.Map, ToolContext)}.
  *
  * <p>Project-sensitive tools always resolve against the required session root.</p>
@@ -62,6 +64,10 @@ import java.util.function.BooleanSupplier;
  *                       contexts using the application's default registry. Never closed by delegated work.
  * @param sandbox        required borrowed session boundary; descendants share approvals and revocations
  * @param subagentScope  immutable delegation ancestry and route ceiling; null for root or standalone contexts
+ * @param knowledgeSelection immutable canonical authority pin, or guarded legacy access; never null
+ * @param knowledgeTurn explicit turn binding when required by canonical authority
+ * @param artifactOutput optional controller-owned output authority; null denies output, including in all legacy child constructors
+ * @param taskToolEvidence optional explicit runtime-local execution evidence; null records no evidence and grants no authority
  */
 public record ToolContext(
         String sessionId,
@@ -90,7 +96,252 @@ public record ToolContext(
         // belongs to no session-capable owner (standalone/btw invocations); shared by descendants
         SubagentBudget subagentBudget,
         ToolRegistry toolRegistry,
-        SubagentScope subagentScope) {
+        SubagentScope subagentScope,
+        CanonicalKnowledgeAccess.Selection knowledgeSelection,
+        CanonicalKnowledgeAccess.Turn knowledgeTurn,
+        ArtifactOutput artifactOutput,
+        TaskToolEvidence taskToolEvidence,
+        SubagentExecution subagentExecution) {
+
+    /** Existing callers do not implicitly acquire qualified child execution. */
+    public ToolContext(
+            final String sessionId,
+            final String subagentId,
+            final String subagentName,
+            final PermissionService permissions,
+            final UserFeedbackService feedback,
+            final TodoStore todos,
+            final StatusReporter statusReporter,
+            final UsageTracker usage,
+            final ContextView contextView,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final BooleanSupplier callCancelled,
+            final Path projectDir,
+            final Sandbox sandbox,
+            final long ordinal,
+            final Set<String> allowedTools,
+            final SubagentBudget subagentBudget,
+            final ToolRegistry toolRegistry,
+            final SubagentScope subagentScope,
+            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
+            final CanonicalKnowledgeAccess.Turn knowledgeTurn,
+            final ArtifactOutput artifactOutput,
+            final TaskToolEvidence taskToolEvidence) {
+        this(
+                sessionId,
+                subagentId,
+                subagentName,
+                permissions,
+                feedback,
+                todos,
+                statusReporter,
+                usage,
+                contextView,
+                cancelled,
+                settings,
+                callCancelled,
+                projectDir,
+                sandbox,
+                ordinal,
+                allowedTools,
+                subagentBudget,
+                toolRegistry,
+                subagentScope,
+                knowledgeSelection,
+                knowledgeTurn,
+                artifactOutput,
+                taskToolEvidence,
+                null);
+    }
+
+    /** Compatibility constructor: existing contexts do not acquire task execution evidence implicitly. */
+    public ToolContext(
+            final String sessionId,
+            final String subagentId,
+            final String subagentName,
+            final PermissionService permissions,
+            final UserFeedbackService feedback,
+            final TodoStore todos,
+            final StatusReporter statusReporter,
+            final UsageTracker usage,
+            final ContextView contextView,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final BooleanSupplier callCancelled,
+            final Path projectDir,
+            final Sandbox sandbox,
+            final long ordinal,
+            final Set<String> allowedTools,
+            final SubagentBudget subagentBudget,
+            final ToolRegistry toolRegistry,
+            final SubagentScope subagentScope,
+            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
+            final CanonicalKnowledgeAccess.Turn knowledgeTurn,
+            final ArtifactOutput artifactOutput) {
+        this(
+                sessionId,
+                subagentId,
+                subagentName,
+                permissions,
+                feedback,
+                todos,
+                statusReporter,
+                usage,
+                contextView,
+                cancelled,
+                settings,
+                callCancelled,
+                projectDir,
+                sandbox,
+                ordinal,
+                allowedTools,
+                subagentBudget,
+                toolRegistry,
+                subagentScope,
+                knowledgeSelection,
+                knowledgeTurn,
+                artifactOutput,
+                null);
+    }
+
+    /** Compatibility constructor: preserves the knowledge turn but never inherits artifact output authority. */
+    public ToolContext(
+            final String sessionId,
+            final String subagentId,
+            final String subagentName,
+            final PermissionService permissions,
+            final UserFeedbackService feedback,
+            final TodoStore todos,
+            final StatusReporter statusReporter,
+            final UsageTracker usage,
+            final ContextView contextView,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final BooleanSupplier callCancelled,
+            final Path projectDir,
+            final Sandbox sandbox,
+            final long ordinal,
+            final Set<String> allowedTools,
+            final SubagentBudget subagentBudget,
+            final ToolRegistry toolRegistry,
+            final SubagentScope subagentScope,
+            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
+            final CanonicalKnowledgeAccess.Turn knowledgeTurn) {
+        this(
+                sessionId,
+                subagentId,
+                subagentName,
+                permissions,
+                feedback,
+                todos,
+                statusReporter,
+                usage,
+                contextView,
+                cancelled,
+                settings,
+                callCancelled,
+                projectDir,
+                sandbox,
+                ordinal,
+                allowedTools,
+                subagentBudget,
+                toolRegistry,
+                subagentScope,
+                knowledgeSelection,
+                knowledgeTurn,
+                null);
+    }
+
+    /** Compatibility constructor for fixed runtime pins and standalone callers. */
+    public ToolContext(
+            final String sessionId,
+            final String subagentId,
+            final String subagentName,
+            final PermissionService permissions,
+            final UserFeedbackService feedback,
+            final TodoStore todos,
+            final StatusReporter statusReporter,
+            final UsageTracker usage,
+            final ContextView contextView,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final BooleanSupplier callCancelled,
+            final Path projectDir,
+            final Sandbox sandbox,
+            final long ordinal,
+            final Set<String> allowedTools,
+            final SubagentBudget subagentBudget,
+            final ToolRegistry toolRegistry,
+            final SubagentScope subagentScope,
+            final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+        this(
+                sessionId,
+                subagentId,
+                subagentName,
+                permissions,
+                feedback,
+                todos,
+                statusReporter,
+                usage,
+                contextView,
+                cancelled,
+                settings,
+                callCancelled,
+                projectDir,
+                sandbox,
+                ordinal,
+                allowedTools,
+                subagentBudget,
+                toolRegistry,
+                subagentScope,
+                knowledgeSelection,
+                null);
+    }
+
+    /** Compatibility constructor for unbound callers; registry guards remain active. */
+    public ToolContext(
+            final String sessionId,
+            final String subagentId,
+            final String subagentName,
+            final PermissionService permissions,
+            final UserFeedbackService feedback,
+            final TodoStore todos,
+            final StatusReporter statusReporter,
+            final UsageTracker usage,
+            final ContextView contextView,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final BooleanSupplier callCancelled,
+            final Path projectDir,
+            final Sandbox sandbox,
+            final long ordinal,
+            final Set<String> allowedTools,
+            final SubagentBudget subagentBudget,
+            final ToolRegistry toolRegistry,
+            final SubagentScope subagentScope) {
+        this(
+                sessionId,
+                subagentId,
+                subagentName,
+                permissions,
+                feedback,
+                todos,
+                statusReporter,
+                usage,
+                contextView,
+                cancelled,
+                settings,
+                callCancelled,
+                projectDir,
+                sandbox,
+                ordinal,
+                allowedTools,
+                subagentBudget,
+                toolRegistry,
+                subagentScope,
+                CanonicalKnowledgeAccess.Selection.legacy());
+    }
 
     /** Standalone contexts without delegation ancestry. */
     public ToolContext(
@@ -210,8 +461,17 @@ public record ToolContext(
     }
 
     public ToolContext {
+        Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
+        if (knowledgeTurn != null
+                && (!knowledgeTurn.session().equals(sessionId) || knowledgeTurn.selection() != knowledgeSelection)) {
+            throw new IllegalArgumentException("Tool context does not match its canonical turn");
+        }
         Objects.requireNonNull(projectDir, "workdir");
         Objects.requireNonNull(sandbox, "sandbox");
+        if (subagentExecution != null) {
+            subagentExecution.checkBinding(
+                    subagentExecution.client(), subagentExecution.tools(), usage, knowledgeSelection, sandbox);
+        }
         if (!projectDir.isAbsolute() || !projectDir.equals(projectDir.normalize())) {
             throw new IllegalArgumentException("workdir must be absolute and normalized: " + projectDir);
         }
@@ -249,6 +509,73 @@ public record ToolContext(
                 null);
     }
 
+    /** Bind runtime-owned execution evidence without replacing an existing owner's receipt boundary. */
+    public ToolContext withTaskToolEvidence(final TaskToolEvidence evidence) {
+        Objects.requireNonNull(evidence, "evidence");
+        if (taskToolEvidence != null && taskToolEvidence != evidence) {
+            throw new IllegalArgumentException("Task execution evidence cannot be replaced");
+        }
+        return new ToolContext(
+                sessionId,
+                subagentId,
+                subagentName,
+                permissions,
+                feedback,
+                todos,
+                statusReporter,
+                usage,
+                contextView,
+                cancelled,
+                settings,
+                callCancelled,
+                projectDir,
+                sandbox,
+                ordinal,
+                allowedTools,
+                subagentBudget,
+                toolRegistry,
+                subagentScope,
+                knowledgeSelection,
+                knowledgeTurn,
+                artifactOutput,
+                evidence,
+                subagentExecution);
+    }
+
+    /** Preserve all other per-call authority, including the independent artifact-output fence. */
+    public ToolContext withSubagentExecution(final SubagentExecution execution) {
+        Objects.requireNonNull(execution, "execution");
+        if (subagentExecution != null && subagentExecution != execution) {
+            throw new IllegalArgumentException("Child execution authority cannot be replaced");
+        }
+        execution.checkBinding(execution.client(), execution.tools(), usage, knowledgeSelection, sandbox);
+        return new ToolContext(
+                sessionId,
+                subagentId,
+                subagentName,
+                permissions,
+                feedback,
+                todos,
+                statusReporter,
+                usage,
+                contextView,
+                cancelled,
+                settings,
+                callCancelled,
+                projectDir,
+                sandbox,
+                ordinal,
+                allowedTools,
+                subagentBudget,
+                toolRegistry,
+                subagentScope,
+                knowledgeSelection,
+                knowledgeTurn,
+                artifactOutput,
+                taskToolEvidence,
+                execution);
+    }
+
     /** Cancellation probe, never {@code null}: standalone contexts report "not cancelled". */
     public boolean isCancelled() {
         return cancelled.getAsBoolean();
@@ -257,6 +584,15 @@ public record ToolContext(
     /** Per-call cancellation probe: when it flips, only this tool call should abort. */
     public boolean isCallCancelled() {
         return callCancelled.getAsBoolean();
+    }
+
+    /** Explicit local ownership only; never silently register against a different or ambient turn. */
+    public void ownTurnResource(final TurnToolResources.Resource resource) {
+        if (knowledgeTurn == null || !(knowledgeSelection.access() instanceof SessionEvidence evidence)) {
+            throw new IllegalStateException("Explicit tool turn resource authority is required");
+        }
+        knowledgeSelection.checkActive();
+        evidence.toolResources().own(resource);
     }
 
     /**

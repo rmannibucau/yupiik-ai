@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.configuration.CompressConfiguration;
 import io.yupiik.ia.agent.core.configuration.ContextLimit;
 import io.yupiik.ia.agent.core.context.ContextCompression;
@@ -42,6 +43,52 @@ class ConversationTranscriptTest {
 
     @TempDir
     private static Path eventWorkdir;
+
+    @Test
+    void resetAndReplayFenceOldProducerWhileFreshGenerationCanReuseActorAndInvocation() {
+        final var transcript = new ConversationTranscript();
+        final var oldProducer = transcript.eventSink();
+        oldProducer.accept(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 9, false, "old summary", "s1", "child", "Worker", eventWorkdir));
+        transcript.reset();
+        transcript.replay(List.of(Message.user("replayed history")));
+        final var replayed = transcript.markdown("", "");
+        oldProducer.accept(new AgentEvent.SubagentInvocationChanged(
+                "failed", 10, false, "late summary", "s1", "child", "Worker", eventWorkdir));
+        oldProducer.accept(new AgentEvent.TextDelta("late answer", "s1", eventWorkdir));
+        assertEquals(replayed, transcript.markdown("", ""));
+        transcript
+                .eventSink()
+                .accept(new AgentEvent.SubagentInvocationChanged(
+                        "running", 1, false, "fresh summary", "s1", "child", "Worker", eventWorkdir));
+        assertTrue(transcript.markdown("", "").contains("fresh summary"));
+        assertFalse(transcript.markdown("", "").contains("old summary"));
+        assertFalse(transcript.markdown("", "").contains("late summary"));
+    }
+
+    @Test
+    void clearAndReplayWithinGenerationPreserveOrderingAndSessionDisposalFencesLateEvents() {
+        final var transcript = new ConversationTranscript();
+        transcript.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, null, "s1", "child", "Worker", eventWorkdir));
+        transcript.clearConversation();
+        transcript.replay(List.of(Message.user("history")));
+        transcript.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 1, false, "late terminal", "s1", "child", "Worker", eventWorkdir));
+        assertTrue(transcript.markdown("", "").contains("late terminal"));
+        final var completed = transcript.markdown("", "");
+        transcript.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "stale", "s1", "child", "Worker", eventWorkdir));
+        assertEquals(completed, transcript.markdown("", ""));
+        transcript.disposeSession("s1");
+        transcript.onEvent(new AgentEvent.TextDelta("disposed", "s1", eventWorkdir));
+        transcript.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "disposed", "s1", "new-child", "Worker", eventWorkdir));
+        assertEquals(completed, transcript.markdown("", ""));
+        transcript.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "new session", "s2", "child", "Worker", eventWorkdir));
+        assertTrue(transcript.markdown("", "").contains("new session"));
+    }
 
     @Test
     void fullInputIsIndependentOfRawPromptAndResetsWithUsage() {
@@ -909,7 +956,7 @@ class ConversationTranscriptTest {
 
             assertTrue(md.contains("**You**\n\nreview it"), md);
             assertEquals(1, USER_HEADER.split(md, -1).length - 1, md);
-            assertTrue(md.contains("**Assistant**\n\n\n\n> subagent `review` " + state), md);
+            assertTrue(md.contains("**Assistant**\n\n\n> subagent `review` " + state), md);
             assertTrue(md.contains(summary), md);
             assertTrue(md.endsWith("> full report: /subagents child-1\n"), md);
             assertFalse(md.contains("<subagent"), md);
@@ -920,6 +967,25 @@ class ConversationTranscriptTest {
             assertFalse(transcript.busy());
             assertEquals("", transcript.status());
         }
+    }
+
+    @Test
+    void replayDisplaysBudgetExhaustionAsPartialProgress() {
+        final var delivery = new SubagentDeliveryBus.Delivery(
+                "child-1",
+                "review",
+                SubagentRegistry.SubagentResult.budgetExhausted(
+                                "Reviewed the parser", "", List.of("src/Parser.java"), "request cap")
+                        .withInvocation(2, true),
+                null,
+                null);
+        final var transcript = new ConversationTranscript();
+        final var rendered = transcript.replay(List.of(Message.user(delivery.message())));
+        assertTrue(rendered.contains("budget_exhausted"), rendered);
+        assertTrue(rendered.contains("Reviewed the parser"), rendered);
+        assertTrue(rendered.contains("src/Parser.java"), rendered);
+        assertFalse(rendered.contains("<subagent"), rendered);
+        assertFalse(rendered.contains("failed"), rendered);
     }
 
     @Test
@@ -1175,6 +1241,31 @@ class ConversationTranscriptTest {
         assertFalse(md.contains("child reasoning"), md);
         assertFalse(md.contains("child answer"), md);
         assertFalse(md.contains("bash"), md);
+    }
+
+    @Test
+    void invocationLifecycleIgnoresOldAndDuplicateMarkers() {
+        final var t = new ConversationTranscript();
+        t.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "budget_exhausted", 1, true, "partial report", "s1", "sub-1", "child", eventWorkdir));
+        final var budget = t.transcript().toString();
+        assertTrue(budget.contains("budget_exhausted (invocation 1, resumable)"), budget);
+        assertFalse(budget.contains("failed"), budget);
+        final var continuing = new AgentEvent.SubagentInvocationChanged(
+                "continuing", 2, false, "next attempt", "s1", "sub-1", "child", eventWorkdir);
+        t.onEvent(continuing);
+        final var current = t.transcript().toString();
+        t.onEvent(continuing);
+        t.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "failed", 1, false, "late failure", "s1", "sub-1", "child", eventWorkdir));
+        t.onEvent(new AgentEvent.SubagentCompleted("legacy failure", false, "s1", "sub-1", "child", eventWorkdir));
+        assertEquals(current, t.transcript().toString());
+        t.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 2, false, "final report", "s1", "sub-1", "child", eventWorkdir));
+        assertTrue(t.transcript().toString().contains("succeeded (invocation 2, not resumable)"));
+        final var finished = t.transcript().toString();
+        t.onEvent(continuing);
+        assertEquals(finished, t.transcript().toString());
     }
 
     @Test

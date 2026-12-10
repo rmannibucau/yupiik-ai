@@ -23,7 +23,7 @@ import io.yupiik.ia.agent.core.configuration.HookRegistration;
 import io.yupiik.ia.agent.core.configuration.HooksConfiguration;
 import io.yupiik.ia.agent.core.events.hooks.CallbackRunner;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.maven.knowledge.process.ProcessService;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

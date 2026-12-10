@@ -1,0 +1,173 @@
+= Bestie production closure - 2026-12-01
+
+== Decision
+
+*Release remains BLOCKED.*
+This is the reviewed execution plan for completing the remaining production contracts, not a reduced release scope or an announcement of production readiness.
+The canonical A-F requirements and xref:qualification-closure-plan.adoc[closure contracts] still apply.
+The xref:release-matrix.adoc[release matrix] retains historical qualification identities; historical green snapshots do not qualify a later worktree.
+
+== Newly executed frontend evidence
+
+The isolated qualification at `/tmp/bestie-production-20261201-TH6RyGGd` starts with an empty toolchain installation, empty npm cache and no cached Node/npm archives in its private Maven repository.
+The upstream `frontend-maven-plugin` execution in `node-setup` downloaded and installed Node `v26.9.0` and npm `11.21.0` successfully.
+No custom setup program, nested Maven installer or consumer-owned Node installation was used.
+The first Maven 4 preflight stopped before provisioning because its resolver rejected symlinked cached artifacts; the actual provisioning and subsequent lifecycle used the previously qualified Maven 3.9.16.
+The Maven 4 failure remains recorded and is not a passing compatibility result.
+
+The selected reactor placed setup before both consumers, reused the same installation, and ran locked `npm ci` followed by both production builds successfully.
+Web installed 298 packages and Bestie installed 294 packages in the isolated checkout.
+The Maven frontend test executions passed 839 web tests and 70 Bestie tests.
+Configured TypeScript checks passed for both applications; web uses `tsconfig.check.json`.
+The initial unconfigured web `tsc` command printed usage and failed; it is not counted as a configured check.
+These checks used CPUs `0-13`, changed no canonical frontend files and did not install into canonical `node_modules` or toolchain directories.
+This closes cold Linux provisioning and consumer build/test execution for the captured frontend inputs, not packaged JVM/native availability, browser interaction, Windows installation or cross-process installation safety.
+Independent Maven invocations must use separate installation directories or external serialization; the upstream setup module orders only a single reactor.
+
+== Current backend verification
+
+The first actual current-source root verification used `/tmp/bestie-current-20261201-xMu23Q40/source`, with all 2,937 captured source files matching the checkout at admission and no inherited Java class files.
+It ran offline with Maven 3.9.16, forked compilation, CPUs `0-13`, class parallelism eight and maximum pool sixteen.
+The run failed after 8m18s: 44 modules succeeded, core failed its formatting check, and 11 dependent modules were skipped.
+The 148 available JUnit reports contain 1,588 tests, zero failures/errors and one conditional skip; Bestie tests were not reached.
+The three core formatter failures were subsequently corrected mechanically without changing behavior, but this does not retroactively make that root run green.
+Detailed evidence is in `/tmp/bestie-current-20261201-xMu23Q40/actual-root-verify/report.md`.
+
+Origin review also identified an interrupted-writer recovery gap: a prior origin without the final publication correctly grants no read authority, but must not permanently prevent the exact trusted writer from completing its own validated preparation.
+The repair and regression gate must cover both halves of that contract; neither globally ignoring orphan origins nor silently treating them as published evidence is acceptable.
+
+A subsequent focused reactor run regenerated Bestie bindings and schemas, compiled its production and test sources, and executed 180 selected tests.
+It recorded 179 passes, zero assertion failures and one error, with no skips.
+All 64 origin/manifest/preparation-recovery cases, four Git-policy cases and 63 learning-runtime cases passed.
+The remaining error is `BestieKnowledgeSourceIsolationTest.forgetSurvivorAndBackupFollowTheirOwnSourceWithoutLosingTombstoneOrUnrelatedKnowledge`: pinning the unrelated survivor fails because its historical shared publication was purged.
+This is an unresolved lineage/usable-survivor boundary, not permission to drop excluded ancestors globally or weaken the regression.
+Earlier broader focused execution also exposed knowledge-management fixtures that still omit complete manifests and a receipt-count expectation that predates the manifest commit; those consumers must be reviewed and verified together.
+The focused command, output and exit are retained as `origin-final-focused.log` and `origin-final-focused.exit` under `/tmp/bestie-current-20261201-xMu23Q40`.
+The full root was not rerun after these changes, and neither focused execution qualifies the release.
+
+=== Exact clean-install repair queue
+
+Three subsequent source-only snapshots executed the exact online command `taskset -c 0-13 mvn clean install -T1C`, with normal frontend provisioning, builds, tests, annotation processing, formatting and installation enabled.
+The first failed core test compilation on the stale shared mapper import; the second passed core and failed five hidden-input fixture invocations because their required slash registry was null.
+Those demonstrated fixture defects were repaired without production changes or assertion/deadline relaxation.
+The third reached every module: 55 succeeded and Bestie alone failed, with 9,630 Java test invocations, five failures, five errors and 18 skips.
+Its frozen inputs and canonical inputs remained unchanged, and 104 installed artifact hash pairs matched.
+The remaining failures identify positive publication fixtures missing current complete manifests, historical-lineage expectations predating latest-live survivor selection, a remember revision count predating the manifest commit, and a wire-name list omitting Git open/close operations.
+The fixture repairs passed focused verification and the fourth fresh exact clean install.
+That run exited zero after 561 seconds, with all 56 modules successful, 9,630 Java tests, zero failures/errors and 18 individually recorded skips.
+Web's 852 frontend tests and Bestie's 70 frontend tests passed through the normal Maven lifecycle.
+All 107 installed artifact hash pairs matched, and neither canonical nor frozen source inputs drifted.
+The passing evidence is retained in `generated/clean-install-4.xWYNW30O/RESULTS.md`; the three failed attempts remain preserved.
+This closes Gate 0 for that exact development baseline, not the remaining production contracts or final release gate.
+Evidence is retained in `generated/clean-install.nHLK9P7c/RESULTS.md`, `generated/clean-install-2.a8nci4hb/RESULTS.md` and `generated/clean-install-3.Wun7Gjva/RESULTS.md`.
+These are failed gate results, not current-source release qualification.
+
+== Findings that must remain visible
+
+[cols="1,3,3",options="header"]
+|===
+|Boundary |Current gap |Required closure
+|Knowledge origin |Current forget tombstones needed independent origin witnesses before removal of the publication-body compatibility scan. |Write current tombstones with prior witnesses and no purged-content parents; reject unsupported pre-witness and late-witness publications at actual consumption/derivation boundaries, with forget/purge/restart regression coverage.
+|Git publication |The retained embedded transport exposes coarse receive-pack forwarding without the required native-Git ref/object validation and durable effect transaction. |Refuse that write permission in Bestie until the reviewed single-ref publication boundary exists; read-only transport is not completion of the write feature.
+|Git identity/lifecycle |Exact controller-side task-session membership, positive controller exchange/relay drainage and idle listener release are not fully joined. |Bind the durable session/run/attempt/generation before handoff; close disposable resources while waiting; retain unresolved effects and issue fresh continuation credentials.
+|Learning usability |Workers have explicit FREE request-count support, but production learning still requires an independent hard-token qualifier. |Implement explicit hard-qualified, paid request-budgeted and FREE request-count learning semantics without inventing token bounds or prices.
+|Learning batches |The current process-local interval is not durable hourly/daily coordinator admission; immutable private batch preview/staging/cleanup is missing. |Reuse the coordinator, incremental assessment identities and journal; add bounded manifest preparation, preview, coalesced scheduling, purge participation and honest spend/cleanup status.
+|Secret entry/use |Joined JVM owner and real-PTY component evidence exists historically, but native encrypted-credential delivery and complete packaged owner flows remain unqualified. |Execute the synthetic PKCS12 and unattended delivery flows with matching artifacts; no password fallback, startup prompt or interaction-policy upgrade.
+|Task references |Reference parsing and policy filtering exist, but a helper alone is not editor completion. |Join authorized names-only completion into both task editors without vault unlock, model disclosure or value/preview leakage; verify actual environment delivery and revocation.
+|Service lifecycle |Empty-home stop-then-remove evidence does not establish active worker/foreground/BTW drainage. |Exercise active and waiting workloads through the real authenticated admission/drain path; missing cleanup must retain debt and refuse unsafe removal.
+|===
+
+The current origin hardening now writes complete, non-content publication membership manifests after the per-document witnesses and before publication.
+Readers require both forms of prior evidence, including after content purge; unsupported formats are refused rather than repaired by scanning bodies or legitimized by a later identical publication.
+The complete manifest is necessary because per-document witnesses alone cannot establish that a purged publication contained no additional unwitnessed identity.
+Current tombstones use the same writer with no purged-content parents.
+These are implemented changes awaiting fresh annotation processing and regression execution, not a closed qualification gate.
+Bestie's Git policy now refuses every permission other than `read`, and authenticated admission refuses a locked vault before metadata listing or hidden input.
+The reusable transport's ability to forward receive-pack does not grant Bestie write authority.
+
+== Ordered implementation and acceptance gates
+
+=== Gate 0 - Clean parallel reactor installation
+
+This is the first blocking step, before further feature expansion.
+From the repository root, run `mvn clean install -T1C` against an exact current-source snapshot with one heavy build lane and CPU affinity `0-13`.
+Do not substitute `verify`, a selected-module run, cached Java outputs, or a run with tests, frontend execution, formatting, annotation processing or warnings disabled.
+Retain the normal JUnit class parallelism eight and maximum pool sixteen; Maven reactor parallelism is the explicitly requested `-T1C`.
+Run clean/install in an isolated checkout with a private writable Maven repository seeded from existing cached dependencies, preserving canonical targets and concurrent work.
+Use the real shared `node-setup` and consumer frontend lifecycles rather than copied frontend assets for this gate.
+Missing dependencies or provisioning failures are blockers, not permission for unapproved downloads or installation changes.
+Record every compilation, formatting, test, frontend, packaging and install failure, fix its demonstrated cause without weakening behavioral assertions or production safety, then repeat the exact gate until it passes.
+The known survivor-lineage regression and knowledge-management fixture/manifest mismatches belong in this build-repair queue, not behind a successful-build claim.
+Acceptance requires exit zero, all reactor modules successful, explicit test/skip accounting, unchanged tested inputs, installed artifact identities and proof that packaged frontend resources are present.
+Record source and toolchain identities, the exact command, complete logs, artifact hashes and any canonical drift.
+The fourth exact run passed for the captured source state; its complete evidence is `generated/clean-install-4.xWYNW30O/RESULTS.md`.
+Subsequent implementation changes require a new final exact gate and cannot inherit that snapshot's qualification.
+A green build establishes the development baseline, not production readiness; repeat it after the remaining implementation changes before final artifact qualification.
+
+=== Gate 1 - Current-source integrity and fail-closed boundaries
+
+Finish the origin-witness writer/reader contract and retained Git callback compilation repair first.
+Reject unsupported persisted authority rather than treating it as empty, migrating it silently or freeing accounting/ownership debt.
+Run focused negative controls for pre/late witnesses, independent forget tombstones, stale credentials, unsupported Git writes and locked unattended vaults.
+Include partial-manifest/purge/fresh-identity replay and interrupted witness preparation/retry cases: prepared metadata is not committed publication authority, and an exact legitimate interrupted writer must have a bounded recovery path.
+Regenerate normal Fusion bindings and schemas; a cached generated class is not current annotation-processing evidence.
+
+=== Gate 2 - Safe embedded Git read journey
+
+Use the existing shared `git-proxy` module directly, with no Bestie dependency on the GitHub bot.
+Bind the exact creation-proven task session to its authenticated attempt before issuing credentials.
+Join the private mandatory-sandbox bridge and controller-only upstream secret resolution in a scripted production-composition journey.
+Test sibling/child/stale sessions, rotation/revocation, waiting/continuation, simultaneous tasks, expiry and shutdown.
+Prove old capabilities fail after retirement, and verify positive exchange/relay cleanup separately from external-effect certainty.
+
+=== Gate 3 - Mediated Git publication
+
+Use controller-owned native Git staging/quarantine and configuration, not a hand-written pack parser or a byte relay presented as branch enforcement.
+Admit one named branch creation or fast-forward update with exact expected-old/candidate-new identities and a stable operation ID.
+Validate refs, ancestry, protected paths, reachable objects, sizes and deadlines before upstream publication.
+Durably reserve intent before transmission, independently verify remote state before confirmation, and retain uncertain receipts after lost acknowledgment.
+Publication receipts discharge only their own operation debt; they do not prove worker termination or resolve unrelated Bash effects.
+Run local conformance and production-composition tests before requesting separate authorization for any real-host write.
+
+=== Gate 4 - Usable learning policy and accounting
+
+Extend the existing typed configuration, consent review and expiring grant with accounting choice, exact route, byte/time/request limits and reviewed monetary assumptions.
+Preserve hard-qualified defaults; request-budgeted modes explicitly report tokens as unqualified unless separately established.
+Paid request budgeting reserves the full reviewed amount against batch/day limits before transmission and retains it without a complete trusted charge receipt.
+Record reported overruns honestly and block further paid admission pending review; do not cap a reported charge to the reservation or call an estimate a hard provider ceiling.
+FREE mode requires an exact owner-declared free route and finite request/deadline limits, not fabricated zero-token bounds.
+Keep provider lookup lazy, exact-wire authorization, single-attempt transport and dispatch/publication revocation checks.
+Test these semantics with synthetic loopback billing; no real paid request is authorized by implementation work.
+
+=== Gate 5 - Controller-owned batch lifecycle
+
+Reuse current source stability, suffix/context assessment keys, exposure ancestry, per-assessment progress and canonical publication.
+Materialize bounded immutable manifests and permitted context outside task mounts, source discovery and ordinary skill lookup.
+Add model-free preview, aggregate preparation ceilings, bounded cleanup/recovery and privacy participation before exposing staged inputs.
+Route hourly/daily/manual batches through one coordinator admission path with explicit timezone/DST behavior, no overlap and one coalesced deferred occurrence.
+A manual run bypasses due-time only, not idle proof, consent, disclosure, original expiry or budgets.
+Unchanged and restarted assessments make zero provider calls.
+
+=== Gate 6 - Joined owner journeys and operations
+
+Complete names-only secret reference completion and synthetic environment-use tests through both owner interfaces.
+Qualify password cancellation/lock/rotation/reopen, retained redaction, PKCS12 provider behavior and encrypted-credential handoff on the shaded JVM and matching full-native application.
+Run packaged browser/full-screen journeys, including hidden entry and report expiry/revocation, without weakening unknown-state or request-revision handling.
+Qualify active service stop/drain/remove independently for workers, foreground/BTW and waiting continuations, then combine the workloads.
+No EOF, callback, future completion or direct-child exit substitutes for the existing positive runtime cleanup receipts.
+
+=== Gate 7 - Release evidence
+
+Freeze a complete current-source manifest after writers release and rerun `mvn clean install -T1C`, with default class parallelism eight and maximum pool sixteen, after all production changes.
+Use CPUs `0-13` and one heavy lane at a time.
+Check that fresh fat JARs contain the rebuilt frontend outputs, regenerate and build the matching native executable, and retain artifact/sidecar hashes.
+Run the production-wired privacy, recovery, cancellation and lifecycle scenarios on those exact artifacts.
+List every conditional skip and every unexecuted platform/route explicitly; only supported, qualified combinations may be advertised.
+Operational provider calls, systemd activation and remote Git writes require their own explicit bounded authorization.
+The existing authorization for one isolated cold frontend install does not authorize those operations.
+
+== Completion rule
+
+A compile pass, a deliberately blocked unsafe path, a passing component suite or a historical green reactor is progress, not completion of a mandatory usable feature.
+Do not change release status to ready while Git publication, usable learning batches, active lifecycle closure or matching-artifact qualification remain open.
+Keep execution, delivery, learning, observability, process cleanup and external-effect certainty separate throughout.

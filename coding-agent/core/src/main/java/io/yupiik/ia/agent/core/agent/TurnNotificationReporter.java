@@ -107,8 +107,9 @@ public final class TurnNotificationReporter {
      * The notification is best-effort and asynchronous inside {@link NotificationService}, so gathering the
      * fields here never blocks or fails the turn - it only reads session state.
      */
-    public void emitTurnEndNotification(final String sessionId, final List<Message> messages) {
-        if (notificationService == null) {
+    public void emitTurnEndNotification(
+            final String sessionId, final List<Message> messages, final BooleanSupplier closed) {
+        if (notificationService == null || closed.getAsBoolean()) {
             return;
         }
         final var sessionTitle = sessionStore == null ? "" : sessionStore.summary(sessionId);
@@ -123,7 +124,7 @@ public final class TurnNotificationReporter {
         final var lastReply = lastAssistantText(messages);
         final var body =
                 (success ? "✔ " : "✖ ") + (provider.isBlank() ? "" : provider + " / ") + model + "\n\n" + lastReply;
-        notificationService.onTurnEnd(sessionId, title, model, provider, success, body);
+        notificationService.onTurnEnd(sessionId, title, model, provider, success, body, closed);
     }
 
     /**

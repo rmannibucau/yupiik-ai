@@ -21,6 +21,8 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -45,11 +47,21 @@ public final class CompletionEngine {
         }
     }
 
-    private final SlashRegistry registry;
+    private final Supplier<List<String>> names;
+    private final Function<String, ArgCompletion> arguments;
     private final ArgCompletion.Env env;
 
     public CompletionEngine(final SlashRegistry registry, final ArgCompletion.Env env) {
-        this.registry = registry;
+        this(registry::names, registry::completionFor, env);
+    }
+
+    /** Use a product-owned command catalog without inheriting the ordinary dispatch registry. */
+    public CompletionEngine(
+            final Supplier<List<String>> names,
+            final Function<String, ArgCompletion> arguments,
+            final ArgCompletion.Env env) {
+        this.names = names;
+        this.arguments = arguments;
         this.env = env == null ? new ArgCompletion.Env() {} : env;
     }
 
@@ -85,7 +97,7 @@ public final class CompletionEngine {
         // no text before the current token means we are still typing the command itself
         if (beforeRaw.isBlank()) {
             if (text.startsWith("/")) {
-                return complete(text.substring(0, cursor), 0, registry.names(), "commands");
+                return complete(text.substring(0, cursor), 0, names.get(), "commands");
             }
             return Suggestion.none();
         }
@@ -102,7 +114,7 @@ public final class CompletionEngine {
         final var typed = text.substring(0, tokenStart).strip();
         final var typedTokens = WHITESPACE.split(typed, 2);
         final var arg = typedTokens.length > 1 ? typedTokens[1].strip() : "";
-        final var completion = registry.completionFor(command);
+        final var completion = arguments.apply(command);
         if (completion.wholeArgument()) {
             int argumentStart = text.indexOf(firstToken) + firstToken.length();
             while (argumentStart < cursor && Character.isWhitespace(text.charAt(argumentStart))) {

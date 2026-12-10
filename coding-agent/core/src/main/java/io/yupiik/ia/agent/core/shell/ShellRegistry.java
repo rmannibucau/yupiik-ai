@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /**
  * Single hub between the agent event bus and the running shells. Each command
@@ -38,7 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @ApplicationScoped
 public class ShellRegistry {
     private final Emitter emitter;
-    private final Map<String, ShellEnv> shellsBySession = new ConcurrentHashMap<>();
+    private final Map<String, Binding> shellsBySession = new ConcurrentHashMap<>();
     private volatile SubagentRegistry subagentRegistry;
     private volatile boolean isolateSubagents;
 
@@ -67,7 +68,8 @@ public class ShellRegistry {
      *         session has no running shell.
      */
     public ShellEnv active(final String sessionId) {
-        return sessionId == null ? null : shellsBySession.get(sessionId);
+        final var binding = sessionId == null ? null : shellsBySession.get(sessionId);
+        return binding == null ? null : binding.env;
     }
 
     /** @return the shell owning {@code sessionId} - same strict lookup as {@link #active(String)}. */
@@ -75,11 +77,19 @@ public class ShellRegistry {
         return active(sessionId);
     }
 
-    public void register(final String sessionId, final ShellEnv env) {
+    public synchronized void register(final String sessionId, final ShellEnv env) {
         if (sessionId == null) {
             throw new IllegalArgumentException("a shell must be registered under its session id");
         }
-        shellsBySession.put(sessionId, env);
+        final var previous = shellsBySession.get(sessionId);
+        if (previous != null && previous.env.equals(env)) {
+            return;
+        }
+        shellsBySession.remove(sessionId);
+        if (previous != null) {
+            previous.dispose(sessionId);
+        }
+        shellsBySession.put(sessionId, new Binding(env, env.frontend().bindSession(sessionId)));
         emitter.emit(new ShellRegistered(env));
     }
 
@@ -87,8 +97,10 @@ public class ShellRegistry {
         register(sessionIdOf(env), env);
     }
 
-    public void unregister(final String sessionId, final ShellEnv env) {
-        if (sessionId != null && shellsBySession.remove(sessionId, env)) {
+    public synchronized void unregister(final String sessionId, final ShellEnv env) {
+        final var binding = sessionId == null ? null : shellsBySession.get(sessionId);
+        if (binding != null && binding.env.equals(env) && shellsBySession.remove(sessionId, binding)) {
+            binding.dispose(sessionId);
             emitter.emit(new ShellUnregistered(env));
         }
     }
@@ -104,6 +116,23 @@ public class ShellRegistry {
 
     /** Forwards an agent event to the shell owning its session, no-op when unknown or untagged. */
     public void onEvent(@OnEvent final AgentEvent event) {
+        final var binding = event.sessionId() == null ? null : shellsBySession.get(event.sessionId());
+        if (binding == null) {
+            // Headless runtimes have no shell but still expose child conversations through
+            // SubagentRegistry. Do not make that process-wide capture depend on a display owner.
+            captureChildStream(event);
+            return;
+        }
+        binding.forward(event);
+    }
+
+    private void forward(final AgentEvent event, final Consumer<AgentEvent> sink) {
+        if (!captureChildStream(event)) {
+            sink.accept(event);
+        }
+    }
+
+    private boolean captureChildStream(final AgentEvent event) {
         // Capture child streams for /subagents in every shell. The TUI additionally
         // isolates them from the parent tab; CLI/run retain live forwarding.
         // Lifecycle markers always reach the parent.
@@ -111,15 +140,38 @@ public class ShellRegistry {
         if (subagents != null
                 && event.subagentId() != null
                 && !(event instanceof AgentEvent.SubagentStarted)
+                && !(event instanceof AgentEvent.SubagentInvocationChanged)
                 && !(event instanceof AgentEvent.SubagentCompleted)) {
             subagents.transcriptOf(event.subagentId()).onEvent(event);
             if (isolateSubagents) {
-                return;
+                return true;
             }
         }
-        final var env = active(event.sessionId());
-        if (env != null) {
-            env.frontend().onEvent(event);
+        return false;
+    }
+
+    private final class Binding {
+        private final ShellEnv env;
+        private final Consumer<AgentEvent> sink;
+        private boolean disposed;
+
+        private Binding(final ShellEnv env, final Consumer<AgentEvent> sink) {
+            this.env = env;
+            this.sink = sink;
+        }
+
+        private synchronized void forward(final AgentEvent event) {
+            if (!disposed) {
+                ShellRegistry.this.forward(event, sink);
+            }
+        }
+
+        private synchronized void dispose(final String sessionId) {
+            disposed = true;
+            env.frontend().disposeSession(sessionId);
+            if (env.transcript() != null) {
+                env.transcript().disposeSession(sessionId);
+            }
         }
     }
 

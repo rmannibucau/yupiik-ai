@@ -11,7 +11,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.notifications.tray.NativeTray;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -35,7 +38,11 @@ class TrayServiceTest {
             final var state = new UnreadNotifications();
             final var tray = new EventTray();
             final var loop = executor.submit(() -> {
-                new TrayService(endpoint.instance(), Clock.systemUTC()).run(state, tray, false);
+                new TrayService(
+                                endpoint.instance(),
+                                Clock.systemUTC(),
+                                new Stdout(new PrintStream(OutputStream.nullOutputStream())))
+                        .run(state, tray, false);
                 return null;
             });
             try {
@@ -62,7 +69,8 @@ class TrayServiceTest {
             final var state = new UnreadNotifications();
             state.publish(new Notice(1, "s", "Session", "approval_required", "main", 2000, null));
             final var tray = new FakeTray(true);
-            new TrayService(endpoint.instance(), clock).run(state, tray, false);
+            new TrayService(endpoint.instance(), clock, new Stdout(new PrintStream(OutputStream.nullOutputStream())))
+                    .run(state, tray, false);
             assertTrue(tray.disposed);
             assertTrue(tray.sawAttention);
             assertEquals("YCA - no unread activity", tray.title);
@@ -78,7 +86,8 @@ class TrayServiceTest {
             final var state = new UnreadNotifications();
             state.publish(new Notice(1, "s", "Session", "input_required", "main", 3000, null));
             final var tray = new FakeTray(false);
-            new TrayService(endpoint.instance(), clock).run(state, tray, true);
+            new TrayService(endpoint.instance(), clock, new Stdout(new PrintStream(OutputStream.nullOutputStream())))
+                    .run(state, tray, true);
             assertTrue(tray.disposed);
             assertFalse(tray.sawAttention); // odd second of the optional blink cycle
             assertEquals(1, state.read().size());
@@ -120,7 +129,8 @@ class TrayServiceTest {
         final var tray = new ScriptedTray(current -> now.set(1000L * (current.polls - 1)));
         try (final var container = ConfiguringContainer.of().start();
                 final var endpoint = container.lookup(NotificationEndpoint.class)) {
-            new TrayService(endpoint.instance(), clock).run(state, tray, true);
+            new TrayService(endpoint.instance(), clock, new Stdout(new PrintStream(OutputStream.nullOutputStream())))
+                    .run(state, tray, true);
         }
         assertEquals(List.of(List.of(notice)), tray.snapshots);
         assertEquals(List.of(true, false, true), tray.attentions);
@@ -186,7 +196,11 @@ class TrayServiceTest {
     private void run(final UnreadNotifications state, final NativeTray tray) throws Exception {
         try (final var container = ConfiguringContainer.of().start();
                 final var endpoint = container.lookup(NotificationEndpoint.class)) {
-            new TrayService(endpoint.instance(), Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)).run(state, tray, false);
+            new TrayService(
+                            endpoint.instance(),
+                            Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
+                            new Stdout(new PrintStream(OutputStream.nullOutputStream())))
+                    .run(state, tray, false);
         }
     }
 

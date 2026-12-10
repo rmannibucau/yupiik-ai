@@ -29,56 +29,55 @@ import java.util.List;
  */
 @JsonModel
 public record OptimizeConfiguration(
-        @Property(defaultValue = "true", documentation = "Enable the rtk style tool output optimization.")
+        @Property(
+                defaultValue = "true",
+                documentation = "Shorten and filter tool output before sending it to the model. On by default.")
         boolean enabled,
 
         @Property(
                 defaultValue = "400",
-                documentation = "Maximum number of lines kept by the generic fallback processor (head+tail).")
+                documentation =
+                        "Maximum lines the fallback filter keeps from the beginning and end of output. Defaults to 400.")
         int genericMaxLines,
 
         @Property(
                 defaultValue = "20",
-                documentation = "Maximum number of file/test entries listed by the processors before truncation.")
+                documentation =
+                        "Maximum file or test entries shown in a filtered result before truncation. Defaults to 20.")
         int maxEntries,
 
         @Property(
                 defaultValue = "10",
                 documentation =
-                        "Minimum size reduction, in percent, for an optimized tool output to replace the original one; smaller wins are ignored to avoid pointless rewrites.")
+                        "Minimum percentage by which a filtered result must be shorter before YCA uses it instead of the original. "
+                                + "Defaults to 10%.")
         int minReductionPercent,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Strip a leading well-known command wrapper before detecting the command head for output "
-                                + "processors, so `timeout 120 mvn ...`, `sudo mvn ...`, `nohup git ...`, `env FOO=1 mvn ...`, "
-                                + "`command mvn ...` or `sh -c \"mvn ...\"` are all matched and optimized as the inner command "
-                                + "(e.g. `mvn ...`). Handled wrappers (chained and repeatable): sudo, nohup, timeout <seconds>, "
-                                + "env, command, and sh/bash/zsh/dash -c. A multi-command script (containing `;`, `&&` or `|`) "
-                                + "inside a -c string is left untouched for the generic fallback. Off disables the unwrapping.")
+                        "Identify the inner command when selecting an output filter for a wrapped command, such as Maven inside "
+                                + "`timeout 120 mvn ...`. On by default. Recognized wrappers include `sudo`, `nohup`, `timeout`, `env`, "
+                                + "`command`, and shell `-c`. Scripts with multiple commands use the fallback filter. This does not change the "
+                                + "command that runs.")
         boolean skipCommandWrapper,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Processor or tool names to disable. Processors: mvn, mvnd, mvnw, gradle, gradlew, git, gh, npm, pnpm, prettier, generic. Matched loosely: './' and path prefixes are dropped, only the file name is kept, known extensions (.cmd, .exe, .sh) are ignored and comparison is case insensitive.")
+                        "Processor or tool names to leave unfiltered. Defaults to none. Matching ignores directories, case, and common "
+                                + "executable suffixes (`.cmd`, `.exe`, `.sh`).")
         List<String> disabled,
 
         @Property(
                 documentation =
-                        "Per-tool output tuning, one field per processor; every entry carries an `enabled` flag "
-                                + "(true by default) to disable a single processor (identity passthrough). "
-                                + "Absent entries use the built-in defaults.")
+                        "Controls for individual command output filters. Each filter defaults to on; turn one off to leave its output "
+                                + "unchanged by that filter.")
         ProcessorOutputConfiguration toolOutputs,
 
         @Property(
                 documentation =
-                        "Shared framework/test-runner log-noise filter (yupiik-logging-jul, Spring Boot, Tomcat, "
-                                + "Jetty formats). `excludes` drops matching lines from the transcript; `includes` "
-                                + "keeps a line even when it also matches an exclude (include wins). Used by the maven "
-                                + "and gradle output processors (and reusable for spring-cli) so the massive runtime "
-                                + "INFO/debug logs of a test run do not bloat every subsequent LLM turn. By default "
-                                + "dropped levels are INFO/FINE/FINER/FINEST/CONFIG/DEBUG; WARNING/SEVERE/ERROR are "
-                                + "never dropped.")
+                        "Log-line rules used by Maven and Gradle filters. `excludes` removes matching lines; `includes` keeps a line "
+                                + "even if an exclusion matches. The defaults remove routine INFO and debug output while keeping warnings and "
+                                + "errors.")
         LogNoiseConfiguration logNoise) {}

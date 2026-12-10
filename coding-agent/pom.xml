@@ -11,6 +11,7 @@
   <packaging>pom</packaging>
   <name>Yupiik AI :: Coding Agent</name>
   <modules>
+    <module>io</module>
     <module>html-to-markdown</module>
     <module>code-graph-index</module>
     <module>core</module>

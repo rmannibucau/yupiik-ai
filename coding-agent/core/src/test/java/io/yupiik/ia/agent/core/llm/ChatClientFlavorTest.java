@@ -32,11 +32,12 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.ModelVariantConfiguration;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
+import io.yupiik.ia.agent.core.configuration.OpenAICapabilities;
 import io.yupiik.ia.agent.core.context.ContextMeasurement.Payload;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.LlmStreamEvent.End;
 import io.yupiik.llm.client.model.LlmStreamEvent.TextDelta;
@@ -53,11 +54,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -71,6 +74,8 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Execution(ExecutionMode.SAME_THREAD)
 @ExtendWith(TestJsonMapper.class)
@@ -354,7 +359,9 @@ class ChatClientFlavorTest {
                 });
                 assertEquals(
                         List.of("refreshed-model"),
-                        client.modelsAsync(defaults, true).get(5, TimeUnit.SECONDS).ids());
+                        client.modelsAsync(defaults, true)
+                                .get(5, TimeUnit.SECONDS)
+                                .ids());
                 assertEquals(2, modelsHits.get());
                 assertEquals(
                         List.of("external-model"),
@@ -506,6 +513,15 @@ class ChatClientFlavorTest {
 
         @Test
         void streamParsesDeltas(@Fusion final CodingAgentConfiguration configuration) throws Exception {
+            assertNull(configuration
+                    .provider()
+                    .providers()
+                    .getFirst()
+                    .openaiCapabilities()
+                    .streamingEnabled());
+            assertNull(mapper.fromString(OpenAICapabilities.class, "{}").streamingEnabled());
+            assertNull(new OpenAICapabilities(null, false).streamingEnabled());
+            assertNull(new OpenAICapabilities(null, false, false).streamingEnabled());
             final var deltas = new CopyOnWriteArrayList<LlmStreamEvent>();
             final var message = client.stream(request(), deltas::add);
             assertEquals("hello", message.content());
@@ -812,7 +828,9 @@ class ChatClientFlavorTest {
         void modelsAsyncRefreshReplacesTheCachedCatalog() throws Exception {
             final var settings = ChatSettings.EMPTY;
             final var original = List.of("catalog-model", "model-a", "model-b");
-            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(
+                    original,
+                    client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
             assertEquals(1, modelsHits.get());
 
             server.removeContext("/v1/models");
@@ -821,8 +839,12 @@ class ChatClientFlavorTest {
                 respond(exchange, 200, "{\"data\":[{\"id\":\"refreshed-model\"}]}", "application/json");
             });
 
-            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
-            assertEquals(original, client.modelsAsync(settings, false).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(
+                    original,
+                    client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(
+                    original,
+                    client.modelsAsync(settings, false).get(5, TimeUnit.SECONDS).ids());
             assertEquals(1, modelsHits.get(), "ordinary lookups must keep using the cached catalog");
 
             assertEquals(
@@ -842,7 +864,9 @@ class ChatClientFlavorTest {
         void failedModelsAsyncRefreshPreservesTheCachedCatalog() throws Exception {
             final var settings = ChatSettings.EMPTY;
             final var original = List.of("catalog-model", "model-a", "model-b");
-            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(
+                    original,
+                    client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
             assertEquals(1, modelsHits.get());
 
             server.removeContext("/v1/models");
@@ -855,8 +879,12 @@ class ChatClientFlavorTest {
                     ExecutionException.class,
                     () -> client.modelsAsync(settings, true).get(5, TimeUnit.SECONDS));
             assertEquals(2, modelsHits.get(), "a failed refresh must still request the catalog");
-            assertEquals(original, client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
-            assertEquals(original, client.modelsAsync(settings, false).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(
+                    original,
+                    client.modelsAsync(settings).get(5, TimeUnit.SECONDS).ids());
+            assertEquals(
+                    original,
+                    client.modelsAsync(settings, false).get(5, TimeUnit.SECONDS).ids());
             assertEquals(2, modelsHits.get(), "a failed refresh must leave the previous catalog cached");
         }
 
@@ -1063,6 +1091,222 @@ class ChatClientFlavorTest {
             super(Map.of(
                     "yca.provider.providers.0.id", "claude-whatever",
                     "yca.provider.providers.0.api", "completions"));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = StreamingDisabledModule.class)
+    class StreamingDisabled {
+        @Test
+        void completedTextAndUsageAreDeliveredOnce() throws Exception {
+            final var deltas = new CopyOnWriteArrayList<LlmStreamEvent>();
+            final var result = client.modelRound(request(), null, deltas::add, () -> false);
+            assertEquals("hello there", result.message().content());
+            assertEquals(
+                    List.of(new TextDelta("hello there")),
+                    deltas.stream().filter(TextDelta.class::isInstance).toList());
+            final var ends = deltas.stream()
+                    .filter(End.class::isInstance)
+                    .map(End.class::cast)
+                    .toList();
+            assertEquals(1, ends.size());
+            assertEquals("stop", ends.getFirst().finishReason());
+            assertEquals(5, ends.getFirst().usage().total());
+            assertEquals(1, bodies.size());
+            final var body = mapper.fromString(Map.class, bodies.getLast());
+            assertEquals(false, body.get("stream"));
+            assertFalse(body.containsKey("stream_options"));
+            assertFalse(body.containsKey("streamingEnabled"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void toolCallsAndReasoningReachTheOrdinaryAgentFlow(final boolean nullContent) throws Exception {
+            server.removeContext("/v1/chat/completions");
+            server.createContext("/v1/chat/completions", exchange -> {
+                bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                respond(exchange, 200, """
+                        {"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":%s,
+                          "reasoning_content":"A brief summary",
+                          "tool_calls":[{"id":"call_one","type":"function","function":{"name":"diagnostic_echo","arguments":"{}"}},
+                                        {"id":"call_two","type":"function","function":{"name":"diagnostic_echo","arguments":"{\\"text\\":\\"two\\"}"}}]},
+                          "finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+                        """.formatted(nullContent ? "null" : "\"\""), "application/json");
+            });
+            final var deltas = new CopyOnWriteArrayList<LlmStreamEvent>();
+            final var result = client.modelRound(
+                    new ChatCompletionRequest(
+                            "test-model",
+                            List.of(Message.user("hi")),
+                            null,
+                            null,
+                            true,
+                            List.of(Tool.function("diagnostic_echo", "Echo", Map.of("type", "object"))),
+                            "auto",
+                            64,
+                            "high",
+                            null),
+                    null,
+                    deltas::add,
+                    () -> false);
+            assertEquals(nullContent ? null : "", result.message().content());
+            assertTrue(deltas.stream().noneMatch(TextDelta.class::isInstance));
+            assertEquals(2, result.message().toolCalls().size());
+            assertEquals("call_one", result.message().toolCalls().getFirst().id());
+            assertEquals("A brief summary", result.message().others().get("thinking"));
+            assertEquals(
+                    List.of(new LlmStreamEvent.ReasoningDelta("A brief summary")),
+                    deltas.stream()
+                            .filter(LlmStreamEvent.ReasoningDelta.class::isInstance)
+                            .toList());
+            assertEquals(
+                    List.of(
+                            new LlmStreamEvent.ToolCallDelta(0, "call_one", "diagnostic_echo", "{}"),
+                            new LlmStreamEvent.ToolCallDelta(1, "call_two", "diagnostic_echo", "{\"text\":\"two\"}")),
+                    deltas.stream()
+                            .filter(LlmStreamEvent.ToolCallDelta.class::isInstance)
+                            .toList());
+            final var ends = deltas.stream()
+                    .filter(End.class::isInstance)
+                    .map(End.class::cast)
+                    .toList();
+            assertEquals(1, ends.size());
+            assertEquals("tool_calls", ends.getFirst().finishReason());
+            assertEquals(5, ends.getFirst().usage().total());
+            assertEquals(1, bodies.size());
+            final var body = mapper.fromString(Map.class, bodies.getFirst());
+            assertEquals(false, body.get("stream"));
+            assertEquals("auto", body.get("tool_choice"));
+            assertEquals("high", body.get("reasoning_effort"));
+            assertEquals(1, ((List<?>) body.get("tools")).size());
+        }
+
+        @Test
+        void destinationProviderWinsOverProcessDefaultAndSessionSelection() throws Exception {
+            final var deltas = new CopyOnWriteArrayList<LlmStreamEvent>();
+            assertEquals(
+                    "hello",
+                    client.stream(request().withSettings(ChatSettings.EMPTY.withProviderId("streaming")), deltas::add)
+                            .content());
+            assertTrue(bodies.getLast().contains("\"stream\":true"));
+            assertEquals(
+                    "hello",
+                    client.stream(request("$streaming/test-model"), deltas::add).content());
+            assertTrue(bodies.getLast().contains("\"stream\":true"));
+            assertEquals(
+                    "hello there",
+                    client.stream(
+                                    request("$default/test-model")
+                                            .withSettings(ChatSettings.EMPTY.withProviderId("streaming")),
+                                    deltas::add)
+                            .content());
+            assertTrue(bodies.getLast().contains("\"stream\":false"));
+        }
+
+        @Test
+        void cancellationWhileWaitingForCompletionDoesNotDeliverLateOutput() throws Exception {
+            server.removeContext("/v1/chat/completions");
+            final var received = new CountDownLatch(1);
+            final var release = new CountDownLatch(1);
+            final var cancelled = new AtomicBoolean();
+            final var deltas = new CopyOnWriteArrayList<LlmStreamEvent>();
+            server.createContext("/v1/chat/completions", exchange -> {
+                exchange.getRequestBody().readAllBytes();
+                received.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                    respond(exchange, 200, """
+                            {"choices":[{"message":{"role":"assistant","content":"late"},"finish_reason":"stop"}]}
+                            """, "application/json");
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            final var pending = CompletableFuture.supplyAsync(
+                    () -> assertThrows(IOException.class, () -> client.stream(request(), deltas::add, cancelled::get)));
+            try {
+                assertTrue(received.await(5, TimeUnit.SECONDS));
+                cancelled.set(true);
+                assertEquals("Cancelled", pending.get(2, TimeUnit.SECONDS).getMessage());
+                assertTrue(deltas.isEmpty());
+            } finally {
+                cancelled.set(true);
+                release.countDown();
+            }
+            // maxConcurrent=1: completing a second call proves that the late response releases its permit.
+            assertEquals(
+                    "late", client.stream(request(), deltas::add, () -> false).content());
+            assertEquals(
+                    List.of(new TextDelta("late")),
+                    deltas.stream().filter(TextDelta.class::isInstance).toList());
+        }
+    }
+
+    public static class StreamingDisabledModule extends SourceModule {
+        public StreamingDisabledModule() {
+            super(Map.ofEntries(
+                    Map.entry("yca.provider.providers.0.api", "completions"),
+                    Map.entry("yca.provider.providers.0.capabilities.openai.streamingEnabled", "false"),
+                    Map.entry("yca.provider.providers.length", "2"),
+                    Map.entry("yca.provider.providers.1.id", "streaming"),
+                    Map.entry(
+                            "yca.provider.providers.1.baseUrl",
+                            "http://localhost:" + server.getAddress().getPort() + "/v1"),
+                    Map.entry("yca.provider.providers.1.apiKey", "test-key"),
+                    Map.entry("yca.provider.providers.1.model", "test-model"),
+                    Map.entry("yca.provider.providers.1.api", "completions"),
+                    Map.entry("yca.provider.providers.1.contextWindow", "128000"),
+                    Map.entry("yca.provider.providers.1.capabilities.openai.streamingEnabled", "true")));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = StreamingDisabledAutoModule.class)
+    class StreamingDisabledAuto {
+        @Test
+        void autoDetectedCompletionsHonorDisabledStreaming() throws Exception {
+            assertEquals("hello there", client.stream(request(), _ -> {}).content());
+            assertEquals(ApiFlavor.COMPLETIONS, client.flavor());
+            assertTrue(bodies.getLast().contains("\"stream\":false"));
+        }
+    }
+
+    public static class StreamingDisabledAutoModule extends SourceModule {
+        public StreamingDisabledAutoModule() {
+            super(Map.of("yca.provider.providers.0.capabilities.openai.streamingEnabled", "false"));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = StreamingDisabledResponsesModule.class)
+    class StreamingDisabledResponses {
+        @Test
+        void responsesIgnoreTheCompletionsOnlySetting() throws Exception {
+            server.removeContext("/v1/responses");
+            server.createContext("/v1/responses", exchange -> {
+                bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                respond(exchange, 200, """
+                        event: response.output_text.delta
+                        data: {"type":"response.output_text.delta","delta":"hello","output_index":0}
+
+                        event: response.completed
+                        data: {"type":"response.completed"}
+
+                        """, "text/event-stream");
+            });
+            assertEquals("hello", client.stream(request(), _ -> {}).content());
+            assertEquals(ApiFlavor.RESPONSES, client.flavor());
+            assertTrue(bodies.getLast().contains("\"stream\":true"));
+        }
+    }
+
+    public static class StreamingDisabledResponsesModule extends SourceModule {
+        public StreamingDisabledResponsesModule() {
+            super(Map.of(
+                    "yca.provider.providers.0.api",
+                    "responses",
+                    "yca.provider.providers.0.capabilities.openai.streamingEnabled",
+                    "false"));
         }
     }
 

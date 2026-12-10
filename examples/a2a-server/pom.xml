@@ -13,7 +13,6 @@
   <description>Demo.</description>
   <properties>
     <arthur.version>1.0.9</arthur.version>
-    <graalvm.version>25.0.1</graalvm.version>
     <image.registry>ossyupiik</image.registry>
     <image.name>${image.registry}/fusion-a2a-server/${project.artifactId}:${project.version}</image.name>
   </properties>

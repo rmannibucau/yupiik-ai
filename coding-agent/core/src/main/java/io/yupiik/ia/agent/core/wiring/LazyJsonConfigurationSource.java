@@ -28,12 +28,14 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /**
  * Lazily-built {@link ConfigurationSource} that backs the global {@code ~/.yupiik/coding-agent/
@@ -58,6 +60,8 @@ import java.util.function.Function;
  * {@code yca.storageHome}), so falling through is always correct.</p>
  */
 public class LazyJsonConfigurationSource implements ConfigurationSource {
+    private static final Pattern CUSTOM_ENVIRONMENT_SET =
+            Pattern.compile("tools\\.custom\\.[0-9]+\\.environment\\.set");
     private static final String PREFIX = "yca.";
     private static final String INHERIT = "$inherit";
     private static final String GLOBAL_CONFIG_KEY = PREFIX + "configuration.json";
@@ -130,8 +134,11 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         final var ordinary = "true".equals(child.get(INHERIT)) && parent != null
                 ? new CombinedConfigurationSource(child, parent)
                 : child;
-        // Project $inherit:false must not discard a restrictive trusted sandbox policy.
-        return key -> isSandboxKey(key) ? (parent == null ? null : parent.get(key)) : ordinary.get(key);
+        // Project $inherit:false must not discard trusted execution or telemetry policy.
+        // In particular, a repository must never enable export or redirect credentials.
+        return key -> isSandboxKey(key) || isOpenTelemetryKey(key) || isCustomToolsKey(key)
+                ? (parent == null ? null : parent.get(key))
+                : ordinary.get(key);
     }
 
     private static Path projectConfigurationFile(final Configuration configuration) {
@@ -170,7 +177,17 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         return ("." + normalized + ".").contains(".sandbox.");
     }
 
-    private static void rejectProjectSandbox(final Object value, final String prefix, final Path path) {
+    private static boolean isOpenTelemetryKey(final String key) {
+        final var normalized = KEY_NORMALIZER.apply(key);
+        return "otel".equals(normalized) || normalized.startsWith("otel.");
+    }
+
+    private static boolean isCustomToolsKey(final String key) {
+        final var normalized = KEY_NORMALIZER.apply(key);
+        return "tools.custom".equals(normalized) || normalized.startsWith("tools.custom.");
+    }
+
+    private static void rejectProjectTrustedSettings(final Object value, final String prefix, final Path path) {
         if (value instanceof Map<?, ?> map) {
             for (final var entry : map.entrySet()) {
                 final var key = KEY_NORMALIZER.apply(
@@ -179,7 +196,16 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                     throw new IllegalArgumentException("Project configuration must not override sandbox settings ('"
                             + key + "' in " + path + "). Use trusted global configuration or --sandbox true|false.");
                 }
-                rejectProjectSandbox(entry.getValue(), key, path);
+                if (isOpenTelemetryKey(key)) {
+                    throw new IllegalArgumentException(
+                            "Project configuration must not override OpenTelemetry settings ('" + key + "' in " + path
+                                    + "). Use trusted global configuration instead.");
+                }
+                if (isCustomToolsKey(key)) {
+                    throw new IllegalArgumentException(
+                            "Project configuration must not override tools.custom settings. Use trusted global configuration instead.");
+                }
+                rejectProjectTrustedSettings(entry.getValue(), key, path);
             }
         }
     }
@@ -199,7 +225,7 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 final var document =
                         mapper.fromString(Object.class, new String(in.readAllBytes(), StandardCharsets.UTF_8));
                 if (project) {
-                    rejectProjectSandbox(document, "", path);
+                    rejectProjectTrustedSettings(document, "", path);
                 }
                 bytes = mapper.toString(prepareCommandEnvironment(document, "")).getBytes(StandardCharsets.UTF_8);
             }
@@ -212,17 +238,26 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
     }
 
     private static Object prepareCommandEnvironment(final Object value, final String prefix) throws IOException {
+        if (value instanceof List<?> list) {
+            final var result = new ArrayList<Object>(list.size());
+            for (var index = 0; index < list.size(); index++) {
+                result.add(prepareCommandEnvironment(list.get(index), prefix + "." + index));
+            }
+            return result;
+        }
         if (!(value instanceof Map<?, ?> map)) {
             return value;
         }
-        if ("sandbox.environment.set".equals(KEY_NORMALIZER.apply(prefix))) {
+        final var normalized = KEY_NORMALIZER.apply(prefix);
+        if ("sandbox.environment.set".equals(normalized)
+                || CUSTOM_ENVIRONMENT_SET.matcher(normalized).matches()) {
             // Fusion configuration factories consume string maps as Java properties, whereas
             // ordinary JSON objects are flattened as nested configuration. Preserve literal
             // variable names/values and accept natural JSON without requiring a $asList marker.
             final var properties = new Properties();
             for (final var entry : map.entrySet()) {
                 if (!(entry.getValue() instanceof String text)) {
-                    throw new IllegalArgumentException("Sandbox environment.set values must be strings");
+                    throw new IllegalArgumentException("Command environment.set values must be strings");
                 }
                 properties.setProperty(entry.getKey().toString(), text);
             }

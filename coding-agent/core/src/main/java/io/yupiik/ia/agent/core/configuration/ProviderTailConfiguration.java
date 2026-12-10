@@ -28,17 +28,22 @@ public record ProviderTailConfiguration(
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider verbatim tail budget in tokens; a negative value (the default) inherits the global yca.compaction.tail.budgetTokens.")
+                        "Token budget for recent turns that compaction keeps as written. Use 0 to calculate it from the usable"
+                                + " window. Omit it or use a negative value to inherit yca.compaction.tail.budgetTokens.")
         Integer budgetTokens,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider tool-arguments cap in chars; a negative value (the default) inherits the global yca.compaction.tail.toolArgumentsCapChars.")
+                        "Maximum characters kept from the beginning and end of tool arguments when preparing history for the"
+                                + " summarizer. Use 0 to keep arguments in full. Omit it or use a negative value to inherit"
+                                + " yca.compaction.tail.toolArgumentsCapChars.")
         Integer toolArgumentsCapChars,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider overflow splice cap in chars; a negative value (the default) inherits the global yca.compaction.tail.overflowSpliceChars.")
+                        "Maximum characters kept from the beginning and end of each recent message if the compacted history still"
+                                + " exceeds the context window. Omit it or use a negative value to inherit"
+                                + " yca.compaction.tail.overflowSpliceChars.")
         Integer overflowSpliceChars) {}

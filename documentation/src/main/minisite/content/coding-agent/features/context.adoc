@@ -125,7 +125,10 @@ Core compaction summarizes old context and keeps a recent tail.
 For the trigger, default `15000`-token tail, background model selection, manual flags and failure policy, see xref:compaction.adoc[Compaction and compression].
 The sections below describe summary fidelity and recovery in more detail.
 
-The digest has a fixed structure: `## Objective`, `## Important Details`, `## Work State` (Completed / Active / Blocked), `## Next Move`, and `## Relevant Files`.
+The digest has three sections: `## Objective`, `## Continuity Handoff`, and `## Relevant Files and Notes`.
+The handoff separates active user constraints, current decisions, observed progress, and open work.
+The summarizer is instructed to carry constraints forward unless explicitly superseded, apply newer explicit corrections, report only the checks actually run, and keep unfinished or unverified work open.
+These are instructions for the summarizer, not independently verified session state.
 It preserves exact paths, commands and errors.
 A recognized prior digest is passed once as `<prior-summary>` and updated rather than summarized from scratch.
 Only complete whole-message user-role `<compacted-context>` digests count as prior state.
@@ -143,8 +146,11 @@ Recent calls retain their exact payload in the verbatim tail.
 === Adaptive summarizer chunks
 
 `yca.compaction.summarizer.chunkChars=0` selects adaptive chunking.
-Each call uses a character cap derived from a quarter of the compact model's usable window, at about four characters per token.
-The floor is `yca.compaction.summarizer.minChunkChars` (default `12000`).
+YCA first checks whether all rendered events fit in one request using the compact model's input budget, with room reserved for completion and estimation error.
+If they do not, it packs consecutive events into larger token-budgeted batches and checks each request with the actual rolling digest and any requested focus.
+The adaptive packer keeps tool calls and their results together.
+Explicit character caps, unavailable token budgets, and size recovery use the character-based path instead.
+The automatic character cap is derived from a quarter of the compact model's usable window at about four characters per token, with a floor of `yca.compaction.summarizer.minChunkChars` (default `12000`).
 The rolling digest is bounded by `yca.compaction.summarizer.digestChars`; its default `0` means half the chunk cap.
 Each successful merge replaces the running digest rather than appending to it.
 

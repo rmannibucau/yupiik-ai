@@ -33,76 +33,86 @@ public record CompressConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Enable the model-driven compress tool, its system-prompt guidance and its usage nudges. When disabled the conversation is only compacted near the model window like opencode core.")
+                        "Enable the `compress` tool and its guidance so the model can summarize selected parts of the conversation. On "
+                                + "by default. Turning this off does not disable automatic compaction.")
         boolean enabled,
 
         @Property(
-                documentation = "Soft and hard working-context limits (min/max) of the model-driven compression "
-                        + "(tokens or a percentage of the context window). Defaults: min 50000, max 100000.")
+                documentation =
+                        "Estimated working-context sizes at which YCA suggests or strongly recommends compression. Defaults to 50,000 "
+                                + "and 100,000 tokens, respectively. Both limits also accept percentages.")
         ContextLimit contextLimit,
 
         @Property(
                 defaultValue = "15",
                 documentation =
-                        "Number of iterations since the last user message after which the soft compression nudge may fire (0 only keeps the hard-limit nudge).")
+                        "Rounds since the last user message before YCA may suggest compression at the soft limit. Defaults to 15. Set "
+                                + "to `0` to keep only the hard-limit reminder.")
         int iterationNudgeThreshold,
 
         @Property(
                 defaultValue = "5",
                 documentation =
-                        "Emit the hard-limit nudge at most every this many real LLM request rounds, so a model that ignores it is not spammed on every round. Also sets the post-compression cooldown; context previews do not advance this cadence.")
+                        "Minimum number of actual model request rounds between hard-limit reminders and after compression. Defaults to "
+                                + "5. Context previews do not count as rounds.")
         int nudgeFrequency,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Count the active compressed summaries toward the effective context size and let them extend the hard nudge limit to baseMax + summaryTokens. This changes guidance only: summary tokens still count toward real capacity and the core compaction guard is unchanged.")
+                        "When on (the default), raise the hard reminder threshold by the size of active compressed summaries. This only "
+                                + "changes when YCA prompts the model: summaries still use real context space, and the automatic compaction limit "
+                                + "is unchanged.")
         boolean summaryBuffer,
 
         @Property(
                 defaultValue = "false",
-                documentation =
-                        "Preserve user messages by appending their verbatim text to the summary when a compressed range covers them.")
+                documentation = "Copy user messages from a compressed range into its summary verbatim. Off by default.")
         boolean protectUserMessages,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Append the content of <protect>...</protect> blocks covered by a compressed range to its summary.")
+                        "Copy the contents of `<protect>...</protect>` blocks from a compressed range into its summary. Off by default.")
         boolean protectTags,
 
         @Property(
                 defaultValue = "java.util.List.of(\"spawn_subagent\", \"skill\", \"write_todo\")",
                 documentation =
-                        "Tool names whose outputs are appended verbatim to a compression summary when the compressed range covers them.")
+                        "Tools whose results are copied verbatim into a summary when their messages are compressed. Defaults to "
+                                + "`spawn_subagent`, `skill`, and `write_todo`.")
         List<String> protectedTools,
 
         @Property(
                 defaultValue = "false",
-                documentation = "Never compress the last turnProtectionTurns user turns (the active work).")
+                documentation =
+                        "Prevent compression from covering the most recent user turns. Off by default; set `turnProtectionTurns` to "
+                                + "control how many are protected.")
         boolean turnProtection,
 
         @Property(
                 defaultValue = "4",
                 documentation =
-                        "Number of most recent user turns protected from compression when turnProtection is enabled.")
+                        "Number of most recent user turns to protect when `turnProtection` is on. Defaults to 4.")
         int turnProtectionTurns,
 
         @Property(
                 defaultValue = "true",
-                documentation = "Deduplicate repeated tool calls (same tool and arguments) when compression runs.")
+                documentation =
+                        "Remove repeated calls with the same tool and arguments during compression. On by default.")
         boolean deduplicateToolCalls,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Strip the arguments of failed tool calls after purgeErrorsTurns turns when compression runs.")
+                        "Remove arguments from older failed tool calls when compression runs. On by default; the age is set by "
+                                + "`purgeFailedToolInputsTurns`.")
         boolean purgeFailedToolInputs,
 
         @Property(
                 defaultValue = "4",
                 documentation =
-                        "Number of turns after which failed tool-call arguments are purged by the compression pipeline.")
+                        "Number of turns before compression may remove arguments from a failed tool call. Defaults to 4.")
         int purgeFailedToolInputsTurns) {
 
     /** The effective soft/hard context limits: the configured record, or the defaults when absent. */

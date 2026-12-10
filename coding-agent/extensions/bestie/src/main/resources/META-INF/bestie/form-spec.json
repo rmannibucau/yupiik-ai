@@ -1,0 +1,39 @@
+{
+  "tasks": {
+    "title": "Reusable task definition",
+    "fields": [
+      {"id":"name","label":"Task name","type":"TEXT"},
+      {"id":"agent","label":"Existing agent","type":"TEXT"},
+      {"id":"project","label":"Project","type":"TEXT"},
+      {"id":"executionPolicy","label":"Existing execution policy","type":"TEXT"},
+      {"id":"modelRef","label":"Model reference","type":"TEXT"},
+      {"id":"mode","label":"Fixed mode","type":"CHOICE","options":["PLAN","BUILD"]},
+      {"id":"skills","label":"Skills","type":"TEXT_LIST"},
+      {"id":"workspace.path","label":"Reusable workspace","type":"TEXT"},
+      {"id":"prompt","label":"Task instructions","type":"MULTILINE"}
+    ]
+  },
+  "automations": {
+    "title": "Time trigger and existing task",
+    "fields": [
+      {"id":"enabled","label":"Schedule enabled","type":"BOOLEAN"},
+      {"id":"trigger.type","label":"Trigger","type":"CHOICE","options":["once","interval","daily","cron"]},
+      {"id":"trigger.instant","label":"UTC instant","type":"TEXT","when":["once"],"help":"UTC instant, e.g. 2030-01-01T00:00:00Z"},
+      {"id":"trigger.anchor","label":"Anchor instant","type":"TEXT","when":["interval"],"help":"UTC instant, e.g. 2030-01-01T00:00:00Z"},
+      {"id":"trigger.interval","label":"ISO interval","type":"TEXT","when":["interval"],"help":"Positive ISO-8601 duration, e.g. PT2H"},
+      {"id":"trigger.timezone","label":"IANA timezone","type":"TEXT","when":["daily","cron"],"help":"Explicit IANA timezone, e.g. Europe/Paris or UTC"},
+      {"id":"trigger.time","label":"Local time","type":"TEXT","when":["daily"],"help":"Local wall time, e.g. 09:30"},
+      {"id":"trigger.weekdays","label":"Weekdays","type":"CHOICE_LIST","when":["daily"],"options":["MON","TUE","WED","THU","FRI","SAT","SUN"]},
+      {"id":"trigger.expression","label":"Five-field cron expression","type":"TEXT","when":["cron"],"help":"Numeric five-field cron: minute hour day month weekday; e.g. 0 9 * * 1-5"},
+      {"id":"action.task","label":"Existing task identity","type":"TEXT"}
+    ]
+  },
+  "settings": {
+    "title": "Local settings override",
+    "fields": [
+      {"id":"monitoring.refreshInterval","label":"Monitoring refresh interval","type":"TEXT","help":"ISO-8601 duration, e.g. PT30S"},
+      {"id":"knowledge.defaultDataPolicy","label":"Default knowledge data policy","type":"TEXT"},
+      {"id":"execution.foregroundMode","label":"Foreground mode","type":"CHOICE","options":["PLAN","BUILD"]}
+    ]
+  }
+}

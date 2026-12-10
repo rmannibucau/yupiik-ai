@@ -34,5 +34,6 @@ public record LoggingConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Take over System.out/System.err at startup and route every write (including the root JUL handlers) to the command owning the terminal. Set to false to keep the raw streams; note that an interactive prompt is then exposed to any writer that does not know about it.")
+                        "Route standard output and error, including Java logging, through the command that owns the terminal. On by "
+                                + "default to keep stray output from disrupting the interactive prompt. Turn off to leave the streams untouched.")
         boolean auto) {}

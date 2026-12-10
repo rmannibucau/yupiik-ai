@@ -15,25 +15,19 @@
  */
 package io.yupiik.ia.agent.core.cli.prompt;
 
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.wiring.HackStdIo;
 import java.io.PrintStream;
 
-/**
- * {@link PromptOutput#raw()} implementation: an unconditional pass-through to
- * the current {@code System.out}/{@code System.err}.
- * <p>
- * The streams are resolved on every call (not captured) so a test redirecting
- * them - or a container swapping them - keeps working. When the runtime
- * hijacked the streams, writing through the wrapper would feed it back into
- * itself, so the pristine stream the wrapper replaced is used instead; without
- * a hijacked stream the live {@code System.out} is the target. Both cases keep
- * the write on the real terminal and out of the routing loop.
- */
+/** Writes to borrowed explicit streams, bypassing stdio routing wrappers to avoid loops. */
 final class RawPromptOutput implements PromptOutput {
-    static final RawPromptOutput INSTANCE = new RawPromptOutput();
+    private final PrintStream out;
+    private final PrintStream err;
 
-    private RawPromptOutput() {
-        // singleton
+    RawPromptOutput(final Stdout stdout, final Stderr stderr) {
+        this.out = resolve(stdout.stream());
+        this.err = resolve(stderr.stream());
     }
 
     @Override
@@ -43,14 +37,12 @@ final class RawPromptOutput implements PromptOutput {
 
     @Override
     public void print(final String text) {
-        final var out = resolve(System.out);
         out.print(text);
         out.flush();
     }
 
     @Override
     public void printErr(final String text) {
-        final var err = resolve(System.err);
         err.print(text);
         err.flush();
     }

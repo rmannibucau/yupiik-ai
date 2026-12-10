@@ -206,7 +206,7 @@ Prepare all four digest-pinned operator bases and their tool inventories:
 |Base |Required review
 |Controller |JDK 25 and architecture-matching native Docker CLI at the configured path, shell and wrapper prerequisites, matching passwd/group/admission entries, no embedded credentials
 |Agent |Credential-free JDK 25, shell, required development tools and public-CA-only Java/native trust; no daemon, credentials or controller material
-|Services |JDK/JRE 25 for `ProviderServicesGateway`, matching UID/GID 10001 and required runtime libraries
+|Services |JDK/JRE 25, matching UID/GID 10001 and required runtime libraries
 |Egress |JDK/JRE 25 for `EgressGateway`, execution identity 65532:65532 and required runtime libraries
 |===
 
@@ -223,24 +223,27 @@ Then build all four matching artifacts:
 
 [source,sh]
 ----
-mvn -pl coding-agent/extensions/bot-parent/slack-bot -am -Pimage-all -DskipTests package \
+mvn install -DskipTests
+mvn -pl coding-agent/extensions/bot-parent/slack-bot -Pimage-all -DskipTests package \
   -Dslack-bot.controller.base-image="$VETTED_CONTROLLER_BASE_WITH_DIGEST" \
   -Dslack-bot.agent.base-image="$VETTED_AGENT_BASE_WITH_DIGEST" \
-  -Dslack-bot.services.base-image="$VETTED_SERVICES_BASE_WITH_DIGEST" \
   -Dslack-bot.egress.base-image="$VETTED_EGRESS_BASE_WITH_DIGEST" \
   -Dslack-bot.controller.image=yca-slack-controller:local \
   -Dslack-bot.agent.image=yca-slack-agent:local \
-  -Dslack-bot.services.image=yca-services:local \
   -Dslack-bot.egress.image=yca-egress:local \
   -Dslack-bot.image.architecture="$TARGET_ARCH"
+mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pimage-services validate compile jib:dockerBuild \
+  -Dbot-gateway.services.base-image="$VETTED_SERVICES_BASE_WITH_DIGEST" \
+  -Dbot-gateway.services.image=yca-services:local -Djib.arch="$TARGET_ARCH"
 ----
 
 `-DskipTests` here separates image packaging from the preceding test run; it is not test evidence.
-The opt-in `image-all` profile binds four independent Jib executions to `package`, defaulting to local-daemon `dockerBuild`.
+Slack's `image-all` binds three Jib executions to `package`; the isolated services image is built separately from `bot-gateway-launcher`.
 Ordinary builds do not create images.
-For archives use `-Dslack-bot.images.goal=buildTar`; an explicitly authorized registry build uses `-Dslack-bot.images.goal=build` and four approved output references.
+For Slack archives use `-Dslack-bot.images.goal=buildTar` and for services use `jib:buildTar`; registry publishing requires explicit authorization.
 Do not combine image profiles or use global `jib.from.image`/`jib.to.image` overrides.
-Review the distinct `jib-controller-image`, `jib-agent-image`, `jib-services-image` and `jib-egress-image` digest/ID metadata under the module's `target` directory and any corresponding archives.
+Review controller/agent/egress metadata under `slack-bot/target` and `jib-services-image.*` under `bot-gateway-launcher/target`.
+Never add the isolated launcher as a Slack dependency or substitute a general bot/egress image for services.
 
 Transfer/load or publish artifacts only through the operator's approved process and use immutable digest references in the installed controller and backend configuration, not the illustrative local tags.
 Verify the actual selected architecture, passwd/group entries, CLI help, Docker binary, public CA trust and image entrypoints/classpath before promotion.

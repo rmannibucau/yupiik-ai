@@ -24,15 +24,15 @@ public record SandboxFilesystemConfiguration(
         @Property(
                 defaultValue = "java.util.List.of(\"${projectdir}\", \"${workdir}\", \"${tempdir}\")",
                 documentation =
-                        "Readable paths. Defaults to the project, working directory and temporary directory; denyRead"
-                                + " always takes precedence.")
+                        "Paths the sandbox allows tools to read. Defaults to the project, working, and temporary directories. "
+                                + "`denyRead` takes precedence.")
         List<String> allowRead,
 
         @Property(
                 defaultValue = "java.util.List.of(\"${projectdir}\", \"${workdir}\", \"${tempdir}\")",
                 documentation =
-                        "Writable paths. Defaults to the project, working directory and temporary directory; denyWrite"
-                                + " always takes precedence.")
+                        "Paths the sandbox allows tools to write. Defaults to the project, working, and temporary directories. "
+                                + "`denyWrite` takes precedence.")
         List<String> allowWrite,
 
         @Property(
@@ -40,8 +40,8 @@ public record SandboxFilesystemConfiguration(
                         + " \"glob:${projectdir}/**/.env*\", \"glob:~/.m2/settings*.xml\","
                         + " \"~/.yupiik/coding-agent\", \"~/.bashrc\")",
                 documentation =
-                        "Paths forbidden for reading, including credential directories and root/nested project .env"
-                                + " files.")
+                        "Paths the sandbox blocks tools from reading even when otherwise allowed. Defaults include local credential "
+                                + "directories, Maven and YCA settings, and `.env` files at the project root or below it.")
         List<String> denyRead,
 
         @Property(
@@ -50,6 +50,7 @@ public record SandboxFilesystemConfiguration(
                         + " \"${workdir}/.git\", \"${projectdir}/AGENTS.md\", \"glob:${projectdir}/**/AGENTS.md\","
                         + " \"${workdir}/AGENTS.md\", \"glob:~/.m2/settings*.xml\", \"~/.yupiik/coding-agent\","
                         + " \"~/.bashrc\")",
-                documentation = "Paths forbidden for writing, protecting credentials, global configuration, project"
-                        + " configuration, git control data and agent instructions.")
+                documentation =
+                        "Paths the sandbox blocks tools from writing even when otherwise allowed. Defaults protect credentials, user "
+                                + "and project settings, Git metadata, and agent instruction files.")
         List<String> denyWrite) {}

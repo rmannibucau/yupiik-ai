@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { SubagentActivityBuffer, type ActivityAgent } from './subagentActivity';
 import { call, dispatchServerRequest } from './rpc';
+import { openSessionEventStream, type SessionEventStream } from './transport';
+
+export type SubagentInvocationState = 'running' | 'continuing' | 'budget_exhausted' | 'succeeded' | 'failed' | 'cancelled' | 'taken_over';
 
 export type WebEvent = {
   type: string;
@@ -7,7 +11,7 @@ export type WebEvent = {
   subagentId?: string | null;
   subagentName?: string | null;
   message?: string | null;
-  data?: Record<string, unknown>;
+  data?: Record<string, unknown> & { state?: SubagentInvocationState; invocation?: number; resumable?: boolean };
 };
 
 export type SessionStatus = {
@@ -73,6 +77,12 @@ export type SessionStatus = {
 
 /** Stable identity of an event, used to merge (not replace) live events with the snapshot. */
 export function eventKey(ev: WebEvent): string {
+  if (ev.type === 'user' && typeof ev.data?.startedAt === 'number') {
+    return JSON.stringify([ev.type, ev.sessionId, ev.subagentId, ev.message, ev.data.startedAt]);
+  }
+  if (ev.type === 'subagent-invocation-changed') {
+    return JSON.stringify([ev.type, ev.sessionId, ev.subagentId, ev.data?.invocation, ev.data?.state, ev.data?.resumable]);
+  }
   const ord = ev.data?.ordinal;
   const tool = ev.data?.toolCallId;
   // todo-updated frames carry no ordinal/callId and a blank message, so without their payload they
@@ -95,13 +105,18 @@ export function eventKey(ev: WebEvent): string {
  * model name, status/notice a transient label), so deduping them by content would collapse distinct
  * "latest wins" updates - the web sidebar usage bar froze on the first frame because of this. Each
  * occurrence must survive the O(1) key dedup: append a monotonic per-connection sequence. Structural
- * events (user, text/tool lifecycle) keep their natural identity and are NOT sequence-scoped.
+ * events with stable IDs keep their natural identity. User submissions/integration have no prompt
+ * ID yet, so repeated identical prompts must also be occurrence-scoped rather than lost by text.
  */
-export const STATE_CARRYING = new Set(['usage-updated', 'turn-metrics', 'status', 'notice', 'btw', 'settings', 'web-command', 'feedback-started']);
+export const STATE_CARRYING = new Set(['title-changed', 'usage-updated', 'turn-metrics', 'status', 'notice', 'btw', 'settings', 'web-command', 'feedback-started', 'user-integrated']);
+
+function occurrenceScoped(ev: WebEvent): boolean {
+  return STATE_CARRYING.has(ev.type) || (ev.type === 'user' && ev.data?.pendingIntegration === true);
+}
 
 /** The dedup key of {@code ev} in a connection where it is the {@code seq}-th state-carrying occurrence. */
 export function dedupKey(ev: WebEvent, seq: number): string {
-  return STATE_CARRYING.has(ev.type) ? eventKey(ev) + `\u0000${seq}` : eventKey(ev);
+  return occurrenceScoped(ev) ? eventKey(ev) + `\u0000${seq}` : eventKey(ev);
 }
 
 /**
@@ -136,6 +151,7 @@ const LIVENESS_STALE_MS = 45_000;
  */
 export function useSessionStream(sessionId: string | undefined) {
   const [events, setEvents] = useState<WebEvent[]>([]);
+  const [activityAgents, setActivityAgents] = useState<ActivityAgent[]>([]);
   const [connected, setConnected] = useState(false);
   // whether the persisted history (snapshot frame) has been delivered and seeded into the log.
   // Distinct from `connected`: onopen fires as soon as the socket opens, but the snapshot (loaded
@@ -172,6 +188,7 @@ export function useSessionStream(sessionId: string | undefined) {
     totalReplayRef.current = 0;
     liveOutCharsRef.current = 0;
     loadEarlierRef.current = async () => {};
+    setActivityAgents([]);
     if (!sessionId) {
       setEvents([]);
       setConnected(false);
@@ -182,6 +199,7 @@ export function useSessionStream(sessionId: string | undefined) {
     // reset for the new session: a fresh mount must show the loader until THIS session's snapshot
     // arrives - the previous session's bootstrapped state must not leak onto it.
     setBootstrapped(false);
+    const activity = new SubagentActivityBuffer();
     const history: WebEvent[] = [];
     // Explicitly requested pages are not part of the rotating live display window.
     const earlier: WebEvent[] = [];
@@ -202,9 +220,10 @@ export function useSessionStream(sessionId: string | undefined) {
         requestAnimationFrame(() => {
           publishPending = false;
           if (!closed && sessionRef.current === sessionId) {
+            setActivityAgents(activity.snapshot());
             const liveWindow = [...history.slice(-TAIL_LIMIT), ...tail];
             setEvents(earlier.length === 0 ? liveWindow : [
-              ...earlier, ...liveWindow.filter((ev) => STATE_CARRYING.has(ev.type) || !earlierKeys.has(eventKey(ev))),
+              ...earlier, ...liveWindow.filter((ev) => occurrenceScoped(ev) || !earlierKeys.has(eventKey(ev))),
             ]);
           }
         });
@@ -215,12 +234,18 @@ export function useSessionStream(sessionId: string | undefined) {
       // state-carrying updates (usage/status/notice) carry no stable identity of their own, so each
       // occurrence gets a monotonic sequence suffix and survives the O(1) dedup - otherwise a later
       // usage frame with the same model would be dropped and the sidebar usage bar would freeze.
-      const key = dedupKey(ev, STATE_CARRYING.has(ev.type) ? ++seq : seq);
+      const key = dedupKey(ev, occurrenceScoped(ev) ? ++seq : seq);
       if (keys.has(key)) return; // O(1) dedupe
       keys.add(key);
+      if (ev.type === 'user-integrated') {
+        // The matching live submission already occupies its transcript slot. A reconnect
+        // replays it as a timed user event, not another integration acknowledgement.
+        keys.add(eventKey({ ...ev, type: 'user' }));
+      }
       // keep the live out-char estimate in step with the stream (O(1) per frame): accumulate the
       // streamed visible+reasoning text, reset it at each turn boundary so it represents the current turn.
       liveOutCharsRef.current = foldLiveOutChars(liveOutCharsRef.current, ev);
+      activity.accept(ev);
       tail.push(ev);
       if (tail.length > TAIL_LIMIT) {
         // rotate the oldest live events into the history prefix so the hot tail stays bounded;
@@ -263,12 +288,12 @@ export function useSessionStream(sessionId: string | undefined) {
         const page: WebEvent[] = [];
         for (const ev of r.events) {
           const identity = eventKey(ev);
-          if (!STATE_CARRYING.has(ev.type) && earlierKeys.has(identity)) {
+          if (!occurrenceScoped(ev) && earlierKeys.has(identity)) {
             continue;
           }
-          const key = dedupKey(ev, STATE_CARRYING.has(ev.type) ? ++seq : seq);
+          const key = dedupKey(ev, occurrenceScoped(ev) ? ++seq : seq);
           keys.add(key);
-          if (!STATE_CARRYING.has(ev.type)) {
+          if (!occurrenceScoped(ev)) {
             earlierKeys.add(identity);
           }
           page.push(ev);
@@ -290,7 +315,7 @@ export function useSessionStream(sessionId: string | undefined) {
     };
     loadEarlierRef.current = loadEarlier;
 
-    let source: EventSource | null = null;
+    let source: SessionEventStream | null = null;
     let closed = false;
     let retry = 0;
     let retryTimer = 0;
@@ -317,7 +342,7 @@ export function useSessionStream(sessionId: string | undefined) {
 
     const connect = () => {
       if (closed) return;
-      const es = new EventSource(`/api/stream?session=${encodeURIComponent(sessionId)}`);
+      const es = openSessionEventStream(`/api/stream?session=${encodeURIComponent(sessionId)}`);
       source = es;
       streamOpen = false;
 
@@ -454,6 +479,7 @@ export function useSessionStream(sessionId: string | undefined) {
 
   return {
     events,
+    activityAgents,
     connected,
     bootstrapped,
     reconnecting,

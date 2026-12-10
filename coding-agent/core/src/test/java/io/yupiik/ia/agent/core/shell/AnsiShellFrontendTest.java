@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.cli.CliVerbosity;
@@ -26,8 +27,10 @@ import io.yupiik.ia.agent.core.cli.MarkdownColorizer;
 import io.yupiik.ia.agent.core.cli.Symbols;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.todo.TodoItem;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -40,20 +43,11 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.api.parallel.Isolated;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 
-// Ordinary JUL writers do not acquire the stream resource locks. This class captures the
-// JVM-global streams, so even unrelated log output would corrupt its exact-output assertions.
-@Isolated("Captures System.out/System.err, including output from unrelated JUL writers")
-@ResourceLock(Resources.SYSTEM_OUT)
-@ResourceLock(Resources.SYSTEM_ERR)
 @ExtendWith(TestJsonMapper.class)
 class AnsiShellFrontendTest {
     private static final Pattern FIRST_MODEL_HEADER = Pattern.compile("\\Q[1000] model\\E");
@@ -64,6 +58,130 @@ class AnsiShellFrontendTest {
 
     @TempDir
     private static Path eventWorkdir;
+
+    @Test
+    void groupedChildrenPublishWholeBlocksWithCapturedLabelsBeforeCompletion() {
+        final var frontend = frontend(true, false);
+        frontend.subagentOutput(SubagentOutputMode.GROUPED);
+        frontend.eventFeedbackLabel((event, at) -> "[" + at + "] model-for-" + event.subagentId());
+        frontend.onEvent(new AgentEvent.FeedbackStarted("text", 1000, "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.FeedbackStarted("text", 2000, "s", "b", "Beta", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("alpha ", "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("beta ", "s", "b", "Beta", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("answer", "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("answer", "s", "b", "Beta", eventWorkdir));
+        assertEquals("", err.toString(StandardCharsets.UTF_8));
+        frontend.onEvent(new AgentEvent.ToolStarted("read", "{}", 1, "s", "a", "Alpha", eventWorkdir));
+        final var first = err.toString(StandardCharsets.UTF_8);
+        assertTrue(first.contains("[Alpha] [1000] model-for-a text:\nalpha answer\n"), first);
+        assertFalse(first.contains("beta answer"), first);
+        frontend.onEvent(new AgentEvent.TurnDone("", "s", "b", "Beta", eventWorkdir));
+        final var second = err.toString(StandardCharsets.UTF_8);
+        assertTrue(second.contains("[Beta] [2000] model-for-b text:\nbeta answer\n"), second);
+        frontend.onEvent(new AgentEvent.FeedbackStarted("thinking", 3000, "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.ThinkingDelta("final thought", "s", "a", "Alpha", eventWorkdir));
+        frontend.disposeSession("s");
+        final var finalOutput =
+                ANSI.matcher(err.toString(StandardCharsets.UTF_8)).replaceAll("");
+        assertTrue(finalOutput.contains("[Alpha] [3000] model-for-a thinking:\nfinal thought\n"), finalOutput);
+        assertEquals("", out.toString(StandardCharsets.UTF_8));
+        frontend.endTurn();
+        assertEquals(
+                finalOutput, ANSI.matcher(err.toString(StandardCharsets.UTF_8)).replaceAll(""));
+    }
+
+    @Test
+    void groupedEndTurnFlushesPartialBlocksAndLateChildrenRemainVisible() {
+        final var frontend = frontend(false, false);
+        frontend.subagentOutput(SubagentOutputMode.GROUPED);
+        frontend.onEvent(new AgentEvent.TextDelta("partial", "s", "a", "Alpha", eventWorkdir));
+        frontend.endTurn();
+        assertTrue(err.toString(StandardCharsets.UTF_8).contains("[Alpha] text:\npartial\n"));
+        frontend.onEvent(new AgentEvent.TextDelta("late", "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.SubagentCompleted("done", true, "s", "a", "Alpha", eventWorkdir));
+        assertTrue(err.toString(StandardCharsets.UTF_8).contains("[Alpha] text:\nlate\n"));
+    }
+
+    @Test
+    void configuredFeedbackReceivesTheChildActorAndCapturedTime() {
+        final var frontend = frontend(false, false);
+        frontend.eventFeedbackLabel((event, at) -> "[" + at + "] model-for-" + event.subagentId());
+        frontend.onEvent(new AgentEvent.FeedbackStarted("text", 1000, "s", "child", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("child answer", "s", "child", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 1, false, "report", "s", "child", "Worker", eventWorkdir, 3000L, null));
+        frontend.endTurn();
+        final var output = out.toString(StandardCharsets.UTF_8) + err.toString(StandardCharsets.UTF_8);
+        assertTrue(output.contains("[1000] model-for-child"), output);
+        assertTrue(output.contains("[3000] model-for-child"), output);
+        assertTrue(output.contains("Worker"), output);
+        assertTrue(output.contains("child answer"), output);
+    }
+
+    @Test
+    void registryRetiresQueuedDisplayWorkAndRebindsReusedCliFrontend() {
+        final var frontend = frontend(false, false);
+        final var registry = new ShellRegistry(new Emitter() {
+            @Override
+            public <T> void emit(final T event) {}
+        });
+        // More owner lifetimes than the cache's session bound must still render without saturation.
+        for (int i = 0; i < 130; i++) {
+            final var id = "session-" + i;
+            final var transcript = new ConversationTranscript();
+            final var env = new ShellEnv(frontend, null, new ShellSession().sessionId(id), transcript);
+            registry.register(env);
+            frontend.beginTurn();
+            registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "running", 1, false, "live-" + i, id, "child", "Worker", eventWorkdir));
+            frontend.endTurn();
+            registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "succeeded", 1, false, "late-terminal-" + i, id, "child", "Worker", eventWorkdir));
+            final var completed = err.toString(StandardCharsets.UTF_8);
+            registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "running", 1, false, "obsolete", id, "child", "Worker", eventWorkdir));
+            assertEquals(completed, err.toString(StandardCharsets.UTF_8));
+            frontend.suspendOutput();
+            registry.onEvent(new AgentEvent.TextDelta("retired queued work", id, eventWorkdir));
+            registry.unregister(env);
+            frontend.resumeOutput();
+            frontend.onEvent(new AgentEvent.TextDelta("retired direct work", id, eventWorkdir));
+            transcript.onEvent(new AgentEvent.TurnDone("retired transcript work", id, eventWorkdir));
+            assertEquals("", transcript.transcript().toString());
+            assertEquals(completed, err.toString(StandardCharsets.UTF_8));
+        }
+        assertTrue(err.toString(StandardCharsets.UTF_8).contains("late-terminal-129"));
+        assertFalse(out.toString(StandardCharsets.UTF_8).contains("retired"));
+    }
+
+    @Test
+    void lateTerminalSurvivesTurnAndReplayButDisposedSessionCannotReplayQueuedEvents() {
+        final var frontend = frontend(false, false);
+        frontend.beginTurn();
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, null, "s1", "child", "Worker", eventWorkdir));
+        frontend.endTurn();
+        frontend.onReplay("history");
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 1, false, "late terminal", "s1", "child", "Worker", eventWorkdir));
+        assertTrue(err.toString(StandardCharsets.UTF_8).contains("late terminal"));
+        final var completed = err.toString(StandardCharsets.UTF_8);
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "stale", "s1", "child", "Worker", eventWorkdir));
+        assertEquals(completed, err.toString(StandardCharsets.UTF_8));
+        frontend.suspendOutput();
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "disposed", "s1", "unseen", "Worker", eventWorkdir));
+        frontend.disposeSession("s1");
+        frontend.resumeOutput();
+        frontend.onEvent(new AgentEvent.TextDelta("disposed", "s1", eventWorkdir));
+        assertEquals(completed, err.toString(StandardCharsets.UTF_8));
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "new session", "s2", "child", "Worker", eventWorkdir));
+        assertTrue(err.toString(StandardCharsets.UTF_8).contains("new session"));
+        frontend.endTurn();
+        assertFalse(out.toString(StandardCharsets.UTF_8).contains("disposed"));
+    }
 
     @Test
     void eachResponseStartPrintsOneConfiguredHeaderNotOnePerDelta() {
@@ -100,29 +218,13 @@ class AnsiShellFrontendTest {
         assertFalse(out.toString().contains("@4@"));
     }
 
-    private PrintStream originalOut;
-    private PrintStream originalErr;
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
     private JsonMapper mapper;
 
     @BeforeEach
-    void capture() {
-        originalOut = System.out;
-        originalErr = System.err;
-        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
-        System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
-    }
-
-    @BeforeEach
     void bindMapper(final JsonMapper mapper) {
         this.mapper = mapper;
-    }
-
-    @AfterEach
-    void restore() {
-        System.setOut(originalOut);
-        System.setErr(originalErr);
     }
 
     private AnsiShellFrontend frontend(final boolean showThinking, final boolean showToolOutput) {
@@ -152,7 +254,9 @@ class AnsiShellFrontendTest {
                 CliVerbosity.COMPACT,
                 tty,
                 showThinking,
-                showToolOutput);
+                showToolOutput,
+                stdout,
+                stderr);
     }
 
     private AnsiShellFrontend frontend(final CliVerbosity verbosity, final boolean tty, final boolean showThinking) {
@@ -164,7 +268,9 @@ class AnsiShellFrontendTest {
                 verbosity,
                 tty,
                 showThinking,
-                ToolOutputVisibility.SHOWN);
+                ToolOutputVisibility.SHOWN,
+                stdout,
+                stderr);
     }
 
     @Test
@@ -202,6 +308,25 @@ class AnsiShellFrontendTest {
         assertTrue(
                 out.contains("[child] [subagent] completed (gpt-5.5) — all done"),
                 "completed must render with model + first line: " + out);
+    }
+
+    @Test
+    void invocationLifecycleRendersBudgetAsNeutralAndRejectsStaleEvents() {
+        final var frontend = frontend(false, true, true);
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "budget_exhausted", 1, true, "partial", "s1", "sub-1", "child", eventWorkdir));
+        assertTrue(err.toString(StandardCharsets.UTF_8)
+                .contains("[child] [subagent] budget_exhausted (invocation 1, resumable)"));
+        assertFalse(err.toString(StandardCharsets.UTF_8).contains("failed"));
+        final var next = new AgentEvent.SubagentInvocationChanged(
+                "continuing", 2, false, "next", "s1", "sub-1", "child", eventWorkdir);
+        frontend.onEvent(next);
+        final var current = err.toString(StandardCharsets.UTF_8);
+        frontend.onEvent(next);
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "failed", 1, false, "late", "s1", "sub-1", "child", eventWorkdir));
+        frontend.onEvent(new AgentEvent.SubagentCompleted("legacy", false, "s1", "sub-1", "child", eventWorkdir));
+        assertEquals(current, err.toString(StandardCharsets.UTF_8));
     }
 
     @Test
@@ -256,7 +381,7 @@ class AnsiShellFrontendTest {
         // newline so the thinking line cannot overwrite the card's last row
         frontend.suspendOutput();
         assertFalse(frontend.spinnerRunning());
-        System.out.print("answer> "); // card's last prompt row, no trailing newline
+        stdout.stream().print("answer> "); // card's last prompt row, no trailing newline
         frontend.resumeOutput(); // separation newline + thinking restart
         assertTrue(frontend.spinnerRunning());
         assertEquals(1, newlines(out.toString(StandardCharsets.UTF_8)));
@@ -366,7 +491,9 @@ class AnsiShellFrontendTest {
                     public void print(final String text) {
                         seen.add(text);
                     }
-                });
+                },
+                stdout,
+                stderr);
 
         frontend.status("live status");
         frontend.transcript("answer line\n");
@@ -410,7 +537,9 @@ class AnsiShellFrontendTest {
                     public void print(final String text) {
                         seen.add(text);
                     }
-                });
+                },
+                stdout,
+                stderr);
 
         frontend.status("status chunk");
         frontend.transcript("answer chunk\n");
@@ -437,7 +566,9 @@ class AnsiShellFrontendTest {
                 true,
                 true,
                 ToolOutputVisibility.SHOWN,
-                null);
+                null,
+                stdout,
+                stderr);
 
         frontend.status("fallback status");
         frontend.transcript("fallback answer\n");
@@ -477,7 +608,9 @@ class AnsiShellFrontendTest {
                     public void print(final String text) {
                         seen.add(text);
                     }
-                });
+                },
+                stdout,
+                stderr);
 
         frontend.beginTurn();
         frontend.onEvent(new AgentEvent.TextDelta("the answer\n", "s1", eventWorkdir));
@@ -933,4 +1066,7 @@ class AnsiShellFrontendTest {
             }
         }
     }
+
+    private final Stdout stdout = new Stdout(new PrintStream(out, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(err, true, StandardCharsets.UTF_8));
 }

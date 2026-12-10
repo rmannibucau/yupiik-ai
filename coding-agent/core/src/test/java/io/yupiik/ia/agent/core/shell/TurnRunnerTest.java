@@ -19,6 +19,8 @@ import static java.util.concurrent.CompletableFuture.completedStage;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.testing.Fusion;
@@ -33,6 +35,7 @@ import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.CodexLoginService;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
@@ -133,6 +136,55 @@ class TurnRunnerTest {
 
         assertEquals("s1", loop.resumedSession().get());
         assertNull(loop.prompt().get());
+    }
+
+    @Test
+    void explicitTurnSurvivesIndexGateAndExecutorForRunAndResume() throws Exception {
+        final var loop = new RecordingLoop();
+        final var pin = CanonicalKnowledgeAccess.Selection.legacy();
+        final var builder = new SystemPromptBuilder(testWorkdir, pin) {};
+        final var runtime = new SessionRuntime(
+                loop,
+                new PermissionService(configuration, testWorkdir),
+                null,
+                null,
+                null,
+                null,
+                null,
+                builder,
+                testWorkdir,
+                new DisabledSandbox(testWorkdir));
+        final var session = new ShellSession().runtime(runtime);
+        final var env = new ShellEnv(new RecordingFrontend(), new FixedIo(true), session, null);
+        final var runner = new TurnRunner(indexing(3), EXECUTOR, agentSessionService());
+        for (final var id : List.of("run", "resume")) {
+            final var turn = runtime.knowledgeTurn("s1", id);
+            final var submittedFrom = Thread.currentThread();
+            loop.onRun = () -> assertFalse(Thread.currentThread() == submittedFrom);
+            assertTrue(runner.submit(new TurnRunner.TurnRequest(
+                            loop,
+                            env,
+                            "s1",
+                            null,
+                            "run".equals(id) ? "inspect" : null,
+                            List::of,
+                            () -> false,
+                            null,
+                            turn))
+                    .toCompletableFuture()
+                    .get(10, TimeUnit.SECONDS));
+            assertSame(turn, loop.knowledgeTurn.get());
+            assertFalse(session.busy());
+            assertSame(pin, runtime.knowledgeSelection());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> new TurnRunner.TurnRequest(
+                            loop, env, "other", null, "inspect", List::of, () -> false, null, turn));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> new TurnRunner.TurnRequest(
+                            loop, env, "s1", null, "inspect", List::of, () -> false, () -> "unrelated", turn));
+        }
     }
 
     @Test
@@ -654,6 +706,7 @@ class TurnRunnerTest {
         private final AtomicReference<String> prompt = new AtomicReference<>();
         private final AtomicReference<String> sessionId = new AtomicReference<>();
         private final AtomicReference<String> resumedSession = new AtomicReference<>();
+        private final AtomicReference<CanonicalKnowledgeAccess.Turn> knowledgeTurn = new AtomicReference<>();
         private Runnable onRun = () -> {};
 
         AtomicReference<String> prompt() {
@@ -666,6 +719,34 @@ class TurnRunnerTest {
 
         AtomicReference<String> resumedSession() {
             return resumedSession;
+        }
+
+        @Override
+        public String run(
+                final String prompt,
+                final String agentName,
+                final String sessionId,
+                final List<Message> history,
+                final BooleanSupplier cancelled,
+                final Supplier<String> queuedPrompt,
+                final String explicitModel,
+                final CanonicalKnowledgeAccess.Turn turn) {
+            knowledgeTurn.set(turn);
+            return run(prompt, agentName, sessionId, history, cancelled, queuedPrompt);
+        }
+
+        @Override
+        public String resume(
+                final String agentName,
+                final String sessionId,
+                final List<Message> history,
+                final BooleanSupplier cancelled,
+                final Supplier<String> queuedPrompt,
+                final String explicitModel,
+                final CanonicalKnowledgeAccess.Turn turn) {
+            knowledgeTurn.set(turn);
+            onRun.run();
+            return resume(agentName, sessionId, history, cancelled, queuedPrompt);
         }
 
         @Override

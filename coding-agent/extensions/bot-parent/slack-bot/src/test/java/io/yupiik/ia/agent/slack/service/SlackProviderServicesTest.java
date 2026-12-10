@@ -23,8 +23,8 @@ import io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway;
 import io.yupiik.ia.agent.bot.runtime.model.AgentConfigurationDocument;
 import io.yupiik.ia.agent.core.configuration.ProviderBudgetConfiguration;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.core.llm.UnixProviderProtocol;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -276,7 +276,7 @@ class SlackProviderServicesTest {
     }
 
     private JsonMapper mapper() {
-        return JsonMappers.create(ignored -> Optional.empty());
+        return TestJsonMappers.create(ignored -> Optional.empty());
     }
 
     private SlackProviderServices.Routing services(final String target) {

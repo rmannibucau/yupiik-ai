@@ -330,6 +330,54 @@ describe('YCA display message projector', () => {
     }
   });
 
+  it('projects invocation budgets neutrally and continuation as running without stale regressions', () => {
+    const budget: WebEvent = {
+      ...event('subagent-invocation-changed', 'partial', { state: 'budget_exhausted', invocation: 1, resumable: true }),
+      subagentId: 'child',
+    };
+    const next: WebEvent = {
+      ...event('subagent-invocation-changed', '', { state: 'continuing', invocation: 2, resumable: false }),
+      subagentId: 'child',
+    };
+    const project = createYcaMessageProjector();
+    const paused = project([budget])[0];
+    expect(paused.status).toEqual({ type: 'complete', reason: 'stop' });
+    const running = project([budget, next])[0];
+    expect(running.id).toBe(paused.id);
+    expect(running.status).toEqual({ type: 'running' });
+    expect(project([budget, next, budget, next])[0]).toBe(running);
+    expect(running.metadata.custom.ycaBlock).toMatchObject({ state: 'continuing', invocation: 2, resumable: false });
+  });
+
+  it.each(['continuing', 'budget_exhausted'] as const)(
+    'a fresh projector preserves replayed %s at invocation 2 despite late legacy events', (state) => {
+      const marker: WebEvent = {
+        ...event('subagent-invocation-changed', 'second invocation', {
+          state, invocation: 2, resumable: state === 'budget_exhausted',
+        }),
+        subagentId: 'child', subagentName: 'Worker',
+      };
+      // A browser reload reconstructs event objects and creates a new projector, with no live state.
+      const snapshot: WebEvent[] = JSON.parse(JSON.stringify([marker]));
+      const project = createYcaMessageProjector();
+      const messages = project(snapshot);
+      expect(messages).toHaveLength(1);
+      expect(messages[0].metadata.custom.ycaBlock).toMatchObject({
+        kind: 'subagent', state, invocation: 2, resumable: state === 'budget_exhausted',
+      });
+      expect(messages[0].status).toEqual(state === 'continuing'
+        ? { type: 'running' } : { type: 'complete', reason: 'stop' });
+      const late: WebEvent[] = [
+        { ...event('subagent-started', 'old task'), subagentId: 'child' },
+        { ...event('subagent-completed', 'old failure', { success: false }), subagentId: 'child' },
+        { ...marker, data: { state: 'budget_exhausted', invocation: 1, resumable: true } },
+        { ...marker, data: { state: 'running', invocation: 2, resumable: false } },
+        marker,
+      ];
+      expect(project([...snapshot, ...late])).toBe(messages);
+    },
+  );
+
   it('leaves replay healing, turn consolidation and retry reset to the existing reducer', () => {
     const project = createYcaMessageProjector();
     const events = [

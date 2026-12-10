@@ -24,17 +24,24 @@ import io.yupiik.ia.agent.core.context.ContextView;
 import io.yupiik.ia.agent.core.events.HookResult;
 import io.yupiik.ia.agent.core.events.UserPromptSubmitEvent;
 import io.yupiik.ia.agent.core.events.hooks.EventContextBuilder;
+import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.security.InboundLlmResponse;
 import io.yupiik.ia.agent.core.security.OutboundLlmRequest;
 import io.yupiik.ia.agent.core.session.SessionEntry;
+import io.yupiik.ia.agent.core.session.SessionEvidence;
+import io.yupiik.ia.agent.core.session.SessionTitleGenerator;
+import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
+import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.wiring.SessionAwareLogRecord;
 import io.yupiik.llm.client.ContextWindowExceededException;
+import io.yupiik.llm.client.LlmProtocolException;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.LlmStreamEvent.End;
 import io.yupiik.llm.client.model.LlmStreamEvent.ReasoningDelta;
@@ -63,11 +70,25 @@ import java.util.stream.Collectors;
  * moved out of {@link AgentLoop}. Holds a reference to its host loop and reads the loop's
  * collaborators through it. The host owns session state shared across successive turns.
  */
-public class AgentTurnExecutor {
+public class AgentTurnExecutor implements AutoCloseable {
+    private final SubagentDeliveryBus deliveryBus;
     private final AgentLoop host;
+    private final SessionTitleGenerator titleGenerator;
 
-    public AgentTurnExecutor(final AgentLoop host) {
+    public AgentTurnExecutor(final AgentLoop host, final SubagentDeliveryBus deliveryBus) {
+        this(host, deliveryBus, null);
+    }
+
+    public AgentTurnExecutor(final AgentLoop host, final SubagentDeliveryBus deliveryBus, final ChatClient chatClient) {
+        this.deliveryBus = deliveryBus;
         this.host = host;
+        this.titleGenerator = new SessionTitleGenerator(
+                chatClient, host.providerManager, host.sessionStore, host.executor, host::emit);
+    }
+
+    @Override
+    public void close() {
+        titleGenerator.close();
     }
 
     private boolean acceptInitialPrompt(final String userMessage, final String sessionId) {
@@ -126,7 +147,8 @@ public class AgentTurnExecutor {
             final boolean[] roundInformative,
             final boolean[] roundRefused,
             final Set<String> roundCoverage,
-            final boolean[] roundMutatingBash) {
+            final boolean[] roundMutatingBash,
+            final CanonicalKnowledgeAccess.Turn turn) {
         // a refused doom-loop call is NOT delivered as a failed tool result (that shape reads as "the
         // tool errored, retry it" and feeds the very loop we are stopping): it only nudges the model at
         // the round boundary and surfaces a UI event. So skip the conversation/session mutation entirely.
@@ -136,6 +158,23 @@ public class AgentTurnExecutor {
             }
             if (roundRefused != null) {
                 roundRefused[0] = true;
+            }
+            if (turn != null && turn.selection().access() instanceof SessionEvidence) {
+                // An evidence transcript must retain the call/result pair even when the ordinary
+                // loop uses only a round-boundary nudge. Do not persist tool diagnostics here.
+                final var output = "Tool execution was not run.";
+                appendConversation(
+                        sessionId,
+                        turn,
+                        SessionEntry.of(
+                                host.clock.millis(),
+                                "tool",
+                                output,
+                                null,
+                                outcome.callId(),
+                                outcome.name(),
+                                Map.of("is_error", true)));
+                messages.add(Message.tool(outcome.callId(), output, true));
             }
             return;
         }
@@ -204,9 +243,10 @@ public class AgentTurnExecutor {
                 && outcome.coverage().isEmpty()) {
             roundMutatingBash[0] = true;
         }
-        if (outcome.persist()) {
-            host.sessionStore.append(
+        if (outcome.persist() || (turn != null && turn.selection().access() instanceof SessionEvidence)) {
+            appendConversation(
                     sessionId,
+                    turn,
                     SessionEntry.of(
                             host.clock.millis(),
                             "tool",
@@ -434,6 +474,120 @@ public class AgentTurnExecutor {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel) {
+        return doRun(
+                promptForBuilding,
+                userMessage,
+                agentName,
+                sessionId,
+                history,
+                cancelled,
+                queuedPrompt,
+                explicitModel,
+                null);
+    }
+
+    public String doRun(
+            final String promptForBuilding,
+            final String userMessage,
+            final String agentName,
+            final String sessionId,
+            final List<Message> history,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final String explicitModel,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        return TurnObservation.run(
+                host.emitter,
+                sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId,
+                host.subagentId,
+                userMessage == null,
+                () -> doRunWithResources(
+                        promptForBuilding,
+                        userMessage,
+                        agentName,
+                        sessionId,
+                        history,
+                        cancelled,
+                        queuedPrompt,
+                        explicitModel,
+                        turn));
+    }
+
+    private String doRunWithResources(
+            final String promptForBuilding,
+            final String userMessage,
+            final String agentName,
+            final String sessionId,
+            final List<Message> history,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final String explicitModel,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        if (turn != null) {
+            turn.check(host.systemPromptBuilder.knowledgeSelection(), sessionId);
+        }
+        final var resources = turn != null && turn.selection().access() instanceof SessionEvidence evidence
+                ? evidence.toolResources()
+                : null;
+        if (resources != null) {
+            SessionEvidence.requirePairedHistory(history);
+        }
+        final var execution = resources == null ? null : resources.beginExecution();
+        host.executingTurns.incrementAndGet();
+        try {
+            if (host.closed) {
+                throw new IllegalStateException("Session is closed");
+            }
+            return doRunOwned(
+                    promptForBuilding,
+                    userMessage,
+                    agentName,
+                    sessionId,
+                    history,
+                    cancelled,
+                    queuedPrompt,
+                    explicitModel,
+                    turn);
+        } finally {
+            try {
+                if (resources != null) {
+                    resources.close();
+                }
+            } finally {
+                if (execution != null) {
+                    execution.close();
+                }
+                host.executingTurns.decrementAndGet();
+            }
+        }
+    }
+
+    private String doRunOwned(
+            final String promptForBuilding,
+            final String userMessage,
+            final String agentName,
+            final String sessionId,
+            final List<Message> history,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final String explicitModel,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        final var selectedKnowledge = host.systemPromptBuilder.knowledgeSelection();
+        if (turn == null
+                && selectedKnowledge.canonicalRequired()
+                && selectedKnowledge.access().requiresExplicitTurn()) {
+            throw new IllegalArgumentException("This runtime requires an explicit foreground turn");
+        }
+        if (turn != null) {
+            turn.check(
+                    host.systemPromptBuilder.knowledgeSelection(),
+                    sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId);
+            // A queue contains unrelated human prompts with no authority identity of their own.
+            if (queuedPrompt != null) {
+                throw new IllegalArgumentException(
+                        "Explicit canonical turns require separate requests, not queued prompts");
+            }
+        }
         // a probe is always a real supplier: every downstream use (loop iterations, compaction,
         // streaming, the tool context) dereferences it. A caller holding no interrupt flag passes
         // Cancellations.NEVER; a null is a caller bug and fails here, at the boundary, rather than
@@ -460,7 +614,12 @@ public class AgentTurnExecutor {
                 !host.skipConfiguredAgentModel && useProfileModel && (explicitModel == null || explicitModel.isBlank())
                         ? agent.model()
                         : contextualAgentTuning;
-        host.structuralCodeGraph.ensureReadyAsync(host.sessionWorkdir);
+        if (turn != null && turn.selection().canonicalRequired()) {
+            turn.selection().access().checkRoute(runSettings);
+        }
+        if (host.structuralCodeGraph != null) {
+            host.structuralCodeGraph.ensureReadyAsync(host.sessionWorkdir);
+        }
         // fresh per-turn loop-guard state: repeat counts must not leak across turns
         // (the threshold cascade is resolved here, once per turn, like the plateau guards)
         host.repeats = new AgentLoop.ToolRepeats(host.resolvedRepeatSuccessThreshold(host.resolvedModel(runSettings)));
@@ -494,17 +653,24 @@ public class AgentTurnExecutor {
             final var accepted = acceptInitialPrompt(userMessage, sessionId);
             host.emitPhase(AgentEvent.Phase.INITIAL_PROMPT_END);
             if (accepted) {
-                messages.add(Message.user(userMessage));
-                host.sessionStore.append(
+                final var at = host.clock.millis();
+                final var metadata = FeedbackTiming.stamp(identityOthers(agentName), "user", at);
+                final var message = new Message("user", userMessage, null, null, null, metadata);
+                messages.add(message);
+                appendConversation(
+                        sessionId, turn, SessionEntry.of(at, "user", userMessage, null, null, null, metadata));
+                if (host.subagentId == null
+                        && (history == null || history.stream().allMatch(m -> "system".equals(m.role())))) {
+                    titleGenerator.generate(sessionId, userMessage, runSettings, host.sessionWorkdir);
+                }
+                host.emit(new AgentEvent.UserIntegrated(
+                        userMessage,
+                        at,
+                        Message.identityOf(message),
                         sessionId,
-                        SessionEntry.of(
-                                host.clock.millis(),
-                                "user",
-                                userMessage,
-                                null,
-                                null,
-                                null,
-                                FeedbackTiming.stamp(identityOthers(agentName), "user", host.clock.millis())));
+                        host.subagentId,
+                        host.subagentName,
+                        host.sessionWorkdir));
             }
         }
         host.statusReporter.setSink(message -> host.emitter.emit(host.status(message)));
@@ -545,7 +711,8 @@ public class AgentTurnExecutor {
                     queuedPrompt,
                     useProfileModel,
                     runSettings,
-                    runTuning);
+                    runTuning,
+                    turn);
         } catch (final IOException e) {
             if ("Cancelled".equals(e.getMessage())) {
                 // user interrupt surfaced through the stream/backoff paths: a normal end,
@@ -564,6 +731,9 @@ public class AgentTurnExecutor {
             } else {
                 host.emit(host.error("Interrupted"));
             }
+            return null;
+        } catch (final LlmProtocolException e) {
+            host.emit(host.error(e.getMessage()));
             return null;
         } catch (final RuntimeException e) {
             AgentLoop.LOGGER.log(SessionAwareLogRecord.of(
@@ -633,7 +803,7 @@ public class AgentTurnExecutor {
             // OS notification for the turn end, top-level turns only (subagents are covered by the parent
             // turn and must not each fire their own notification). Best-effort and non-blocking: the turned
             // service swallows failures and runs on the shared host.executor, so it cannot slow teardown.
-            if (host.notificationService != null && host.subagentId == null) {
+            if (host.notificationService != null && host.subagentId == null && !host.closed) {
                 host.emitTurnEndNotification(host.currentSessionId, messages);
             }
         }
@@ -652,21 +822,24 @@ public class AgentTurnExecutor {
             final int toolsTokens,
             final BooleanSupplier cancelled,
             final ChatSettings settings,
+            final ToolRegistry callerTools,
             final boolean[] roundInformative,
             final boolean[] roundRefused,
             final Set<String> roundCoverage,
-            final boolean[] roundMutatingBash)
+            final boolean[] roundMutatingBash,
+            final CanonicalKnowledgeAccess.Turn turn)
             throws InterruptedException {
         return host.toolCallCoordinator.execute(
                 calls,
                 cancelled,
                 host::isParallelizable,
                 host.executor != null && host.parallelReadonlyEnabled(),
-                call -> runGuarded(call, repeats, cancelled, settings),
+                call -> runGuarded(call, repeats, cancelled, settings, turn, callerTools),
                 call -> {
                     // Workers never touch ToolRepeats: register the signature on this loop thread first.
                     repeats.register(call, host::normalizedArguments);
-                    return host.executor.submit(() -> host.runTool(call, cancelled, settings));
+                    return host.executor.submit(
+                            () -> host.toolExecution.runTool(call, cancelled, settings, turn, callerTools));
                 },
                 outcome -> appendToolResult(
                         sessionId,
@@ -676,7 +849,8 @@ public class AgentTurnExecutor {
                         roundInformative,
                         roundRefused,
                         roundCoverage,
-                        roundMutatingBash),
+                        roundMutatingBash,
+                        turn),
                 host::awaitTool,
                 () -> checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled),
                 () -> host.precisionDurationMarker.now(),
@@ -753,6 +927,25 @@ public class AgentTurnExecutor {
         }
     }
 
+    private void appendConversation(
+            final String session, final CanonicalKnowledgeAccess.Turn turn, final SessionEntry entry) {
+        if (turn != null && turn.selection().access() instanceof SessionEvidence evidence) {
+            // The trusted callback owns persistence. Never append a second time, including on failure.
+            evidence.evidenceAppender(session).accept(SessionEvidence.protocolEntry(entry));
+            return;
+        }
+        final var append = turn == null || !turn.selection().canonicalRequired()
+                ? null
+                : turn.selection().access().conversationAppender(session);
+        if (append != null && (entry.toolCalls() == null || entry.toolCalls().isEmpty())) {
+            // Construct the exact plain entry here. Provider-authored metadata is never evidence authority.
+            // Tool-call messages and synthetic subagent deliveries retain their ordinary persistence path.
+            append.accept(SessionEntry.of(entry.at(), entry.role(), entry.content(), null, null));
+        } else {
+            host.sessionStore.append(session, entry);
+        }
+    }
+
     private boolean integrateQueuedPrompt(
             final String sessionId, final List<Message> messages, final Supplier<String> queuedPrompt) {
         if (queuedPrompt == null) {
@@ -762,49 +955,107 @@ public class AgentTurnExecutor {
         if (prompt == null || prompt.isBlank()) {
             return false;
         }
+        if (evidenceOwned()) {
+            throw new IllegalArgumentException("unsupported-capability: evidence-owned queued prompt");
+        }
         final var text = prompt.strip();
-        messages.add(Message.user(text));
-        host.sessionStore.append(
+        final var at = host.clock.millis();
+        final var metadata = FeedbackTiming.stamp(identityOthers(host.currentAgentName), "user", at);
+        final var message = new Message("user", text, null, null, null, metadata);
+        messages.add(message);
+        host.sessionStore.append(sessionId, SessionEntry.of(at, "user", text, null, null, null, metadata));
+        host.emit(new AgentEvent.UserIntegrated(
+                text,
+                at,
+                Message.identityOf(message),
                 sessionId,
-                SessionEntry.of(
-                        host.clock.millis(),
-                        "user",
-                        text,
-                        null,
-                        null,
-                        null,
-                        FeedbackTiming.stamp(identityOthers(host.currentAgentName), "user", host.clock.millis())));
+                host.subagentId,
+                host.subagentName,
+                host.sessionWorkdir));
         host.emit(host.promptIntegrated(text));
         return true;
     }
 
-    private void integrateSubagentDeliveries(final String sessionId, final List<Message> messages) {
-        final var deliveries = SubagentDeliveryBus.get().drain(sessionId);
-        if (deliveries.isEmpty()) {
-            return;
-        }
+    private boolean integrateSubagentDeliveries(
+            final String sessionId,
+            final List<Message> messages,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final boolean allowResume) {
+        final var deliveries = deliveryBus.drain(sessionId);
         for (final var delivery : deliveries) {
-            final var text = delivery.message();
-            messages.add(Message.user(text));
-            host.sessionStore.append(
-                    sessionId,
-                    SessionEntry.of(
-                            host.clock.millis(),
-                            "user",
-                            text,
-                            null,
-                            null,
-                            null,
-                            identityOthers(host.currentAgentName)));
-            host.emit(new AgentEvent.SubagentDelivered(
-                    delivery.summary(),
-                    delivery.success(),
-                    delivery.cancelled(),
-                    sessionId,
-                    delivery.subagentId(),
-                    delivery.name(),
-                    host.sessionWorkdir));
+            var text = delivery.message();
+            if (delivery.result().budgetExhausted()) {
+                if (allowResume && deliveryBus.resume(sessionId, delivery)) {
+                    text +=
+                            "\nThe same child is continuing from retained progress. Wait for its next invocation outcome before finalizing.";
+                } else {
+                    text +=
+                            "\nThe delegated task is unfinished and cannot be continued by this child. Take over its remaining work using the partial progress and artifacts above. Verify the result before finalizing; do not ask the user to send another prompt.";
+                    SubagentInvocationHistory.emit(
+                            host.emitter,
+                            new AgentEvent.SubagentInvocationChanged(
+                                    "taken_over",
+                                    delivery.invocation(),
+                                    false,
+                                    delivery.summary(),
+                                    sessionId,
+                                    delivery.subagentId(),
+                                    delivery.name(),
+                                    host.sessionWorkdir,
+                                    host.clock.millis(),
+                                    delivery.identity()),
+                            turn == null ? host.systemPromptBuilder.knowledgeSelection() : turn.selection(),
+                            sessionId + "-subagent-" + delivery.subagentId());
+                }
+            }
+            final var at = host.clock.millis();
+            final var identity = delivery.identity();
+            final var identified = identity == null
+                    ? Message.user(text)
+                    : Message.withIdentity(Message.user(text), identity.provider(), identity.model(), identity.agent());
+            final var metadata = FeedbackTiming.stamp(identified.others(), "user", at);
+            messages.add(new Message("user", text, null, null, null, metadata));
+            appendConversation(sessionId, turn, SessionEntry.of(at, "user", text, null, null, null, metadata));
+            // Budget exhaustion is a lifecycle state, not a failed-delivery card.
+            if (!delivery.result().budgetExhausted()) {
+                host.emit(new AgentEvent.SubagentDelivered(
+                        delivery.summary(),
+                        delivery.success(),
+                        delivery.cancelled(),
+                        sessionId,
+                        delivery.subagentId(),
+                        delivery.name(),
+                        host.sessionWorkdir));
+            }
         }
+        return !deliveries.isEmpty();
+    }
+
+    /** A final text response cannot abandon delegations. Waiting never creates a fresh parent budget window. */
+    private boolean awaitSubagentDeliveries(
+            final String sessionId,
+            final List<Message> messages,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final BooleanSupplier cancelled,
+            final boolean allowResume)
+            throws InterruptedException {
+        var changed = integrateSubagentDeliveries(sessionId, messages, turn, allowResume);
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (allowResume
+                && !cancelled.getAsBoolean()
+                && deliveryBus.hasActive(sessionId)
+                && System.nanoTime() < deadline) {
+            Thread.sleep(25);
+            changed |= integrateSubagentDeliveries(sessionId, messages, turn, true);
+        }
+        changed |= integrateSubagentDeliveries(sessionId, messages, turn, allowResume && !cancelled.getAsBoolean());
+        if (deliveryBus.hasActive(sessionId)) {
+            messages.add(
+                    Message.user(
+                            "Delegated work is still running. Collect its outcome or continue independent work; do not finalize while it is unresolved."));
+            return true;
+        }
+        return changed;
     }
 
     String loop(
@@ -816,6 +1067,21 @@ public class AgentTurnExecutor {
             final boolean useProfileModel,
             final ChatSettings runSettings,
             final ModelVariantConfiguration runTuning)
+            throws IOException, InterruptedException {
+        return loop(
+                sessionId, messages, prompt, cancelled, queuedPrompt, useProfileModel, runSettings, runTuning, null);
+    }
+
+    private String loop(
+            final String sessionId,
+            final List<Message> messages,
+            final String prompt,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final boolean useProfileModel,
+            final ChatSettings runSettings,
+            final ModelVariantConfiguration runTuning,
+            final CanonicalKnowledgeAccess.Turn turn)
             throws IOException, InterruptedException {
         final var retryOnOverflow = host.configuration.llm().retryOnContextOverflow();
         // iteration window cap cascade: per-model behavior > per-provider tuning > global default;
@@ -830,13 +1096,21 @@ public class AgentTurnExecutor {
         final var turnContinuesOnTextEnd = resolved != null
                 && host.providerManager != null
                 && host.providerManager.turnContinuesOnTextEnd(resolved.provider(), resolved.model());
-        final var tools = host.wireTools();
-        final var toolsTokens = host.toolTokens(tools);
         host.usageTracker.contextProjection((history, ignoredToolTokens) -> {
             final var selection = useProfileModel && !host.skipConfiguredAgentModel ? runSettings : host.chatSettings;
+            final var tools = host.wireTools(host.effectiveToolRegistry(selection));
             final var selectedModel = host.requestModel(host.resolvedModel(selection), selection);
             final var base = new ChatCompletionRequest(
-                            selectedModel, history, null, null, null, tools, "auto", null, null, null)
+                            selectedModel,
+                            history,
+                            null,
+                            null,
+                            null,
+                            tools,
+                            tools.isEmpty() ? null : "auto",
+                            null,
+                            null,
+                            null)
                     .withSessionId(sessionId)
                     .withSettings(selection)
                     .withTuning(runTuning);
@@ -845,7 +1119,16 @@ public class AgentTurnExecutor {
                         ? history
                         : host.contextView.compression().project(history, host.compressionBoundaryOnly(base));
                 final var preview = new ChatCompletionRequest(
-                                selectedModel, projected, null, null, null, tools, "auto", null, null, null)
+                                selectedModel,
+                                projected,
+                                null,
+                                null,
+                                null,
+                                tools,
+                                tools.isEmpty() ? null : "auto",
+                                null,
+                                null,
+                                null)
                         .withSessionId(sessionId)
                         .withSettings(selection)
                         .withTuning(runTuning);
@@ -854,12 +1137,6 @@ public class AgentTurnExecutor {
                 throw new IllegalStateException("Cannot project the context request", e);
             }
         });
-        // snapshot which tools the registry actually serves (unfiltered by mode): plan mode may hide an EDIT
-        // tool from this turn's wire list, so a call to a served EDIT tool in plan mode is a hidden-tool call
-        // to auto-reject (never gate). Bare/empty test registries simply serve nothing and stay unaffected.
-        host.servedToolNames = host.toolRegistry.toWireTools(host.sessionWorkdir).stream()
-                .map(t -> t.function().name())
-                .collect(Collectors.toSet());
         var overflowRetried = false;
         // turns the pair old assistant tool-call/result history was healed at most once per turn, so a
         // tool-pairing 400 (Azure/litellm "tool_calls must be followed by tool messages") can be repaired
@@ -897,9 +1174,17 @@ public class AgentTurnExecutor {
             // genuinely ends. A positive maxIterations bounds this window; every todo auto-continuation
             // starts a fresh window with a new maxIterations budget.
             roundLoop:
-            for (var iteration = 0;
-                    (maxIterations < 0 || iteration < maxIterations) && !cancelled.getAsBoolean();
-                    iteration++) {
+            for (var iteration = 0; (maxIterations < 0 || iteration < maxIterations) && !cancelled.getAsBoolean(); ) {
+                // Pin the provider selection and its projected registry for this request and every tool dispatch.
+                final var requestSettings =
+                        useProfileModel && !host.skipConfiguredAgentModel ? runSettings : host.chatSettings;
+                final var callerTools = host.effectiveToolRegistry(requestSettings);
+                final var tools = host.wireTools(callerTools);
+                final var toolsTokens = host.toolTokens(tools);
+                // Keep served names unfiltered by mode so hidden EDIT tools are auto-rejected in plan mode.
+                host.servedToolNames = callerTools.toWireTools(host.sessionWorkdir).stream()
+                        .map(t -> t.function().name())
+                        .collect(Collectors.toSet());
                 if (host.contextView != null) {
                     host.contextView.publish(snapshot(messages, toolsTokens));
                     host.contextView.publishMessages(messages);
@@ -910,7 +1195,7 @@ public class AgentTurnExecutor {
                 }
                 // a finished sub-agent's result is pushed into this (parent) turn's context here, at the
                 // round boundary, so the model's next round sees the child's completion inline.
-                integrateSubagentDeliveries(sessionId, messages);
+                integrateSubagentDeliveries(sessionId, messages, turn, true);
                 // user/tool-requested context operations (manage_context, /compact while busy) are
                 // applied at the first safe checkpoint of the turn, at most one per turn
                 if (!toolDirectiveApplied && host.contextView != null) {
@@ -1166,11 +1451,14 @@ public class AgentTurnExecutor {
                 // snapshot of what goes on the wire, for /context llm-payload: taken here so it
                 // carries the pruned/compacted list and the volatile tail, and copied because the
                 // live list keeps growing (messages/tools are immutable, so a shallow copy is enough)
-                // resolved (and tracked) per request: the window caps above stay the turn's ones but
-                // the selection the provider sees is the session's current one, so a /model run
-                // while busy lands on this round instead of only on the next turn
-                final var requestSettings =
-                        useProfileModel && !host.skipConfiguredAgentModel ? runSettings : host.chatSettings;
+                // The window caps stay the turn's ones; the selection was captured at this round's safe start.
+                host.systemPromptBuilder.knowledgeSelection().checkActive();
+                if (turn != null) {
+                    turn.check(host.systemPromptBuilder.knowledgeSelection(), sessionId);
+                    if (turn.selection().canonicalRequired()) {
+                        turn.selection().access().checkRoute(requestSettings);
+                    }
+                }
                 attachSessionSettings(requestSettings);
                 final var model = host.requestModel(resolved, requestSettings);
                 // secret redaction: let observer(s) (the default SecretRedactor, or custom
@@ -1181,7 +1469,16 @@ public class AgentTurnExecutor {
                         ? messages
                         : host.contextView.compression().rewrite(messages);
                 final var presentationRequest = new ChatCompletionRequest(
-                                model, compressed, null, null, null, tools, "auto", null, null, null)
+                                model,
+                                compressed,
+                                null,
+                                null,
+                                null,
+                                tools,
+                                tools.isEmpty() ? null : "auto",
+                                null,
+                                null,
+                                null)
                         .withSessionId(sessionId)
                         .withSettings(requestSettings)
                         .withTuning(runTuning);
@@ -1194,9 +1491,23 @@ public class AgentTurnExecutor {
                 host.emitter.emit(outbound);
                 final var wireMessages = outbound.messages();
                 host.lastLlmPayload = new AgentLoop.LlmPayload(
-                        sessionId, model, List.copyOf(wireMessages), List.copyOf(tools), "auto", toolsTokens);
+                        sessionId,
+                        model,
+                        List.copyOf(wireMessages),
+                        List.copyOf(tools),
+                        tools.isEmpty() ? null : "auto",
+                        toolsTokens);
                 final var request = new ChatCompletionRequest(
-                                model, wireMessages, null, null, null, tools, "auto", null, null, null)
+                                model,
+                                wireMessages,
+                                null,
+                                null,
+                                null,
+                                tools,
+                                tools.isEmpty() ? null : "auto",
+                                null,
+                                null,
+                                null)
                         .withSessionId(sessionId)
                         .withSettings(requestSettings)
                         .withTuning(runTuning);
@@ -1210,6 +1521,8 @@ public class AgentTurnExecutor {
                 final long pausedBeforeMs = host.turnState.llmPausedMs;
                 final long requestActiveMs;
                 try {
+                    // Charge the main request once, including failures; internal stream retries share this charge.
+                    iteration++;
                     assistant = host.withContextCapture(
                             sentPayload::set,
                             () -> host.modelRoundProcessor.stream(
@@ -1221,6 +1534,9 @@ public class AgentTurnExecutor {
                                     new ModelRoundProcessor.Observer() {
                                         @Override
                                         public void begin() {
+                                            host.systemPromptBuilder
+                                                    .knowledgeSelection()
+                                                    .checkActive();
                                             host.feedbackTiming.reset();
                                             host.turnState.lastRequestProducedReasoning = false;
                                             host.resetInlineSplitter();
@@ -1231,6 +1547,8 @@ public class AgentTurnExecutor {
                                             usage[0] = io.yupiik.ia.agent.core.llm.Usage.EMPTY;
                                             finishReason[0] = null;
                                             errorMessage[0] = null;
+                                            host.feedbackTiming.reset();
+                                            host.turnState.lastRequestProducedReasoning = false;
                                             // a retry is a fresh generation: rebuild the inline splitter (dropping the
                                             // failed attempt's stale, possibly half-consumed carry) and drop the stale
                                             // partial reasoning text + opaque blobs so nothing leaks into the persisted
@@ -1269,6 +1587,15 @@ public class AgentTurnExecutor {
                                         @Override
                                         public void paused(final long millis) {
                                             host.turnState.llmPausedMs += millis;
+                                        }
+
+                                        @Override
+                                        public boolean claimToolOutputRepair() {
+                                            if (host.turnState.toolOutputRepairClaimed) {
+                                                return false;
+                                            }
+                                            host.turnState.toolOutputRepairClaimed = true;
+                                            return true;
                                         }
                                     }));
                     final var wallMs = (host.precisionDurationMarker.now() - llmStartNanos) / 1_000_000;
@@ -1332,12 +1659,14 @@ public class AgentTurnExecutor {
                     // streaming path, already short-circuits the generic retry budget before it reaches here.
                     if (!toolPairingRepaired && ToolCallPairingRepair.isPairingRejection(e)) {
                         toolPairingRepaired = true;
+                        if (!repairInterruptedToolCalls(sessionId, messages)) {
+                            throw e;
+                        }
                         host.emit(
                                 host.notice(
                                         AgentEvent.Notice.Level.INFO,
                                         "Provider rejected the request: an assistant tool call had no matching tool result "
                                                 + "(interrupted or cancelled tool round). Repairing the history and retrying once."));
-                        repairInterruptedToolCalls(sessionId, messages);
                         continue;
                     }
                     throw e;
@@ -1416,6 +1745,9 @@ public class AgentTurnExecutor {
                     host.emit(textDelta(text));
                 }
                 host.feedbackTiming.reconcile(AgentLoop.str(assistant.content()));
+                host.feedbackTiming.reconcileThinking(
+                        host.streamReasoning.thinking(),
+                        retained.get(AgentLoop.THINKING_KEY) instanceof String thought ? thought : null);
                 final var timed = host.feedbackTiming.merge(retained);
                 assistant = new Message(
                         assistant.role(),
@@ -1425,8 +1757,9 @@ public class AgentTurnExecutor {
                         assistant.toolCallId(),
                         timed);
                 messages.add(assistant);
-                host.sessionStore.append(
+                appendConversation(
                         sessionId,
+                        turn,
                         SessionEntry.of(
                                 host.clock.millis(),
                                 "assistant",
@@ -1544,6 +1877,10 @@ public class AgentTurnExecutor {
                     // not accumulate across productive rounds, only across consecutive stuck replies
                     emptyCompletionRetries = 0;
                     truncationContinues = 0;
+                    if (awaitSubagentDeliveries(
+                            sessionId, messages, turn, cancelled, maxIterations < 0 || iteration < maxIterations)) {
+                        continue roundLoop;
+                    }
                     if (host.tryTodoAutoContinue(messages, reason, toolsRanThisTurn, userInjected)) {
                         continue windowLoop;
                     }
@@ -1591,10 +1928,12 @@ public class AgentTurnExecutor {
                         toolsTokens,
                         cancelled,
                         requestSettings,
+                        callerTools,
                         roundInformative,
                         roundRefused,
                         roundCoverage,
-                        roundMutatingBash);
+                        roundMutatingBash,
+                        turn);
                 toolsRanThisTurn = true;
                 host.emitPhase(AgentEvent.Phase.TOOL_BATCH_COMPLETE);
                 // a doom-loop refusal is surfaced to the model as ONE strategy-change nudge (never as a
@@ -1661,7 +2000,7 @@ public class AgentTurnExecutor {
                             continue roundLoop;
                         }
                         if (plateauStops && host.plateauRounds >= plateauCap) {
-                            host.persistStopNotice(
+                            persistStopNotice(
                                     sessionId,
                                     "Exploration plateau: the model made " + plateauCap
                                             + " consecutive read-only tool rounds re-covering only already-seen files/results.");
@@ -1722,7 +2061,7 @@ public class AgentTurnExecutor {
             // an unbounded window never exhausts its budget: reaching here means the loop was broken
             // out of (eg. context kept filling up), so there is no "iteration cap" to report
             final var capReached = maxIterations > 0;
-            host.persistStopNotice(
+            persistStopNotice(
                     sessionId,
                     capReached
                             ? "Maximum iterations reached (" + maxIterations
@@ -1742,7 +2081,25 @@ public class AgentTurnExecutor {
         return null;
     }
 
+    private boolean evidenceOwned() {
+        return host.systemPromptBuilder != null
+                && host.systemPromptBuilder.knowledgeSelection().access() instanceof SessionEvidence;
+    }
+
+    private void persistStopNotice(final String sessionId, final String message) {
+        // Stop diagnostics are already emitted to the frontend. Evidence-owned transcripts accept
+        // protocol text through their turn appender only, never raw synthetic system notices.
+        if (!evidenceOwned()) {
+            host.persistStopNotice(sessionId, message);
+        }
+    }
+
     private void persistContext(final String sessionId, final List<Message> messages) {
+        // Context transformations are provider-local. Replacing the evidence store would bypass
+        // per-entry exposure admission and could silently overwrite paired protocol evidence.
+        if (evidenceOwned()) {
+            return;
+        }
         if (host.sessionStore == null || sessionId == null || messages.isEmpty()) {
             return;
         }
@@ -1822,9 +2179,9 @@ public class AgentTurnExecutor {
         host.turnNotificationReporter.recordThroughput(assistant, usage, activeMs);
     }
 
-    private void repairInterruptedToolCalls(final String sessionId, final List<Message> messages) {
+    private boolean repairInterruptedToolCalls(final String sessionId, final List<Message> messages) {
         if (messages == null || messages.isEmpty()) {
-            return;
+            return false;
         }
         final var result = host.pairingRepair.repairAndPersist(sessionId, messages);
         if (result.changed()) {
@@ -1833,27 +2190,30 @@ public class AgentTurnExecutor {
                             ? ""
                             : ", dropped " + result.droppedOrphans() + " orphan tool response(s)")));
         }
+        return result.changed();
     }
 
     private ToolOutcome runGuarded(
             final ToolCall call,
             final AgentLoop.ToolRepeats repeats,
             final BooleanSupplier cancelled,
-            final ChatSettings settings) {
+            final ChatSettings settings,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ToolRegistry callerTools) {
         // register the callId -> signature mapping on the loop thread (before any dispatch) so record()
         // can match the result back for reads too, feeding the per-signature no-progress decision.
         repeats.register(call, host::normalizedArguments);
         // the doom-loop guard targets state-changing/bash calls only: read-only rounds are owned by
         // the exploration-plateau guard (semantic re-coverage), so a read is never signature-refused here.
         if (host.isReadOnly(call)) {
-            return host.runTool(call, cancelled, settings);
+            return host.toolExecution.runTool(call, cancelled, settings, turn, callerTools);
         }
         final var repeated = repeats.rejectIfRepeated(call, host::normalizedArguments);
         if (repeated != null) {
             host.emit(toolFinished(repeated.name(), repeated.output(), false, false, -1));
             return repeated;
         }
-        return host.runTool(call, cancelled, settings);
+        return host.toolExecution.runTool(call, cancelled, settings, turn, callerTools);
     }
 
     private String scrub(final String text) {
@@ -2081,10 +2441,22 @@ public class AgentTurnExecutor {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel) {
+        return run(prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, null);
+    }
+
+    public String run(
+            final String prompt,
+            final String agentName,
+            final String sessionId,
+            final List<Message> history,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final String explicitModel,
+            final CanonicalKnowledgeAccess.Turn turn) {
         if (host.notificationService != null && host.subagentId == null) {
             host.notificationService.onSessionInteraction(sessionId);
         }
-        return doRun(prompt, prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel);
+        return doRun(prompt, prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, turn);
     }
 
     /** The per-session provider/model selection rides the session's {@link ChatSettings}; make the tracker see it. */

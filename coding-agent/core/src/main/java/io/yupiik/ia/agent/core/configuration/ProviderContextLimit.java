@@ -27,10 +27,13 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record ProviderContextLimit(
         @Property(
                 documentation =
-                        "Per-provider soft working-context limit; null inherits the global yca.compress.contextLimit.min.")
+                        "Soft context size at which YCA may start prompting the model to compress history. Use a token count or a"
+                                + " percentage such as 50%. If unset, uses yca.compress.contextLimit.min.")
         String min,
 
         @Property(
                 documentation =
-                        "Per-provider hard working-context limit; null inherits the global yca.compress.contextLimit.max.")
+                        "Hard context size at which YCA prompts the model to compress history more urgently. This is guidance,"
+                                + " not the provider's context window. Use a token count or percentage. If unset, uses"
+                                + " yca.compress.contextLimit.max.")
         String max) {}

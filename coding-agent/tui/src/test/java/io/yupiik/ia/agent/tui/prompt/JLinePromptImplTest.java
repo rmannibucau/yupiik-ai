@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.core.cli.prompt.PromptInterruptException;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
@@ -44,34 +46,14 @@ import org.jline.reader.LineReader;
 import org.jline.reader.UserInterruptException;
 import org.jline.terminal.Terminal;
 import org.jline.utils.NonBlockingReader;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 
-@ResourceLock(Resources.SYSTEM_OUT)
-@ResourceLock(Resources.SYSTEM_ERR)
 class JLinePromptImplTest {
-    private PrintStream originalOut;
-    private PrintStream originalErr;
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
-
-    @BeforeEach
-    void capture() {
-        originalOut = System.out;
-        originalErr = System.err;
-        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
-        System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
-    }
-
-    @AfterEach
-    void restore() {
-        System.setOut(originalOut);
-        System.setErr(originalErr);
-    }
+    private final Stdout stdout = new Stdout(new PrintStream(out, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(err, true, StandardCharsets.UTF_8));
 
     private String stdout() {
         return out.toString(StandardCharsets.UTF_8);
@@ -79,6 +61,19 @@ class JLinePromptImplTest {
 
     private String stderr() {
         return err.toString(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void idleOutputUsesInjectedDestinationsAndLeavesBorrowedStreamsOpen() throws Exception {
+        final var prompt = new JLinePromptImpl(reader(ignored -> null), stdout, stderr);
+        final var output = prompt.externalOutput();
+        output.print("answer\n");
+        output.printErr("diagnostic\n");
+        prompt.readLine("> ");
+        stdout.stream().print("still open");
+        stderr.stream().print("still open");
+        assertEquals("answer\nstill open", stdout());
+        assertEquals("diagnostic\nstill open", stderr());
     }
 
     @Test
@@ -98,14 +93,14 @@ class JLinePromptImplTest {
                 LineReader.class.getClassLoader(),
                 new Class<?>[] {LineReader.class},
                 (proxy, method, args) -> method.getName().equals("getTerminal") ? terminal : null);
-        final var output = new JLinePromptImpl(reader, null).externalOutput();
+        final var output = new JLinePromptImpl(reader, stdout, stderr).externalOutput();
         assertEquals(160, output.columns());
         width.set(72);
         assertEquals(72, output.columns());
         width.set(0);
-        assertEquals(PromptOutput.raw().columns(), output.columns());
+        assertEquals(PromptOutput.raw(stdout, stderr).columns(), output.columns());
         width.set(-1);
-        assertEquals(PromptOutput.raw().columns(), output.columns());
+        assertEquals(PromptOutput.raw(stdout, stderr).columns(), output.columns());
     }
 
     @Test
@@ -124,7 +119,7 @@ class JLinePromptImplTest {
                         default -> throw new EndOfFileException();
                     };
                 });
-        final var prompt = new JLinePromptImpl(reader, null);
+        final var prompt = new JLinePromptImpl(reader, stdout, stderr);
 
         assertTrue(prompt.editing());
         assertEquals(Optional.of("hello"), prompt.readLine("> "));
@@ -140,7 +135,8 @@ class JLinePromptImplTest {
                     seen.set(arg);
                     return null;
                 }),
-                null);
+                stdout,
+                stderr);
         assertEquals(Optional.empty(), prompt.readLine(">>>%>MID< <<"));
         assertEquals(">>>%%>MID< <<", seen.get(), "the reader must receive escaped percents");
     }
@@ -164,16 +160,17 @@ class JLinePromptImplTest {
         // a real-tty jline reader cannot be peeked without blocking, so the
         // prompt must not advertise the interrupt poll even with a terminal
         assertFalse(
-                new JLinePromptImpl(readerWithTerminal(new ScriptedReader()), null).isInterruptAvailable(),
+                new JLinePromptImpl(readerWithTerminal(new ScriptedReader()), stdout, stderr).isInterruptAvailable(),
                 "a jline reader is not pollable without blocking: advertising it parks the REPL");
 
         // ESC alone at the end of the stream: a standalone Esc press -> interrupt
-        final var promptEsc = new JLinePromptImpl(readerWithTerminal(new ScriptedReader('\033')), null);
+        final var promptEsc = new JLinePromptImpl(readerWithTerminal(new ScriptedReader('\033')), stdout, stderr);
         assertTrue(promptEsc.pollInterrupt(), "a standalone Esc must be reported as an interrupt");
         assertFalse(promptEsc.pollInterrupt(), "an empty stream must not interrupt");
 
         // ESC [ A (arrow key): the whole sequence is consumed without interrupting
-        final var promptArrow = new JLinePromptImpl(readerWithTerminal(new ScriptedReader('\033', '[', 'A')), null);
+        final var promptArrow =
+                new JLinePromptImpl(readerWithTerminal(new ScriptedReader('\033', '[', 'A')), stdout, stderr);
         assertFalse(promptArrow.pollInterrupt(), "an escape sequence must not interrupt");
         assertFalse(promptArrow.pollInterrupt(), "the sequence must be fully consumed");
     }
@@ -188,7 +185,7 @@ class JLinePromptImplTest {
         final var above = new ArrayList<String>();
         final var terminalWriter = new StringWriter();
         final var reader = blockingReader(painted, release, above, terminalWriter);
-        final var prompt = new JLinePromptImpl(reader, null);
+        final var prompt = new JLinePromptImpl(reader, stdout, stderr);
         final var output = prompt.externalOutput();
         assertNotNull(output, "jline backend must expose a prompt output sink");
         assertFalse(output.active(), "not active while no read is in progress");
@@ -214,7 +211,7 @@ class JLinePromptImplTest {
         // No clr_eol / columns-2 spaces: the old AUTO_FRESH_LINE widget destroyed the
         // whole row, which is precisely how the prompt got erased.
         final var terminalWriter = new StringWriter();
-        final var prompt = new JLinePromptImpl(passthroughReader(new ArrayList<>(), terminalWriter), null);
+        final var prompt = new JLinePromptImpl(passthroughReader(new ArrayList<>(), terminalWriter), stdout, stderr);
 
         prompt.externalOutput().printErr("streamed without a newline"); // e.g. a thinking delta tail
         assertTrue(stderr().contains("streamed without a newline"), "an idle read must write raw");
@@ -237,7 +234,8 @@ class JLinePromptImplTest {
             final var painted = new CountDownLatch(1);
             final var release = new CountDownLatch(1);
             final var above = new ArrayList<String>();
-            final var prompt = new JLinePromptImpl(blockingReader(painted, release, above, new StringWriter()), null);
+            final var prompt =
+                    new JLinePromptImpl(blockingReader(painted, release, above, new StringWriter()), stdout, stderr);
             final var output = prompt.externalOutput();
 
             final var read = new Thread(() -> readQuietly(prompt, "> "), "read-" + round);
@@ -269,8 +267,8 @@ class JLinePromptImplTest {
         final var painted = new CountDownLatch(1);
         final var release = new CountDownLatch(1);
         final var above = new ArrayList<String>();
-        final var prompt =
-                new JLinePromptImpl(blockingReader(painted, release, above, new StringWriter()), null, true, trace);
+        final var prompt = new JLinePromptImpl(
+                blockingReader(painted, release, above, new StringWriter()), stdout, stderr, true, trace);
         final var output = prompt.externalOutput();
 
         output.print("raw chunk\n"); // idle read -> raw
@@ -402,7 +400,7 @@ class JLinePromptImplTest {
                     }
                     return null;
                 });
-        final var prompt = new JLinePromptImpl(reader, null);
+        final var prompt = new JLinePromptImpl(reader, stdout, stderr);
         assertEquals(Optional.of("line"), prompt.readLine("> "));
         assertTrue(flushed.get() > 0, "the terminal writer must be flushed before each readLine");
     }

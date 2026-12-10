@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.shell.slash;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
@@ -37,6 +38,7 @@ public class InspectCommands implements SlashCommandSet {
 
     private final AgentSessionService agentSessionService;
     private final MemoryProductionPolicy memoryProductionPolicy;
+    private final SubagentRegistry subagents;
 
     public InspectCommands(final AgentSessionService agentSessionService) {
         this(agentSessionService, null);
@@ -44,8 +46,16 @@ public class InspectCommands implements SlashCommandSet {
 
     public InspectCommands(
             final AgentSessionService agentSessionService, final MemoryProductionPolicy memoryProductionPolicy) {
+        this(agentSessionService, memoryProductionPolicy, null);
+    }
+
+    public InspectCommands(
+            final AgentSessionService agentSessionService,
+            final MemoryProductionPolicy memoryProductionPolicy,
+            final SubagentRegistry subagents) {
         this.agentSessionService = agentSessionService;
         this.memoryProductionPolicy = memoryProductionPolicy;
+        this.subagents = subagents;
     }
 
     @Override
@@ -159,25 +169,10 @@ public class InspectCommands implements SlashCommandSet {
     }
 
     private ShellOutcome executingTools(final String arg, final ShellEnv env) {
-        final var running = env.transcript().runningToolsSnapshot();
-        if (running.isEmpty()) {
-            // emitted as a durable Transcript (not a Status toast): on the TUI/web an empty status is a
-            // transient, easy-to-miss notification, while a Transcript is always visible (and, on the web,
-            // is what surfaces the modal). The "**Executing tools**" header is the marker the web uses to
-            // skip this fragment from the inline chat so it only ever appears in the modal.
-            return ShellOutcome.transcript("**Executing tools**\n\n(no tool executing)");
-        }
-        final var rows = running.stream()
-                .map(tool -> {
-                    final var command =
-                            tool.command() == null || tool.command().isBlank() ? tool.name() : tool.command();
-                    final var label = tool.ordinal() > 0 ? "#" + tool.ordinal() : "";
-                    return List.of(
-                            SlashRegistry.cell(tool.name()), SlashRegistry.cell(command), SlashRegistry.cell(label));
-                })
-                .toList();
-        return ShellOutcome.transcript(
-                "**Executing tools**\n\n" + SlashRegistry.table(List.of("tool", "command", "ordinal"), rows));
+        // Keep the durable transcript and marker used by the web to surface its modal, even when empty.
+        return ShellOutcome.transcript("**Executing tools**\n\n"
+                + ExecutingToolsView.markdown(
+                        env.transcript(), subagents, env.session().sessionId()));
     }
 
     private ShellOutcome todos(final String arg, final ShellEnv env) {

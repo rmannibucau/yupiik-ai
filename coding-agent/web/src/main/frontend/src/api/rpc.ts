@@ -1,4 +1,5 @@
 /** Minimal JSON-RPC 2.0 client for the YCA web backend. */
+import { webFetch } from './transport';
 
 let nextId = 1;
 
@@ -15,7 +16,7 @@ type ServerRequestHandler = (request: ServerRequest, respond: (value: unknown) =
 const handlers: Array<{ resolve: (value: unknown) => void; onRequest: ServerRequestHandler }> = [];
 
 export async function call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  const response = await fetch('/api/rpc', {
+  const response = await webFetch('/api/rpc', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
@@ -42,7 +43,7 @@ export function dispatchServerRequest(id: number, method: string, params: Record
   if (!entry) return;
   entry.onRequest(request, (value) => {
     // resolve the backend future by POSTing the response back
-    void fetch('/api/rpc', {
+    void webFetch('/api/rpc', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id, result: value ?? null }),

@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.llm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -33,7 +34,7 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -109,12 +110,77 @@ class ChatClientCustomHeaderTest {
             client.close();
         }
         if (server != null) {
+            server.removeContext("/v1/chat/completions");
+            server.removeContext("/v1/models");
             server.stop(0);
         }
         if (http != null) {
             http.close();
             delegate.shutdownNow();
             delegate.close();
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = ClientModule.class)
+    class DedicatedClientWiring {
+        @Test
+        void dedicatedClientRetainsHelpersAndBorrowsTransport() throws Exception {
+            final var request = new ChatCompletionRequest(
+                    "test-model", List.of(Message.user("hi")), null, null, null, null, null, null, null, null);
+            try (final var dedicated = client.forDedicatedClient(http)) {
+                assertEquals("hello", dedicated.chat(request).message().content());
+            }
+            assertFalse(delegate.isTerminated(), "closing a dedicated client must not close its borrowed transport");
+            assertEquals("hello", client.chat(request).message().content());
+            assertEquals(2, seenHeaders.size());
+            for (final var headers : seenHeaders) {
+                assertEquals("static-value", headers.get("x-static").get(0));
+                assertEquals("hello-arg", headers.get("x-custom").get(0));
+                assertEquals(
+                        "Bearer custom-auth-arg", headers.get("authorization").get(0));
+            }
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = ClientModule.class)
+    class CustomHelpersWithoutBuiltIns {
+        @Test
+        void customHelpersDoNotRequireAmbientBuiltInHelpers(final JsonMapper mapper) throws Exception {
+            try (final var isolated = new ChatClient(
+                    configuration,
+                    mapper,
+                    new ProviderManager(configuration, mapper),
+                    Clock.systemUTC(),
+                    http,
+                    new ToolCallArgumentsRepairer(mapper),
+                    null,
+                    null,
+                    null,
+                    null,
+                    List.of(new CustomAuthTemplateHelper(), new CustomAuthHeaderOverride()),
+                    null,
+                    null)) {
+                assertEquals(
+                        "hello",
+                        isolated.chat(new ChatCompletionRequest(
+                                        "test-model",
+                                        List.of(Message.user("hi")),
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        null))
+                                .message()
+                                .content());
+                assertEquals(
+                        "static-value", seenHeaders.getFirst().get("x-static").getFirst());
+                assertEquals("hello-arg", seenHeaders.getFirst().get("x-custom").getFirst());
+            }
         }
     }
 
@@ -148,8 +214,8 @@ class ChatClientCustomHeaderTest {
     @FusionSupport(modules = CodexModule.class)
     class MissingCodexSessionSurfacesAsCodexNotAuthenticated {
         @Test
-        void missingCodexSessionSurfacesAsCodexNotAuthenticated(final JsonMapper mapper) throws Exception {
-            final var codexClient = chatClient(mapper);
+        void foregroundRetainsBuiltInCodexAuthentication() {
+            final var codexClient = client.forForegroundClient(http);
             try (codexClient) {
                 final var thrown = assertThrows(
                         CodexNotAuthenticatedException.class,
@@ -182,6 +248,7 @@ class ChatClientCustomHeaderTest {
                 new ExecTemplateHelper(),
                 new CodexAuthTemplateHelper(mapper, http, configuration),
                 List.of(new CustomAuthTemplateHelper(), new CustomAuthHeaderOverride()),
+                null,
                 null);
     }
 

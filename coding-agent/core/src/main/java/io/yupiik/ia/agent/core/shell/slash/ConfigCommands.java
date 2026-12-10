@@ -251,7 +251,8 @@ public class ConfigCommands implements SlashCommandSet {
             return CompletableFuture.completedStage(applyModelArg(modelArg, env));
         }
         try {
-            return chatClient.modelsAsync(env.session().chatSettings(), refresh)
+            return chatClient
+                    .modelsAsync(env.session().chatSettings(), refresh)
                     .handle((models, failure) -> {
                         if (failure != null) {
                             var cause = failure;

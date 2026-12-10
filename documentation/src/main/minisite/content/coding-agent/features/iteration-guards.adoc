@@ -136,7 +136,8 @@ yca.provider.<id>.models.0.behavior.repeatSuccessThreshold=2
 
 == Iteration window cap
 
-`yca.llm.maxIterations` (default 250) bounds one iteration window: each model round consumes one iteration, including text-only responses handled by the round gate.
+`yca.llm.maxIterations` (default 250) bounds one iteration window: each main model request attempt consumes one iteration, including text-only responses handled by the round gate.
+Internal retries are grouped under the same attempt; queued-input housekeeping does not consume an iteration.
 When the budget runs out the loop stops, unless an explicit todo auto-continuation starts a fresh window.
 Plateau, exploration, and doom-loop nudges and the `turnContinuesOnTextEnd` round gate all share the current window; none resets its budget.
 Only an explicit todo auto-continuation starts a new window within the turn.
@@ -164,6 +165,19 @@ Use an unbounded window only when you accept that risk; keep a positive cap for 
 
 Subagents inherit provider/model resolution.
 A positive subagent window cap still bounds a child even when its model sets `maxIterations < 0`.
+An optional initial `max_turns` allowance is enabled only by a positive effective `subagents.maxTurns`: a positive caller-provider value wins, otherwise the global value applies, and both default to `-1`.
+When disabled, the argument is hidden and ignored; when enabled, omission uses the configured positive default.
+It can lower the first invocation's allowance, but it does not replace the child hard caps.
+
+=== Parent recovery shares the current window
+
+A child that reaches its iteration cap reports `budget_exhausted`, with partial progress and artifacts rather than a task-failure result.
+Global `yca.subagents.maxContinues` (default `2`) permits bounded continuation of the same child id with an incremented invocation; each resume restores the child hard cap rather than the initial spawn allowance.
+The parent attempts recovery even without unfinished todos and, when continuation is refused or exhausted, takes over the remaining work using the partial outcome.
+Before finalizing text it drains outcomes and waits for active children in cancellation-aware intervals of up to 30 seconds.
+Incorporating a late result or takeover instruction requires another model request within the current parent cap, not a fresh window and not another user prompt.
+Recovery cannot extend an exhausted parent budget, and cancellation interrupts the wait.
+The shared-core behavior applies across frontends; see xref:agents.adoc[Sub-agent run limits and tools] for argument policy, explicit `check_subagents` resume and invocation fencing.
 
 == Persisted stop notices
 

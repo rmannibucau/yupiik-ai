@@ -19,9 +19,11 @@ import dev.tamboui.markdown.MarkdownStyles;
 import dev.tamboui.style.Style;
 import dev.tamboui.text.Line;
 import dev.tamboui.text.Span;
+import io.yupiik.ia.agent.core.shell.links.LocalFileLink;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Pattern;
 import org.commonmark.ext.gfm.strikethrough.Strikethrough;
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension;
@@ -733,14 +735,7 @@ public final class MarkdownLines {
                 inline(child, prefix, base.patch(styles.strikethrough()), styles, width, content, out, kinds);
             }
         } else if (node instanceof Link link) {
-            final var style = styles.link() == null ? base : base.patch(styles.link());
-            // attach the destination as an OSC-8 hyperlink so the terminal click opens the full URI
-            // even when the visible text wraps across rows (which otherwise truncates click-through).
-            // The hyperlink is carried on the style and composed through nested markups by Style.patch.
-            final var linkBase =
-                    link.getDestination() == null || link.getDestination().isBlank()
-                            ? style
-                            : style.hyperlink(link.getDestination());
+            final var linkBase = linkStyle(link, base, styles);
             for (final var child : children(link)) {
                 inline(child, prefix, linkBase, styles, width, content, out, kinds);
             }
@@ -921,9 +916,9 @@ public final class MarkdownLines {
         } else if (node instanceof Strikethrough) {
             flushCell(out, sb, base);
             renderCellMarkup(node, base, styles.strikethrough(), styles, out, false);
-        } else if (node instanceof Link) {
+        } else if (node instanceof Link link) {
             flushCell(out, sb, base);
-            renderCellMarkup(node, base, styles.link(), styles, out, false);
+            renderCellMarkup(node, linkStyle(link, base, styles), Style.EMPTY, styles, out, false);
         } else if (node instanceof Image) {
             flushCell(out, sb, base);
             renderCellMarkup(node, base, styles.link(), styles, out, false);
@@ -932,6 +927,24 @@ public final class MarkdownLines {
                 cellInline(child, base, styles, out, sb);
             }
         }
+    }
+
+    private static Style linkStyle(final Link link, final Style base, final MarkdownStyles styles) {
+        final var destination = link.getDestination();
+        final var local = LocalFileLink.parse(destination);
+        final var style = styles.link() == null ? base : base.patch(styles.link());
+        if (local.isPresent()) {
+            // Never emit native file OSC-8: opening must pass the session read boundary.
+            return style.withExtension(LocalFileLink.class, local.orElseThrow());
+        }
+        if (destination != null) {
+            final var lower = destination.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")) {
+                return style.hyperlink(destination);
+            }
+        }
+        // Unknown/unsafe schemes are plain label text, not apparently actionable links.
+        return base;
     }
 
     /** Flushes the pending plain-text buffer as one span styled with {@code base}. */

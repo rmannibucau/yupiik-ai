@@ -25,6 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
@@ -35,7 +37,9 @@ import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
+import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
 import io.yupiik.ia.agent.core.shell.SessionLifecycle;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
@@ -45,9 +49,12 @@ import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
@@ -95,6 +102,7 @@ class WebSessionManagerBtwTest {
 
         sessionStore = new InMemorySessionStore(Clock.systemUTC());
         final var runtimeFactory = new SessionRuntimeFactory(
+                new SubagentDeliveryBus(),
                 null,
                 null,
                 null,
@@ -123,7 +131,7 @@ class WebSessionManagerBtwTest {
                 configuration,
                 runtimeFactory,
                 new NoopShellRegistry(),
-                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore),
+                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore, null, mapper),
                 new TurnRunner() {},
                 sessionStore,
                 new SessionLifecycle(sessionStore),
@@ -151,6 +159,104 @@ class WebSessionManagerBtwTest {
                     broker.close();
                 }
             }
+        }
+    }
+
+    @Test
+    void replayRestoresPersistedTitleWithoutChangingHistoryOrBroadcasting() {
+        final var session = sessionStore.create();
+        sessionStore.append(session, SessionEntry.of(1, "user", "Original request", null, null));
+        sessionStore.title(session, "Generated title");
+        final var history = sessionStore.load(session);
+        final var frames = new ArrayList<byte[]>();
+        broker.subscribe(session, frames::add);
+
+        final var events = manager.replay(session, history);
+
+        assertEquals(
+                List.of("user", "title-changed"),
+                events.stream().map(WebEventDto::type).toList());
+        assertEquals("Original request", events.getFirst().message());
+        assertEquals(
+                new WebEventDto("title-changed", session, null, null, "Generated title", Map.of()), events.getLast());
+        assertEquals(history, sessionStore.load(session));
+        assertEquals("Generated title", sessionStore.title(session));
+        assertTrue(frames.isEmpty(), "replay is private to the reconnecting client");
+    }
+
+    @Test
+    void snapshotRestoresCurrentExplicitTitleEvenWithoutConversation() {
+        final var session = sessionStore.create();
+        sessionStore.title(session, "Generated title");
+        assertEquals(
+                List.of(new WebEventDto("title-changed", session, null, null, "Generated title", Map.of())),
+                manager.snapshotFor(session));
+
+        sessionStore.title(session, "Manual title");
+        assertEquals(
+                List.of(new WebEventDto("title-changed", session, null, null, "Manual title", Map.of())),
+                manager.snapshotFor(session));
+        assertTrue(sessionStore.load(session).isEmpty());
+    }
+
+    @Test
+    void replayAndSnapshotDoNotPromoteSummaryFallbackToExplicitTitle() {
+        final var session = sessionStore.create();
+        sessionStore.append(session, SessionEntry.of(1, "user", "Fallback request", null, null));
+        final var history = sessionStore.load(session);
+        assertEquals("Fallback request", sessionStore.summary(session));
+
+        for (final var title : List.of("", "   ")) {
+            sessionStore.title(session, title);
+            assertEquals(
+                    List.of("user"),
+                    manager.replay(session, history).stream()
+                            .map(WebEventDto::type)
+                            .toList());
+            assertEquals(
+                    List.of("user"),
+                    manager.snapshotFor(session).stream().map(WebEventDto::type).toList());
+            assertEquals("", sessionStore.title(session));
+            assertEquals(history, sessionStore.load(session));
+        }
+    }
+
+    @Test
+    void reconnectReplayCannotConsumeAnotherClientsPendingLiveInvocation() {
+        final var session = sessionStore.create();
+        final var attached = manager.attach(session);
+        final var firstClient = new ArrayList<byte[]>();
+        final var secondClient = new ArrayList<byte[]>();
+        broker.subscribe(session, firstClient::add);
+        final var history = new SubagentInvocationHistory();
+        final var continuing = new AgentEvent.SubagentInvocationChanged(
+                "continuing", 2, false, null, session, "child", "Worker", storageHome);
+
+        // Pause the producer between persistence and live routing. A second client connects
+        // and reads the persisted marker while the first is still waiting for live delivery.
+        history.onInvocation(continuing, sessionStore, Clock.systemUTC());
+        final var snapshot = manager.snapshotFor(session);
+        assertTrue(snapshot.stream()
+                .anyMatch(event -> "subagent-invocation-changed".equals(event.type())
+                        && "continuing".equals(event.data().get("state"))));
+        assertTrue(firstClient.isEmpty(), "a private snapshot must not broadcast to the first tab");
+        broker.subscribe(session, secondClient::add);
+        manager.replay(session, sessionStore.load(session));
+        attached.env().frontend().onEvent(continuing);
+        assertEquals(1, firstClient.size(), "replay must not consume the first tab's pending live marker");
+        assertEquals(1, secondClient.size());
+
+        final var succeeded = new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 2, false, "done", session, "child", "Worker", storageHome);
+        history.onInvocation(succeeded, sessionStore, Clock.systemUTC());
+        manager.snapshotFor(session);
+        attached.env().frontend().onEvent(succeeded);
+        attached.env().frontend().onEvent(continuing);
+        attached.env().frontend().onEvent(succeeded);
+        for (final var client : List.of(firstClient, secondClient)) {
+            assertEquals(2, client.size(), "live ordering still suppresses stale and duplicate markers");
+            assertTrue(new String(client.getFirst(), StandardCharsets.UTF_8).contains("\"state\":\"continuing\""));
+            assertTrue(new String(client.getLast(), StandardCharsets.UTF_8).contains("\"state\":\"succeeded\""));
         }
     }
 
@@ -424,6 +530,7 @@ class WebSessionManagerBtwTest {
         @Override
         public void broadcast(final String sessionId, final String frame) {
             frames.add(frame);
+            super.broadcast(sessionId, frame);
         }
 
         private String awaitFrame() {

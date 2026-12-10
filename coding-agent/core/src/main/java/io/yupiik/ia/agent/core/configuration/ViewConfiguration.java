@@ -24,5 +24,7 @@ public record ViewConfiguration(
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.shell.DiffViewMode.AUTO",
                 documentation =
-                        "Default diff layout for CLI, TUI and web: AUTO (responsive), SIDE_BY_SIDE or SIMPLE. Diffs remain visible when tool details are collapsed; hidden tool output suppresses diffs. Override per session with /diff-view.")
+                        "Default diff layout across CLI, terminal UI, and web: `AUTO` (default) adapts to the available space, "
+                                + "`SIDE_BY_SIDE` shows columns, and `SIMPLE` shows one column. Collapsing tool details keeps diffs visible; "
+                                + "hiding tool output hides them. Use `/diff-view` to change the current session.")
         DiffViewMode diffViewMode) {}

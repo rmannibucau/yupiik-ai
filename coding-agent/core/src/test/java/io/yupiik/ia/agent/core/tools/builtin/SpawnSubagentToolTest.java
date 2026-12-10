@@ -19,17 +19,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentRunSpec;
 import io.yupiik.ia.agent.core.agent.SubagentBudget;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.agent.SubagentRunner;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
+import io.yupiik.ia.agent.core.configuration.ProviderSubagentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
@@ -41,6 +44,7 @@ import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import io.yupiik.ia.agent.core.tools.ToolContext;
+import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.nio.file.Path;
@@ -49,6 +53,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.BeforeEach;
@@ -82,6 +87,10 @@ class SpawnSubagentToolTest {
     }
 
     private ProviderManager providerManager(final int maxConcurrent) {
+        return providerManager(maxConcurrent, -1);
+    }
+
+    private ProviderManager providerManager(final int maxConcurrent, final int maxTurns) {
         return new ProviderManager() {
             @Override
             public ProviderConfiguration current() {
@@ -113,7 +122,7 @@ class SpawnSubagentToolTest {
                         Map.of(),
                         "",
                         null,
-                        null,
+                        new ProviderSubagentConfiguration(null, null, null, null, 1, maxTurns),
                         null,
                         null,
                         null);
@@ -127,6 +136,8 @@ class SpawnSubagentToolTest {
 
     private SubagentRunner mockRunner(final SubagentRegistry registry) {
         return new SubagentRunner(
+                new SubagentDeliveryBus(),
+                List.of(),
                 null,
                 null,
                 null,
@@ -338,6 +349,8 @@ class SpawnSubagentToolTest {
             final var forwarded = new AtomicReference<BooleanSupplier>();
             final var runner =
                     new SubagentRunner(
+                            new SubagentDeliveryBus(),
+                            List.of(),
                             null,
                             null,
                             null,
@@ -423,6 +436,35 @@ class SpawnSubagentToolTest {
             final var result = tool.execute(Map.of("task", "do work"), context(noopTodoStore(), budget));
             assertFalse(result.success(), result.output());
             assertTrue(result.output().contains("yca.subagents.maxConcurrent"), result.output());
+            assertTrue(result.output().contains("cap (1)"), result.output());
+        }
+
+        @Test
+        void effectiveOverrideCanExceedGlobalAndZeroDisablesNewSpawns() {
+            try (final var reg = registry(configuration)) {
+                final var cap = new AtomicInteger(3);
+                final var budget = new SubagentBudget(cap::get);
+                for (int i = 0; i < 2; i++) {
+                    assertTrue(reg.start(
+                                    new AgentRunSpec("parent", "task", null, null, null, null, null, null),
+                                    "default",
+                                    budget)
+                            .admitted());
+                }
+                final var tool = new SpawnSubagentTool(
+                        reg, mockRunner(reg), noopStore(), noopSnapshotStore(), configuration, providerManager(4));
+                final var ctx = context(noopTodoStore(), budget);
+                final var admitted = tool.execute(Map.of("task", "third child"), ctx);
+                assertTrue(admitted.success(), admitted.output());
+                assertEquals(1, budget.available(), "The mock child completed and released only its own slot");
+                cap.set(0);
+                final var disabled = tool.execute(Map.of("task", "disabled child"), ctx);
+                assertFalse(disabled.success());
+                assertTrue(disabled.output().contains("disabled"), disabled.output());
+                assertEquals(
+                        2,
+                        reg.listAll("parent").stream().filter(s -> !s.isDone()).count());
+            }
         }
     }
 
@@ -439,6 +481,8 @@ class SpawnSubagentToolTest {
             final var captured = new AtomicReference<String>();
             final var runner =
                     new SubagentRunner(
+                            new SubagentDeliveryBus(),
+                            List.of(),
                             null,
                             null,
                             null,
@@ -538,6 +582,8 @@ class SpawnSubagentToolTest {
             final var captured = new AtomicReference<String>();
             final var runner =
                     new SubagentRunner(
+                            new SubagentDeliveryBus(),
+                            List.of(),
                             null,
                             null,
                             null,
@@ -594,6 +640,8 @@ class SpawnSubagentToolTest {
             final AtomicReference<Integer> captured = new AtomicReference<>();
             final var runner =
                     new SubagentRunner(
+                            new SubagentDeliveryBus(),
+                            List.of(),
                             null,
                             null,
                             null,
@@ -635,15 +683,62 @@ class SpawnSubagentToolTest {
 
             final var positive = tool.execute(Map.of("task", "do work", "max_turns", 7), ctx);
             assertTrue(positive.success(), positive.output());
-            assertEquals(7, captured.get(), "a positive max_turns must set the per-spawn cap");
+            assertNull(captured.get(), "disabled max_turns must ignore even unsolicited positive arguments");
 
-            // zero and negative values (and omission) disable the per-spawn override -> null cap
-            for (final Object maxTurns : Arrays.asList(0, -3, null)) {
+            final var base = ToolRegistry.isolated(List.of(tool));
+            final var enabled = base.forCaller(providerManager(4, 11).current());
+            final var other = base.forCaller(providerManager(4, 23).current());
+            final var disabled = base.forCaller(providerManager(4).current());
+            final var enabledTool = enabled.tool("spawn_subagent");
+            final var enabledWire = enabled.toWireTools(testWorkdir).getFirst().function();
+            @SuppressWarnings("unchecked")
+            final var properties =
+                    (Map<String, Object>) enabledWire.parameters().get("properties");
+            assertEquals(
+                    Map.of(
+                            "type", "integer",
+                            "description",
+                                    "Optional maximum model round-trips; omission uses the default. An explicit non-positive value uses only configured hard caps. Child iteration limits can lower a positive value.",
+                            "default", 11),
+                    properties.get("max_turns"));
+            assertEquals(List.of("task"), enabledWire.parameters().get("required"));
+            assertThrows(UnsupportedOperationException.class, () -> properties.put("max_turns", Map.of()));
+            assertTrue(enabledWire.description().contains("max_turns"));
+            assertFalse(disabled.toWireTools(testWorkdir)
+                    .getFirst()
+                    .function()
+                    .description()
+                    .contains("max_turns"));
+            assertFalse(tool.description(testWorkdir).contains("max_turns"));
+            assertFalse(((Map<?, ?>) tool.schema().get("properties")).containsKey("max_turns"));
+            assertFalse(
+                    ((Map<?, ?>) disabled.tool("spawn_subagent").schema().get("properties")).containsKey("max_turns"));
+
+            final var overridden = enabledTool.execute(Map.of("task", "do work", "max_turns", 7), ctx);
+            assertTrue(overridden.success(), overridden.output());
+            assertEquals(7, captured.get());
+            final var defaulted = enabledTool.execute(Map.of("task", "do work"), ctx);
+            assertTrue(defaulted.success(), defaulted.output());
+            assertEquals(11, captured.get(), "the immutable caller projection wins over dispatch context provider");
+            final var otherDefault = other.tool("spawn_subagent").execute(Map.of("task", "do work"), ctx);
+            assertTrue(otherDefault.success(), otherDefault.output());
+            assertEquals(23, captured.get());
+            assertEquals(11, ((Map<?, ?>) properties.get("max_turns")).get("default"));
+            final var stillPinned = enabledTool.execute(Map.of("task", "do work"), ctx);
+            assertTrue(stillPinned.success(), stillPinned.output());
+            assertEquals(11, captured.get());
+            final var stillDisabled =
+                    disabled.tool("spawn_subagent").execute(Map.of("task", "do work", "max_turns", 91), ctx);
+            assertTrue(stillDisabled.success(), stillDisabled.output());
+            assertNull(captured.get());
+
+            // Explicit zero and negative values use hard caps only, even when a default is enabled.
+            for (final Object maxTurns : Arrays.asList(0, -3)) {
                 final Map<String, Object> args = new HashMap<>(Map.of("task", "do work"));
                 if (maxTurns != null) {
                     args.put("max_turns", maxTurns);
                 }
-                final var result = tool.execute(args, ctx);
+                final var result = enabledTool.execute(args, ctx);
                 assertTrue(result.success(), result.output());
                 assertNull(captured.get(), "max_turns=" + maxTurns + " must yield null (no per-spawn override)");
             }

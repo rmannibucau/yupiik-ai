@@ -27,6 +27,7 @@ import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.llm.client.DialectNotSupportedException;
+import io.yupiik.llm.client.LlmToolCallPairingException;
 import io.yupiik.llm.client.model.LlmMessage;
 import io.yupiik.llm.client.model.LlmModels;
 import io.yupiik.llm.client.model.LlmRequest;
@@ -54,6 +55,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -64,6 +66,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -1090,6 +1093,7 @@ class OpenAIDialectTest {
     }
 
     @Test
+    @ResourceLock("java.util.logging")
     void fineLogsWhenSanitizerDropsDanglingToolCall(final JsonMapper mapper) throws Exception {
         // dropped tool blocks must be observable, not silent - FINE-log each dropped id (mirror AnthropicDialect).
         server.createContext("/v1/chat/completions", exchange -> {
@@ -1382,6 +1386,48 @@ class OpenAIDialectTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals("server_error: boom", end.errorMessage());
+    }
+
+    @Test
+    void responsesMissingCallValidationIsNotAnEmptyCompletion(final JsonMapper mapper) throws Exception {
+        final var calls = new AtomicInteger();
+        final var payload = new AtomicReference<String>();
+        server.createContext("/v1/responses", exchange -> {
+            calls.incrementAndGet();
+            respond(exchange, 200, "text/event-stream", payload.get());
+        });
+        server.start();
+        final var dialect = new OpenAIResponsesDialect(
+                mapper,
+                client,
+                ProviderSpec.of("http://localhost:" + server.getAddress().getPort() + "/v1/responses", "sk-test"));
+        for (final var type : List.of("response.failed", "response.error", "error")) {
+            final var details = "\"error\":{\"code\":\"validation_error\",\"message\":"
+                    + "\"No tool call found for function call output with call_id private_call_id\"}";
+            final var body = "response.failed".equals(type) ? "\"response\":{" + details + "}" : details;
+            payload.set("event: " + type + "\ndata: {\"type\":\"" + type + "\"," + body + "}\n\n");
+            final var publisher = dialect.stream(request(true), () -> false)
+                    .toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+            final var failure = Assertions.assertThrows(AssertionError.class, () -> collect(publisher));
+            final var pairing = assertInstanceOf(LlmToolCallPairingException.class, failure.getCause());
+            assertFalse(pairing.getMessage().contains("private_call_id"));
+        }
+        assertEquals(3, calls.get(), "the dialect must not resend a rejected request unchanged");
+    }
+
+    @Test
+    void responsesPairingClassificationRequiresValidationAndSpecificMessage(final JsonMapper mapper) {
+        final var decoder = new OpenAIResponsesStreamDecoder(mapper);
+        for (final var error : List.of(
+                Map.of("code", "server_error", "message", "No tool call found for function call output with call_id x"),
+                Map.of("code", "validation_error", "message", "Unrelated validation failure"))) {
+            final var events = decoder.decode("response.failed", Map.of("response", Map.of("error", error)));
+            assertEquals(
+                    "error",
+                    assertInstanceOf(LlmStreamEvent.End.class, events.getFirst())
+                            .finishReason());
+        }
     }
 
     @Test

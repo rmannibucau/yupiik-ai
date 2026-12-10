@@ -27,12 +27,14 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.ModelRoundProcessor;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
+import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.LlmStreamEvent.TextDelta;
 import java.io.IOException;
@@ -50,6 +52,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Nested;
@@ -67,6 +70,98 @@ class ChatClientMidStreamTest {
 
     @TempDir
     static Path storageHome;
+
+    @Nested
+    @FusionSupport(modules = HttpModule.class)
+    class EmptyToolCallRecovery {
+        @Test
+        void lostToolCallPayloadIsRetriedBeforeReturningRealToolCall(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration cfg, @Fusion final HttpServer server)
+                throws Exception {
+            final var requests = new CopyOnWriteArrayList<String>();
+            server.createContext("/", exchange -> {
+                try (exchange) {
+                    requests.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                    final var sse = requests.size() < 3 ? """
+                              data: {"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}]}
+
+                              data: {"choices":[{"index":0,"delta":{}}],"usage":{"completion_tokens":22,"prompt_tokens":77,"total_tokens":99}}
+
+                              data: [DONE]
+
+                              """ : """
+                              data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_real","type":"function","function":{"name":"diagnostic_echo","arguments":"{}"}}]}}]}
+
+                              data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":30,"prompt_tokens":77,"total_tokens":107}}
+
+                              data: [DONE]
+
+                              """;
+                    final var body = sse.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body);
+                }
+            });
+            server.start();
+            try (final var http =
+                            new HttpClientProducer().httpClient(cfg, new NativeProviderConfiguration(null, null));
+                    final var client =
+                            new ChatClient(cfg, mapper, new ProviderManager(cfg, mapper), Clock.systemUTC(), http)) {
+                final var retries = new AtomicInteger();
+                final var observer = new ModelRoundProcessor.Observer() {
+                    @Override
+                    public void begin() {}
+
+                    @Override
+                    public void resetText() {}
+
+                    @Override
+                    public void retrying(final String message, final Throwable cause) {
+                        assertTrue(message.contains("empty tool-call stream"));
+                        retries.incrementAndGet();
+                    }
+
+                    @Override
+                    public void malformedToolArguments() {}
+
+                    @Override
+                    public void toolCallPairingRejected() {}
+
+                    @Override
+                    public void paused(final long millis) {}
+                };
+                final var deltas = new CopyOnWriteArrayList<LlmStreamEvent>();
+                final var usage = new Usage[] {Usage.EMPTY};
+                final var result = new ModelRoundProcessor(client, cfg, new PrecisionDurationMarkerProvider())
+                        .stream(request(), usage, () -> false, pause -> {}, deltas::add, observer);
+                assertEquals(3, requests.size());
+                assertEquals(1, requests.stream().distinct().count(), "retries must not mutate conversation history");
+                assertEquals(2, retries.get());
+                assertEquals(1, result.toolCalls().size());
+                assertEquals("call_real", result.toolCalls().getFirst().id());
+                assertEquals(
+                        "diagnostic_echo",
+                        result.toolCalls().getFirst().function().name());
+                assertEquals("{}", result.toolCalls().getFirst().function().arguments());
+                assertEquals(
+                        1,
+                        deltas.stream()
+                                .filter(LlmStreamEvent.ToolCallDelta.class::isInstance)
+                                .count());
+                assertEquals(
+                        107,
+                        deltas.stream()
+                                .filter(LlmStreamEvent.End.class::isInstance)
+                                .map(LlmStreamEvent.End.class::cast)
+                                .mapToLong(end ->
+                                        end.usage() == null ? 0 : end.usage().total())
+                                .sum());
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
 
     @Nested
     @FusionSupport(modules = HttpModule.class)

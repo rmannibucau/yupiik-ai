@@ -16,6 +16,7 @@
     <module>bot-runtime</module>
     <module>github-bot</module>
     <module>slack-bot</module>
+    <module>bot-gateway-launcher</module>
   </modules>
   <properties>
     <jib.version>3.5.2</jib.version>

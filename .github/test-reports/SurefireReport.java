@@ -121,7 +121,8 @@ public class SurefireReport {
         final var parent = path.getParent();
         return name.startsWith("TEST-") && name.endsWith(".xml")
                 && parent != null && parent.getParent() != null
-                && (parent.endsWith("surefire-reports") || parent.endsWith("failsafe-reports"))
+                && (parent.endsWith("surefire-reports") || parent.endsWith("failsafe-reports")
+                    || parent.endsWith("site-surefire-reports"))
                 && parent.getParent().endsWith("target");
     }
 

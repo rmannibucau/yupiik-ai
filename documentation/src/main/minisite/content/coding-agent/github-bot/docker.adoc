@@ -65,6 +65,9 @@ mvn -pl coding-agent/extensions/bot-parent/github-bot -Pimage-all package \
   -Dgithub-bot.dispatcher.image=yca-github-dispatcher:release \
   -Dgithub-bot.agent.image=yca-github-agent:release \
   -Dgithub-bot.egress.image=yca-github-egress:release
+mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pimage-services validate compile jib:dockerBuild \
+  -Dbot-gateway.services.base-image=registry.example.com/approved-java-runtime@sha256:SERVICES_BASE_DIGEST \
+  -Dbot-gateway.services.image=yca-services:release -Djib.arch=amd64
 ----
 
 `image-all` binds three Jib executions to `package`; normal builds do not create images.
@@ -82,9 +85,10 @@ The supplied dispatcher base is AMD64-only; another architecture requires matchi
 |Egress |Java 25 and CA certificates; default main `io.yupiik.ia.agent.bot.gateway.EgressGateway`, `65532:65532`, `-Xmx128m`
 |===
 
-The GitHub services launcher also uses the egress application image, overriding its entrypoint to `java` and main class to `io.yupiik.ia.agent.github.execution.RestrictedServicesGateway` with the non-root settings-file owner's UID/GID.
-Do not substitute a generic CONNECT image that lacks this class or Jib's `/app/jib-classpath-file`.
-No fourth services image is required for this GitHub recipe.
+Services use a fourth image built only from `bot-gateway-launcher`, with the non-root settings-file owner's UID/GID.
+Serving uses `io.yupiik.fusion.framework.api.main.Launcher restricted --config /services/config.json`; readiness uses `Launcher restricted --check /services/config.json` on the same isolated classpath.
+Do not substitute the egress or dispatcher image or a generic CONNECT image: services require the isolated module and Jib's `/app/jib-classpath-file`.
+The Nono runtime's `lib/github-bot.jar` remains the separate GitHub source/credential helper artifact; do not replace it with the services launcher.
 
 Ensure passwd/group entries exist for runtime users, especially UID/GID 10001 used by native Git, and that tools run without root initialization.
 Jib adds application layers, not missing tools or passwd entries.
@@ -92,9 +96,10 @@ Test read-only roots, writable attempt storage and `/tmp`, and absence of ambien
 The agent profile sets `HOME=/attempt/storage`, `MAVEN_CONFIG=/attempt/storage/.m2` and `MAVEN_OPTS=-Duser.home=/attempt/storage`.
 Do not depend on a base image's root-oriented entrypoint.
 
-Record the source revision, test results, architecture, base digests and all three output image IDs/digests.
+Record the source revision, test results, architecture, base digests and all four output image IDs/digests.
 `image-all` writes distinct `target/jib-dispatcher-image.*`, `jib-agent-image.*` and `jib-egress-image.*` outputs under the GitHub bot module.
-Transfer through your approved registry or image-archive process, verify hashes, and preload the exact three images on the target daemon.
+Services metadata is separate under `bot-gateway-launcher/target/jib-services-image.*`.
+Transfer through your approved registry or image-archive process, verify hashes, and preload the exact four images on the target daemon.
 Configure immutable repository digests or local `sha256:...` image IDs below, never mutable release tags.
 Keep credentials out of images, archives, build contexts and release manifests.
 
@@ -196,7 +201,7 @@ Provision the following root-managed JSON files with the same ownership/mode, re
         "executable": "/usr/bin/docker",
         "image": "sha256:AGENT_IMAGE_ID",
         "services": {
-          "image": "sha256:EGRESS_IMAGE_ID",
+          "image": "sha256:SERVICES_IMAGE_ID",
           "controlNetwork": "yca-github-control",
           "keyStore": "/etc/yca-github/tls/services.p12",
           "keyStorePasswordEnv": "YCA_SERVICES_KEYSTORE_PASSWORD",

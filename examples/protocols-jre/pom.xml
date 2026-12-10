@@ -12,6 +12,11 @@
   <dependencies>
     <dependency>
       <groupId>io.yupiik.ai</groupId>
+      <artifactId>coding-agent-io</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
       <artifactId>a2a-server</artifactId>
     </dependency>
     <dependency>

@@ -56,7 +56,7 @@ import io.yupiik.ia.agent.core.tools.builtin.CheckSubagentsTool;
 import io.yupiik.ia.agent.core.tools.builtin.SpawnSubagentTool;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.LlmStreamEvent.End;
 import java.io.IOException;
@@ -91,8 +91,29 @@ import org.junit.jupiter.api.io.TempDir;
 
 @ExtendWith(TestJsonMapper.class)
 class SubagentIntegrationTest {
+    private final SubagentDeliveryBus deliveryBus = new SubagentDeliveryBus();
+
     @TempDir
     private static Path testWorkdir;
+
+    private ToolContext parentContext() {
+        return new ToolContext(
+                "parent",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                () -> false,
+                null,
+                null,
+                testWorkdir,
+                new DisabledSandbox(testWorkdir),
+                null);
+    }
 
     private static final ExecutorService EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
 
@@ -422,8 +443,10 @@ class SubagentIntegrationTest {
         private final CountDownLatch startLatch = new CountDownLatch(1);
         private volatile SubagentRegistry.SubagentState lastState;
 
-        TestSubagentRunner(final SubagentRunner delegate) {
+        TestSubagentRunner(final SubagentDeliveryBus deliveryBus, final SubagentRunner delegate) {
             super(
+                    deliveryBus,
+                    List.of(),
                     delegate.chatClient,
                     delegate.toolRegistry,
                     delegate.toolExecutionService,
@@ -528,6 +551,8 @@ class SubagentIntegrationTest {
         };
 
         final var baseRunner = new SubagentRunner(
+                deliveryBus,
+                List.of(),
                 client,
                 registry,
                 directExecutions(),
@@ -571,7 +596,7 @@ class SubagentIntegrationTest {
                 new BackoffSleeper(),
                 null, // secret redactor
                 null); // quota store
-        return new TestSubagentRunner(baseRunner);
+        return new TestSubagentRunner(deliveryBus, baseRunner);
     }
 
     @AfterAll
@@ -601,13 +626,7 @@ class SubagentIntegrationTest {
                     rejectingExecutor);
 
             final var rejected = reg.start("parent", "rejected task").orElseThrow();
-            runner.runAsync(
-                    rejected,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
+            runner.runAsync(rejected, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
             rejected.awaitResult();
             assertEquals(
                     SubagentRegistry.SubagentResult.Status.FAILED,
@@ -779,11 +798,10 @@ class SubagentIntegrationTest {
                 assertTrue(child.result().success(), String.valueOf(child.result()));
                 assertEquals(3, rounds.get());
                 assertEquals(2, budget.available());
-                final var deliveries = SubagentDeliveryBus.get().drain(root);
+                final var deliveries = deliveryBus.drain(root);
                 assertEquals(1, deliveries.size());
                 assertEquals("child summary", deliveries.getFirst().summary());
-                assertTrue(
-                        SubagentDeliveryBus.get().drain(child.childSessionId()).isEmpty());
+                assertTrue(deliveryBus.drain(child.childSessionId()).isEmpty());
             }
         }
     }
@@ -895,18 +913,11 @@ class SubagentIntegrationTest {
             final var checkTool = new CheckSubagentsTool(reg, mapper);
 
             final var state = reg.start("parent", "task").orElseThrow();
-            runner.runAsync(
-                    state,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
+            runner.runAsync(state, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
             runner.awaitCompletion(state);
 
-            final var collect = checkTool.execute(
-                    Map.of("action", "collect", "subagent_id", state.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
+            final var collect =
+                    checkTool.execute(Map.of("action", "collect", "subagent_id", state.id()), parentContext());
             assertTrue(collect.success(), collect.output());
             assertTrue(collect.output().contains("subagent result"));
             assertTrue(collect.output().contains("\"completed\":true"));
@@ -933,19 +944,12 @@ class SubagentIntegrationTest {
             final var checkTool = new CheckSubagentsTool(reg, mapper);
 
             final var state = reg.start("parent", "long task").orElseThrow();
-            runner.runAsync(
-                    state,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
+            runner.runAsync(state, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
             runner.awaitStart();
 
             // Tool is now waiting on releaseLatch - cancel it
-            final var cancel = checkTool.execute(
-                    Map.of("action", "cancel", "subagent_id", state.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
+            final var cancel =
+                    checkTool.execute(Map.of("action", "cancel", "subagent_id", state.id()), parentContext());
             assertTrue(cancel.success(), cancel.output());
             assertTrue(cancel.output().contains("\"cancelled\":true"));
 
@@ -968,18 +972,11 @@ class SubagentIntegrationTest {
             final var checkTool = new CheckSubagentsTool(reg, mapper);
 
             final var state = reg.start("parent", "failing task").orElseThrow();
-            runner.runAsync(
-                    state,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
+            runner.runAsync(state, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
             runner.awaitCompletion(state);
 
-            final var collect = checkTool.execute(
-                    Map.of("action", "collect", "subagent_id", state.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
+            final var collect =
+                    checkTool.execute(Map.of("action", "collect", "subagent_id", state.id()), parentContext());
             assertFalse(collect.success(), collect.output());
             assertTrue(collect.output().contains("error"));
         }
@@ -1001,13 +998,7 @@ class SubagentIntegrationTest {
 
             final var cancelled = new AtomicBoolean(false);
             final var state = reg.start("parent", "task").orElseThrow();
-            runner.runAsync(
-                    state,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    cancelled::get);
+            runner.runAsync(state, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), cancelled::get);
             runner.awaitStart();
 
             // Tool is waiting on releaseLatch - parent cancels
@@ -1023,9 +1014,8 @@ class SubagentIntegrationTest {
             state.awaitResult();
 
             // Sub-agent should have been cancelled
-            final var collect = checkTool.execute(
-                    Map.of("action", "collect", "subagent_id", state.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
+            final var collect =
+                    checkTool.execute(Map.of("action", "collect", "subagent_id", state.id()), parentContext());
             assertFalse(collect.success(), collect.output());
 
             // ... and reported as a cancellation, not as a failure: a cancelled child must never
@@ -1095,18 +1085,11 @@ class SubagentIntegrationTest {
             final var checkTool = new CheckSubagentsTool(reg, mapper);
 
             final var state = reg.start("parent", "read something").orElseThrow();
-            runner.runAsync(
-                    state,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
+            runner.runAsync(state, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
             runner.awaitCompletion(state);
 
-            final var collect = checkTool.execute(
-                    Map.of("action", "collect", "subagent_id", state.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
+            final var collect =
+                    checkTool.execute(Map.of("action", "collect", "subagent_id", state.id()), parentContext());
             assertTrue(collect.success(), collect.output());
         }
 
@@ -1121,19 +1104,12 @@ class SubagentIntegrationTest {
             final var checkTool = new CheckSubagentsTool(reg, mapper);
 
             final var state = reg.start("parent", "task").orElseThrow();
-            runner.runAsync(
-                    state,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
+            runner.runAsync(state, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
             runner.awaitCompletion(state);
 
             // Collect directly without polling first
-            final var collect = checkTool.execute(
-                    Map.of("action", "collect", "subagent_id", state.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
+            final var collect =
+                    checkTool.execute(Map.of("action", "collect", "subagent_id", state.id()), parentContext());
             assertTrue(collect.success(), collect.output());
             assertTrue(collect.output().contains("direct collect"));
         }
@@ -1180,20 +1156,8 @@ class SubagentIntegrationTest {
 
             final var s1 = reg.start("parent", "t1").orElseThrow();
             final var s2 = reg.start("parent", "t2").orElseThrow();
-            runner1.runAsync(
-                    s1,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
-            runner2.runAsync(
-                    s2,
-                    noopStore(),
-                    noopSnapshotStore(),
-                    noopTodoStore(),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)),
-                    () -> false);
+            runner1.runAsync(s1, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
+            runner2.runAsync(s2, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
 
             // Wait for both tools to execute concurrently (barrier)
             assertTrue(barrier.await(3, TimeUnit.SECONDS) >= 0, "both tools should execute concurrently");
@@ -1202,12 +1166,8 @@ class SubagentIntegrationTest {
             runner2.awaitCompletion(s2);
 
             final var checkTool = new CheckSubagentsTool(reg, mapper);
-            final var c1 = checkTool.execute(
-                    Map.of("action", "collect", "subagent_id", s1.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
-            final var c2 = checkTool.execute(
-                    Map.of("action", "collect", "subagent_id", s2.id()),
-                    ToolContext.empty(testWorkdir, new DisabledSandbox(testWorkdir)));
+            final var c1 = checkTool.execute(Map.of("action", "collect", "subagent_id", s1.id()), parentContext());
+            final var c2 = checkTool.execute(Map.of("action", "collect", "subagent_id", s2.id()), parentContext());
             assertTrue(c1.success(), c1.output());
             assertTrue(c2.success(), c2.output());
         }

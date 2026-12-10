@@ -15,12 +15,14 @@
  */
 package io.yupiik.ia.agent.core.llm;
 
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.framework.handlebars.HandlebarsCompiler;
 import io.yupiik.fusion.framework.handlebars.helper.HelperContext;
 import io.yupiik.fusion.framework.handlebars.spi.Template;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
+import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.BoundaryOnlyRefMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -51,8 +53,15 @@ import io.yupiik.llm.client.openai.OpenAIResponsesDialect;
 import io.yupiik.llm.client.opencode.OpenCodeFreeDialect;
 import io.yupiik.llm.client.spi.Dialect;
 import io.yupiik.llm.client.spi.ProviderSpec;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.ProxySelector;
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -67,8 +76,13 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Flow;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -96,6 +110,78 @@ public class ChatClient implements AutoCloseable {
 
     private final CodingAgentConfiguration configuration;
     private final JsonMapper mapper;
+    private TaskDispatchBudget taskDispatch;
+    private HttpClient taskHttp;
+    private final ReentrantLock taskTransportOwnership = new ReentrantLock();
+    private volatile boolean taskTransportClosed;
+    private final Set<SingleAttemptTaskTransport> taskAttempts = ConcurrentHashMap.newKeySet();
+    private Emitter observationEmitter;
+
+    /**
+     * Creates an independently owned ordinary client with the application's injected collaborators.
+     * The caller closes the returned client; the transport and shared concurrency gates remain borrowed.
+     * Mandatory task clients must use {@link #forTask(TaskDispatchBudget)} instead: copying an ordinary
+     * client's header helpers into their restricted transport would restore ambient capabilities.
+     */
+    public ChatClient forDedicatedClient(final ExtendedHttpClient transport) {
+        return dedicatedClient(transport, true);
+    }
+
+    /**
+     * Creates a client for a caller-owned private transport. Parsing, retry scheduling and provider
+     * concurrency limits are shared, but no ambient executable/authentication or custom header helper
+     * is inherited. This is not a mandatory-task client and does not bypass task budget admission.
+     */
+    public ChatClient forPrivateClient(final ExtendedHttpClient transport) {
+        return dedicatedClient(transport, false);
+    }
+
+    /** Dedicated foreground transport with owner-configured YCA authentication helpers. */
+    public ChatClient forForegroundClient(final ExtendedHttpClient transport) {
+        return forDedicatedClient(transport);
+    }
+
+    private ChatClient dedicatedClient(final ExtendedHttpClient transport, final boolean ambientHeaders) {
+        if (taskDispatch != null) {
+            throw new IllegalStateException("Cannot derive an ordinary client from a mandatory task client");
+        }
+        return new ChatClient(
+                configuration,
+                mapper,
+                providerManager,
+                clock,
+                Objects.requireNonNull(transport, "transport"),
+                toolCallArgumentsRepairer,
+                inBandToolCallExtractor,
+                scheduler,
+                ambientHeaders ? execTemplateHelper : null,
+                ambientHeaders ? codexAuthTemplateHelper : null,
+                ambientHeaders ? customDynamicHeaderTemplateHelpers : List.of(),
+                concurrencyGates,
+                observationEmitter);
+    }
+
+    /** Standard HTTP with an isolated lifecycle and no ambient proxy, cookies, authenticator or redirects. */
+    public ChatClient forTask(final TaskDispatchBudget budget) {
+        Objects.requireNonNull(budget);
+        if (taskDispatch != null) {
+            throw new IllegalStateException("Cannot replace a task dispatch budget");
+        }
+        final var delegate = HttpClient.newBuilder()
+                .proxy(ProxySelector.of(null))
+                .version(HttpClient.Version.HTTP_1_1)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        final var transport = new ExtendedHttpClient(new ExtendedHttpClientConfiguration().setDelegate(delegate));
+        final var client = budget.sharedDialect()
+                ? forDedicatedClient(transport)
+                : new ChatClient(configuration, mapper, providerManager, clock, transport);
+        client.observationEmitter = observationEmitter;
+        client.taskDispatch = budget;
+        client.taskHttp = delegate;
+        return client;
+    }
+
     private final ScopedValue<Consumer<ContextMeasurement.Payload>> contextCapture = ScopedValue.newInstance();
 
     /** Scoped to the synchronous request owner, including every repaired/fallback attempt. */
@@ -161,8 +247,10 @@ public class ChatClient implements AutoCloseable {
             final ExecTemplateHelper execTemplateHelper,
             final CodexAuthTemplateHelper codexAuthTemplateHelper,
             final List<CustomDynamicHeaderTemplateHelper> customDynamicHeaderTemplateHelpers,
-            final ProviderConcurrencyGates concurrencyGates) {
+            final ProviderConcurrencyGates concurrencyGates,
+            final Emitter observationEmitter) {
         this.configuration = configuration;
+        this.observationEmitter = observationEmitter;
         this.mapper = mapper;
         this.providerManager = providerManager;
         this.clock = clock;
@@ -219,7 +307,8 @@ public class ChatClient implements AutoCloseable {
                 null,
                 null,
                 List.of(),
-                concurrencyGates);
+                concurrencyGates,
+                null);
     }
 
     /** Convenience constructor using a caller-owned HTTP client. */
@@ -409,18 +498,20 @@ public class ChatClient implements AutoCloseable {
     private Consumer<HttpRequest.Builder> headersCustomizer(final ProviderConfiguration provider) {
         final var staticHeaders = provider.headers() == null ? Map.<String, String>of() : provider.headers();
         final var dynamic = provider.dynamicHeaders() == null ? Map.<String, String>of() : provider.dynamicHeaders();
-        if (staticHeaders.isEmpty() && (dynamic.isEmpty() || execTemplateHelper == null)) {
+        if (staticHeaders.isEmpty() && dynamic.isEmpty()) {
             return _ -> {};
         }
         final var compiled = new ConcurrentHashMap<String, Template>();
-        final var exec = execTemplateHelper.exec();
         final var helpers = new LinkedHashMap<String, Function<HelperContext, Object>>();
-        helpers.put("exec", exec);
-        // the codex helpers are injected, so they can never be null here
-        helpers.put("codexAuth", codexAuthTemplateHelper.codexAuth());
-        helpers.put("codexAgentAssertion", codexAuthTemplateHelper.codexAgentAssertion());
-        helpers.put("codexAccountId", codexAuthTemplateHelper.codexAccountId());
-        helpers.put("codexFedramp", codexAuthTemplateHelper.codexFedramp());
+        if (execTemplateHelper != null) {
+            helpers.put("exec", execTemplateHelper.exec());
+        }
+        if (codexAuthTemplateHelper != null) {
+            helpers.put("codexAuth", codexAuthTemplateHelper.codexAuth());
+            helpers.put("codexAgentAssertion", codexAuthTemplateHelper.codexAgentAssertion());
+            helpers.put("codexAccountId", codexAuthTemplateHelper.codexAccountId());
+            helpers.put("codexFedramp", codexAuthTemplateHelper.codexFedramp());
+        }
         // user-registered helpers come after the built-ins: the built-ins win on a name conflict
         for (final var custom : customDynamicHeaderTemplateHelpers) {
             helpers.putIfAbsent(custom.name(), custom);
@@ -459,11 +550,20 @@ public class ChatClient implements AutoCloseable {
     }
 
     private Dialect dialect(final ApiFlavor flavor, final ProviderSpec spec, final ProviderConfiguration provider) {
+        return dialect(flavor, spec, provider, httpClient, true);
+    }
+
+    private Dialect dialect(
+            final ApiFlavor flavor,
+            final ProviderSpec spec,
+            final ProviderConfiguration provider,
+            final ExtendedHttpClient transport,
+            final boolean recovery) {
         final var debugLogger = configuration.httpClient().debug() ? Logger.getLogger("yca.http") : null;
         return switch (flavor) {
-            case OPENCODE_FREE -> new OpenCodeFreeDialect(mapper, httpClient, spec);
+            case OPENCODE_FREE -> new OpenCodeFreeDialect(mapper, transport, spec);
             case COMPLETIONS -> {
-                final var d = new OpenAICompletionsDialect(mapper, httpClient, spec);
+                final var d = new OpenAICompletionsDialect(mapper, transport, spec);
                 if (debugLogger != null) {
                     d.setOnRawLine(debugLogger::fine);
                 }
@@ -472,7 +572,7 @@ public class ChatClient implements AutoCloseable {
             case RESPONSES -> {
                 final var d = new OpenAIResponsesDialect(
                         mapper,
-                        httpClient,
+                        transport,
                         spec,
                         openaiSessionIdEnabledKeys(provider, ApiFlavor.RESPONSES),
                         openaiXClientRequestId(provider));
@@ -485,19 +585,19 @@ public class ChatClient implements AutoCloseable {
                 final var providerId = provider == null ? null : provider.id();
                 final var d = new CodexDialect(
                         mapper,
-                        httpClient,
+                        transport,
                         spec,
                         codexClientVersion(provider),
                         // 3p delegated-access (workspace policy) auto-upgrade: on a
                         // 3p_delegated_access_policy_denied 4xx the dialect lazily enrolls the
                         // enterprise Agent Identity and retries once with the signed assertion.
-                        providerId == null || providerId.isBlank()
+                        !recovery || codexAuthTemplateHelper == null || providerId == null || providerId.isBlank()
                                 ? null
                                 : ignored -> codexAuthTemplateHelper.resolveAgentAssertion(providerId),
                         reasoningInclude(provider),
                         openaiSessionIdEnabledKeys(provider, ApiFlavor.CODEX),
                         openaiXClientRequestId(provider));
-                if (providerId != null && !providerId.isBlank()) {
+                if (recovery && codexAuthTemplateHelper != null && providerId != null && !providerId.isBlank()) {
                     d.setUnauthorizedRecovery(
                             authorization -> codexAuthTemplateHelper.recoverUnauthorized(providerId, authorization));
                 }
@@ -507,7 +607,7 @@ public class ChatClient implements AutoCloseable {
                 yield d;
             }
             case ANTHROPIC -> {
-                final var d = new AnthropicDialect(mapper, httpClient, spec);
+                final var d = new AnthropicDialect(mapper, transport, spec);
                 if (debugLogger != null) {
                     d.setOnRawLine(debugLogger::fine);
                 }
@@ -1781,6 +1881,683 @@ public class ChatClient implements AutoCloseable {
         }
     }
 
+    private ChatResult taskChat(final ChatCompletionRequest request, final BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
+        if (taskDispatch.sharedDialect()) {
+            return sharedTaskChat(request, cancelled);
+        }
+
+        taskTransportOwnership.lock();
+        try {
+            if (taskTransportClosed) {
+                throw new IOException("Task client closed");
+            }
+        } finally {
+            taskTransportOwnership.unlock();
+        }
+        final var routed = resolveModel(request);
+        final var configured = target(routed.request());
+        // Pin nested headers/options as well as the record before qualification and reservation.
+        final var provider =
+                configured == null ? null : mapper.fromString(ProviderConfiguration.class, mapper.toString(configured));
+        // Deliberately no AUTO inference, model defaults, provider extras, catalog or dynamic helpers.
+        if (provider == null
+                || provider.api() != ApiFlavor.COMPLETIONS
+                || ChatRoutes.detectFlavor(provider.baseUrl()) != ApiFlavor.COMPLETIONS
+                || (provider.dynamicHeaders() != null
+                        && !provider.dynamicHeaders().isEmpty())
+                || (provider.providerSpecificOptions() != null
+                        && !provider.providerSpecificOptions().isBlank())) {
+            throw new IllegalArgumentException("Task route is not qualified for text completions");
+        }
+        final var endpoint = URI.create(provider.baseUrl());
+        if (endpoint.getHost() == null
+                || endpoint.getUserInfo() != null
+                || endpoint.getQuery() != null
+                || endpoint.getFragment() != null
+                || !("http".equals(endpoint.getScheme()) || "https".equals(endpoint.getScheme()))) {
+            throw new IllegalArgumentException("Task endpoint is not qualified");
+        }
+        if (Boolean.TRUE.equals(request.stream())
+                || request.reasoningEffort() != null
+                || request.messages() == null
+                || (request.others() != null && !request.others().isEmpty())) {
+            throw new IllegalArgumentException("Only text and function-tool task requests are qualified");
+        }
+        final var tools = taskTools(request.tools(), request.toolChoice());
+        final var messages = taskMessages(request.messages());
+        final var input = taskDispatch.inputLimit();
+        final var output = taskDispatch.outputLimit();
+        if (input <= 0 || output <= 0 || (request.maxTokens() != null && request.maxTokens() <= 0)) {
+            throw new IllegalArgumentException("Task bounds must be positive");
+        }
+        final var bounded = new ChatCompletionRequest(
+                routed.model(),
+                messages,
+                request.temperature(),
+                request.topP(),
+                false,
+                tools,
+                request.toolChoice(),
+                request.maxTokens() == null ? output : Math.min(output, request.maxTokens()),
+                null,
+                Map.of(),
+                request.sessionId(),
+                routed.request().settings());
+        // A separate dialect avoids all configured payload overrides. Static headers remain visible
+        // to the trusted route validator through the provider passed to reserve.
+        final var completeUsage = new AtomicBoolean();
+        final var abandoned = new AtomicBoolean();
+        final var pending = new AtomicReference<SingleAttemptTaskTransport>();
+        final var reservationFailure = new AtomicReference<RuntimeException>();
+        final var operation = new AtomicReference<String>();
+        final BooleanSupplier stopped =
+                () -> taskTransportClosed || abandoned.get() || (cancelled != null && cancelled.getAsBoolean());
+        final var pinnedProvider = provider;
+        final var taskHeaders = provider.headers() == null ? Map.<String, String>of() : Map.copyOf(provider.headers());
+        final var dialect =
+                new OpenAICompletionsDialect(
+                        mapper,
+                        httpClient,
+                        new ProviderSpec(
+                                provider.baseUrl(),
+                                provider.resolveApiKey(),
+                                Duration.ofSeconds(provider.timeoutSeconds()),
+                                Map.of(),
+                                builder -> taskHeaders.forEach(builder::setHeader))) {
+                    private byte[] payload;
+                    private HttpRequest prepared;
+
+                    private void prepare() {
+                        if (prepared == null) {
+                            prepared = http(payload);
+                            TaskTransportQualification.requireSupported(prepared);
+                        }
+                    }
+
+                    @Override
+                    protected CompletionStage<HttpResponse<String>> post(final byte[] body) {
+                        if (stopped.getAsBoolean()) {
+                            return CompletableFuture.failedFuture(new IOException("Task dispatch stopped"));
+                        }
+                        try {
+                            operation.set(Objects.requireNonNull(taskDispatch.reserveWire(
+                                    bounded, pinnedProvider, ApiFlavor.COMPLETIONS, body.clone())));
+                        } catch (final RuntimeException denial) {
+                            reservationFailure.set(denial);
+                            // Terminal even if a callback exception happens to resemble a transient HTTP error.
+                            throw new IllegalStateException("Task dispatch reservation denied", denial);
+                        }
+                        final var attempt = new SingleAttemptTaskTransport();
+                        taskTransportOwnership.lock();
+                        try {
+                            if (taskTransportClosed || stopped.getAsBoolean()) {
+                                return CompletableFuture.failedFuture(new IOException("Task dispatch stopped"));
+                            }
+                            pending.set(attempt);
+                            taskAttempts.add(attempt);
+                        } finally {
+                            taskTransportOwnership.unlock();
+                        }
+                        try (attempt) {
+                            final var response = attempt.send(prepared, body, stopped, clock);
+                            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                                return CompletableFuture.failedFuture(new LlmHttpFailureException(
+                                        response.statusCode(),
+                                        response.body(),
+                                        response.headers()
+                                                .firstValue("retry-after")
+                                                .orElse(null)));
+                            }
+                            return CompletableFuture.completedFuture(response);
+                        } catch (final IOException failure) {
+                            return CompletableFuture.failedFuture(failure);
+                        } finally {
+                            taskAttempts.remove(attempt);
+                            pending.compareAndSet(attempt, null);
+                        }
+                    }
+
+                    @Override
+                    public byte[] requestPayload(final io.yupiik.llm.client.model.LlmRequest value) {
+                        return encodeRequest(value, false);
+                    }
+
+                    @Override
+                    protected byte[] encodeRequest(
+                            final io.yupiik.llm.client.model.LlmRequest value, final boolean stream) {
+                        if (payload == null) {
+                            payload = super.encodeRequest(value, false);
+                        }
+                        // Transmit exactly the size-checked body, including schemas and tool history.
+                        return payload;
+                    }
+
+                    @Override
+                    protected <A> A parseResponse(
+                            final Class<A> type, final java.net.http.HttpResponse<String> response)
+                            throws LlmResponseParseException {
+                        final var parsed = super.parseResponse(type, response);
+                        final var raw =
+                                mapper.fromString(Map.class, response.body()).get("usage");
+                        if (raw instanceof Map<?, ?> counters
+                                && counters.keySet()
+                                        .equals(Set.of("prompt_tokens", "completion_tokens", "total_tokens"))) {
+                            try {
+                                for (final var key : counters.keySet()) {
+                                    Long.parseLong(String.valueOf(counters.get(key)));
+                                }
+                                completeUsage.set(true);
+                            } catch (final NumberFormatException invalid) {
+                                // Fractional, absent or overflowing counters are not billing evidence.
+                            }
+                        }
+                        return parsed;
+                    }
+                };
+        final var wire = LlmWire.toLlmRequest(bounded, List.of(), false);
+        if (dialect.requestPayload(wire).length > input) {
+            throw new IllegalArgumentException("Task request exceeds input byte bound");
+        }
+        dialect.prepare(); // Pin and validate authenticated headers before the durable reservation.
+        final var providerBounds = provider.maxConcurrent() > 0
+                ? provider.maxConcurrent()
+                : configuration.llm().maxConcurrent();
+        final io.yupiik.llm.client.model.LlmResponse response;
+        try {
+            response = LlmWire.join(
+                    resilience(provider, providerBounds)
+                            .chat(dialect, wire, stopped, null, !taskDispatch.allowsRetries()),
+                    stopped,
+                    ignored -> {});
+        } catch (final IOException failure) {
+            if (reservationFailure.get() != null) {
+                throw reservationFailure.get();
+            }
+            throw failure;
+        } finally {
+            taskTransportOwnership.lock();
+            try {
+                abandoned.set(true);
+                final var sent = pending.getAndSet(null);
+                if (sent != null) {
+                    sent.close();
+                }
+            } finally {
+                taskTransportOwnership.unlock();
+            }
+        }
+        final var result = LlmWire.toChatResult(response);
+        final var usage = response.usage();
+        // OpenAICompletionsDialect substitutes Usage.EMPTY when usage is absent. Do not settle it.
+        if (completeUsage.get()
+                && usage != null
+                && usage != io.yupiik.llm.client.model.Usage.EMPTY
+                && usage.promptTokens() != null
+                && usage.completionTokens() != null
+                && usage.promptTokens() >= 0
+                && usage.promptTokens() <= input
+                && usage.completionTokens() >= 0
+                && usage.completionTokens() <= bounded.maxTokens()
+                && usage.totalTokens() != null
+                && usage.totalTokens() >= usage.promptTokens()
+                && usage.totalTokens() - usage.promptTokens() == usage.completionTokens()
+                && (usage.cacheReadTokens() == null || usage.cacheReadTokens() == 0)
+                && (usage.cacheWriteTokens() == null || usage.cacheWriteTokens() == 0)
+                && (usage.reasoningTokens() == null || usage.reasoningTokens() == 0)) {
+            taskDispatch.settle(operation.get(), usage);
+        }
+        return result;
+    }
+
+    private ChatResult sharedTaskChat(final ChatCompletionRequest request, final BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
+        final var routed = resolveModel(request);
+        final var provider = Objects.requireNonNull(target(routed.request()), "Task provider");
+        final var flavor = ChatRoutes.taskFlavor(provider.api(), provider.baseUrl());
+        final var endpoint = URI.create(ChatRoutes.chatEndpoint(provider.baseUrl(), flavor));
+        final var stopped =
+                (BooleanSupplier) () -> taskTransportClosed || (cancelled != null && cancelled.getAsBoolean());
+        if (stopped.getAsBoolean() || TaskTransportQualification.endpointRejectionReason(endpoint) != null) {
+            throw new IOException("Task provider unavailable");
+        }
+        final var max = taskDispatch.outputLimit();
+        final var bounded = new ChatCompletionRequest(
+                routed.model(),
+                taskMessages(request.messages()),
+                request.temperature(),
+                request.topP(),
+                false,
+                taskTools(request.tools(), request.toolChoice()),
+                request.toolChoice(),
+                request.maxTokens() == null ? max : Math.min(max, request.maxTokens()),
+                request.reasoningEffort(),
+                request.others(),
+                request.sessionId(),
+                routed.request().settings());
+        final var operation = new AtomicReference<String>();
+        final var receipt = new AtomicReference<String>();
+        final var reservationDenial = new AtomicReference<TaskDispatchBudget.ReservationDenied>();
+        final var sent = new AtomicBoolean();
+        final var guarded = new ExtendedHttpClient(new ExtendedHttpClientConfiguration().setDelegate(taskHttp)) {
+            @Override
+            public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                    final HttpRequest http, final HttpResponse.BodyHandler<T> handler) {
+                if (!sent.compareAndSet(false, true) || stopped.getAsBoolean() || !endpoint.equals(http.uri())) {
+                    return CompletableFuture.failedFuture(new IOException("Task send denied"));
+                }
+                final var attempt = new SingleAttemptTaskTransport();
+                try (attempt) {
+                    TaskTransportQualification.requireSupported(http);
+                    final var body = LlmWire.join(taskBody(http, taskDispatch.inputLimit()), stopped, ignored -> {});
+                    try {
+                        operation.set(Objects.requireNonNull(
+                                taskDispatch.reserveWire(bounded, provider, flavor, body.clone())));
+                    } catch (final TaskDispatchBudget.ReservationDenied denial) {
+                        reservationDenial.set(denial);
+                        throw denial;
+                    }
+                    taskTransportOwnership.lock();
+                    try {
+                        if (stopped.getAsBoolean()) {
+                            throw new IOException("Task send stopped after reservation");
+                        }
+                        taskAttempts.add(attempt);
+                    } finally {
+                        taskTransportOwnership.unlock();
+                    }
+                    final var reply = flavor == ApiFlavor.OPENCODE_FREE
+                            ? openCodeTaskResponse(provider, http, body, stopped)
+                            : attempt.send(http, body, stopped, clock);
+                    receipt.set(reply.body());
+                    return taskResponse(reply, handler);
+                } catch (final InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return CompletableFuture.failedFuture(interrupted);
+                } catch (final IOException | RuntimeException failure) {
+                    return CompletableFuture.failedFuture(failure);
+                } finally {
+                    taskAttempts.remove(attempt);
+                }
+            }
+        };
+        final var headers = headersCustomizer(provider);
+        final var timeout = Duration.ofSeconds(provider.timeoutSeconds() == 0 ? 300 : provider.timeoutSeconds());
+        final var spec = new ProviderSpec(
+                endpoint.toString(),
+                provider.resolveApiKey(),
+                timeout,
+                providerManager.providerOptions(provider),
+                builder -> renderTaskHeaders(headers, builder, stopped, timeout));
+        final var dialect = dialect(flavor, spec, provider, guarded, false);
+        final io.yupiik.llm.client.model.LlmResponse response;
+        try {
+            response = LlmWire.join(
+                    dialect.chat(LlmWire.toLlmRequest(bounded, List.of(), false), stopped), stopped, ignored -> {});
+        } catch (final IOException failure) {
+            // A confirmed denial can revoke the worker before the failed stage is joined.
+            final var denial = reservationDenial.get();
+            if (denial != null) {
+                throw denial;
+            }
+            throw failure;
+        }
+        final var usage = response.usage();
+        if (operation.get() != null
+                && usage != null
+                && usage != io.yupiik.llm.client.model.Usage.EMPTY
+                && usage.promptTokens() != null
+                && usage.promptTokens() >= 0
+                && usage.completionTokens() != null
+                && usage.completionTokens() >= 0
+                && completeTaskUsage(receipt.get(), flavor)) {
+            taskDispatch.observeUsage(operation.get(), usage);
+            if (flavor == ApiFlavor.COMPLETIONS && plainTaskReceipt(receipt.get(), usage, bounded.maxTokens())) {
+                taskDispatch.settle(operation.get(), usage);
+            }
+        }
+        return LlmWire.toChatResult(response);
+    }
+
+    private boolean plainTaskReceipt(
+            final String body, final io.yupiik.llm.client.model.Usage usage, final int output) {
+        try {
+            final Map<?, ?> response = mapper.fromString(Map.class, body);
+            return response.get("choices") instanceof List<?> choices
+                    && !choices.isEmpty()
+                    && choices.stream()
+                            .allMatch(choice -> choice instanceof Map<?, ?> item
+                                    && ("stop".equals(item.get("finish_reason"))
+                                            || "tool_calls".equals(item.get("finish_reason"))))
+                    && response.get("usage") instanceof Map<?, ?> counters
+                    && counters.keySet().equals(Set.of("prompt_tokens", "completion_tokens", "total_tokens"))
+                    && taskCounter(counters.get("total_tokens"))
+                    && usage.promptTokens() <= taskDispatch.inputLimit()
+                    && usage.completionTokens() <= output
+                    && usage.totalTokens() != null
+                    && usage.totalTokens() >= usage.promptTokens()
+                    && usage.totalTokens() - usage.promptTokens() == usage.completionTokens();
+        } catch (final RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    private void renderTaskHeaders(
+            final Consumer<HttpRequest.Builder> headers,
+            final HttpRequest.Builder builder,
+            final BooleanSupplier stopped,
+            final Duration timeout) {
+        final var rendered = new CompletableFuture<Void>();
+        final var helper = Thread.ofVirtual().name("bestie-provider-headers").start(() -> {
+            try {
+                headers.accept(builder);
+                rendered.complete(null);
+            } catch (final RuntimeException | Error failure) {
+                rendered.completeExceptionally(failure);
+            }
+        });
+        try {
+            LlmWire.join(
+                    rendered.orTimeout(timeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS),
+                    stopped,
+                    ignored -> {});
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Task provider header rendering interrupted", interrupted);
+        } catch (final IOException failure) {
+            throw new IllegalStateException("Task provider header rendering failed", failure);
+        } finally {
+            helper.interrupt();
+        }
+    }
+
+    private boolean completeTaskUsage(final String body, final ApiFlavor flavor) {
+        if (body == null) {
+            return false;
+        }
+        final var completions = flavor == ApiFlavor.COMPLETIONS || flavor == ApiFlavor.OPENCODE_FREE;
+        final var input = completions ? "prompt_tokens" : "input_tokens";
+        final var output = completions ? "completion_tokens" : "output_tokens";
+        if (body.stripLeading().startsWith("{")) {
+            return hasTaskUsage(body, input, output);
+        }
+        return body.lines()
+                .filter(line -> line.startsWith("data:"))
+                .map(line -> line.substring(5).strip())
+                .anyMatch(json -> json.startsWith("{") && hasTaskUsage(json, input, output));
+    }
+
+    private boolean hasTaskUsage(final String json, final String input, final String output) {
+        try {
+            final Map<?, ?> payload = mapper.fromString(Map.class, json);
+            final Map<?, ?> parent = payload.get("response") instanceof Map<?, ?> nested ? nested : payload;
+            return parent.get("usage") instanceof Map<?, ?> counters
+                    && taskCounter(counters.get(input))
+                    && taskCounter(counters.get(output));
+        } catch (final RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    private boolean taskCounter(final Object value) {
+        return value instanceof Number number && Long.parseLong(number.toString()) >= 0;
+    }
+
+    private HttpResponse<String> openCodeTaskResponse(
+            final ProviderConfiguration provider,
+            final HttpRequest request,
+            final byte[] body,
+            final BooleanSupplier stopped)
+            throws IOException, InterruptedException {
+        if (!"https".equalsIgnoreCase(request.uri().getScheme())) {
+            throw new IOException("OpenCode transport requires HTTPS");
+        }
+        final var caps = provider.capabilities();
+        final var suites =
+                caps == null || caps.opencode() == null ? null : caps.opencode().cipherSuites();
+        // The dedicated OpenCode client performs one exchange and never follows redirects.
+        try (final var client = new io.yupiik.llm.client.opencode.OpenCodeHttpClient(
+                request.timeout().orElseThrow(), null, suites, null)) {
+            if (stopped.getAsBoolean()) {
+                throw new IOException("Task cancelled");
+            }
+            final var frozen = HttpRequest.newBuilder(request, (name, value) -> true)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                    .build();
+            final var pending = client.sendAsync(
+                    frozen,
+                    HttpResponse.BodyHandlers.limiting(
+                            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 8L * 1024 * 1024));
+            try {
+                return LlmWire.join(pending, stopped, ignored -> {});
+            } finally {
+                pending.cancel(true);
+                client.shutdownNow();
+            }
+        }
+    }
+
+    private <T> CompletableFuture<HttpResponse<T>> taskResponse(
+            final HttpResponse<String> reply, final HttpResponse.BodyHandler<T> handler) {
+        final var subscriber = handler.apply(new HttpResponse.ResponseInfo() {
+            @Override
+            public int statusCode() {
+                return reply.statusCode();
+            }
+
+            @Override
+            public java.net.http.HttpHeaders headers() {
+                return reply.headers();
+            }
+
+            @Override
+            public HttpClient.Version version() {
+                return reply.version();
+            }
+        });
+        final var delivered = new AtomicBoolean();
+        subscriber.onSubscribe(new Flow.Subscription() {
+            @Override
+            public void request(final long count) {
+                if (delivered.compareAndSet(false, true)) {
+                    if (count <= 0) {
+                        subscriber.onError(new IllegalArgumentException("Invalid response demand"));
+                        return;
+                    }
+                    subscriber.onNext(List.of(ByteBuffer.wrap(reply.body().getBytes(StandardCharsets.UTF_8))));
+                    subscriber.onComplete();
+                }
+            }
+
+            @Override
+            public void cancel() {
+                delivered.set(true);
+            }
+        });
+        return subscriber
+                .getBody()
+                .<HttpResponse<T>>thenApply(body -> new BufferedTaskResponse<>(reply, body))
+                .toCompletableFuture();
+    }
+
+    private record BufferedTaskResponse<T>(HttpResponse<String> reply, T body) implements HttpResponse<T> {
+        @Override
+        public int statusCode() {
+            return reply.statusCode();
+        }
+
+        @Override
+        public HttpRequest request() {
+            return reply.request();
+        }
+
+        @Override
+        public Optional<HttpResponse<T>> previousResponse() {
+            return Optional.empty();
+        }
+
+        @Override
+        public java.net.http.HttpHeaders headers() {
+            return reply.headers();
+        }
+
+        @Override
+        public Optional<javax.net.ssl.SSLSession> sslSession() {
+            return reply.sslSession();
+        }
+
+        @Override
+        public URI uri() {
+            return reply.uri();
+        }
+
+        @Override
+        public HttpClient.Version version() {
+            return reply.version();
+        }
+    }
+
+    private CompletableFuture<byte[]> taskBody(final HttpRequest request, final long limit) {
+        final var publisher = request.bodyPublisher().orElseThrow();
+        if (publisher.contentLength() < 0 || publisher.contentLength() > limit) {
+            throw new IllegalArgumentException("Task body exceeds byte ceiling");
+        }
+        final var result = new CompletableFuture<byte[]>();
+        final var bytes = new ByteArrayOutputStream();
+        publisher.subscribe(new Flow.Subscriber<ByteBuffer>() {
+            private Flow.Subscription subscription;
+
+            @Override
+            public void onSubscribe(final Flow.Subscription value) {
+                subscription = value;
+                value.request(Long.MAX_VALUE);
+            }
+
+            @Override
+            public void onNext(final ByteBuffer value) {
+                if (value.remaining() > limit - bytes.size()) {
+                    subscription.cancel();
+                    result.completeExceptionally(new IOException("Task body exceeds byte ceiling"));
+                    return;
+                }
+                final var part = new byte[value.remaining()];
+                value.get(part);
+                bytes.writeBytes(part);
+            }
+
+            @Override
+            public void onError(final Throwable failure) {
+                result.completeExceptionally(failure);
+            }
+
+            @Override
+            public void onComplete() {
+                result.complete(bytes.toByteArray());
+            }
+        });
+        return result;
+    }
+
+    private List<Tool> taskTools(final List<Tool> values, final String choice) {
+        if (choice != null && !Set.of("auto", "none", "required").contains(choice)) {
+            throw new IllegalArgumentException("Unsupported task tool choice");
+        }
+        if (values == null || values.isEmpty()) {
+            if (choice != null && !"none".equals(choice)) {
+                throw new IllegalArgumentException("Task tool choice requires tools");
+            }
+            return values == null ? null : List.of();
+        }
+        final var names = new HashSet<String>();
+        return values.stream()
+                .map(tool -> {
+                    if (tool == null
+                            || !"function".equals(tool.type())
+                            || tool.function() == null
+                            || tool.function().name() == null
+                            || tool.function().name().isBlank()
+                            || tool.function().parameters() == null
+                            || !names.add(tool.function().name())) {
+                        throw new IllegalArgumentException("Task tools must have distinct function definitions");
+                    }
+                    // Detach nested schemas from a mutable registry before reservation or encoding.
+                    return mapper.fromString(Tool.class, mapper.toString(tool));
+                })
+                .toList();
+    }
+
+    private List<Message> taskMessages(final List<Message> values) {
+        final var pending = new HashSet<String>();
+        final var seen = new HashSet<String>();
+        final var messages = new ArrayList<Message>(values.size());
+        for (final var original : values) {
+            if (original == null
+                    || original.role() == null
+                    || !Set.of("system", "user", "assistant", "tool").contains(original.role())) {
+                throw new IllegalArgumentException("Unsupported task message role");
+            }
+            if (original.others() != null
+                    && original.others().keySet().stream()
+                            .anyMatch(key -> !Message.IDENTITY_KEY.equals(key)
+                                    && !LlmWire.THINKING_KEY.equals(key)
+                                    && !LlmWire.REASONING_ITEMS_KEY.equals(key)
+                                    && !("user".equals(original.role()) && "volatileTail".equals(key))
+                                    && !("tool".equals(original.role()) && "is_error".equals(key)))) {
+                throw new IllegalArgumentException("Unsupported task message extensions");
+            }
+            // Runtime identity, reasoning, volatile-tail and error annotations are local metadata,
+            // not wire overrides. Unknown extensions still fail before reservation.
+            final var message = mapper.fromString(
+                    Message.class,
+                    mapper.toString(new Message(
+                            original.role(),
+                            original.content(),
+                            original.name(),
+                            original.toolCalls(),
+                            original.toolCallId(),
+                            null)));
+            final var assistant = "assistant".equals(message.role());
+            final var tool = "tool".equals(message.role());
+            final var calls = message.toolCalls();
+            if ((message.content() != null && !(message.content() instanceof String))
+                    || (message.content() == null && !(assistant && calls != null && !calls.isEmpty()))
+                    || (!assistant && calls != null && !calls.isEmpty())
+                    || (!tool && (message.toolCallId() != null || message.name() != null))) {
+                throw new IllegalArgumentException("Unsupported task message content");
+            }
+            if (tool) {
+                if (message.toolCallId() == null || !pending.remove(message.toolCallId())) {
+                    throw new IllegalArgumentException("Task tool result has no pending call");
+                }
+            } else {
+                if (!pending.isEmpty()) {
+                    throw new IllegalArgumentException("Task tool results must precede the next message");
+                }
+                if (calls != null) {
+                    for (final var call : calls) {
+                        if (call == null
+                                || call.id() == null
+                                || call.id().isBlank()
+                                || !"function".equals(call.type())
+                                || call.function() == null
+                                || call.function().name() == null
+                                || call.function().name().isBlank()
+                                || call.function().arguments() == null
+                                || !seen.add(call.id())) {
+                            throw new IllegalArgumentException("Unsupported task function call");
+                        }
+                        pending.add(call.id());
+                    }
+                }
+            }
+            messages.add(message);
+        }
+        if (!pending.isEmpty()) {
+            throw new IllegalArgumentException("Task transcript contains unfinished tool calls");
+        }
+        return List.copyOf(messages);
+    }
+
     public ChatResult chat(final ChatCompletionRequest request) throws IOException, InterruptedException {
         return chat(request, () -> false);
     }
@@ -1795,14 +2572,30 @@ public class ChatClient implements AutoCloseable {
             final Consumer<PauseEvent> pauseListener,
             final BooleanSupplier cancelled)
             throws IOException, InterruptedException {
+        return ProviderObservations.call(
+                observationEmitter,
+                request,
+                providerId(request.settings()),
+                ProviderRequestObservation.Kind.AUXILIARY,
+                cancelled,
+                () -> chatObserved(request, pauseListener, cancelled));
+    }
+
+    private ChatResult chatObserved(
+            final ChatCompletionRequest request,
+            final Consumer<PauseEvent> pauseListener,
+            final BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
         // the retry-mode marker rides the request's own `others` map (see withRetryMode); it is
         // stripped before the request reaches the wire / model resolution so it can never leak
         // into the provider payload. COOPERATIVE skips the wrapper's internal retry loop (the
         // caller owns retries); DELEGATED (absent) is the default conversation behavior.
         final var others = request.others();
         final Object mode = others == null ? null : others.get(RETRY_MODE_OTHERS_KEY);
-        if (mode == null || mode == RetryMode.DELEGATED) {
-            return doWithFallback(useModel(request), pauseListener, cancelled, false, null, false, false, false);
+        if (mode == null) {
+            return taskDispatch == null
+                    ? doWithFallback(useModel(request), pauseListener, cancelled, false, null, false, false, false)
+                    : taskChat(request, cancelled);
         }
         final var stripped = new ChatCompletionRequest(
                 request.model(),
@@ -1817,7 +2610,19 @@ public class ChatClient implements AutoCloseable {
                 stripRetryMode(others),
                 request.sessionId(),
                 request.settings());
-        return doWithFallback(useModel(stripped), pauseListener, cancelled, false, null, false, false, true);
+        if (taskDispatch != null) {
+            return taskChat(stripped, cancelled);
+        }
+        return doWithFallback(
+                useModel(stripped),
+                pauseListener,
+                cancelled,
+                false,
+                null,
+                false,
+                false,
+                mode != RetryMode.DELEGATED,
+                mode == RetryMode.SINGLE_ATTEMPT);
     }
 
     /**
@@ -1851,6 +2656,21 @@ public class ChatClient implements AutoCloseable {
     public StructuredResult chatStructured(
             final ChatCompletionRequest request, final String schemaName, final Map<String, Object> schema)
             throws IOException, InterruptedException {
+        return ProviderObservations.call(
+                observationEmitter,
+                request,
+                providerId(request.settings()),
+                ProviderRequestObservation.Kind.AUXILIARY,
+                Cancellations.NEVER,
+                () -> chatStructuredObserved(request, schemaName, schema));
+    }
+
+    private StructuredResult chatStructuredObserved(
+            final ChatCompletionRequest request, final String schemaName, final Map<String, Object> schema)
+            throws IOException, InterruptedException {
+        if (taskDispatch != null) {
+            throw new IllegalArgumentException("Structured task requests are not qualified");
+        }
         final var routed = resolveModel(request);
         final var model = routed.model();
         final var routedReq = routed.request();
@@ -2381,6 +3201,36 @@ public class ChatClient implements AutoCloseable {
         return message == result.message() ? result : new ChatResult(message, result.usage());
     }
 
+    /**
+     * Execute an agent round using the client's qualified transport. Mandatory task clients use
+     * one bounded completion, not the ordinary streaming path or an inferred streaming fallback.
+     * Ordinary clients retain their streaming implementation and overrides.
+     */
+    public ChatResult modelRound(
+            final ChatCompletionRequest request,
+            final Consumer<PauseEvent> pauseListener,
+            final Consumer<LlmStreamEvent> onDelta,
+            final BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
+        if (taskDispatch == null) {
+            return new ChatResult(stream(request, pauseListener, onDelta, cancelled), null);
+        }
+        final var bounded = new ChatCompletionRequest(
+                request.model(),
+                request.messages(),
+                request.temperature(),
+                request.topP(),
+                false,
+                request.tools(),
+                request.toolChoice(),
+                request.maxTokens(),
+                request.reasoningEffort(),
+                request.others(),
+                request.sessionId(),
+                request.settings());
+        return chat(bounded, pauseListener, cancelled);
+    }
+
     public Message stream(final ChatCompletionRequest request, final Consumer<LlmStreamEvent> onDelta)
             throws IOException, InterruptedException {
         return stream(request, onDelta, Cancellations.NEVER);
@@ -2401,6 +3251,24 @@ public class ChatClient implements AutoCloseable {
             final Consumer<LlmStreamEvent> onDelta,
             final BooleanSupplier cancelled)
             throws IOException, InterruptedException {
+        return ProviderObservations.call(
+                observationEmitter,
+                request,
+                providerId(request.settings()),
+                ProviderRequestObservation.Kind.AUXILIARY,
+                cancelled,
+                () -> streamObserved(request, pauseListener, onDelta, cancelled));
+    }
+
+    private Message streamObserved(
+            final ChatCompletionRequest request,
+            final Consumer<PauseEvent> pauseListener,
+            final Consumer<LlmStreamEvent> onDelta,
+            final BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
+        if (taskDispatch != null) {
+            throw new IllegalArgumentException("Streaming task requests are not qualified");
+        }
         final var routed = resolveModel(request);
         final var effective = applyModelDefaults(new ChatCompletionRequest(
                 routed.model(),
@@ -2416,6 +3284,57 @@ public class ChatClient implements AutoCloseable {
                 request.sessionId(),
                 routed.request().settings()));
         return doWithFallback(withPromotedExtras(effective), pauseListener, cancelled, true, onDelta);
+    }
+
+    /**
+     * Repairs only an outgoing copy after a classified Responses missing-call rejection. Callers must
+     * not invoke this on successful requests: wire projection and inspection are intentionally lazy.
+     * Durable history, reasoning, routing and all request metadata remain owned by the caller.
+     */
+    public ChatCompletionRequest repairRejectedToolOutputs(final ChatCompletionRequest request) throws IOException {
+        final var routed = resolveModel(request);
+        final var defaults = withPromotedExtras(applyModelDefaults(new ChatCompletionRequest(
+                routed.model(),
+                request.messages(),
+                request.temperature(),
+                request.topP(),
+                true,
+                request.tools(),
+                request.toolChoice(),
+                request.maxTokens(),
+                request.reasoningEffort(),
+                request.others(),
+                request.sessionId(),
+                routed.request().settings())));
+        final var flavor = flavorForRouting(defaults.settings());
+        if (flavor != ApiFlavor.RESPONSES && flavor != ApiFlavor.CODEX) {
+            return request;
+        }
+        final var effective = applyClaudeThinking(applyOutputBudget(defaults, flavor), flavor);
+        // An explicit wire input cannot safely be attributed to neutral history messages.
+        if (effective.others() != null && effective.others().containsKey("input")) {
+            return request;
+        }
+        final var provider = provider(effective.settings());
+        final var bytes = dialectClient(flavor, provider)
+                .requestPayload(LlmWire.toLlmRequest(effective, openaiSessionIdEnabledKeys(provider, flavor), false));
+        final var body = mapper.fromBytes(Map.class, bytes);
+        final var messages = ToolCallPairingRepair.dropRejectedOrphanOutputs(request.messages(), body);
+        return messages == request.messages()
+                ? request
+                : new ChatCompletionRequest(
+                        request.model(),
+                        messages,
+                        request.temperature(),
+                        request.topP(),
+                        request.stream(),
+                        request.tools(),
+                        request.toolChoice(),
+                        request.maxTokens(),
+                        request.reasoningEffort(),
+                        request.others(),
+                        request.sessionId(),
+                        request.settings());
     }
 
     private <A> A doWithFallback(
@@ -2439,13 +3358,38 @@ public class ChatClient implements AutoCloseable {
             final boolean argumentsAlreadyRepaired,
             final boolean cooperative)
             throws IOException, InterruptedException {
-        final Consumer<LlmStreamEvent> onDeltaSafe = onDelta == null ? event -> {} : onDelta;
+        return doWithFallback(
+                request,
+                pauseListener,
+                cancelled,
+                stream,
+                onDelta,
+                reasoningAlreadyDropped,
+                argumentsAlreadyRepaired,
+                cooperative,
+                false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <A> A doWithFallback(
+            final ChatCompletionRequest request,
+            final Consumer<PauseEvent> pauseListener,
+            final BooleanSupplier cancelled,
+            final boolean stream,
+            final Consumer<LlmStreamEvent> onDelta,
+            final boolean reasoningAlreadyDropped,
+            final boolean argumentsAlreadyRepaired,
+            final boolean cooperative,
+            final boolean singleAttempt)
+            throws IOException, InterruptedException {
+        final Consumer<LlmStreamEvent> onDeltaSafe = ProviderObservations.streamListener(onDelta);
         final var settings = request.settings();
         final var provider = provider(settings);
         final var flavor = flavorForRouting(request.settings());
         final var effective = applyClaudeThinking(applyOutputBudget(request, flavor), flavor);
-        final Consumer<io.yupiik.llm.client.PauseEvent> libraryListener =
-                pauseListener == null ? null : event -> onLibraryPause(event, pauseListener);
+        ProviderObservations.resolved(providerIdOf(provider), effective.model());
+        final Consumer<io.yupiik.llm.client.PauseEvent> libraryListener = ProviderObservations.listener(
+                pauseListener == null ? null : event -> onLibraryPause(event, pauseListener));
         final var dialect = dialectClient(flavorForRouting(settings), provider);
         try {
             if (contextCapture.isBound()) {
@@ -2453,6 +3397,50 @@ public class ChatClient implements AutoCloseable {
                 capture.accept(contextPayloadEffective(effective, provider, flavor));
             }
             if (stream) {
+                if (flavor == ApiFlavor.COMPLETIONS
+                        && Boolean.FALSE.equals(provider.openaiCapabilities().streamingEnabled())) {
+                    final var response = LlmWire.join(
+                            dialect.chat(
+                                    LlmWire.toLlmRequest(
+                                            effective,
+                                            openaiSessionIdEnabledKeys(provider, flavor),
+                                            provider.openaiCapabilities().replayReasoning()),
+                                    cancelled,
+                                    libraryListener,
+                                    cooperative),
+                            cancelled,
+                            ignored -> {});
+                    final var result = repairToolCalls(LlmWire.toChatResult(response), effective, provider);
+                    final var message = result.message();
+                    if (message.others() != null
+                            && message.others().get("thinking") instanceof String thinking
+                            && !thinking.isBlank()) {
+                        onDeltaSafe.accept(new LlmStreamEvent.ReasoningDelta(thinking));
+                    }
+                    // Send raw content through the normal inline-reasoning splitter, just like SSE text.
+                    final var choice = response.first();
+                    if (choice != null
+                            && choice.message() != null
+                            && choice.message().content() instanceof String text
+                            && !text.isEmpty()) {
+                        onDeltaSafe.accept(new LlmStreamEvent.TextDelta(text));
+                    }
+                    if (message.toolCalls() != null) {
+                        for (var i = 0; i < message.toolCalls().size(); i++) {
+                            final var call = message.toolCalls().get(i);
+                            if (call.function() != null) {
+                                onDeltaSafe.accept(new LlmStreamEvent.ToolCallDelta(
+                                        i,
+                                        call.id(),
+                                        call.function().name(),
+                                        call.function().arguments()));
+                            }
+                        }
+                    }
+                    onDeltaSafe.accept(
+                            new LlmStreamEvent.End(choice == null ? null : choice.finishReason(), response.usage()));
+                    return (A) message;
+                }
                 final var publisher = LlmWire.join(
                         dialect.stream(
                                 LlmWire.toLlmRequest(
@@ -2480,6 +3468,9 @@ public class ChatClient implements AutoCloseable {
                     effective,
                     provider);
         } catch (final DialectNotSupportedException e) {
+            if (singleAttempt) {
+                throw e;
+            }
             final var providerId = providerIdOf(provider);
             if (resolvedFlavors.getOrDefault(providerId, ApiFlavor.AUTO) != ApiFlavor.AUTO) {
                 throw e; // explicitly configured flavor: surface the incompatibility
@@ -2496,6 +3487,9 @@ public class ChatClient implements AutoCloseable {
                     argumentsAlreadyRepaired,
                     cooperative);
         } catch (final IOException e) {
+            if (singleAttempt) {
+                throw e;
+            }
             // The Codex backend rejects a request carrying a stale reasoning blob (its encryption keys
             // rotated on the server, or the model changed) with 400 invalid_encrypted_content. Drop the
             // opaque reasoning items from the history and retry once without them rather than failing the
@@ -2679,6 +3673,9 @@ public class ChatClient implements AutoCloseable {
      * optional and must never break a request.
      */
     private ModelsResponse.Model catalogModel(final ProviderConfiguration provider, final String model) {
+        if (taskDispatch != null) {
+            return null;
+        }
         if (provider == null || model == null || model.isBlank()) {
             return null;
         }
@@ -2761,6 +3758,9 @@ public class ChatClient implements AutoCloseable {
 
     /** Refresh bypasses cache reads; successful fetches replace the catalog, failures retain it. */
     public CompletableFuture<ModelsResponse> modelsAsync(final ChatSettings settings, final boolean refresh) {
+        if (taskDispatch != null) {
+            return CompletableFuture.completedFuture(new ModelsResponse(List.of()));
+        }
         final var provider = provider(settings);
         final var providerId = providerIdOf(provider);
         if (!refresh) {
@@ -2812,6 +3812,17 @@ public class ChatClient implements AutoCloseable {
     @Override
     @Destroy
     public void close() {
+        if (taskHttp != null) {
+            taskTransportOwnership.lock();
+            try {
+                taskTransportClosed = true;
+            } finally {
+                taskTransportOwnership.unlock();
+            }
+            taskAttempts.forEach(SingleAttemptTaskTransport::close);
+            taskHttp.shutdownNow();
+            httpClient.close();
+        }
         if (LOGGER.isLoggable(Level.FINE)) {
             LOGGER.fine("[yca-shutdown] ChatClient.close: closing dialect clients");
         }

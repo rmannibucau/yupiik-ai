@@ -70,6 +70,17 @@ Current behavior leaves effort to explicit configuration, catalog metadata or th
 An absent field still allows provider-side reasoning defaults; it does not mean reasoning is disabled.
 See <<benchmark-parity>> for one historical comparison.
 
+== Chat Completions streaming
+
+Set `capabilities.openai.streamingEnabled: false` on a provider entry to use non-streaming Chat Completions requests for ordinary agent rounds.
+This can work around gateways that lose tool-call payloads in their SSE responses but return complete tool calls with `stream: false`.
+The default is `null` (or omit the setting) to preserve existing dialect behavior; `true` keeps streaming enabled.
+Responses, Codex and other API flavors ignore this setting.
+The destination provider controls the setting, including when selected through a session override or a qualified model name.
+With streaming disabled, text and reasoning appear only after the whole response arrives; tool calls, finish reason and token usage still follow the normal agent flow.
+This is an explicit transport choice, not an automatic fallback after a failed stream.
+Set it under `capabilities.openai`, not under `providerSpecificOptions`, where `stream` is a reserved wire key.
+
 == Opt-in reasoning replay
 
 For compatible Chat Completions servers such as Qwen, set `capabilities.openai.replayReasoning: true` on the provider entry to replay retained assistant thinking as `reasoning_content` alongside its visible content and tool calls.

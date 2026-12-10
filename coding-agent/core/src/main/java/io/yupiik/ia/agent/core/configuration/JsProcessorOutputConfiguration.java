@@ -23,5 +23,7 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record JsProcessorOutputConfiguration(
         @Property(
                 defaultValue = "true",
-                documentation = "Enable the JS/TS processor. When false it behaves as identity (passthrough).")
+                documentation =
+                        "Shorten JavaScript and TypeScript command output before sending it to the model. On by default; turn off to "
+                                + "leave output unchanged by this filter.")
         boolean enabled) {}

@@ -23,15 +23,19 @@ import java.util.Objects;
 /** Catalog and routing ceilings for subagent selection. Empty lists leave the corresponding choice unrestricted. */
 @JsonModel
 public record SpawnSubagentToolConfiguration(
-        @Property(documentation = "Optional allowlist of named agent profiles available to subagents.")
+        @Property(documentation = "Optional list of named agent profiles that a delegated agent can use.")
         List<String> allowedAgents,
 
-        @Property(documentation = "Optional allowlist of provider ids whose models are available to subagents.")
+        @Property(
+                documentation =
+                        "Optional list of provider IDs from which delegated agents can select models. Model authorization still "
+                                + "applies.")
         List<String> allowedProviders,
 
         @Property(
                 documentation =
-                        "Optional allowlist of model references (bare ids or $provider/model) available to subagents.")
+                        "Optional list of model references available to delegated agents. Use a bare model ID or `$provider/model`. "
+                                + "Model authorization still applies.")
         List<String> allowedModels) {
 
     public boolean allowsAgent(final String agent) {

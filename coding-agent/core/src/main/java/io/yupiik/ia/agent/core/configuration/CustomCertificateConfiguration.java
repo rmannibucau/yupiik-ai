@@ -23,5 +23,6 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record CustomCertificateConfiguration(
         @Property(
                 documentation =
-                        "The PEM content of the certificate, e.g. -----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----. Leading/trailing whitespace and surrounding text are tolerated; the certificate itself must be valid X.509.")
+                        "X.509 certificate in PEM format, including the `BEGIN CERTIFICATE` and `END CERTIFICATE` lines. Leading or "
+                                + "trailing whitespace and other text outside the certificate are allowed.")
         String pem) {}

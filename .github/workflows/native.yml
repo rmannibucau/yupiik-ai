@@ -24,11 +24,11 @@ jobs:
           checkout-fetch-depth: '0'
 
       - name: Verify and install the standalone reactor
-        run: mvn -B -ntp -T2 clean install
+        run: mvn -B -ntp -Dmaven.build.cache.enabled=false -T2 clean install
 
       - name: Build the native coding agent
         run: >-
-          mvn -B -ntp -pl :yca-bin -Pnative
+          mvn -B -ntp -Dmaven.build.cache.enabled=false -pl :yca-bin -Pnative
           -Darthur.nativeImage="$JAVA_HOME/bin/native-image"
           arthur:native-image
 

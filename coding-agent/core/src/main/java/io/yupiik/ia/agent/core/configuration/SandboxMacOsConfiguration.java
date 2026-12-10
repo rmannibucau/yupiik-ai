@@ -13,8 +13,8 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record SandboxMacOsConfiguration(
         @Property(
                 defaultValue = "false",
-                documentation = "Opt into the experimental macOS Seatbelt command launcher. Not runtime-qualified or"
-                        + " equivalent to the Linux boundary: lexical aliases and process-tree revocation have"
-                        + " weaker guarantees. Requires /usr/bin/sandbox-exec and an empty network.allowedDomains"
-                        + " list; network access remains denied. Failures never retry on the host.")
+                documentation =
+                        "Use the experimental macOS Seatbelt command launcher. Off by default. It requires `/usr/bin/sandbox-exec` and "
+                                + "an empty `network.allowedDomains` list; it denies network access. Its path and process cleanup guarantees are "
+                                + "weaker than on Linux. A failed launch does not retry outside the sandbox.")
         boolean experimental) {}

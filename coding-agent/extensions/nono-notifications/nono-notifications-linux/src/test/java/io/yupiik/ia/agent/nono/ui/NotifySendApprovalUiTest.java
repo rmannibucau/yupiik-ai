@@ -127,10 +127,12 @@ class NotifySendApprovalUiTest {
     @Test
     void oversizedOutputFailsClosedWithoutPipeDeadlock() throws Exception {
         final var executable = script("printf 'allow\n'; while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done");
+        // This exercises overflow, not the deadline: leave time for shell startup on a busy runner.
+        // PID readiness must fit inside the supplied budget, which also includes process startup.
         try (final var ui = new NotifySendApprovalUi(executable);
-                final var handle = ui.present("test", Duration.ofSeconds(3))) {
+                final var handle = ui.present("test", Duration.ofSeconds(7))) {
             final var pid = awaitPid(executable);
-            assertFalse(handle.decision().toCompletableFuture().get(5, TimeUnit.SECONDS));
+            assertFalse(handle.decision().toCompletableFuture().get(9, TimeUnit.SECONDS));
             assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
         }
     }
@@ -165,7 +167,8 @@ class NotifySendApprovalUiTest {
 
     private long awaitPid(final Path executable) throws Exception {
         final var file = Path.of(executable + ".pid");
-        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        // Leave time after PID readiness for overflow detection within the seven-second approval budget.
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < deadline) {
             if (Files.exists(file)) {
                 final var value = Files.readString(file);

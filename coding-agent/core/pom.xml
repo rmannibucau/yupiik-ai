@@ -12,6 +12,21 @@
   <description>Agent core: configuration, OpenAI compatible client, tools, context management.</description>
   <dependencies>
     <dependency>
+      <groupId>io.yupiik.maven</groupId>
+      <artifactId>simple-language-tokenizer</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>testing</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>coding-agent-io</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
       <groupId>io.yupiik.ai</groupId>
       <artifactId>sandbox-helper</artifactId>
       <version>${project.version}</version>

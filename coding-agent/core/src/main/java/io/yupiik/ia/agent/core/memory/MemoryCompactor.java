@@ -110,6 +110,7 @@ public class MemoryCompactor {
     public String maybeCompact(final ChatSettings settings, final Path root) {
         Objects.requireNonNull(root, "workdir");
         if (configuration == null
+                || CanonicalKnowledgeAccess.installed(configuration)
                 || !configuration.memory().compactEnabled()
                 || !configuration.memory().enabled()) {
             return null;
@@ -119,7 +120,7 @@ public class MemoryCompactor {
         if (now - last < MIN_INTERVAL_MS || !lastRun.compareAndSet(last, now)) {
             return null;
         }
-        final var file = MemoryStore.projectFile(root);
+        final var file = memoryStore.projectMemoryFile(root);
         try {
             if (!Files.isRegularFile(file) || Files.size(file) < THRESHOLD_BYTES) {
                 return null; // below the threshold: nothing to gain
@@ -138,11 +139,29 @@ public class MemoryCompactor {
      */
     /** Manual compaction of the selected project, including its backup and state file. */
     public String compactNow(final Path root) {
+        if (CanonicalKnowledgeAccess.installed(configuration)) {
+            return "unsupported-operation: canonical knowledge must be edited through publication";
+        }
         return compactNow(true, ChatSettings.EMPTY, root);
+    }
+
+    public String compactNow(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        return selection.canonicalRequired()
+                ? "unsupported-operation: canonical knowledge must be edited through publication"
+                : compactNow(root);
     }
 
     private String compactNow(final boolean manual, final ChatSettings settings, final Path root) {
         Objects.requireNonNull(root, "workdir");
+        // Recheck at the work boundary too, including calls from queued extraction work.
+        // Manual compaction remains an explicit operation independent of the automatic policy.
+        if (!manual
+                && (configuration == null
+                        || !configuration.memory().compactEnabled()
+                        || !configuration.memory().enabled())) {
+            return null;
+        }
         if (!running.compareAndSet(false, true)) {
             return "memory compaction already running";
         }
@@ -294,7 +313,7 @@ public class MemoryCompactor {
 
     private void writeState(final long beforeBytes, final long afterBytes, final Path root) {
         try {
-            final var file = (MemoryStore.projectFile(root)).resolveSibling("compaction.txt");
+            final var file = memoryStore.projectMemoryFile(root).resolveSibling("compaction.txt");
             Files.writeString(
                     file,
                     "timestamp=" + System.currentTimeMillis()
@@ -310,7 +329,7 @@ public class MemoryCompactor {
     /** Reads compaction state beside the selected project's memory file. */
     public CompactionState state(final Path root) {
         Objects.requireNonNull(root, "workdir");
-        final var file = (MemoryStore.projectFile(root)).resolveSibling("compaction.txt");
+        final var file = memoryStore.projectMemoryFile(root).resolveSibling("compaction.txt");
         try {
             if (!Files.isRegularFile(file)) {
                 return null;

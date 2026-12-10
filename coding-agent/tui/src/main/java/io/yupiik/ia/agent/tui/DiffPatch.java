@@ -42,7 +42,16 @@ public final class DiffPatch {
     public record Document(List<Row> rows, boolean truncated) {}
 
     public static Document parse(final String diff) {
-        if (diff == null || diff.isBlank()) {
+        return parse(diff, false);
+    }
+
+    /** Bounded replacement rows without patch parsing, old-file coordinates, or creation headers. */
+    public static Document replacement(final String content) {
+        return parse(content, true);
+    }
+
+    private static Document parse(final String diff, final boolean replacement) {
+        if (diff == null || diff.isEmpty() || (!replacement && diff.isBlank())) {
             return new Document(List.of(), false);
         }
         var end = Math.min(diff.length(), MAX_CHARACTERS);
@@ -64,7 +73,10 @@ public final class DiffPatch {
             String newNumber = null;
             // Inside a numbered hunk, "--- text" and "+++ text" are source, not file headers.
             final var inHunk = oldLeft > 0 || newLeft > 0;
-            if (raw.startsWith("@@")) {
+            if (replacement) {
+                kind = Kind.ADD;
+                text = raw;
+            } else if (raw.startsWith("@@")) {
                 kind = Kind.HUNK;
                 text = raw;
                 oldLeft = 0;
@@ -132,6 +144,9 @@ public final class DiffPatch {
                 }
             }
             rows.add(new Row(kind, text, oldNumber, newNumber));
+        }
+        if (replacement && end == diff.length() && lines.size() <= MAX_LINES && !diff.endsWith("\n")) {
+            rows.add(new Row(Kind.NOTE, "\\ No newline at end of string", null, null));
         }
         for (var i = 0; i < rows.size(); i++) {
             final var row = rows.get(i);

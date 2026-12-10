@@ -27,11 +27,14 @@ import io.yupiik.ia.agent.core.events.ToolUsePreEvent;
 import io.yupiik.ia.agent.core.events.hooks.EventContextBuilder;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.ToolCall;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
+import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.todo.TodoStore;
+import io.yupiik.ia.agent.core.tools.ArtifactOutput;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -88,6 +91,18 @@ public class ToolCallExecution {
     private final Supplier<ChatSettings> chatSettings;
     private final BooleanSupplier sessionClosed;
     private SubagentScope subagentScope;
+    private final CanonicalKnowledgeAccess.Selection knowledgeSelection;
+    private final ArtifactOutput artifactOutput;
+    private SubagentExecution subagentExecution;
+
+    /** The owning loop installs this once, before publication or execution. */
+    public void subagentExecution(final SubagentExecution execution) {
+        if (subagentExecution != null) {
+            throw new IllegalStateException("Child execution authority is already installed");
+        }
+        execution.checkBinding(execution.client(), toolExecutionService, usageTracker, knowledgeSelection, sandbox);
+        subagentExecution = execution;
+    }
 
     /** Set by the owning loop before a delegated run starts. */
     public void subagentScope(final SubagentScope scope) {
@@ -120,6 +135,110 @@ public class ToolCallExecution {
             final Supplier<ChatSettings> chatSettings,
             final BooleanSupplier sessionClosed,
             final Sandbox sandbox) {
+        this(
+                toolRegistry,
+                toolExecutionService,
+                permissionService,
+                mapper,
+                emitter,
+                precisionDurationMarker,
+                configuration,
+                userFeedbackService,
+                todoStore,
+                statusReporter,
+                usageTracker,
+                contextView,
+                currentSessionId,
+                subagentId,
+                subagentName,
+                sessionWorkdir,
+                subagentBudget,
+                effectiveAllowedTools,
+                servedToolNames,
+                chatSettings,
+                sessionClosed,
+                sandbox,
+                CanonicalKnowledgeAccess.capture(configuration));
+    }
+
+    public ToolCallExecution(
+            final ToolRegistry toolRegistry,
+            final ToolExecutionService toolExecutionService,
+            final PermissionService permissionService,
+            final JsonMapper mapper,
+            final Emitter emitter,
+            final PrecisionDurationMarkerProvider precisionDurationMarker,
+            final CodingAgentConfiguration configuration,
+            final UserFeedbackService userFeedbackService,
+            final TodoStore todoStore,
+            final StatusReporter statusReporter,
+            final UsageTracker usageTracker,
+            final ContextView contextView,
+            final Supplier<String> currentSessionId,
+            final Supplier<String> subagentId,
+            final Supplier<String> subagentName,
+            final Supplier<Path> sessionWorkdir,
+            final Supplier<SubagentBudget> subagentBudget,
+            final Supplier<Set<String>> effectiveAllowedTools,
+            final Supplier<Set<String>> servedToolNames,
+            final Supplier<ChatSettings> chatSettings,
+            final BooleanSupplier sessionClosed,
+            final Sandbox sandbox,
+            final CanonicalKnowledgeAccess.Selection knowledgeSelection) {
+        this(
+                toolRegistry,
+                toolExecutionService,
+                permissionService,
+                mapper,
+                emitter,
+                precisionDurationMarker,
+                configuration,
+                userFeedbackService,
+                todoStore,
+                statusReporter,
+                usageTracker,
+                contextView,
+                currentSessionId,
+                subagentId,
+                subagentName,
+                sessionWorkdir,
+                subagentBudget,
+                effectiveAllowedTools,
+                servedToolNames,
+                chatSettings,
+                sessionClosed,
+                sandbox,
+                knowledgeSelection,
+                null);
+    }
+
+    public ToolCallExecution(
+            final ToolRegistry toolRegistry,
+            final ToolExecutionService toolExecutionService,
+            final PermissionService permissionService,
+            final JsonMapper mapper,
+            final Emitter emitter,
+            final PrecisionDurationMarkerProvider precisionDurationMarker,
+            final CodingAgentConfiguration configuration,
+            final UserFeedbackService userFeedbackService,
+            final TodoStore todoStore,
+            final StatusReporter statusReporter,
+            final UsageTracker usageTracker,
+            final ContextView contextView,
+            final Supplier<String> currentSessionId,
+            final Supplier<String> subagentId,
+            final Supplier<String> subagentName,
+            final Supplier<Path> sessionWorkdir,
+            final Supplier<SubagentBudget> subagentBudget,
+            final Supplier<Set<String>> effectiveAllowedTools,
+            final Supplier<Set<String>> servedToolNames,
+            final Supplier<ChatSettings> chatSettings,
+            final BooleanSupplier sessionClosed,
+            final Sandbox sandbox,
+            final CanonicalKnowledgeAccess.Selection knowledgeSelection,
+            final ArtifactOutput artifactOutput) {
+        this.knowledgeSelection = Objects.requireNonNull(knowledgeSelection, "knowledgeSelection");
+        this.artifactOutput = artifactOutput;
         this.toolRegistry = toolRegistry;
         this.toolExecutionService = toolExecutionService;
         this.permissionService = permissionService;
@@ -212,6 +331,52 @@ public class ToolCallExecution {
 
     /** Runs one tool call (lookup, arguments parsing, permission gate, execution) without touching the conversation. */
     public ToolOutcome runTool(final ToolCall call, final BooleanSupplier cancelled, final ChatSettings settings) {
+        return runTool(call, cancelled, settings, null);
+    }
+
+    /** The caller captures turn authority before dispatch; workers never resolve ambient state. */
+    public ToolOutcome runTool(
+            final ToolCall call,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        return runTool(call, cancelled, settings, turn, toolRegistry);
+    }
+
+    /** Dispatch and ToolContext share the immutable registry used to build this request's schema. */
+    public ToolOutcome runTool(
+            final ToolCall call,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ToolRegistry callerTools) {
+        if (turn == null
+                && knowledgeSelection.canonicalRequired()
+                && knowledgeSelection.access().requiresExplicitTurn()) {
+            throw new IllegalStateException("Tool execution requires explicit canonical turn authority");
+        }
+        if (turn != null) {
+            turn.check(knowledgeSelection, currentSessionId.get());
+        }
+        final var resources = turn != null && turn.selection().access() instanceof SessionEvidence evidence
+                ? evidence.toolResources()
+                : null;
+        try (final var lease = resources == null ? null : resources.enter()) {
+            return runToolOwned(call, cancelled, settings, turn, callerTools);
+        }
+    }
+
+    private ToolOutcome runToolOwned(
+            final ToolCall call,
+            final BooleanSupplier cancelled,
+            final ChatSettings settings,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ToolRegistry callerTools) {
+        knowledgeSelection.checkActive();
+        if (turn != null) {
+            turn.check(knowledgeSelection, currentSessionId.get());
+        }
+        toolExecutionService.beforeAttempt();
         final var name = call.function() == null || call.function().name() == null
                 ? ""
                 : call.function().name();
@@ -223,7 +388,8 @@ public class ToolCallExecution {
         registerRunningTool(ordinal, callCancel);
         ToolOutcome outcome = null;
         try {
-            outcome = runRegisteredTool(call, cancelled, settings, name, argsJson, ordinal, callCancel);
+            outcome = runRegisteredTool(
+                    call, cancelled, settings, name, argsJson, ordinal, callCancel, turn, callerTools);
             return outcome;
         } catch (final RuntimeException failure) {
             final var diagnostic = ToolDiagnosticException.fromFailure(name, failure);
@@ -275,8 +441,10 @@ public class ToolCallExecution {
             final String name,
             final String argsJson,
             final long ordinal,
-            final AtomicBoolean callCancel) {
-        final EmbeddedTool tool = toolRegistry.tool(name);
+            final AtomicBoolean callCancel,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ToolRegistry callerTools) {
+        final EmbeddedTool tool = callerTools == null ? null : callerTools.tool(name);
         if (tool == null) {
             final var diagnostic = unknownToolDiagnostic(name);
             return ToolOutcome.failed(call.id(), name, diagnostic, false);
@@ -317,12 +485,12 @@ public class ToolCallExecution {
                 subagentId.get(),
                 subagentName.get(),
                 sessionWorkdir.get()));
-        final var gateDenial = gateTool(name, tool, args, call.id());
+        final var gateDenial = gateTool(name, tool, args, call.id(), settings);
         if (gateDenial != null) {
             return ToolOutcome.failed(call.id(), name, gateDenial, false);
         }
         final var toolStartNanos = precisionDurationMarker.now();
-        final var context = toolContext(cancelled, callCancel::get, ordinal, settings);
+        final var context = toolContext(cancelled, callCancel::get, ordinal, settings, turn, callerTools);
         final var result = toolExecutionService.execute(tool, args, context);
         final var toolDurationMs = (precisionDurationMarker.now() - toolStartNanos) / 1_000_000;
         return ToolOutcome.executed(
@@ -338,8 +506,10 @@ public class ToolCallExecution {
             final BooleanSupplier cancelled,
             final BooleanSupplier callCancelled,
             final long ordinal,
-            final ChatSettings settings) {
-        return new ToolContext(
+            final ChatSettings settings,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ToolRegistry callerTools) {
+        final var context = new ToolContext(
                 currentSessionId.get(),
                 subagentId.get(),
                 subagentName.get(),
@@ -355,21 +525,27 @@ public class ToolCallExecution {
                 sessionWorkdir.get(),
                 sandbox,
                 ordinal,
-                delegationTools(),
+                delegationTools(callerTools),
                 subagentBudget.get(),
-                toolRegistry,
-                subagentScope);
+                callerTools,
+                subagentScope,
+                turn == null ? knowledgeSelection : turn.selection(),
+                turn,
+                artifactOutput);
+        return subagentExecution == null
+                ? context
+                : context.withSubagentExecution(subagentExecution.forTurn(turn, currentSessionId.get()));
     }
 
-    private Set<String> delegationTools() {
-        if (toolRegistry == null) {
+    private Set<String> delegationTools(final ToolRegistry callerTools) {
+        if (callerTools == null) {
             return Set.of();
         }
         final var ceiling = effectiveAllowedTools.get();
         final var plan = permissionService != null
                 && permissionService.mode() == AgentMode.PLAN
                 && permissionService.permissionMode() != PermissionMode.FULL_YOLO;
-        return toolRegistry
+        return callerTools
                 .toWireTools(
                         sessionWorkdir.get(),
                         tool -> (ceiling == null || ceiling.contains(tool.name()))
@@ -387,7 +563,11 @@ public class ToolCallExecution {
      * run. This is the single authoritative denial point for every tool, bash included.
      */
     private String gateTool(
-            final String name, final EmbeddedTool tool, final Map<String, Object> args, final String toolUseId) {
+            final String name,
+            final EmbeddedTool tool,
+            final Map<String, Object> args,
+            final String toolUseId,
+            final ChatSettings settings) {
         final var result = new HookResult();
         final var workdir = args.get("workdir") instanceof final String w && !w.isBlank() ? w : null;
         final var root = sessionWorkdir.get();
@@ -395,13 +575,7 @@ public class ToolCallExecution {
                 ? root
                 : root.resolve(workdir).normalize().toAbsolutePath().normalize();
         final var context = new EventContextBuilder()
-                .build(
-                        permissionService,
-                        chatSettings.get(),
-                        currentSessionId.get(),
-                        subagentId.get(),
-                        subagentName.get(),
-                        cwd);
+                .build(permissionService, settings, currentSessionId.get(), subagentId.get(), subagentName.get(), cwd);
         emitter.emit(new ToolUsePreEvent(
                 context, name, args, toolUseId, result, permissionService, tool.category(), tool.readonly()));
         if (!result.forbidden()) {

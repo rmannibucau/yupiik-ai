@@ -23,13 +23,15 @@ public record NotificationsToolsConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Notify when main-session structured feedback or a confirmation awaits input. Does not control /btw feedback.")
+                        "Notify when the main session asks for input or confirmation through `ask_user`. On by default when "
+                                + "notifications are enabled; does not affect `/btw`.")
         Boolean ask_user,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Notify when /btw requests feedback. Independent of ask_user; does not control approvals or notify when an answer is ready.")
+                        "Notify when `/btw` asks for feedback. On by default when notifications are enabled; does not control tool "
+                                + "approvals or announce finished answers.")
         Boolean btw) {
     public NotificationsToolsConfiguration {
         ask_user = ask_user == null || ask_user;

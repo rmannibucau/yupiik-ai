@@ -16,7 +16,7 @@
 package io.yupiik.ia.agent.slack.support;
 
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.util.Optional;
 
 /** Isolated JSON-only container; the returned mapper owns and closes it. */
@@ -24,6 +24,6 @@ public final class SlackJsonMapper {
     private SlackJsonMapper() {}
 
     public static JsonMapper create() {
-        return JsonMappers.create(ignored -> Optional.empty());
+        return TestJsonMappers.create(ignored -> Optional.empty());
     }
 }

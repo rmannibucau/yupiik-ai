@@ -25,11 +25,13 @@ import io.yupiik.ia.agent.core.llm.ApiFlavor;
 public record NativeProviderConfiguration(
         @Property(
                 documentation =
-                        "Absolute launcher-prepared Unix socket for the native provider bridge. Unset disables the transport. This is a trusted launcher setting, not a provider destination or a network isolation policy.")
+                        "Absolute path to a Unix socket prepared by the launcher for the native provider bridge. Unset disables this "
+                                + "transport. Set only in a trusted launcher; this does not set a provider URL or restrict network access.")
         String socket,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.llm.ApiFlavor.COMPLETIONS",
                 documentation =
-                        "Launcher-pinned provider API: COMPLETIONS or RESPONSES. Must match the controller bridge.")
+                        "Provider API used on the launcher socket: `COMPLETIONS` (default) or `RESPONSES`. Must match the controller's "
+                                + "bridge.")
         ApiFlavor api) {}

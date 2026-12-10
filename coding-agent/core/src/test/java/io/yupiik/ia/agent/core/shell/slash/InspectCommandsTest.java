@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
@@ -35,6 +36,7 @@ import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
+import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.ShellSession;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -66,6 +68,106 @@ class InspectCommandsTest {
         final var content = content(outcome);
         assertTrue(content.contains("mvn test"), "bash command must be shown: " + content);
         assertTrue(content.contains("grep"), "plain tool name must be shown: " + content);
+        assertTrue(content.contains("| ordinal | source | tool | command |"), content);
+        assertTrue(content.contains("| #1 | main | bash | mvn test |"), content);
+    }
+
+    @Test
+    void executingToolsIncludesOnlyActiveDirectChildrenOfTheCurrentSession() {
+        final var first = new SubagentRegistry.SubagentState("child-1", "s1", "task", "review", 1);
+        final var second = new SubagentRegistry.SubagentState("child-2", "s1", "task", "review", 2);
+        final var unnamed = new SubagentRegistry.SubagentState("child-3", "s1", "task", 3);
+        final var completed = new SubagentRegistry.SubagentState("completed", "s1", "task", 4);
+        final var foreign = new SubagentRegistry.SubagentState("foreign", "s2", "task", 5);
+        final var nested = new SubagentRegistry.SubagentState("nested", first.childSessionId(), "task", 6);
+        final var states = List.of(nested, foreign, completed, unnamed, second, first);
+        try (final var registry = new SubagentRegistry(null, null) {
+            @Override
+            public List<SubagentState> listActive(final String sessionId) {
+                return states.stream()
+                        .filter(s -> sessionId.equals(s.parentSessionId()) && !s.isDone())
+                        .toList();
+            }
+        }) {
+            final var parent = new ConversationTranscript();
+            final var capture = new ShellRegistry(null, registry);
+            for (final var child : states) {
+                final var event = new AgentEvent.ToolStarted(
+                        "bash",
+                        "{\"command\":\"echo child\"}",
+                        7,
+                        child.parentSessionId(),
+                        child.id(),
+                        child.name(),
+                        eventWorkdir);
+                capture.onEvent(event);
+                parent.onEvent(event);
+            }
+            parent.onEvent(new AgentEvent.ToolStarted("grep", "{}", 7, "s1", null, null, eventWorkdir));
+            completed.complete(SubagentRegistry.SubagentResult.success("done", "", List.of()));
+            final var commands = new InspectCommands(null, null, registry);
+            final var env = new ShellEnv(null, null, new ShellSession().sessionId("s1"), parent);
+            final var markdown = content(command(commands, env, "/executing-tools"));
+            assertTrue(markdown.startsWith("**Executing tools**\n\n| ordinal | source | tool | command |"), markdown);
+            assertTrue(markdown.contains("| #7 | main | grep | grep |"), markdown);
+            assertTrue(markdown.contains("| #7 | subagent: review [child-1] | bash | echo child |"), markdown);
+            assertTrue(markdown.contains("| #7 | subagent: review [child-2] | bash | echo child |"), markdown);
+            assertTrue(markdown.contains("| #7 | subagent: [child-3] | bash | echo child |"), markdown);
+            assertTrue(markdown.indexOf("[child-1]") < markdown.indexOf("[child-2]"), markdown);
+            assertFalse(markdown.contains("completed"), markdown);
+            assertFalse(markdown.contains("foreign"), markdown);
+            assertFalse(markdown.contains("nested"), markdown);
+            assertEquals(1, parent.runningToolsSnapshot().size(), "child tools must not pollute parent state");
+        }
+    }
+
+    @Test
+    void executingToolsShowsChildOnlyAndRemovesItOnCompletion() {
+        final var child = new SubagentRegistry.SubagentState("child", "s1", "task", "review|tests\nworker", 1);
+        try (final var registry = new SubagentRegistry(null, null) {
+            @Override
+            public List<SubagentState> listActive(final String sessionId) {
+                assertEquals("s1", sessionId);
+                return child.isDone() ? List.of() : List.of(child);
+            }
+        }) {
+            registry.transcriptOf(child.id())
+                    .onEvent(new AgentEvent.ToolStarted(
+                            "bash",
+                            "{\"command\":\"echo a | cat\\nnext\"}",
+                            0,
+                            "s1",
+                            "child",
+                            child.name(),
+                            eventWorkdir));
+            final var commands = new InspectCommands(null, null, registry);
+            final var env = new ShellEnv(null, null, new ShellSession().sessionId("s1"), new ConversationTranscript());
+            final var markdown = content(command(commands, env, "/executing-tools"));
+            assertTrue(
+                    markdown.contains("|  | subagent: review\\|tests worker [child] | bash | echo a \\| cat\\nnext |"),
+                    markdown);
+            assertFalse(markdown.contains("| main |"), markdown);
+            child.complete(SubagentRegistry.SubagentResult.success("done", "", List.of()));
+            assertEquals(
+                    "**Executing tools**\n\n(no tool executing)", content(command(commands, env, "/executing-tools")));
+        }
+    }
+
+    @Test
+    void executingToolsWithoutASessionDoesNotQueryChildren() {
+        try (final var registry = new SubagentRegistry(null, null) {
+            @Override
+            public List<SubagentState> listActive(final String sessionId) {
+                throw new AssertionError("must not query unscoped children");
+            }
+        }) {
+            for (final var session : List.of(new ShellSession(), new ShellSession().sessionId(" "))) {
+                final var env = new ShellEnv(null, null, session, new ConversationTranscript());
+                assertEquals(
+                        "**Executing tools**\n\n(no tool executing)",
+                        content(command(new InspectCommands(null, null, registry), env, "/executing-tools")));
+            }
+        }
     }
 
     @Test

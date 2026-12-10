@@ -26,23 +26,29 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
  */
 @JsonModel
 public record TuiLogConfiguration(
-        @Property(documentation = "SEVERE log color, auto follows the error accent.")
+        @Property(documentation = "Color for SEVERE messages. By default, uses the theme's error color.")
         TuiLogLevelConfiguration severe,
 
-        @Property(documentation = "WARNING log color, auto follows the warning accent.")
+        @Property(documentation = "Color for WARNING messages. By default, uses the theme's warning color.")
         TuiLogLevelConfiguration warning,
 
-        @Property(documentation = "INFO log color, auto follows the info accent.")
+        @Property(documentation = "Color for INFO messages. By default, uses the theme's info color.")
         TuiLogLevelConfiguration info,
 
-        @Property(documentation = "CONFIG log color, auto follows the info accent.")
+        @Property(documentation = "Color for CONFIG messages. By default, uses the theme's info color.")
         TuiLogLevelConfiguration config,
 
-        @Property(documentation = "FINE log color, auto follows a dimmed info accent.")
+        @Property(
+                documentation =
+                        "Color for FINE messages. By default, blends the info color 25% toward the panel background.")
         TuiLogLevelConfiguration fine,
 
-        @Property(documentation = "FINER log color, auto follows a dimmer info accent.")
+        @Property(
+                documentation =
+                        "Color for FINER messages. By default, blends the info color 40% toward the panel background.")
         TuiLogLevelConfiguration finer,
 
-        @Property(documentation = "FINEST log color, auto follows the dimmest info accent.")
+        @Property(
+                documentation =
+                        "Color for FINEST messages. By default, blends the info color 55% toward the panel background.")
         TuiLogLevelConfiguration finest) {}

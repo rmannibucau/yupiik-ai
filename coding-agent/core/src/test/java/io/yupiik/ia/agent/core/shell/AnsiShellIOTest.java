@@ -25,8 +25,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.ia.agent.core.cli.Symbols;
 import io.yupiik.ia.agent.core.cli.prompt.Prompt;
 import io.yupiik.ia.agent.core.cli.prompt.PromptInterruptException;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.question.Question;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -36,16 +42,84 @@ import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 
-@ResourceLock(Resources.SYSTEM_OUT)
 class AnsiShellIOTest {
+    @Test
+    void unavailableHiddenInputDoesNotUsePlaintextOrInteractionHooks() {
+        final var io = new AnsiShellIO(
+                ignored -> {
+                    throw new AssertionError("plaintext read");
+                },
+                new Symbols(true),
+                () -> {
+                    throw new AssertionError("interrupt");
+                },
+                () -> {
+                    throw new AssertionError("interaction start");
+                },
+                stdout,
+                stderr);
+        assertFalse(io.hiddenInputAvailable());
+        assertThrows(
+                CompletionException.class,
+                () -> io.readHidden("Password: ").toCompletableFuture().join());
+    }
+
+    @Test
+    void hiddenInputDelegatesOnlyToHiddenSeamAndBalancesHooks() {
+        final var calls = new ArrayList<String>();
+        final var reads = new AtomicInteger();
+        final var secret = new char[] {'x'};
+        final var prompt = new Prompt() {
+            @Override
+            public Optional<String> readLine(final String text) {
+                throw new AssertionError("plaintext read");
+            }
+
+            @Override
+            public boolean hiddenInputAvailable() {
+                return true;
+            }
+
+            @Override
+            public Optional<char[]> readHidden(final String text) throws IOException {
+                assertEquals("Password: ", text);
+                return switch (reads.getAndIncrement()) {
+                    case 0 -> Optional.of(secret);
+                    case 1 -> throw new PromptInterruptException();
+                    default -> throw new IOException("unavailable");
+                };
+            }
+        };
+        final var io = new AnsiShellIO(
+                prompt,
+                new Symbols(true),
+                () -> calls.add("interrupt"),
+                () -> calls.add("start"),
+                () -> calls.add("end"),
+                stdout,
+                stderr);
+        assertTrue(io.hiddenInputAvailable());
+        assertTrue(secret
+                == io.readHidden("Password: ").toCompletableFuture().join().orElseThrow());
+        assertEquals(
+                Optional.empty(),
+                io.readHidden("Password: ").toCompletableFuture().join());
+        assertThrows(
+                CompletionException.class,
+                () -> io.readHidden("Password: ").toCompletableFuture().join());
+        assertEquals(List.of("start", "end", "start", "interrupt", "end", "start", "end"), calls);
+    }
+
     @Test
     void confirmParsesYesNoAndInterrupt() {
         final var interrupts = new AtomicInteger();
         final var io = new AnsiShellIO(
-                scripted("y", "no", new PromptInterruptException()), new Symbols(true), interrupts::incrementAndGet);
+                scripted("y", "no", new PromptInterruptException()),
+                new Symbols(true),
+                interrupts::incrementAndGet,
+                stdout,
+                stderr);
 
         assertTrue(io.confirm("go?").toCompletableFuture().join());
         assertFalse(io.confirm("go?").toCompletableFuture().join());
@@ -61,7 +135,9 @@ class AnsiShellIOTest {
                 new Symbols(true),
                 () -> {},
                 () -> calls.add("start"),
-                () -> calls.add("end"));
+                () -> calls.add("end"),
+                stdout,
+                stderr);
 
         assertTrue(io.confirm("go?").toCompletableFuture().join());
         assertEquals(List.of("start", "end"), calls);
@@ -81,8 +157,8 @@ class AnsiShellIOTest {
 
     @Test
     void pickReturnsSelectedOptionOrEmptyOnCancel() {
-        final var io =
-                new AnsiShellIO(scripted("2", "c", "9", new PromptInterruptException()), new Symbols(true), () -> {});
+        final var io = new AnsiShellIO(
+                scripted("2", "c", "9", new PromptInterruptException()), new Symbols(true), () -> {}, stdout, stderr);
 
         assertEquals(
                 Optional.of("second"),
@@ -111,8 +187,8 @@ class AnsiShellIOTest {
 
     @Test
     void approvalGateAcceptsOnceAlwaysAndDenies() {
-        final var io =
-                new AnsiShellIO(scripted("y", "a", "", new PromptInterruptException()), new Symbols(true), () -> {});
+        final var io = new AnsiShellIO(
+                scripted("y", "a", "", new PromptInterruptException()), new Symbols(true), () -> {}, stdout, stderr);
         final var gate = io.approvalGate();
 
         assertEquals(
@@ -135,7 +211,7 @@ class AnsiShellIOTest {
 
     @Test
     void feedbackGateCollectsAnswersAndSupportsRestart() {
-        final var io = new AnsiShellIO(scripted("1", "", "2", "c"), new Symbols(true), () -> {});
+        final var io = new AnsiShellIO(scripted("1", "", "2", "c"), new Symbols(true), () -> {}, stdout, stderr);
         final var gate = io.feedbackGate();
         final var question = new Question("q1", "what?", List.of("alpha", "beta"), false);
 
@@ -149,7 +225,11 @@ class AnsiShellIOTest {
     void externalReadLineFailsWithInterruptWithoutCallingHook() {
         final var interrupts = new AtomicInteger();
         final var io = new AnsiShellIO(
-                scripted(new PromptInterruptException()), new Symbols(true), interrupts::incrementAndGet);
+                scripted(new PromptInterruptException()),
+                new Symbols(true),
+                interrupts::incrementAndGet,
+                stdout,
+                stderr);
 
         final var error = assertThrows(
                 CompletionException.class,
@@ -172,4 +252,9 @@ class AnsiShellIOTest {
             return Optional.of((String) next);
         };
     }
+
+    private final ByteArrayOutputStream stdioOut = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream stdioErr = new ByteArrayOutputStream();
+    private final Stdout stdout = new Stdout(new PrintStream(stdioOut, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(stdioErr, true, StandardCharsets.UTF_8));
 }

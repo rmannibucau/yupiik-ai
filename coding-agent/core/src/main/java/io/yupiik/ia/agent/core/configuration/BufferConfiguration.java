@@ -29,25 +29,23 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record BufferConfiguration(
         @Property(
                 defaultValue = "15",
-                documentation = "Buffer mode trigger: compact when the estimated prompt reaches this percentage of the "
-                        + "raw context window. Matches opencode's default 15% buffer.")
+                documentation =
+                        "Percentage of the model's total context window to reserve as headroom, not the percentage at which compaction "
+                                + "starts. Defaults to 15%; `minTokens` can require more room.")
         int percent,
 
         @Property(
                 defaultValue = "16000",
                 documentation =
-                        "Buffer mode trigger floor: the reserved headroom is at least this many tokens, so small "
-                                + "windows keep a usable safety margin. Matches opencode's 16k minimum buffer.")
+                        "Minimum number of tokens to reserve as headroom for automatic compaction. Defaults to 16,000 tokens.")
         int minTokens,
 
         @Property(
                 defaultValue = "90",
-                documentation = "Buffer mode safety cap: the compaction trigger never exceeds this percentage of the "
-                        + "usable window, so automatic compaction always fires before the context gauge "
-                        + "reaches 100%. A large declared output cap can push the raw opencode-style "
-                        + "buffer trigger above the usable window; without this cap the trigger clamps "
-                        + "exactly onto the usable window and compaction only starts at the very edge. "
-                        + "100 keeps the legacy clamp behavior; values below 100 add real headroom.")
+                documentation =
+                        "Latest point at which automatic compaction can start, as a percentage of the usable context window. Defaults "
+                                + "to 90%. Set to `100` to allow the trigger to reach the usable limit, even when the model reserves a large "
+                                + "output budget.")
         int safetyPercent) {
 
     /** Default reserved headroom percentage (15 by default). */

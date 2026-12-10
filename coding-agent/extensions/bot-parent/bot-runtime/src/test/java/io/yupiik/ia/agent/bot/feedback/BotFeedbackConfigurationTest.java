@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Nested;
@@ -48,7 +48,7 @@ class BotFeedbackConfigurationTest {
 
         @Test
         void jsonRoundTripAndValidation(@Fusion final BotFeedbackConfiguration configuration) {
-            try (final var json = JsonMappers.create(key -> Optional.empty())) {
+            try (final var json = TestJsonMappers.create(key -> Optional.empty())) {
                 assertEquals(
                         configuration, json.fromString(BotFeedbackConfiguration.class, json.toString(configuration)));
                 assertThrows(

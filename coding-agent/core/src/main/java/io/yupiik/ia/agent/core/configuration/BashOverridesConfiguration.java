@@ -33,25 +33,23 @@ public record BashOverridesConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Master switch for the bash read-only override. When false no command is rewritten and every"
-                                + " bash call runs through the real shell exactly as before.")
+                        "Run supported read-only commands directly inside YCA. On by default. Turn off to send every `bash` tool call "
+                                + "to the shell.")
         boolean enabled,
 
         @Property(
                 defaultValue = "0",
                 documentation =
-                        "Per-command output cap in characters (0 = use the tools.maxOutputChars cap). Each rewritten"
-                                + " segment output is truncated at this budget so a survey cannot bloat the context;"
-                                + " identical in spirit to the bash output cap.")
+                        "Maximum output characters per command run directly inside YCA. `0` (default) uses `yca.tools.maxOutputChars`.")
         int maxOutputChars,
 
         @Property(
                 defaultValue =
                         "java.util.List.of(\"cat\",\"ls\",\"head\",\"tail\",\"echo\",\"pwd\",\"cd\",\"sed\",\"wc\",\"grep\",\"find\",\"rg\")",
                 documentation =
-                        "Which read-only commands are eligible for the in-process reimplementation. Any command not in"
-                                + " this set (or used with an unsupported option / in a pipe / with a substitution) is"
-                                + " executed in real bash.")
+                        "Command names eligible to run directly inside YCA. Defaults to `cat`, `ls`, `head`, `tail`, `echo`, `pwd`, "
+                                + "`cd`, `sed`, `wc`, `grep`, `find`, and `rg`. Other commands, unsupported options, pipes, and substitutions go "
+                                + "through the shell instead.")
         List<String> commands) {
 
     public boolean keeps(final String name) {

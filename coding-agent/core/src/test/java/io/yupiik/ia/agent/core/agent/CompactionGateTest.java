@@ -38,7 +38,6 @@ import io.yupiik.ia.agent.core.llm.ChatResult;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
-import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
@@ -49,7 +48,7 @@ import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -476,13 +475,9 @@ class CompactionGateTest {
         };
         final var providers = new ProviderManager(config, mapper);
         final var loop = new AgentLoop(
+                new SubagentDeliveryBus(),
                 client,
-                new ToolRegistry(null) {
-                    @Override
-                    public List<Tool> toWireTools(final Path workdir) {
-                        return List.of();
-                    }
-                },
+                ToolRegistry.isolated(List.of()),
                 new ToolExecutionService(null, null, null, null, null, null) {},
                 config,
                 new PermissionService(config, (config).resolveWorkingDir()),

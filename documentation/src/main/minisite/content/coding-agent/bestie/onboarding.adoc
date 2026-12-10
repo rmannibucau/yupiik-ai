@@ -1,0 +1,167 @@
+= Model-free onboarding and audit-first operation
+
+WARNING: Bestie is not release-qualified; this guide distinguishes implemented local inspection from execution that still needs independent route/platform qualification and explicit authority.
+
+For the day-to-day workflow, start with xref:custom-tasks.adoc[creating, running and following custom tasks].
+Use the xref:release-matrix.adoc[release matrix] to check qualification boundaries rather than interpreting a packaged executable or a green component test as permission to run paid work.
+Do not validate a configured provider, corporate VPN/proxy route, repository credential or service by making a trial request during setup.
+
+== Inspect an isolated home
+
+Select an absolute private Bestie home and scratch root before constructing any runtime.
+Keep them outside the task workspace, ordinary YCA storage, repository-controlled configuration and every worker-visible mount.
+The scratch root must be private mode `0700`; `/tmp/yca-work` and its aliases are not supported Bestie scratch roots.
+Do not repair an unexpected existing directory's ownership or permissions merely to make startup proceed.
+
+The following commands are local inspection, not activation; replace every placeholder before using them.
+The JVM property options precede `-jar` deliberately.
+
+[source,shell]
+----
+java -Dyca.bestie.home=/absolute/private/bestie-home \
+     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
+     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar bestie configuration
+
+java -Dyca.bestie.home=/absolute/private/bestie-home \
+     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
+     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar bestie tasks list
+
+java -Dyca.bestie.home=/absolute/private/bestie-home \
+     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
+     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar bestie learning status
+----
+
+The ordinary inherited configuration remains an input, so inspect the reported origins as well as the redacted effective settings.
+A model-free configuration read does not prove that the configured endpoint, authentication, tokenizer, billing, sandbox route or native worker will work.
+`config export` is different from a redacted inspection: it exports the editable owner overlay and can contain literal overlay secrets, so keep its output private.
+For cooperating writers, preserve the presented revision through `config import`; do not substitute a newly observed revision automatically after a conflict.
+Arbitrary external editors retain the documented check-to-replace race.
+Run `bestie config wizard` in a terminal to choose a default provider, keep or ignore Bestie dollar budgeting for that provider, and keep, disable, or configure review-mode learning.
+The wizard suggests current values or examples, shows only the proposed settings without existing secrets, and defaults to not saving.
+It edits only the revision-checked Bestie overlay, never the inherited base, and does not grant consent, contact a provider, or restart a service.
+Review setup in the wizard supports cost-budget opt-out with existing learning sources and disclosure policies; use the configuration schema for priced learning policies.
+Provider concurrency is not changed, and provider token caps are requested only if needed for learning admission.
+
+== Configure foreground sessions without inferred learning
+
+Use the link:../../jsonschema/bestie-configuration.jsonschema.json[generated Bestie configuration schema] for editor completion and validation.
+In a local repository build, the schema path is `documentation/target/site/jsonschema/bestie-configuration.jsonschema.json`, relative to the repository root.
+Set `$schema` at the document root, alongside `bestie`, not inside it.
+It is optional editor metadata, not a runtime setting or a grant of authority.
+
+In the private Bestie owner overlay, use `bestie.projects` as the shared project registry and `bestie.foreground` to configure foreground chat independently of inferred learning.
+Replace the example paths and model reference with the values for your installation.
+
+[source,json]
+----
+{
+  "$schema": "file:///absolute/path/to/repo/documentation/target/site/jsonschema/bestie-configuration.jsonschema.json", <1>
+  "bestie": {
+    "projects": {
+      "app": {"path": "/absolute/path/to/project", "foreground": true} <2>
+    },
+    "foreground": {
+      "defaultProject": "app", <3>
+      "dataPolicy": "foreground",
+      "allowCustomProjectDir": true <4>
+    },
+    "learning": {"enabled": false, "publication": "off"},
+    "dataPolicies": {
+      "foreground": {"allowedModelRefs": ["$provider/model"]} <5>
+    }
+  }
+}
+----
+<1> Point your editor at the generated schema, for example with an absolute `file:` URI after a local site build.
+<2> Include this project in the foreground picker; projects with this flag omitted or false remain task-only.
+<3> Optional initial choice for new foreground sessions; it does not change task definitions or the project of a resumed session.
+<4> Opt in to selecting an existing absolute directory without registering it; omit or set false to require a registered foreground project.
+<5> The named data policy must allow the exact `$provider/model` selected for the session, including for a custom directory.
+
+Choose a registered project or, if enabled, a custom directory when starting a new chat in the TUI or Web UI.
+For `bestie cli`, pass the project ID or custom absolute path as `--project`.
+The working directory must resolve inside the selected project root (or to the root itself), and a custom directory cannot bypass a task-only project restriction.
+A custom directory is not added to the registry and does not change any task's project or workspace.
+To switch projects, start a new conversation; resuming keeps the original project and working directory.
+
+With `bestie.foreground` present, `learning` can be omitted entirely, or disabled as shown above.
+When inferred learning is off, new chats still have an owned transcript but do not become eligible learning inputs on this configuration path.
+This is not a purge or an offline mode: foreground turns still require their own admission and may use their admitted provider route.
+
+To make new chats eligible for inferred learning, enable learning, choose `review` or `automatic` publication, and configure `bestie.learning.sources.foreground` with the actual Bestie session-store path, the eligible canonical project paths, the same data policy, and no session IDs.
+That source is not a bulk historical import and does not authorize a learning batch by itself.
+Older configurations without `bestie.foreground` retain their existing source-bound admission rules until migrated.
+
+== Keep the authorities separate
+
+[cols="1,3",options="header"]
+|===
+|Review |What it establishes
+|Sources |Which new real sessions or explicitly selected historical sources may be assessed, and their conjunctive data/provider restrictions.
+|Learning authorization |Expiring permission for the selected bounded batch and price envelope, not permission granted by eligibility alone.
+|Task definition |A finite reusable instruction/workspace/knowledge/route/budget specification, not admission, a schedule or a credential grant.
+|Manual run |An explicit request through the shared admission machinery; it does not need a schedule or bypass qualification.
+|Schedule enablement |Standing authority for its bounded eligible occurrences, not a second scheduler or a reset of exhausted logical-run budgets.
+|Credential reference |Explicit acceptance of the actual local-trust exposure; a broad token stays broad.
+|Route qualification |Independent exact-wire framing/output/billing evidence; context windows, prices and consent cannot substitute for it.
+|Service operation |An explicit local lifecycle action, separate from configuration and from proof that all workers or descendants drained.
+|===
+
+No generic production route is qualified by the example settings.
+A refusal before transmission is the expected result when independent route evidence is unavailable; never turn it into host fallback, disabled isolation or `FULL_YOLO`.
+See xref:task-spending.adoc[task reservations], xref:learning-integration.adoc[learning authority] and xref:worker-credentials.adoc[credential exposure].
+
+== Audit before repair
+
+Bind the task to a designated repository checkout and explicit original head before any model-driven work.
+Reuse dirty or unpublished state only under an admitted ownership contract; preserve unexpected state and report a conflict instead of resetting, cleaning or overwriting it.
+Do not infer a global `.git` exception from scoped repository-control permission.
+
+An audit must be genuinely narrower than repair.
+Do not expose a write credential through the environment, credential helpers, files, agents, sockets or integrations while claiming hard remote read-only enforcement.
+Destination filtering and a sentence saying "do not push" do not attenuate a token.
+When narrow credentials are unavailable, disclose that limitation and refuse the hard no-write claim rather than silently using the repair credential.
+
+For an admitted audit, select only the required knowledge and read capabilities, a pinned route, finite request/token/tool/result bounds and no automatic publication.
+For a later explicit repair, admit a new specification with the necessary local mutation and credential authority; editing a task does not widen the older run.
+Use the existing runtime and coordinator, not a helper agent loop, GitHub bot or additional scheduler.
+A Markdown procedure supplies guidance only and cannot enlarge the admitted policy.
+
+== Read outcomes without replaying work
+
+Treat logical run identity, invocation generation, original expiry and cumulative accounting as distinct from the current task definition revision.
+Waiting retains those limits and conflict claims while releasing qualified worker resources; resuming must not reset the run.
+A new day cannot revive an exhausted workflow.
+Unknown usage remains reserved, and publication timeout remains uncertain until reconciled against independent evidence.
+
+The inbox is durable delivery, not proof of success or owner attention.
+Acknowledgment is bound to the displayed content revision and does not resolve an issue, confirm termination, refund usage or authorize replay.
+An expired or deleted HTML report is not replaced by an indefinite report-content evidence hold; independent minimal safety receipts remain separate.
+Unknown Activity/readiness observations are not zero workers or permission to start a conflicting runtime.
+
+== Learning freshness
+
+An explicit authenticated remember action can save permitted knowledge without an inference call.
+Inferred learning is batch-only: eligible conversation content can still await a stable read, a bounded assessment or the next publication/snapshot boundary.
+A live runtime retains its pin; new publication does not silently refresh its prompt or tool catalog.
+Use the explicit remember path for something required immediately, and open or explicitly refresh a correctly bound runtime to obtain a new snapshot.
+Empty or insufficient-context reassessment does not restore context-stale guidance.
+The xref:utility-qualification.adoc[32-case paired local corpus] is scripted pipeline evidence, not a real-route model-quality score.
+
+== Troubleshooting without unsafe retries
+
+[cols="1,3",options="header"]
+|===
+|Observation |Safe next action
+|Stale revision |Reload and review the changed definition or overlay; do not replay using an automatically substituted revision.
+|Changed provider/configuration fingerprint |Review the actual configuration and use a fresh admission or reviewed grant where required; do not rewrite old pins or destination restrictions.
+|Unqualified route |Inspect the missing exact-wire/billing evidence; do not probe the provider as a hidden setup step.
+|Busy foreground owner |Observe the current owner or wait for qualified release; stale metadata is not termination proof.
+|Cancellation pending or unproven drain |Retain ownership and uncertainty; a returned future, control tool, process exit or old heartbeat is insufficient alone.
+|Publication uncertain |Reconcile the exact expected repository/head/effect before retrying; delivery or learning failure must not repeat an accepted write.
+|Purge incomplete |Inspect the selected controlled-copy and ownership participants; never claim process-memory, provider-log or externally saved-copy erasure.
+|Protected retention capacity |Preserve pins and safety receipts and stop affected admissions instead of evicting unresolved evidence or reusable workspaces.
+|===
+
+The implementation and tests behind these boundaries are listed in the release matrix.
+A fresh model-free package smoke, both complete joined journeys, actual service lifecycle and independently authorized production-route checks remain separate gates; this guide does not mark them passed.

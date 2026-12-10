@@ -18,13 +18,13 @@ package io.yupiik.ia.agent.slack.context.agent;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.slack.configuration.AgentSlackContextConfiguration;
 import io.yupiik.ia.agent.slack.context.SlackContextMailbox;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -472,6 +472,6 @@ class SlackContextToolTest {
     }
 
     private static JsonMapper json() {
-        return JsonMappers.create(ignored -> Optional.empty());
+        return TestJsonMappers.create(ignored -> Optional.empty());
     }
 }

@@ -13,10 +13,12 @@
   <description>Aggregator for yca extensions. Each extension is a standalone tooling set composable with the core agent.</description>
   <modules>
     <module>acp</module>
+    <module>git-proxy</module>
     <module>maven-repository-indexer-parent</module>
     <module>bot-parent</module>
     <module>nono-notifications</module>
     <module>notifications-service</module>
     <module>sandbox-helper</module>
+    <module>bestie</module>
   </modules>
 </project>

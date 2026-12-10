@@ -19,8 +19,8 @@ import static io.yupiik.ia.agent.github.context.ContextTestSupport.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.github.configuration.WorkerOptions;
-import io.yupiik.ia.agent.github.context.git.TrustedGitStore;
 import io.yupiik.ia.agent.github.support.TaskFixtures;
+import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -449,7 +449,7 @@ class ContextServiceTest {
 
     public static final class ForkTransport {
         public static void main(final String... args) throws Exception {
-            final var command = new ArrayList<>(List.of("/usr/bin/git", "-c", "protocol.file.allow=always"));
+            final var command = new ArrayList<>(List.of(GIT, "-c", "protocol.file.allow=always"));
             for (int i = 1; i < args.length; i++) {
                 command.add(
                         List.of("https://github.com/acme/primary.git", "https://github.com/acme/extra.git")

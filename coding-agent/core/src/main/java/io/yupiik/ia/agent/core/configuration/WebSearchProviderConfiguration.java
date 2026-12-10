@@ -27,22 +27,24 @@ import java.util.List;
 public record WebSearchProviderConfiguration(
         @Property(
                 required = true,
-                documentation = "Provider name: EXA, PARALLEL, FIRECRAWL or TINYFISH (uppercase constant names).")
+                documentation = "Search provider ID. Use `EXA`, `PARALLEL`, `FIRECRAWL`, or `TINYFISH`.")
         WebSearchProvider provider,
 
-        @Property(defaultValue = "true", documentation = "Enable this provider in the websearch fallback chain.")
+        @Property(
+                defaultValue = "true",
+                documentation = "Try this provider when its position in the fallback list is reached. On by default.")
         boolean enabled,
 
-        @Property(
-                documentation =
-                        "Endpoint URL override; defaults to the provider public MCP endpoint (anonymously callable).")
+        @Property(documentation = "Optional search endpoint URL. Omit to use the provider's public MCP endpoint.")
         String url,
 
         @Property(
-                documentation = "Optional API key. Falls back to the provider environment variable when empty "
-                        + "(EXA_API_KEY, PARALLEL_API_KEY, FIRECRAWL_API_KEY, TINYFISH_API_KEY), "
-                        + "anonymous when unset.")
+                documentation =
+                        "API key for this provider. If omitted, YCA looks for the corresponding environment variable: `EXA_API_KEY`, "
+                                + "`PARALLEL_API_KEY`, `FIRECRAWL_API_KEY`, or `TINYFISH_API_KEY`. Without a key, requests are anonymous.")
         String apiKey,
 
-        @Property(documentation = "Extra KEY=VALUE headers appended to every request of this provider.")
+        @Property(
+                documentation =
+                        "Additional HTTP headers for every request to this provider, one `KEY=VALUE` entry per header.")
         List<String> headers) {}

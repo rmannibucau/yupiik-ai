@@ -29,88 +29,86 @@ public record SecretRedactionConfiguration(
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.SecretRedactionMode.REDACT",
                 documentation =
-                        "Wire behavior: redact (replace secrets with format-preserving fakes outbound, restore only "
-                                + "what was emitted inbound), passthrough (send raw values - per-session / debugging "
-                                + "escape hatch, also via /secrets), fail (abort the outbound LLM call if any secret "
-                                + "would go over the wire). Inbound restore always runs.")
+                        "What to do with detected secrets in outbound model requests. `redact` (default) substitutes placeholders that "
+                                + "resemble the original format; `fail` rejects the request; `passthrough` sends the original values and can "
+                                + "disclose secrets to the provider. YCA restores only placeholders it previously sent when they appear in "
+                                + "replies.")
         SecretRedactionMode mode,
 
         @Property(
                 defaultValue = "java.util.List.of(\".env\", \".env.local\", \".env.production\")",
                 documentation =
-                        "Env/config files (relative to the project or working directory) scanned once at startup for "
-                                + "KEY=VALUE entries whose VALUE (and, for secret-looking key names, the value regardless "
-                                + "of shape) becomes a harvested secret. Exact harvested values are then matched in every "
-                                + "message without re-parsing files.")
+                        "Files to scan once at startup for secret values in `KEY=VALUE` entries. Paths are relative to the project or "
+                                + "working directory; defaults are `.env`, `.env.local`, and `.env.production`. YCA then matches recorded values "
+                                + "without rereading the files.")
         List<String> envFiles,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Explicit secret values to always redact, in addition to harvested and pattern-detected ones.")
+                        "Exact values to treat as secrets in addition to those detected from files, environment variables, or patterns. "
+                                + "Defaults to none.")
         List<String> knownValues,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Extra secret prefixes to redact (e.g. \"mycorp_\", \"int_tok_\"). Any value starting with a "
-                                + "listed prefix and at least minValueLength characters is replaced with a same-family "
-                                + "fake. Fed to a ConfiguredPrefixSecretMatcher - an easy way to add credential families "
-                                + "without writing Java.")
+                        "Additional credential prefixes to recognize, such as `mycorp_`. Values must meet `minValueLength`. Defaults to "
+                                + "none.")
         List<String> prefixes,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Extra arbitrary regex patterns: each entry is scanned in every message and any match is redacted "
-                                + "(the matched span is treated as the secret value). Entry format is the regex itself.")
+                        "Additional regular expressions to detect secrets in messages. The entire match is treated as the secret. "
+                                + "Defaults to none.")
         List<String> patterns,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Exclusion allowlist (regex): content matching any of these is never redacted. Use for fixtures, "
-                                + "example keys (sk-test-.*, example.com), generated samples.")
+                        "Regular expressions for content that should not be redacted. Defaults to none. Use narrowly scoped patterns "
+                                + "for known fake test values so real credentials remain protected.")
         List<String> exclude,
 
         @Property(
                 defaultValue = "8",
                 documentation =
-                        "Minimum value length (characters) for a pattern/harvested match to be considered a secret. "
-                                + "Short values are ignored to keep detection relevant.")
+                        "Minimum characters in a value found by a pattern or scan before treating it as a secret. Defaults to 8. "
+                                + "Shorter matches are ignored.")
         int minValueLength,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Enable high-entropy value detection (long random-looking strings near a secret-ish variable/key "
-                                + "name). Off by default: it is the least precise signal and can false-positive on prose; "
-                                + "the name/prefix/known-file detections are precision-first and cover the common cases.")
+                        "Detect long, random-looking values near names that suggest a secret. Off by default because it can mistake "
+                                + "ordinary text for credentials.")
         boolean entropy,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Detect standard credential shapes in arbitrary text (prefix+body tokens for GitHub, GitLab, "
-                                + "Gitea, AWS, OpenAI, Anthropic, Google, Stripe, Slack, ...), PEM private keys, connection "
-                                + "URIs, JWTs and generic secret-key assignments, even when the value was not pre-harvested "
-                                + "from a local file.")
+                        "Recognize common credential formats in text even if the value was not found in a local scan. On by default. "
+                                + "Examples include service tokens, private keys in PEM format, connection URLs, JSON Web Tokens, and secret "
+                                + "assignments.")
         boolean detectShapes,
 
-        @Property(documentation = "Maven settings decryption / secret harvesting (settings.xml and settings-security).")
+        @Property(
+                documentation =
+                        "Maven settings and security files to scan for credentials, including decrypted values where supported.")
         MavenSecretConfiguration maven,
 
-        @Property(documentation = "Process-environment secret harvesting rules (System.getenv() name classification).")
+        @Property(documentation = "How to recognize credentials in variables inherited by the YCA process.")
         SecretEnvironmentConfiguration environment,
 
         @Property(
                 documentation =
-                        "Known secret HTTP header names, shared across all header-based secret harvesting (Maven settings, YCA config).")
+                        "HTTP header names whose credential values YCA redacts when scanning configuration files.")
         SecretHttpConfiguration http,
 
         @Property(
-                documentation = "YCA configuration file secret harvesting (global + project-local configuration.json).")
+                documentation = "User and project YCA configuration files to scan for API keys and sensitive headers.")
         YcaConfigSecretConfiguration ycaConfig,
 
-        @Property(documentation = "Cloud provider credential-file secret harvesting (AWS/GCP/Azure).")
+        @Property(documentation = "AWS, Google Cloud, and Azure credential files to scan for values to redact.")
         CloudCredentialsSecretConfiguration cloudCredentials) {}

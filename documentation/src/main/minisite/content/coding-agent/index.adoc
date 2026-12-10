@@ -2,4 +2,6 @@
 
 The coding agent builds on the independent libraries in this repository.
 See xref:features.adoc[features], xref:cli.adoc[commands], xref:configuration.adoc[configuration] and xref:acp.adoc[ACP integration].
+The separate Bestie distribution is documented under xref:bestie/index.adoc[Bestie implementation status and integration].
+See xref:observability.adoc[OpenTelemetry] for opt-in session/provider telemetry and Collector setup.
 Before running tools, review xref:features/permissions.adoc[permission modes] and xref:sandboxing/overview.adoc[sandboxing], including the xref:sandboxing/helper.adoc#_install_missing_dependencies_on_ubuntu_or_debian[Ubuntu/Debian prerequisites].

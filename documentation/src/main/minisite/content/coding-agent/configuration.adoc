@@ -35,7 +35,9 @@ For command-based tokens or credentials stored outside this file, see <<_custom_
 * <<_global_configuration,Generated global options>>
 * <<_json_schema,JSON Schema and download>>
 * xref:cli/index.adoc[CLI command directory]
+* xref:features/opendiff.adoc#_rendering_and_trusted_customization[Local diff preview templates and settings]
 * xref:sandboxing/overview.adoc[Sandboxing] and xref:sandboxing/helper.adoc[Linux helper prerequisites]
+* xref:features/custom-tools.adoc[Custom executable tools without MCP]
 
 == Configuration precedence
 
@@ -53,6 +55,9 @@ IMPORTANT: Sandbox policy is a trusted-configuration exception to ordinary proje
 Project-local keys containing a `sandbox` path segment are rejected, including `sandbox`/`yca.sandbox` policies and command options such as `tui.sandbox` or `run.sandbox`, and a project file cannot discard trusted global sandbox settings with `$inherit: false` or by omitting inheritance.
 Use trusted global settings or `--sandbox true|false`; see xref:sandboxing/overview.adoc[Sandboxes and tool permissions] for prerequisites, initialization, configuration examples and enforcement limits.
 The command option is a nullable launch-time override of `sandbox.enabled` only; omitting it inherits the global setting and all other sandbox policy remains unchanged.
+
+IMPORTANT: `tools.custom` executable definitions are also trusted-global-only: a project cannot define, override or clear them, including through aliases or `$inherit: false`.
+See xref:features/custom-tools.adoc[Custom executable tools] for the JSON environment-input/stdout-output protocol and literal environment settings.
 
 [mermaid]
 ....
@@ -150,6 +155,46 @@ This is the default: no dedicated background model for that provider.
 A provider can override `compact` while setting `memory` to `inherit`.
 Code graph enrichment (`yca.structural-code-graph.model`) keeps its own explicit override.
 When unset, it follows the default provider's `backgroundModelOverrides.compact`, then the global chain.
+
+==== Title model opt-in
+
+The additional `backgroundModelOverrides.title` field uses the same model-and-tuning object shape, but has no fallback chain.
+Title model resolution is enabled only when the effective provider explicitly sets `backgroundModelOverrides.title.name` to a concrete, non-blank model name other than `default` or `inherit` (case-insensitive).
+A tuning-only object does not enable it.
+A bare name is pinned to the effective provider; a `$provider/model` reference preserves its explicit route.
+The effective provider is the session's provider when specified, otherwise the currently selected provider.
+Neither `yca.model.title` nor the compact, prune, memory, provider-default or session model enables title resolution.
+Title settings do not change the existing compact, prune or memory fallback and tuning semantics.
+
+For example, configure title generation on the `default` provider as follows:
+
+[source,json]
+----
+{
+  "provider": {
+    "providers": [
+      {
+        "id": "default",
+        "backgroundModelOverrides": {
+          "title": {
+            "name": "small-title-model",
+            "max_tokens": 128,
+            "reasoningEffort": "none"
+          }
+        }
+      }
+    ]
+  }
+}
+----
+
+After the first accepted parent-session prompt, yca schedules one non-streaming completion without delaying the conversation.
+Its input is only a short system instruction and the first non-blank line of that prompt, capped at 500 characters.
+It includes no tools, conversation history, repository instructions, skills, memory or assistant response.
+The call has a 20-second deadline, at most 256 output tokens (or the configured smaller limit), and no retry or dialect-repair fallback.
+Failures keep the existing first-line title, and listing or resuming a session never triggers generation.
+Successful titles are stored separately from conversation history, survive compaction, and refresh the TUI and web displays.
+An existing explicit title is never overwritten by a late completion.
 
 === Model variants
 

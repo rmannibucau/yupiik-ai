@@ -20,13 +20,17 @@ import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.prompt.LinedPrompt;
 import io.yupiik.ia.agent.core.cli.prompt.Prompt;
 import io.yupiik.ia.agent.core.cli.prompt.PromptInterruptException;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
@@ -46,8 +50,11 @@ import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.ShellSession;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
+import io.yupiik.ia.agent.core.shell.SubagentOutputMode;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
+import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
+import io.yupiik.ia.agent.core.shell.slash.OpendiffCommands;
 import io.yupiik.ia.agent.core.shell.slash.ShellInputRouting;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.style.ModelStyleService;
@@ -90,6 +97,9 @@ import java.util.regex.Pattern;
         description =
                 "Interactive plain-terminal yca session (REPL) with optional ANSI colors. All modes accept --sandbox true|false (yca.sandbox.enabled); sandbox policy is independent of tool permissions.")
 public class CliCommand implements Runnable {
+    private final Stdout stdout;
+    private final Stderr stderr;
+
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private final CliConf conf;
     private final SessionLifecycle sessionLifecycle;
@@ -142,6 +152,7 @@ public class CliCommand implements Runnable {
 
     private final Runnable interactionEnd;
     private final SpeakerLabels speakerLabels;
+    private final SubagentRegistry subagents;
     private final boolean queueing;
     private final Deque<String> pendingPrompts = new ConcurrentLinkedDeque<>();
     private final AtomicInteger activeTurns = new AtomicInteger();
@@ -187,7 +198,64 @@ public class CliCommand implements Runnable {
             final SpeakerLabels speakerLabels,
             final HackStdIo stdio,
             final McpManager mcpManager,
-            final SecretRedactor secretRedactor) {
+            final SecretRedactor secretRedactor,
+            final Stdout stdout,
+            final Stderr stderr) {
+        this(
+                conf,
+                sessionLifecycle,
+                sessionStore,
+                sessionRuntimeFactory,
+                agentProvider,
+                chatClient,
+                agentSessionService,
+                turnRunner,
+                mapper,
+                slashRegistry,
+                shellRegistry,
+                coordinator,
+                modelStyleService,
+                promptTemplate,
+                prompt,
+                clock,
+                configuration,
+                speakerLabels,
+                stdio,
+                mcpManager,
+                secretRedactor,
+                stdout,
+                stderr,
+                null);
+    }
+
+    public CliCommand(
+            final CliConf conf,
+            final SessionLifecycle sessionLifecycle,
+            final FileSessionStore sessionStore,
+            final SessionRuntimeFactory sessionRuntimeFactory,
+            final AgentProvider agentProvider,
+            final ChatClient chatClient,
+            final AgentSessionService agentSessionService,
+            final TurnRunner turnRunner,
+            final JsonMapper mapper,
+            final SlashRegistry slashRegistry,
+            final ShellRegistry shellRegistry,
+            final ConversationCoordinator coordinator,
+            final ModelStyleService modelStyleService,
+            final CliPromptTemplate promptTemplate,
+            final Prompt prompt,
+            final Clock clock,
+            final CodingAgentConfiguration configuration,
+            final SpeakerLabels speakerLabels,
+            final HackStdIo stdio,
+            final McpManager mcpManager,
+            final SecretRedactor secretRedactor,
+            final Stdout stdout,
+            final Stderr stderr,
+            final SubagentRegistry subagents) {
+        this.subagents = subagents;
+        this.stdout = stdout;
+        this.stderr = stderr;
         this.mcpManager = mcpManager;
         this.conf = conf;
         this.sessionLifecycle = sessionLifecycle;
@@ -197,7 +265,7 @@ public class CliCommand implements Runnable {
         this.chatClient = chatClient;
         this.agentSessionService = agentSessionService;
         this.turnRunner = turnRunner;
-        this.slashRegistry = slashRegistry;
+        this.slashRegistry = slashRegistry.with(new OpendiffCommands(configuration, mapper, sessionStore));
         this.shellRegistry = shellRegistry;
         this.coordinator = coordinator;
         this.modelStyleService = modelStyleService;
@@ -218,7 +286,8 @@ public class CliCommand implements Runnable {
         session.showThinking(conf.showThinking()).showToolOutput(showToolOutput);
         this.colorizer = new MarkdownColorizer(colorEnabled(conf.color()));
         this.symbols = new Symbols(conf.ascii());
-        this.externalOutput = prompt.externalOutput() == null ? PromptOutput.raw() : prompt.externalOutput();
+        this.externalOutput =
+                prompt.externalOutput() == null ? PromptOutput.raw(stdout, stderr) : prompt.externalOutput();
         this.frontend = new AnsiShellFrontend(
                 colorizer,
                 secretRedactor,
@@ -228,7 +297,10 @@ public class CliCommand implements Runnable {
                 System.console() != null,
                 conf.showThinking(),
                 showToolOutput,
-                externalOutput);
+                externalOutput,
+                stdout,
+                stderr);
+        this.frontend.subagentOutput(SubagentOutputMode.parse(conf.subagentOutput()));
         this.frontend.autoOpenBrowser(conf.autoOpenBrowser());
         this.frontend.diffViewMode(session.diffViewMode());
         this.interactionStart = () -> {
@@ -240,7 +312,14 @@ public class CliCommand implements Runnable {
             frontend.resumeOutput();
         };
         this.io = new AnsiShellIO(
-                prompt, symbols, this::onInterrupt, this.interactionStart, this.interactionEnd, frontend.renderLock());
+                prompt,
+                symbols,
+                this::onInterrupt,
+                this.interactionStart,
+                this.interactionEnd,
+                frontend.renderLock(),
+                stdout,
+                stderr);
         this.queueing = prompt instanceof LinedPrompt lined && lined.queuing();
     }
 
@@ -319,7 +398,47 @@ public class CliCommand implements Runnable {
             @Property(
                     defaultValue = "null",
                     documentation = "Enable or disable sandboxing for this session; defaults to yca.sandbox.enabled.")
-            Boolean sandbox) {
+            Boolean sandbox,
+
+            @Property(
+                    value = "subagent-output",
+                    defaultValue = "\"separate\"",
+                    documentation =
+                            "Child feedback: separate (compatibility presentation and separate transcripts) or grouped "
+                                    + "(bounded, attributed feedback blocks; no terminal redraw). Independent of the TUI/web activity limit.")
+            String subagentOutput) {
+        public CliConf {
+            SubagentOutputMode.parse(subagentOutput);
+        }
+
+        public CliConf(
+                final String session,
+                final String context,
+                final String agent,
+                final boolean color,
+                final boolean ascii,
+                final String presentation,
+                final boolean showThinking,
+                final String showToolOutput,
+                final boolean showUsage,
+                final boolean autoOpenBrowser,
+                final List<String> initialPrompt,
+                final Boolean sandbox) {
+            this(
+                    session,
+                    context,
+                    agent,
+                    color,
+                    ascii,
+                    presentation,
+                    showThinking,
+                    showToolOutput,
+                    showUsage,
+                    autoOpenBrowser,
+                    initialPrompt,
+                    sandbox,
+                    "separate");
+        }
 
         /**
          * Convenience constructor for the common case: no prompt injected at startup.
@@ -444,8 +563,8 @@ public class CliCommand implements Runnable {
         frontend.idle();
         shellRegistry.unregister(env());
         disposeRuntime(sessionId, session.runtime());
-        System.out.flush();
-        System.err.flush();
+        stdout.stream().flush();
+        stderr.stream().flush();
         if (LOGGER.isLoggable(Level.FINE)) {
             LOGGER.fine(() -> "[yca-shutdown] cleanup: done in " + (System.nanoTime() - start) / 1_000_000L + " ms");
         }
@@ -641,6 +760,9 @@ public class CliCommand implements Runnable {
         switch (decision) {
             case COMMAND -> slash(text.strip());
             case PROMPT -> {
+                if (!agentSessionService.isResumeAlias(text)) {
+                    SessionPreview.onUserPrompt(configuration, sessionId);
+                }
                 // Already resolved: neither queued prompts nor confirmed slash text are classified again.
                 if (busy) {
                     pendingPrompts.addLast(text);
@@ -1011,7 +1133,28 @@ public class CliCommand implements Runnable {
                             .at(at);
             return user ? speakerLabels.userLabel(captured) : speakerLabels.assistantLabel(captured);
         });
-        frontend.feedbackLabel(at -> speakerLabels.assistantLabel(ctx.at(at)));
+        frontend.eventFeedbackLabel((event, at) -> {
+            final var identity =
+                    switch (event) {
+                        case AgentEvent.SubagentCompleted completed -> completed.identity();
+                        case AgentEvent.SubagentInvocationChanged changed -> changed.identity();
+                        default -> null;
+                    };
+            if (event.subagentId() != null) {
+                if (subagents != null) {
+                    return subagents.transcriptOf(event.subagentId()).feedbackLabel(identity, false, at);
+                }
+                return speakerLabels.assistantLabel(new SpeakerLabels.Ctx(
+                                identity == null ? null : identity.model(),
+                                identity == null ? null : identity.provider(),
+                                identity == null ? null : identity.agent(),
+                                null,
+                                null,
+                                null)
+                        .at(at));
+            }
+            return speakerLabels.assistantLabel(ctx.at(at));
+        });
         transcript.setLabelResolver((identity, user) -> {
             final var ictx =
                     new SpeakerLabels.Ctx(identity.model(), identity.provider(), identity.agent(), null, null, null);
@@ -1080,7 +1223,7 @@ public class CliCommand implements Runnable {
                 return;
             }
             if (sessionId.equals(nextId)) {
-                coordinator.transcript().reset();
+                coordinator.reset();
                 coordinator.transcript().appendTranscript(transcript.markdown("", ""));
                 outcome.applyTo(frontend);
                 return;

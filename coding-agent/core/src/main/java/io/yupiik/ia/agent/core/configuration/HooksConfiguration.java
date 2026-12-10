@@ -25,11 +25,9 @@ public record HooksConfiguration(
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Hook callbacks bound to events. Each registration names an event id (its simple class name,"
-                                + " eg. `ToolUsePreEvent`) and an external program that receives the event JSON on"
-                                + " stdin and may print a decision JSON on stdout. Events documented on the hooks"
-                                + " page; every `yca.hooks` entry is optional and runs concurrently (virtual threads)"
-                                + " with the rest of the pipeline when its event fires.")
+                        "External programs attached to agent events. Each entry selects an event and a program that reads event JSON "
+                                + "and may return a JSON decision. No hooks are registered by default. Hooks run concurrently when their event "
+                                + "fires. See the hooks reference for supported events.")
         List<HookRegistration> hooks) {
 
     /** All callbacks registered for the given event id, in declaration order. */

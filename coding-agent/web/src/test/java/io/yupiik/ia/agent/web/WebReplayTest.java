@@ -20,22 +20,56 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.FeedbackTiming;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.cli.FormatDatePromptHelper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** Replaying a persisted session must restore thought blocks, not only the visible answer. */
 @FusionSupport(modules = WebReplayTest.LabelsModule.class)
 class WebReplayTest {
+    @Test
+    void invocationHistoryOverridesLossyLegacyDeliveryAndIgnoresLateMarkers(@TempDir final Path workdir) {
+        final var delivery = new SubagentDeliveryBus.Delivery("child", "Worker", "partial", false, false);
+        final var messages = List.of(Message.user("work"), Message.user(delivery.message()));
+        final var first = new AgentEvent.SubagentInvocationChanged(
+                "budget_exhausted", 1, true, "partial", "parent", "child", "Worker", workdir);
+        final var continuing = new AgentEvent.SubagentInvocationChanged(
+                "continuing", 2, false, null, "parent", "child", "Worker", workdir);
+        final var exhausted = new AgentEvent.SubagentInvocationChanged(
+                "budget_exhausted", 2, true, "second partial", "parent", "child", "Worker", workdir);
+        for (final var latest : List.of(continuing, exhausted)) {
+            final var events =
+                    WebReplay.replay("parent", messages, null, List.of(first, latest, first, continuing, latest));
+            assertEquals(
+                    List.of("user", "subagent-invocation-changed"),
+                    events.stream().map(WebEventDto::type).toList());
+            assertEquals(WebEventDto.of(latest), events.getLast());
+            assertEquals(2L, events.getLast().data().get("invocation"));
+        }
+        assertEquals("user", messages.getLast().role());
+        assertEquals(delivery.message(), messages.getLast().content());
+    }
+
+    @Test
+    void invocationHistoryIsSessionScopedAndWorksWithoutConversationMessages(@TempDir final Path workdir) {
+        final var marker = new AgentEvent.SubagentInvocationChanged(
+                "continuing", 2, false, null, "parent", "child", "Worker", workdir);
+        assertEquals(List.of(WebEventDto.of(marker)), WebReplay.replay("parent", List.of(), null, List.of(marker)));
+        assertTrue(WebReplay.replay("other", List.of(), null, List.of(marker)).isEmpty());
+    }
+
     public static class LabelsModule extends WebConfigurationTestModule {
         public LabelsModule() {
             super(Map.of(
@@ -102,6 +136,26 @@ class WebReplayTest {
         assertEquals(
                 List.of(new WebEventDto("text-delta", "s1", null, null, digest, Map.of())),
                 WebReplay.replay("s1", List.of(Message.assistant(digest, null))));
+    }
+
+    @Test
+    void deliveryMetadataUsesIntegrationTimeAndChildIdentity(@Fusion final CodingAgentConfiguration configuration) {
+        final var labels =
+                new SpeakerLabels(List.of(new FormatDatePromptHelper(Clock.systemUTC())), configuration, null);
+        final var envelope = new SubagentDeliveryBus.Delivery("child", "Worker", "result", true, false).message();
+        final var child = Message.withIdentity(Message.user(envelope), "child-provider", "child-model", "worker");
+        final var integrated =
+                new Message("user", envelope, null, null, null, FeedbackTiming.stamp(child.others(), "user", 4000));
+        final var dto = WebReplay.replay("parent", List.of(integrated), labels).getFirst();
+        assertEquals(4000L, dto.data().get("startedAt"));
+        assertEquals("child-model", dto.data().get("model"));
+        assertTrue(String.valueOf(dto.data().get("speakerLabel")).contains("child-model"), dto.toString());
+        final var legacy = Message.withIdentity(Message.user(envelope), "parent-provider", "parent-model", "parent");
+        final var legacyDto =
+                WebReplay.replay("parent", List.of(legacy), labels).getFirst();
+        assertEquals(null, legacyDto.data().get("startedAt"));
+        assertTrue(
+                !String.valueOf(legacyDto.data().get("speakerLabel")).contains("parent-model"), legacyDto.toString());
     }
 
     @Test

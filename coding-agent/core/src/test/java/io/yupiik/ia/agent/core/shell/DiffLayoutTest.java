@@ -25,6 +25,156 @@ class DiffLayoutTest {
     private static final String EOF = "\\ No newline at end of file";
 
     @Test
+    void previewKeepsSmallDiffSemanticsIncludingRealLineEndings() {
+        final var samples = List.of("", "\n", "\n\n", "a", "a\n", "a\r\n", "\ufeffa\n", "a\nb\n", "b\na\n");
+        for (final var before : samples) {
+            for (final var after : samples) {
+                assertEquals(DiffLayout.between(before, after), DiffLayout.preview(before, after));
+            }
+        }
+        assertEquals(DiffLayout.between(null, "a"), DiffLayout.preview(null, "a"));
+        assertEquals(List.of("(content unavailable)"), DiffLayout.preview("a", null));
+    }
+
+    @Test
+    void previewTrimsLargeCommonRegionsBeforeComparisonLimits() {
+        final var context = "x".repeat(69);
+        final var prefix = (context + "\n").repeat(2100);
+        final var suffix = (context + "\n").repeat(100);
+        assertTrue(prefix.length() > DiffLayout.MAX_CHARS);
+        assertEquals(
+                List.of(
+                        "@@ -2098,7 +2098,7 @@",
+                        " " + context,
+                        " " + context,
+                        " " + context,
+                        "-old",
+                        "+new",
+                        " " + context,
+                        " " + context,
+                        " " + context),
+                DiffLayout.preview(prefix + "old\n" + suffix, prefix + "new\n" + suffix));
+        assertEquals(
+                List.of(
+                        "@@ -2098,6 +2098,7 @@",
+                        " " + context,
+                        " " + context,
+                        " " + context,
+                        "+inserted",
+                        " " + context,
+                        " " + context,
+                        " " + context),
+                DiffLayout.preview(prefix + suffix, prefix + "inserted\n" + suffix));
+        assertEquals(
+                List.of(
+                        "@@ -2098,7 +2098,6 @@",
+                        " " + context,
+                        " " + context,
+                        " " + context,
+                        "-deleted",
+                        " " + context,
+                        " " + context,
+                        " " + context),
+                DiffLayout.preview(prefix + "deleted\n" + suffix, prefix + suffix));
+        assertEquals(List.of("(diff omitted: content limit)"), DiffLayout.between(prefix, prefix + "new\n"));
+    }
+
+    @Test
+    void previewRetainsOriginalEofCrAndBomAtLargeCoordinates() {
+        final var prefix = "same\n".repeat(3000);
+        assertEquals(
+                List.of("@@ -2998,4 +2998,4 @@", " same", " same", " same", "-last\r", EOF, "+last\r"),
+                DiffLayout.preview(prefix + "last\r", prefix + "last\r\n"));
+        assertEquals(
+                List.of("@@ -1,4 +1,4 @@", "-\ufeffold\r", "+\ufeffnew\r", " same", " same", " same"),
+                DiffLayout.preview("\ufeffold\r\n" + prefix, "\ufeffnew\r\n" + prefix));
+        assertEquals(
+                List.of("@@ -2998,3 +2998,4 @@", " same", " same", " same", "+"),
+                DiffLayout.preview(prefix, prefix + "\n"));
+    }
+
+    @Test
+    void previewBoundsCaptureBeforeIndexingEvenNewlineDenseInput() {
+        final var captured = "\n".repeat(262_144);
+        assertEquals(List.of("(no text changes)"), DiffLayout.preview(captured, captured));
+        assertEquals(
+                List.of("... partial: preview omitted: capture character limit (262144 per side)"),
+                DiffLayout.preview(captured + "x", "new"));
+        assertEquals(
+                List.of("... partial: preview omitted: capture character limit (262144 per side)"),
+                DiffLayout.preview("old", captured + "x"));
+    }
+
+    @Test
+    void previewWorkLimitShowsExactHeadAndTailRatherThanDiffingClippedSnapshots() {
+        final var prefix = "same\n".repeat(2100);
+        final var out = DiffLayout.preview(prefix + "old\n".repeat(2001), prefix + "new\n".repeat(2001));
+        assertEquals(
+                "... partial: changed region exceeds line/work limit (2000 per side)"
+                        + "; exact before/after excerpts only, not a complete diff",
+                out.getFirst());
+        assertTrue(out.contains("... partial before line 2101 (exact)"));
+        assertTrue(out.contains("... partial before: lines 2104-4098 omitted"));
+        assertTrue(out.contains("... partial after line 4101 (exact)"));
+        assertEquals(6, out.stream().filter("-old"::equals).count());
+        assertEquals(6, out.stream().filter("+new"::equals).count());
+        assertTrue(out.stream().noneMatch(it -> it.startsWith("@@")));
+        assertTrue(out.size() <= DiffLayout.MAX_OUTPUT_LINES);
+        assertTrue(DiffLayout.split(out).stream().anyMatch(row -> row.metadata().startsWith("... partial:")));
+        final var atLimit = DiffLayout.preview("old\n".repeat(2000), "new\n".repeat(2000));
+        assertEquals(DiffLayout.between("old\n".repeat(2000), "new\n".repeat(2000)), atLimit);
+        assertTrue(atLimit.contains("... deletions truncated"));
+        assertTrue(atLimit.contains("... additions truncated"));
+    }
+
+    @Test
+    void previewCharacterLimitNeverInventsAnEofForClippedLines() {
+        final var longLine = "x".repeat(DiffLayout.MAX_CHARS + 1);
+        final var out = DiffLayout.preview("head\r\n" + longLine + "\ntail", "new\r\nshort\nend\n");
+        assertEquals(
+                "... partial: changed region exceeds character limit (131072 per side)"
+                        + "; exact before/after excerpts only, not a complete diff",
+                out.getFirst());
+        assertTrue(out.contains("-head\r"));
+        assertTrue(out.contains("... partial before line 2 omitted: excerpt character limit"));
+        assertTrue(out.contains("-tail"));
+        assertTrue(out.contains("+end"));
+        assertEquals(1, out.stream().filter(EOF::equals).count());
+        assertTrue(out.stream().noneMatch(it -> it.startsWith("@@")));
+        assertTrue(out.stream().noneMatch(it -> it.startsWith("-x")));
+    }
+
+    @Test
+    void previewPartialCreationDeletionAndCombinedLimitsRemainExplicit() {
+        final var text = "x".repeat(70) + "\n";
+        final var captured = text.repeat(2001);
+        final var creation = DiffLayout.preview(null, captured);
+        assertTrue(creation.getFirst().contains("line/work limit (2000 per side) and character limit"));
+        assertTrue(creation.contains("... partial before: no lines in changed region"));
+        assertTrue(creation.contains("+" + text.stripTrailing()));
+        final var deletion = DiffLayout.preview(captured, "");
+        assertTrue(deletion.contains("... partial after: no lines in changed region"));
+        assertTrue(deletion.contains("-" + text.stripTrailing()));
+        assertTrue(creation.size() <= DiffLayout.MAX_OUTPUT_LINES);
+        assertTrue(deletion.size() <= DiffLayout.MAX_OUTPUT_LINES);
+    }
+
+    @Test
+    void previewRetainsExplicitOutputTruncationForLargeFilesWithManyChanges() {
+        final var prefix = "same\n".repeat(3000);
+        final var before = new StringBuilder(prefix);
+        final var after = new StringBuilder(prefix);
+        for (var i = 0; i < 100; i++) {
+            before.append("old\n").append("context\n".repeat(7));
+            after.append("new\n").append("context\n".repeat(7));
+        }
+        final var out = DiffLayout.preview(before.toString(), after.toString());
+        assertTrue(out.size() <= DiffLayout.MAX_OUTPUT_LINES);
+        assertEquals("... diff truncated", out.getLast());
+        assertEquals("@@ -2998,7 +2998,7 @@", out.getFirst());
+    }
+
+    @Test
     void surroundingInsertionsAndDeletionsKeepTheMiddleUnchanged() {
         assertEquals(
                 List.of("@@ -1,3 +1,5 @@", "+before", " a", " b", " c", "+after"),

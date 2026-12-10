@@ -14,7 +14,7 @@ public record SandboxHelperConfiguration(
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Absolute trusted native sandbox-helper executable. Empty uses the embedded JVM helper for"
-                                + " Java YCA, or a sibling sandbox-helper binary for native YCA. See"
-                                + " link:/yupiik-ai/coding-agent/sandboxing/helper.html[Sandbox helper].")
+                        "Absolute path to a trusted native helper executable. Leave blank to use the embedded helper in Java YCA or the "
+                                + "sibling `sandbox-helper` binary in native YCA. See link:/yupiik-ai/coding-agent/sandboxing/helper.html[Sandbox "
+                                + "helper].")
         String executable) {}

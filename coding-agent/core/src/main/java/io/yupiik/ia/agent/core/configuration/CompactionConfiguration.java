@@ -22,76 +22,62 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record CompactionConfiguration(
         @Property(
                 defaultValue = "true",
-                documentation = "Automatically compact the context when the threshold is reached.")
+                documentation =
+                        "Automatically make room in conversation history when usage reaches the compaction threshold. On by default.")
         boolean enabled,
 
         @Property(
                 defaultValue = "0",
                 documentation =
-                        "Legacy compaction trigger as a percentage of the usable window; 0 (default) uses the opencode-style buffer trigger instead (window minus max(buffer.percent, buffer.minTokens)). Set to a positive value to restore the historical percentage trigger.")
+                        "Percentage of the usable context window at which automatic compaction starts. `0` (default) instead starts "
+                                + "compaction based on reserved headroom, as configured in `buffer`.")
         int thresholdPercent,
 
-        @Property(
-                documentation =
-                        "Buffer-mode trigger knobs (percent, minTokens and safetyPercent cap). See {@link BufferConfiguration}.")
+        @Property(documentation = "How much room to reserve in the context window when calculating when to compact.")
         BufferConfiguration buffer,
 
         @Property(
                 documentation =
-                        "Automatic-compaction gate budgets (maxAttempts, maxDurationMs). See {@link GateConfiguration}.")
+                        "How long YCA tries automatic compaction before pausing a turn and asking you to intervene.")
         GateConfiguration gate,
 
         @Property(
                 documentation =
-                        "Verbatim recent-tail knobs of compaction (budgetTokens, toolArgumentsCapChars, overflowSpliceChars). See {@link TailConfiguration}.")
+                        "How much recent history to keep verbatim and how to shorten it if it still does not fit.")
         TailConfiguration tail,
 
         @Property(
                 documentation =
-                        "Summarizer input-cap knobs (chunkChars, minChunkChars, digestChars, toolOutputChars). See {@link SummarizerConfiguration}.")
+                        "How much history and tool output to send in each request to the model that summarizes older messages.")
         SummarizerConfiguration summarizer,
 
         @Property(
                 documentation =
-                        "Speculative compaction knobs (policy, startPercent). See {@link SpeculativeConfiguration}.")
+                        "Whether to start preparing a summary in the background before the compaction threshold is reached.")
         SpeculativeConfiguration speculative,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "When a compaction summarizer call exhausts all its retries on a transient 5xx/network failure, "
-                                + "retry the summarizer once on the provider's main (conversation) model before giving up "
-                                + "and skipping the compaction. Off by default because the main model is usually costlier; "
-                                + "a per-provider compaction.fallbackToMainModel value overrides this global default.")
+                        "Retry once with the conversation model if the summarizer runs out of retries for network or server errors "
+                                + "(HTTP 5xx). Off by default because the conversation model may cost more. A provider can override this setting.")
         boolean fallbackToMainModel,
 
         @Property(
                 defaultValue = "2",
                 documentation =
-                        "Retry budget of the compaction summarizer (the coordinator-owned retry loop). Scoped: this "
-                                + "value feeds the compaction retries only; conversation requests keep yca.llm.retriesMaxAttempts. "
-                                + "Because the coordinator is the single retry authority (the resilience wrapper skips its "
-                                + "own retry loop for summarizer calls), this is the only retry budget compaction pays. "
-                                + "The default of 2 means one initial attempt plus one transient retry per chunk (a larger "
-                                + "value is a per-operation multiple but still costs one call per attempt); context-sizing "
-                                + "failures are recovered by the chunk-halving restart, not by this budget. "
-                                + "A per-provider compaction.retriesMaxAttempts overrides it; must be >= 1.")
+                        "Model attempts per chunk of history, including the first request. Defaults to 2 (one request and one retry for "
+                                + "temporary failures). Must be at least 1. This is separate from `yca.llm.retriesMaxAttempts`; oversized inputs "
+                                + "are retried with smaller chunks instead. A provider can override this setting.")
         int retriesMaxAttempts,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.CompactionLlmMode.LLM",
                 documentation =
-                        "Compaction LLM mode: \"llm\" (default) uses the LLM summarizer (backgroundModelOverrides.compact, "
-                                + "then yca.model.compact, then the session model) to fold old messages into a digest; "
-                                + "\"no_llm\" never calls an LLM for compaction - automatic, gate, overflow and manual "
-                                + "compactions all run only local strategies (prune, tool-output splice/spill, "
-                                + "dedup/supersede/purge when enabled), so a session never pays a summarizer call. The "
-                                + "local cascade still targets the same compaction trigger and the gate/overflow safety "
-                                + "nets keep working, but history is spliced instead of folded into a digest and grows "
-                                + "monotonically - the right trade for large-window providers that want zero background "
-                                + "spend. \"auto\" resolves to \"llm\". yca.compaction.enabled=false still wins over "
-                                + "this flag. A per-provider providers.<id>.compaction.mode of \"llm\"/\"no_llm\" "
-                                + "overrides this global; \"auto\" (the per-provider default) inherits it.")
+                        "`llm` (default) uses a model to summarize older history. `no_llm` only shortens history locally, preserving "
+                                + "protection rules and safety limits but producing no summary; it applies to automatic and manual compaction, "
+                                + "including recovery from overflow. Global `auto` means `llm`; provider-level `auto` inherits the global mode. "
+                                + "An explicit provider mode overrides it. This setting does not re-enable disabled automatic compaction.")
         CompactionLlmMode mode) {
 
     /** The effective buffer-mode knobs, or the defaults when unset. */

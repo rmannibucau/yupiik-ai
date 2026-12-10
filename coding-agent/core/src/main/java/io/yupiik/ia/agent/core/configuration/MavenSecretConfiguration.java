@@ -28,39 +28,30 @@ public record MavenSecretConfiguration(
         @Property(
                 defaultValue = "\"~/.m2/settings.xml\"",
                 documentation =
-                        "Path to the Maven settings file to scan for secret values. Encrypted credentials (Maven 4 "
-                                + "{[...]base64} and legacy {base64}), any server password/keystore passphrase, the "
-                                + "values of matching <profile><properties> entries and the credential part of "
-                                + "matching server <httpHeaders> are treated as secrets and redacted on the wire. "
-                                + "'~' expands to the user home.")
+                        "Maven settings file to scan for credentials, including server passwords, keystore passphrases, encrypted "
+                                + "credentials, and selected profile properties and HTTP header values. Defaults to `~/.m2/settings.xml`; `~` "
+                                + "expands to the user home.")
         String settings,
 
         @Property(
                 defaultValue = "\"~/.m2/settings-security4.xml\"",
                 documentation =
-                        "Path to the Maven settings-security file (Maven 4: settings-security4.xml). Its master "
-                                + "dispatcher config (source + cipher) lets a MavenSecretService decrypt the real value "
-                                + "so the decrypted plaintext is also redacted; the encrypted ciphertext is always "
-                                + "redacted regardless. Maven 3 legacy settings-security.xml is detected for the "
-                                + "ciphertext, not decrypted.")
+                        "Maven 4 security settings used to recognize decrypted credentials as well as their encrypted form. Defaults to "
+                                + "`~/.m2/settings-security4.xml`. Maven 3 legacy credentials are recognized in encrypted form only.")
         String masterSecret,
 
         @Property(
                 defaultValue = "java.util.List.of(\"gpg.keyname\")",
                 documentation =
-                        "Explicit <profile><properties> property keys whose value is always treated as a secret and "
-                                + "redacted on the wire, whatever the key name looks like (e.g. \"gpg.keyname\" - a GPG "
-                                + "key fingerprint stored as a build property). Keys are matched case-insensitively "
-                                + "against the XML element name. Empty/absent uses this default.")
+                        "Exact Maven profile property names whose values should be treated as secrets, ignoring case. Omit or leave "
+                                + "empty to use `gpg.keyname`.")
         List<String> profilePropertyNames,
 
         @Property(
                 defaultValue = "java.util.List.of(\"PASSWORD\", \"PASSWD\", \"PASSPHRASE\", \"SECRET\", \"TOKEN\", "
                         + "\"APIKEY\", \"CREDENTIAL\", \"PRIVATEKEY\", \"KEY\", \"CIPHER\")",
                 documentation =
-                        "Secret tokens: a <profile><properties> property key (lower-cased, separators stripped) that "
-                                + "contains any of these is treated as secret and its value redacted (e.g. "
-                                + "\"gpg.passphrase\" contains PASSPHRASE; \"settings.password\" contains PASSWORD). "
-                                + "Only the value is harvested; the key name itself is left alone. Empty/absent uses "
-                                + "this default.")
+                        "Keywords that identify secret Maven profile properties. Matching ignores case and separators; for example, "
+                                + "`gpg.passphrase` matches `PASSPHRASE`. Only the value is masked. Omit or leave empty to keep the built-in "
+                                + "keyword list.")
         List<String> profilePropertyKeywords) {}

@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.MemoryExtractor;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -46,6 +47,8 @@ import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.*;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import java.io.*;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -263,7 +266,8 @@ class SessionLifecycleTest {
                     optionSupport.configuration,
                     null,
                     null,
-                    optionSupport.commandOptions);
+                    optionSupport.commandOptions,
+                    new Stderr(new PrintStream(OutputStream.nullOutputStream())));
             reader = Thread.ofVirtual().start(() -> {
                 try {
                     server.run(input, output, ChatSettings.EMPTY);

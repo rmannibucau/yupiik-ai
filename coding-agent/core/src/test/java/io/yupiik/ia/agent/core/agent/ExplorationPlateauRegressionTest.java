@@ -53,7 +53,7 @@ import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -222,6 +222,11 @@ class ExplorationPlateauRegressionTest {
             tools.addAll(extraTools);
             final var registry = new ToolRegistry(null) {
                 @Override
+                public List<EmbeddedTool> tools() {
+                    return List.copyOf(tools);
+                }
+
+                @Override
                 public List<Tool> toWireTools(final Path workdir) {
                     return toWireTools(workdir, tool -> true);
                 }
@@ -252,6 +257,7 @@ class ExplorationPlateauRegressionTest {
             final var permissions = new PermissionService(config, (config).resolveWorkingDir());
             permissions.setMode(AgentMode.BUILD);
             final var loop = new AgentLoop(
+                    new SubagentDeliveryBus(),
                     client,
                     registry,
                     executions,

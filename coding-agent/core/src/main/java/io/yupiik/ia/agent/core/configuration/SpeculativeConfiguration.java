@@ -30,21 +30,18 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record SpeculativeConfiguration(
         @Property(
                 defaultValue = "\"off\"",
-                documentation = "Speculative compaction policy: 'off' (default) keeps the synchronous compaction; "
-                        + "'concurrent' lets a background summarizer request compute a compaction "
-                        + "candidate before the trigger while foreground inference continues. Only opt in "
-                        + "when the effective provider/model routing accepts overlapping requests (a "
-                        + "single-slot local server cannot). History is still only ever replaced by the "
-                        + "foreground checkpoint, and a failed speculation never touches it.")
+                documentation =
+                        "`off` (default) waits until compaction is needed. `concurrent` starts preparing a summary in the background "
+                                + "while the model continues work; use it only if the selected provider and models can handle overlapping "
+                                + "requests. A failed background request does not replace history.")
         String policy,
 
         @Property(
                 defaultValue = "80",
                 documentation =
-                        "Percentage of the automatic compaction trigger at which speculative compaction launches "
-                                + "(policy=concurrent only); must stay between 1 and 99. Example: with a "
-                                + "100k-token trigger and 80, the background summary starts around 80k estimated "
-                                + "tokens.")
+                        "Percentage of the automatic compaction threshold at which background summarization starts when "
+                                + "`policy=concurrent`. Defaults to 80 and accepts 1-99. For example, 80 starts at about 80,000 tokens for a "
+                                + "100,000-token threshold.")
         Integer startPercent) {
 
     /** Default speculative policy (off). */

@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.session;
 
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.llm.Message;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -66,10 +67,15 @@ public interface SessionStore {
         return List.of();
     }
 
+    /** Latest display-only invocation marker per child. Never part of provider history. */
+    default List<AgentEvent.SubagentInvocationChanged> subagentInvocations(final String id) {
+        return List.of();
+    }
+
     /**
      * Loads only the {@code count} most recent messages of a session (tail-first), used by
      * paginated replay (the web transcript loads earlier history in slices). File-backed
-     * implementations read only the last lines; the default falls back to a full load so
+     * implementations stream message entries, skipping event-only metadata; the default falls back to a full load so
      * in-memory/subagent stores behave identically.
      *
      * @param id    the session ID
@@ -86,7 +92,7 @@ public interface SessionStore {
 
     /**
      * Total number of persisted messages of a session (used by the web transcript pagination
-     * to report how much older history remains). File-backed implementations count lines;
+     * to report how much older history remains). File-backed implementations count message entries;
      * the default falls back to a full load.
      *
      * @param id the session ID
@@ -121,8 +127,27 @@ public interface SessionStore {
      */
     default void delete(String id) {}
 
+    /** Returns only the explicitly stored generated/manual title, or an empty string (no fallback). */
+    default String title(final String id) {
+        return "";
+    }
+
     /**
-     * Returns a one-line summary of the session (first user prompt).
+     * Stores a title separately from conversation history, only if the session still exists.
+     * A null or blank title clears it. Unsupported stores do nothing.
+     */
+    default void title(final String id, final String title) {}
+    /**
+     * Atomically stores a nonblank title only if the session exists and has no explicit title.
+     *
+     * @return true only when the title was stored; unsupported stores return false
+     */
+    default boolean titleIfAbsent(final String id, final String title) {
+        return false;
+    }
+
+    /**
+     * Returns the explicit title, falling back to the first user prompt's first line.
      *
      * @param id the session ID
      * @return the summary, or empty string

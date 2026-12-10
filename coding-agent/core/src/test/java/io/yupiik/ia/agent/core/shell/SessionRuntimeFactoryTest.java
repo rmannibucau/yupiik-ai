@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.session.SessionStore;
@@ -137,11 +138,31 @@ class SessionRuntimeFactoryTest {
 
     private static SessionRuntimeFactory factory(final CodingAgentConfiguration config, final SessionStore store) {
         return new SessionRuntimeFactory(
-                null, null, null, config, null, store, null, null, null, null, null, null, null, null, null, null, null,
+                new SubagentDeliveryBus(),
+                null,
+                null,
+                null,
+                config,
+                null,
+                store,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
                 null, // backoff sleeper
-                null, null, // memory production policy
+                null,
+                null, // memory production policy
                 null, // quota store
-                null, null, null);
+                null,
+                null,
+                null);
     }
 
     public static class StaleRecordedMarkerFallsBackToTheConfiguredWorkdirScenarioModule

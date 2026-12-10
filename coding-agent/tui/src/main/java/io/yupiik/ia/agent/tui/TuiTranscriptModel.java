@@ -117,6 +117,35 @@ public class TuiTranscriptModel extends ConversationTranscript {
     public record TurnSegment(String text, boolean user, boolean labelled, String label) {}
 
     /**
+     * Projects only explicit reasoning continuations, never adjacent same-label turns.
+     * An open seam is the live reasoning tail; hiding it must not insert paragraph padding
+     * between the answer bytes on either side. Shown thinking keeps its original chronology.
+     */
+    public static List<Region> displayRegions(final String markdown, final boolean showThinking) {
+        final var projected = new StringBuilder(markdown.length());
+        var from = 0;
+        while (from < markdown.length()) {
+            final var begin = markdown.indexOf(CONTINUATION_BEGIN, from);
+            if (begin < 0) {
+                projected.append(markdown, from, markdown.length());
+                break;
+            }
+            projected.append(markdown, from, begin);
+            final var body = begin + CONTINUATION_BEGIN.length();
+            final var end = markdown.indexOf(CONTINUATION_END, body);
+            final var thought = markdown.indexOf(THOUGHT_BEGIN, body);
+            if (showThinking && thought >= 0 && (end < 0 || thought < end)) {
+                projected.append(markdown, body, end < 0 ? markdown.length() : end);
+            }
+            from = end < 0 ? markdown.length() : end + CONTINUATION_END.length();
+        }
+        final var regions = regions(projected.toString());
+        return showThinking
+                ? regions
+                : regions.stream().filter(region -> !region.thought()).toList();
+    }
+
+    /**
      * Splits plain transcript markdown into speaker turns. A line holding nothing but a
      * {@code **<userLabel>**} or {@code **<assistantLabel>**} heading opens a new segment
      * ({@code user} tells them apart) and marks it {@code labelled}. The heading is the
@@ -149,18 +178,22 @@ public class TuiTranscriptModel extends ConversationTranscript {
         var labelled = false;
         for (var i = 0; i < lines.length; i++) {
             final var speaker = lines[i].strip();
-            final var isUser = markerMatches(speaker, userMarker);
-            final var isAssistant = markerMatches(speaker, assistantMarker);
+            final var report = i > 0
+                    && ConversationTranscript.ASSISTANT_REPORT_BEGIN.equals(lines[i - 1].strip())
+                    && speaker.startsWith("**")
+                    && speaker.endsWith("**");
+            final var isUser = !report && markerMatches(speaker, userMarker);
+            final var isAssistant = report || markerMatches(speaker, assistantMarker);
             if (!isUser && !isAssistant) {
                 continue;
             }
             // the thematic break introducing this heading is chrome for the same boundary,
             // never content: look back over the blank lines that pad it and drop it
-            var last = i - 1;
+            var last = i - (report ? 2 : 1);
             while (last >= start && lines[last].isBlank()) {
                 last--;
             }
-            var from = last >= start && "---".equals(lines[last].strip()) ? last : i;
+            var from = last >= start && "---".equals(lines[last].strip()) ? last : i - (report ? 1 : 0);
             // trailing padding would render as rail-only rows just above the next header
             while (from > start && lines[from - 1].isBlank()) {
                 from--;

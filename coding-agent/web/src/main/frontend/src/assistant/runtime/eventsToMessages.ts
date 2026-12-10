@@ -27,7 +27,7 @@ function statusFor(block: Block): ThreadMessageLike['status'] {
       return { type: 'incomplete', reason: 'error' };
     }
   } else if (block.kind === 'subagent') {
-    if (block.state === 'running') {
+    if (block.state === 'running' || block.state === 'continuing') {
       return { type: 'running' };
     }
     if (block.state === 'failed') {

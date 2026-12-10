@@ -19,18 +19,24 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
+import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.httpserver.jre.JreHttpServer;
 import io.yupiik.fusion.httpserver.jre.JreHttpServerConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.jsonrpc.JsonRpcEndpoint;
 import io.yupiik.fusion.jsonrpc.JsonRpcHandler;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.util.OpenBrowser;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * {@code yca web} command: starts the Tomcat-free HTTP server (the JRE adapter)
@@ -50,11 +56,15 @@ public class WebCommand implements Runnable, AutoCloseable {
     private final JsonRpcHandler jsonRpc;
     private final JsonMapper mapper;
     private final ScheduledExecutorService scheduler;
+    private final Optional<WebServerCustomization> customization;
 
-    private JreHttpServer server;
+    private volatile JreHttpServer server;
+    private ScheduledFuture<?> ping;
+    private final ReentrantLock lifecycle = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private final McpManager mcpManager;
+    private final Stdout stdout;
 
     public WebCommand(
             final WebConf conf,
@@ -64,7 +74,11 @@ public class WebCommand implements Runnable, AutoCloseable {
             final JsonRpcHandler jsonRpc,
             final JsonMapper mapper,
             final ScheduledExecutorService scheduler,
-            final McpManager mcpManager) {
+            final McpManager mcpManager,
+            final WebServerCustomization.Selection customization,
+            final Stdout stdout) {
+        this.stdout = stdout;
+        this.customization = customization.customization();
         this.mcpManager = mcpManager;
         this.conf = conf;
         this.broker = broker;
@@ -77,53 +91,85 @@ public class WebCommand implements Runnable, AutoCloseable {
 
     @Override
     public void run() {
-        sessionManager.sandboxOverride(conf.sandbox());
-        mcpManager.start();
-        // publish the sessions the user asked to restore OOTB; the frontend reads them (sessions.restore)
-        // on boot and opens a tab for each, so `yca web --session a --session b` restores those tabs.
-        restoreSessions.sessions(conf.session());
-        final var endpoints = List.of(
-                new JsonRpcEndpoint(jsonRpc, mapper, "/api/rpc", true),
-                new SseExchangeHandler(
-                        broker, sessionManager::snapshotFor, conf.windowBlocks(), sessionManager::subscribe),
-                new StaticAssetsExchangeHandler());
-        // when access logging is enabled the logger becomes the single dispatcher in front of the
-        // real endpoints: it replicates the JRE matching and logs one CLF line per request
-        final List<Endpoint> served = conf.accessLogEnabled() ? List.of(new JreAccessLogger(endpoints)) : endpoints;
-        final var http = new JreHttpServer(
-                new JreHttpServerConfiguration(conf.host(), conf.port(), conf.virtualThreads()), served);
-        this.server = http;
-        http.start();
-
-        startPing();
-        if (conf.openBrowser()) {
-            openBrowser("http://" + http.configuration().host() + ":" + http.port() + "/");
-        }
-        System.out.println("web UI listening on http://" + http.configuration().host() + ":" + http.port() + "/");
-        // The web command must unblock its own await() on shutdown. CliAwaiter creates the command
-        // instance via its own try-with-resources Instance (not a container-managed bean), so the
-        // container closure triggered by fusion.launcher.useHook does not reach this instance: only
-        // this hook (which calls close(), idempotent) stops the server and lets run() return.
-        final var hook = new Thread(this::close, "yca-web-shutdown");
-        Runtime.getRuntime().addShutdownHook(hook);
+        Thread hook = null;
         try {
-            http.await();
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } finally {
+            final JreHttpServer http;
+            lifecycle.lock();
             try {
-                Runtime.getRuntime().removeShutdownHook(hook);
-            } catch (final IllegalStateException ignored) {
-                // JVM already shutting down
+                if (closed.get() || server != null) {
+                    throw new IllegalStateException("Web command is already started or closed");
+                }
+                customization.ifPresent(it -> it.validate(conf));
+                sessionManager.sandboxOverride(conf.sandbox());
+                mcpManager.start();
+                // publish the sessions the user asked to restore OOTB; the frontend reads them (sessions.restore)
+                // on boot and opens a tab for each, so `yca web --session a --session b` restores those tabs.
+                restoreSessions.sessions(conf.session());
+                final var endpoints = new ArrayList<Endpoint>(List.of(
+                        new JsonRpcEndpoint(jsonRpc, mapper, "/api/rpc", true),
+                        new SseExchangeHandler(
+                                broker, sessionManager::snapshotFor, conf.windowBlocks(), sessionManager::subscribe),
+                        new StaticAssetsExchangeHandler(conf.host())));
+                customization.ifPresent(it -> endpoints.addAll(it.endpoints()));
+                // when access logging is enabled the logger becomes the single dispatcher in front of the
+                // real endpoints: it replicates the JRE matching and logs one CLF line per request
+                final var dispatcher =
+                        new WebEndpointDispatcher(endpoints, conf.host(), customization, () -> server.port());
+                final List<Endpoint> served = conf.accessLogEnabled()
+                        ? List.of(new JreAccessLogger(
+                                List.of(dispatcher),
+                                customization
+                                        .map(WebServerCustomization::includeQueryInAccessLog)
+                                        .orElse(true)))
+                        : List.of(dispatcher);
+                http = new JreHttpServer(
+                        new JreHttpServerConfiguration(conf.host(), conf.port(), conf.virtualThreads()), served);
+                this.server = http;
+                http.start();
+
+                startPing();
+                if (conf.openBrowser()) {
+                    openBrowser("http://" + http.configuration().host() + ":" + http.port() + "/");
+                }
+                stdout.stream()
+                        .println("web UI listening on http://"
+                                + http.configuration().host() + ":" + http.port() + "/");
+                // The web command must unblock its own await() on shutdown. CliAwaiter creates the command
+                // instance via its own try-with-resources Instance (not a container-managed bean), so the
+                // container closure triggered by fusion.launcher.useHook does not reach this instance: only
+                // this hook (which calls close(), idempotent) stops the server and lets run() return.
+                hook = new Thread(this::close, "yca-web-shutdown");
+                Runtime.getRuntime().addShutdownHook(hook);
+            } finally {
+                lifecycle.unlock();
             }
-            // ensure the container bean side (sessions, broker) is released even if this instance
-            // is not the container-managed one
-            sessionManager.close();
+            try {
+                http.await();
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        } catch (final RuntimeException | Error failure) {
+            try {
+                close();
+            } catch (final RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        } finally {
+            if (hook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(hook);
+                } catch (final IllegalStateException ignored) {
+                    // JVM already shutting down
+                }
+            }
+            close();
         }
     }
 
     private void startPing() {
-        scheduler.scheduleAtFixedRate(() -> broker.broadcastAll(SseBroker.pingFrame()), 15, 15, TimeUnit.SECONDS);
+        ping = scheduler.scheduleAtFixedRate(
+                () -> broker.broadcastAll(SseBroker.pingFrame()), 15, 15, TimeUnit.SECONDS);
     }
 
     private static void openBrowser(final String url) {
@@ -131,21 +177,41 @@ public class WebCommand implements Runnable, AutoCloseable {
     }
 
     @Override
+    @Destroy
     public void close() {
-        // fusion's container also calls close() on @DefaultScoped AutoCloseable beans when the
-        // container closes (after CliLauncher.await returns), while the shutdown hook below calls
-        // it first on Ctrl+C: make it idempotent so closing twice is harmless.
-        if (closed.compareAndSet(false, true)) {
-            // release every SSE exchange FIRST: JreHttpServer.close() -> stop(grace) waits briefly
-            // for in-flight requests; a parked SSE subscriber is completed here so a graceful SSE
-            // stream is closed cleanly, and any truly-stuck exchange is aborted by the same bounded
-            // grace instead of hanging the shutdown hook on Ctrl+C.
-            broker.close();
-            final var http = server;
-            if (http != null) {
-                http.close(); // unblocks await() and frees the port
+        final JreHttpServer http;
+        final ScheduledFuture<?> heartbeat;
+        lifecycle.lock();
+        try {
+            if (!closed.compareAndSet(false, true)) {
+                return;
             }
-            sessionManager.close();
+            http = server;
+            heartbeat = ping;
+            ping = null;
+        } finally {
+            lifecycle.unlock();
+        }
+        try {
+            if (heartbeat != null) {
+                heartbeat.cancel(false);
+            }
+        } finally {
+            try {
+                // release every SSE exchange FIRST: JreHttpServer.close() -> stop(grace) waits briefly
+                // for in-flight requests; a parked SSE subscriber is completed here so a graceful SSE
+                // stream is closed cleanly, and any truly-stuck exchange is aborted by the same bounded
+                // grace instead of hanging the shutdown hook on Ctrl+C.
+                broker.close();
+            } finally {
+                try {
+                    if (http != null) {
+                        http.close(); // unblocks await() and frees the port
+                    }
+                } finally {
+                    sessionManager.close();
+                }
+            }
         }
     }
 

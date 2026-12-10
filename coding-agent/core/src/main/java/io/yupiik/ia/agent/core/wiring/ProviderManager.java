@@ -435,6 +435,34 @@ public class ProviderManager {
     }
 
     /**
+     * The routable title model reference, or null when the effective provider has not explicitly
+     * opted in with a concrete {@code backgroundModelOverrides.title.name}. No global fallback.
+     */
+    public String resolvedTitle(final ChatSettings settings) {
+        final var tuning = resolvedTitleTuning(settings);
+        if (tuning == null) {
+            return null;
+        }
+        final var name = modelName(tuning);
+        final var override = settings == null ? null : settings.providerId();
+        final var id = override == null || override.isBlank() ? currentProviderId() : providerIdOf(provider(override));
+        return name.startsWith("$") ? name : "$" + id + "/" + name;
+    }
+
+    /** Title tuning only when the effective provider explicitly enables a concrete title model. */
+    public ModelVariantConfiguration resolvedTitleTuning(final ChatSettings settings) {
+        if (configuration == null) {
+            return null;
+        }
+        final var override = settings == null ? null : settings.providerId();
+        final var provider = override == null || override.isBlank() ? current() : provider(override);
+        final var overrides = provider == null ? null : provider.backgroundModelOverrides();
+        final var title = overrides == null ? null : overrides.title();
+        final var name = modelName(title);
+        return name == null || ProviderConfiguration.isInheritKeyword(name) ? null : title;
+    }
+
+    /**
      * True when the memory background model resolves to the same effective model id as the
      * session's main model. When the models are identical, extraction is as expensive as a
      * main-turn call, so the AUTO memory mode picks the LAZY (rare) extraction regime; a
@@ -468,6 +496,9 @@ public class ProviderManager {
      * configured for the path and it falls back to the provider default).
      */
     public ModelVariantConfiguration resolvedBackgroundTuning(final ChatSettings settings, final String path) {
+        if ("title".equals(path)) {
+            return resolvedTitleTuning(settings);
+        }
         final var override = settings == null ? null : settings.providerId();
         final var provider = provider(override == null || override.isBlank() ? currentProviderId() : override);
         final var overrides = provider == null ? null : provider.backgroundModelOverrides();

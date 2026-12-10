@@ -34,33 +34,27 @@ import java.util.List;
 public record HookRegistration(
         @Property(
                 required = true,
-                documentation = "Event id this callback is bound to — the simple class name of the event, eg. "
-                        + "`ToolUsePreEvent`, `UserPromptSubmit`, `PostToolUse`. A callback executes only"
-                        + " when this event fires.")
+                documentation =
+                        "Event that triggers this hook. Use the event class name without its package, such as `ToolUsePreEvent`, "
+                                + "`UserPromptSubmit`, or `PostToolUse`.")
         String event,
 
         @Property(
                 required = true,
                 documentation =
-                        "External program (and arguments) run for the event. A `List<String>`; the CLI form splits on"
-                                + " the default separator `,` (eg. `node,.yca/hooks/pre.js`). When a separator appears"
-                                + " inside an argument, override it with the fusion `sep=` prefix (single character,"
-                                + " eg. `sep=|cmd|node|.yca/hooks/pre.js`) so the program name and its arguments are not"
-                                + " mis-split. The event JSON is piped on stdin; a non-empty valid JSON on stdout is the"
-                                + " ack.")
+                        "Program followed by its arguments. The CLI separates entries with commas, as in `node,.yca/hooks/pre.js`. If "
+                                + "an argument contains a comma, choose another separator, as in `sep=|cmd|node|.yca/hooks/pre.js`. The program "
+                                + "reads event JSON from standard input and can acknowledge it with a nonempty JSON response on standard output.")
         List<String> command,
 
-        @Property(
-                documentation = "Working directory for the callback process; defaults to the agent process directory. "
-                        + "Set it to root the callback (eg. a repository-local hook script) in a specific "
-                        + "directory.")
+        @Property(documentation = "Working directory for the hook program. Defaults to the agent process directory.")
         String dir,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Timeout in seconds for this callback; `<= 0` inherits the triggering event's own budget"
-                                + " (eg. a bash command's `timeout_seconds`). On timeout the callback raises an error.")
+                        "Maximum runtime in seconds. `-1` (default) or any value at or below `0` uses the triggering event's time "
+                                + "limit. A timed-out hook reports an error.")
         int timeoutSeconds) {
 
     /** A normalized copy with a blank timeout meaning "inherit". */

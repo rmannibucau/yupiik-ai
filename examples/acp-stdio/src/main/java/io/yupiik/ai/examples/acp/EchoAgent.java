@@ -7,6 +7,7 @@ import io.yupiik.ai.acp.server.AcpConnection;
 import io.yupiik.fusion.framework.api.main.Awaiter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Map;
@@ -15,9 +16,11 @@ import java.util.Map;
 @DefaultScoped
 public class EchoAgent implements Awaiter {
     private final JsonMapper mapper;
+    private final Stdout stdout;
 
-    public EchoAgent(final JsonMapper mapper) {
+    public EchoAgent(final JsonMapper mapper, final Stdout stdout) {
         this.mapper = mapper;
+        this.stdout = stdout;
     }
 
     @Override
@@ -26,7 +29,7 @@ public class EchoAgent implements Awaiter {
                 .orElseThrow()
                 .serializeNulls()
                 .build()) {
-            final var connection = new AcpConnection(mapper, nulls, System.out, () -> true);
+            final var connection = new AcpConnection(mapper, nulls, stdout.stream(), () -> true);
             connection.read(System.in, () -> false, message -> {
                 if (message.id() == null) {
                     return;

@@ -204,7 +204,7 @@ public class CodeResolveTool implements EmbeddedTool {
         final var sb = new StringBuilder();
         int graphHits = 0;
         if (graphLive()) {
-            graphHits = appendGraph(sb, symbol, relation, edgeTypes, depth, max, root);
+            graphHits = appendGraph(sb, symbol, relation, edgeTypes, depth, max, codeGraph.queryIndex(root));
         }
         if (knowledgeLive(root)
                 && (alwaysSuggestKnowledge() || graphHits == 0 || (artifact != null && !artifact.isBlank()))) {
@@ -221,15 +221,32 @@ public class CodeResolveTool implements EmbeddedTool {
     /**
      * Append the graph relation trace for {@code symbol}. Returns the number of distinct symbols found.
      */
-    private int appendGraph(
+    static ToolResult resolveTaskGraph(final Map<String, Object> args, final CodeGraphIndex index) {
+        final var symbol = arg(args, "symbol");
+        if (symbol == null || symbol.isBlank() || symbol.length() > 1024) {
+            return ToolResult.error("A bounded symbol name is required");
+        }
+        final var relation = arg(args, "relation");
+        final var result = new StringBuilder();
+        appendGraph(
+                result,
+                symbol,
+                relation,
+                relationsToEdgeTypes(relation),
+                optInt(args, "depth", 0),
+                Math.clamp(optInt(args, "max", 80), 1, 100),
+                index);
+        return ToolResult.ok(result.toString());
+    }
+
+    private static int appendGraph(
             final StringBuilder sb,
             final String symbol,
             final String relation,
             final Set<GraphModel.EdgeType> edgeTypes,
             final int depth,
             final int max,
-            final Path root) {
-        final var idx = codeGraph.queryIndex(root);
+            final CodeGraphIndex idx) {
         if (idx == null || idx.symbolCount() == 0) {
             sb.append("code graph: empty (nothing indexed for this project).\n");
             return 0;

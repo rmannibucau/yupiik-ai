@@ -9,7 +9,7 @@ let viewport: HTMLDivElement;
 let transcript: HTMLDivElement;
 let root: Root;
 let history: TranscriptHistory;
-let pause: ReturnType<typeof vi.fn>;
+let pause: ReturnType<typeof vi.fn<() => void>>;
 let more: boolean;
 let scrollTop: number;
 const rect = (top: number) => ({ top, bottom: top + 100, width: 800, height: 100, left: 0, right: 800, x: 0, y: top, toJSON() {} });

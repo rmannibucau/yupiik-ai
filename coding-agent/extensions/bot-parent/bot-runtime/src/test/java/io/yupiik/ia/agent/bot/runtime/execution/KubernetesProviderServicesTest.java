@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.kubernetes.client.KubernetesClient;
 import io.yupiik.fusion.kubernetes.client.KubernetesClientConfiguration;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.ByteArrayOutputStream;
 import java.net.Authenticator;
 import java.net.CookieHandler;
@@ -118,14 +118,25 @@ class KubernetesProviderServicesTest {
             final var containers = list(spec.get("containers"));
             assertEquals(1, containers.size());
             final var gateway = containers.getFirst();
-            assertEquals(List.of("--config", "/private/settings.json"), gateway.get("args"));
+            assertEquals(List.of("provider", "--config", "/private/settings.json"), gateway.get("args"));
+            assertEquals(
+                    List.of(
+                            "java",
+                            "-Dfusion.launcher.useHook=true",
+                            "-cp",
+                            "@/app/jib-classpath-file",
+                            "io.yupiik.fusion.framework.api.main.Launcher"),
+                    gateway.get("command"));
             assertEquals(
                     List.of(
                             "java",
                             "-cp",
                             "@/app/jib-classpath-file",
-                            "io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway"),
-                    gateway.get("command"));
+                            "io.yupiik.fusion.framework.api.main.Launcher",
+                            "provider",
+                            "--check",
+                            "/private/settings.json"),
+                    map(map(gateway.get("readinessProbe")).get("exec")).get("command"));
             final var security = map(gateway.get("securityContext"));
             assertEquals(true, security.get("readOnlyRootFilesystem"));
             assertEquals(false, security.get("allowPrivilegeEscalation"));
@@ -551,7 +562,7 @@ class KubernetesProviderServicesTest {
 
     /** In-process transport, but real request publishers, JSON bytes, response subscribers and Fusion client. */
     private static final class Cluster extends HttpClient implements AutoCloseable {
-        private final JsonMapper json = JsonMappers.create(ignored -> Optional.empty());
+        private final JsonMapper json = TestJsonMappers.create(ignored -> Optional.empty());
         private final Map<String, Map<String, Object>> resources = new LinkedHashMap<>();
         private final List<String> calls = new ArrayList<>();
         private final KubernetesClient client = new KubernetesClient(new KubernetesClientConfiguration()

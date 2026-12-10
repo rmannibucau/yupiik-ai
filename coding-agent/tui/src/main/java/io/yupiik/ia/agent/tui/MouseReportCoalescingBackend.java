@@ -15,11 +15,15 @@
  */
 package io.yupiik.ia.agent.tui;
 
+import dev.tamboui.backend.jline3.JLineBackend;
 import dev.tamboui.buffer.DiffResult;
 import dev.tamboui.layout.Position;
 import dev.tamboui.layout.Size;
 import dev.tamboui.terminal.Backend;
 import java.io.IOException;
+import org.jline.terminal.Attributes.LocalFlag;
+import org.jline.terminal.Terminal;
+import org.jline.terminal.spi.TerminalExt;
 
 /**
  * Wraps the terminal {@link Backend} so a mouse report split by TamboUI's
@@ -55,6 +59,7 @@ public class MouseReportCoalescingBackend implements Backend {
     private static final int NORMAL = 0, ESC_SEEN = 1, CSI_ARMED = 2, MOUSE = 3;
 
     private final Backend delegate;
+    private volatile boolean hiddenInputSafe;
     private final StringBuilder buffer = new StringBuilder();
     private int position;
     private boolean holding;
@@ -304,10 +309,26 @@ public class MouseReportCoalescingBackend implements Backend {
     @Override
     public void enableRawMode() throws IOException {
         delegate.enableRawMode();
+        if (delegate instanceof JLineBackend backend) {
+            final var terminal = backend.jlineTerminal();
+            if (terminal instanceof TerminalExt ext
+                    && ext.getSystemStream() != null
+                    && !Terminal.TYPE_DUMB.equals(terminal.getType())
+                    && !Terminal.TYPE_DUMB_COLOR.equals(terminal.getType())) {
+                final var attributes = terminal.getAttributes();
+                hiddenInputSafe =
+                        !attributes.getLocalFlag(LocalFlag.ECHO) && !attributes.getLocalFlag(LocalFlag.ICANON);
+            }
+        }
+    }
+
+    boolean hiddenInputSafe() {
+        return hiddenInputSafe;
     }
 
     @Override
     public void disableRawMode() throws IOException {
+        hiddenInputSafe = false;
         delegate.disableRawMode();
     }
 

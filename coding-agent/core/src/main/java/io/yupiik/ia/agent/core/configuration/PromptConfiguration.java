@@ -27,5 +27,7 @@ public record PromptConfiguration(
         @Property(
                 defaultValue = "\"auto\"",
                 documentation =
-                        "Todo and plan guidance mode. 'auto' (the default) injects the todo-guidance tuned for the provider family detected from the base URL, defaulting to OpenAI behavior when the family is unknown. Any other non-empty value is injected verbatim as a todo-guidance appendix (opencode-style). An empty string or the literal 'false' disables the extra guidance entirely.")
+                        "Instructions for task lists and planning. `auto` (default) chooses guidance based on the provider's base URL, "
+                                + "falling back to OpenAI-style guidance if the family is unknown. A custom nonempty value is appended verbatim; "
+                                + "blank or `false` omits this extra guidance.")
         String todo) {}

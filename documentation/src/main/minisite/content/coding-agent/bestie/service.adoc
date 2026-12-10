@@ -1,0 +1,6 @@
+= Bestie service integration boundary
+
+No installable `bestie.service` is shipped by this bootstrap slice because `bestie serve` is not implemented here.
+A unit pointing at a missing or stub-success command would incorrectly advertise a working coordinator.
+The future owned service renderer must use the packaged Fusion launcher and a real Bestie coordinator command, retain the selected base and Bestie homes, and require explicit installation/activation.
+Compilation and configuration inspection must never install, enable, start, or probe a service.

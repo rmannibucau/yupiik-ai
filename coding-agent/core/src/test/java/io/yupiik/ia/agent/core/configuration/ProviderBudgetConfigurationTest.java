@@ -25,8 +25,8 @@ import io.yupiik.fusion.framework.api.container.configuration.source.Environment
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.core.llm.ProviderRequestBudget;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Map;
@@ -123,7 +123,7 @@ class ProviderBudgetConfigurationTest {
 
     @Test
     void jsonRoundTripPreservesTrustedSettingsAndAbsentFields() {
-        try (final var json = JsonMappers.create(key -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(key -> Optional.empty())) {
             final var expected = new ProviderBudgetConfiguration("/trusted/budget", "account", "2");
             assertEquals(expected, json.fromString(ProviderBudgetConfiguration.class, json.toString(expected)));
             assertEquals(

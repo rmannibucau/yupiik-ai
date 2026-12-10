@@ -21,48 +21,128 @@ import java.util.List;
 
 @JsonModel
 public record SubagentConfiguration(
-        @Property(defaultValue = "true", documentation = "Enable sub-agent tools (spawn_subagent, check_subagents).")
+        @Property(
+                defaultValue = "true",
+                documentation =
+                        "Make `spawn_subagent` and `check_subagents` available for delegating work. On by default, subject to other "
+                                + "tool rules.")
         boolean enabled,
 
         @Property(
                 defaultValue = "4",
-                documentation = "Maximum number of simultaneous sub-agent AgentLoops allowed (a process-local budget, "
-                        + "independent of the provider's in-flight LLM budget enforced by the shared client). "
-                        + "Cap is also bounded by the model provider's maxConcurrent. Sub-agents queue on the "
-                        + "shared LLM client when their requests would exceed the provider's concurrency.")
+                documentation =
+                        "Maximum simultaneous subagents across the entire tree of one root session. Defaults to 4. A nonnegative "
+                                + "setting on the root provider overrides it; `0` disables subagents. Destination providers separately limit "
+                                + "simultaneous requests and can reserve one slot for foreground work.")
         int maxConcurrent,
 
         @Property(
                 defaultValue = "250",
                 documentation =
-                        "Maximum number of model round-trips a sub-agent can execute in one run. A per-spawn max_turns can lower this limit; provider/model iteration caps can lower it further. When unset, the global yca.llm.maxIterations applies.")
+                        "Maximum model rounds per subagent run. Defaults to 250; an unset value uses `yca.llm.maxIterations`. Per-spawn "
+                                + "`max_turns` and provider or model limits can impose a smaller cap.")
         Integer maxIterations,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Allow automatic alternative-model routing only with a nonempty exact includes list. The effective same-provider default is authorized even when false; otherwise the parent is the default. Explicit alternatives outside authorization require dedicated route approval, including in YOLO; no approval UI fails closed. Discovery is not authorization.")
+                        "Let subagents automatically use alternative models listed in `includes`. Off by default. The same-provider "
+                                + "default is allowed independently. Other explicit routes require separate approval even in `yolo` and are "
+                                + "rejected if approval is unavailable. Finding a model in the catalog does not authorize using it.")
         boolean allowModelOverride,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Exact $provider/model alternatives authorized only when overrides are enabled and this list is nonempty. Empty grants no additional autonomy (formerly unrestricted). Does not restrict discovery: all configured models on the active session provider are discoverable by default; an explicit provider filter can inspect another catalog, subject to hard restrictions.")
+                        "Exact `$provider/model` routes eligible for automatic use when `allowModelOverride` is on. An empty list "
+                                + "(default) grants no extra routes. This list does not control which models appear in searches.")
         List<String> includes,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Exact routed $provider/model hard denies for discovery and every sub-agent, additive with source-provider and destination-provider excludes. Applies even to inherited parents and defaults; provider settings, user approval and exact-route session grants cannot override these.")
+                        "Exact `$provider/model` routes unavailable for both discovery and use. Defaults to none. These exclusions add "
+                                + "to source and destination provider exclusions and apply even to default or inherited routes. Approval cannot "
+                                + "override them.")
         List<String> excludes,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Same-provider default sub-agent route, authorized independently of overrides and includes, subject to hard denies and administrative restrictions. Blank inherits the exact parent route; a different default removes the parent's automatic exemption. Bare names are pinned to the session provider; profiles/defaults cannot implicitly cross providers, bypass authorization or initiate approvals. Cross-provider selection requires explicit $other/model routing and authorization.")
-        String defaultModel) {
+                        "Default subagent model on the current provider. Leave blank to use the parent's exact route. If you choose a "
+                                + "different default, the parent's route is no longer automatically allowed. Default and profile selection cannot "
+                                + "silently cross providers; a cross-provider route must use `$other/model` and be authorized. All exclusions "
+                                + "still apply.")
+        String defaultModel,
+
+        @Property(
+                defaultValue = "-1",
+                documentation =
+                        "Default `max_turns` for `spawn_subagent`. A positive value on the calling provider takes precedence. `-1` "
+                                + "(default) or `0` leaves the argument unset. This is separate from the child's `maxIterations` cap.")
+        int maxTurns,
+
+        @Property(
+                defaultValue = "2",
+                documentation =
+                        "Times the same child can resume after exhausting its model rounds. Defaults to 2. At `0` or less, the parent "
+                                + "takes over instead. A resumed run uses the child's `maxIterations` limit, not the initial spawn allowance.")
+        int maxContinues,
+
+        @Property(
+                documentation =
+                        "Display settings for live output from active subagents in the web and terminal UIs. These do not change "
+                                + "concurrency or CLI or `run` output.")
+        SubagentActivityConfiguration activity) {
+    public SubagentConfiguration(
+            final boolean enabled,
+            final int maxConcurrent,
+            final Integer maxIterations,
+            final boolean allowModelOverride,
+            final List<String> includes,
+            final List<String> excludes,
+            final String defaultModel,
+            final int maxTurns,
+            final int maxContinues) {
+        this(
+                enabled,
+                maxConcurrent,
+                maxIterations,
+                allowModelOverride,
+                includes,
+                excludes,
+                defaultModel,
+                maxTurns,
+                maxContinues,
+                null);
+    }
+
+    public SubagentConfiguration(
+            final boolean enabled,
+            final int maxConcurrent,
+            final Integer maxIterations,
+            final boolean allowModelOverride,
+            final List<String> includes,
+            final List<String> excludes,
+            final String defaultModel,
+            final int maxTurns) {
+        this(enabled, maxConcurrent, maxIterations, allowModelOverride, includes, excludes, defaultModel, maxTurns, 2);
+    }
+
+    public SubagentConfiguration(
+            final boolean enabled,
+            final int maxConcurrent,
+            final Integer maxIterations,
+            final boolean allowModelOverride,
+            final List<String> includes,
+            final List<String> excludes,
+            final String defaultModel) {
+        this(enabled, maxConcurrent, maxIterations, allowModelOverride, includes, excludes, defaultModel, -1);
+    }
+
     public SubagentConfiguration {
         includes = includes == null ? List.of() : List.copyOf(includes);
         excludes = excludes == null ? List.of() : List.copyOf(excludes);
+        activity = activity == null ? new SubagentActivityConfiguration(4) : activity;
     }
 }

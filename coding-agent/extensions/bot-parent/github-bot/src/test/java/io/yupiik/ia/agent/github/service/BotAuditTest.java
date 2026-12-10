@@ -17,9 +17,9 @@ package io.yupiik.ia.agent.github.service;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.github.support.BotTestConfiguration;
 import io.yupiik.ia.agent.github.support.TaskFixtures;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -62,7 +62,7 @@ class BotAuditTest {
         };
         logger.addHandler(handler);
         logger.setLevel(Level.FINE);
-        try (final var json = JsonMappers.create(key -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(key -> Optional.empty())) {
             final var audit = new BotAudit(BotTestConfiguration.home(home), json, BotTestConfiguration.CLOCK);
             try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 executor.submit(() -> audit.record("worker-selected", TaskFixtures.task(Map.of("id", "other-task"))))
@@ -78,7 +78,7 @@ class BotAuditTest {
 
     @Test
     void concurrentRecordsAreCompleteJsonWithoutTaskTextOrCredentials() throws Exception {
-        try (final var json = JsonMappers.create(key -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(key -> Optional.empty())) {
             final var audit = new BotAudit(BotTestConfiguration.home(home), json, BotTestConfiguration.CLOCK);
             try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 final var futures = IntStream.range(0, 20)

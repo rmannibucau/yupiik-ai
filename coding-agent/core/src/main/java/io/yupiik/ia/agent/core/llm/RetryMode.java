@@ -29,5 +29,7 @@ public enum RetryMode {
     /** The resilience wrapper owns retries: the default for conversation requests. */
     DELEGATED,
     /** The caller owns retries: the wrapper only throttles (permit + rate limit). */
-    COOPERATIVE
+    COOPERATIVE,
+    /** Exactly one transport attempt, without resilience retries or dialect/history repair fallback. */
+    SINGLE_ATTEMPT
 }

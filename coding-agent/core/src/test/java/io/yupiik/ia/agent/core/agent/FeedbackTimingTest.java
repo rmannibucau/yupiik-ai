@@ -126,6 +126,52 @@ class FeedbackTimingTest {
                 FeedbackTiming.segments(Message.assistant("old", null), "old", null));
     }
 
+    @Test
+    void reasoningTrimmingRebasesEveryBoundaryAndDiscardsWhitespaceOnlyTails() {
+        final var timing = new FeedbackTiming();
+        final var first = " ".repeat(600) + "first ";
+        timing.accept(new AgentEvent.ThinkingDelta(first, "s", eventWorkdir), clock(1000), ignored -> {});
+        timing.accept(new AgentEvent.TextDelta("one", "s", eventWorkdir), clock(2000), ignored -> {});
+        timing.accept(new AgentEvent.ThinkingDelta("second", "s", eventWorkdir), clock(3000), ignored -> {});
+        timing.accept(new AgentEvent.TextDelta("two", "s", eventWorkdir), clock(4000), ignored -> {});
+        timing.accept(new AgentEvent.ThinkingDelta("\n ", "s", eventWorkdir), clock(5000), ignored -> {});
+        timing.reconcileThinking(first + "second\n ", "first second");
+        assertEquals(
+                List.of(
+                        new FeedbackTiming.Segment("thinking", 1000L, "first "),
+                        new FeedbackTiming.Segment("text", 2000L, "one"),
+                        new FeedbackTiming.Segment("thinking", 3000L, "second"),
+                        new FeedbackTiming.Segment("text", 4000L, "two")),
+                FeedbackTiming.segments(message(timing, "onetwo"), "onetwo", "first second"));
+    }
+
+    @Test
+    void scrubbedReasoningNeverKeepsRawOffsetsOrInventsReplacementTimes() {
+        final var timing = new FeedbackTiming();
+        timing.accept(new AgentEvent.ThinkingDelta("first\n@42@\n", "s", eventWorkdir), clock(1000), ignored -> {});
+        timing.accept(new AgentEvent.TextDelta("answer", "s", eventWorkdir), clock(2000), ignored -> {});
+        timing.accept(new AgentEvent.ThinkingDelta("second", "s", eventWorkdir), clock(3000), ignored -> {});
+        timing.reconcileThinking("first\n@42@\nsecond", "first\nsecond");
+        final var message = message(timing, "answer");
+        assertNull(FeedbackTiming.startedAt(message, "thinking"));
+        assertEquals(2000L, FeedbackTiming.startedAt(message, "text"));
+        assertEquals(
+                List.of(
+                        new FeedbackTiming.Segment("thinking", null, "first\nsecond"),
+                        new FeedbackTiming.Segment("text", null, "answer")),
+                FeedbackTiming.segments(message, "answer", "first\nsecond"));
+    }
+
+    @Test
+    void nonStreamingReasoningAlreadyUsesPersistedCoordinates() {
+        final var timing = new FeedbackTiming();
+        timing.accept(new AgentEvent.ThinkingDelta("thought", "s", eventWorkdir), clock(1000), ignored -> {});
+        timing.reconcileThinking("", "thought");
+        assertEquals(
+                List.of(new FeedbackTiming.Segment("thinking", 1000L, "thought")),
+                FeedbackTiming.segments(message(timing, ""), "", "thought"));
+    }
+
     private Message message(final FeedbackTiming timing, final String content) {
         return new Message("assistant", content, null, null, null, timing.merge(null));
     }

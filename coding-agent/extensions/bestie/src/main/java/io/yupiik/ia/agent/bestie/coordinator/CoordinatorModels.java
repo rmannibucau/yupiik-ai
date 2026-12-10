@@ -1,0 +1,160 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.bestie.coordinator;
+
+import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
+import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskOutcome;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/** Persisted records. Times use UTC ISO-8601; content is stored in purgeable journal blobs. */
+public final class CoordinatorModels {
+    private CoordinatorModels() {}
+
+    /** All transitive content must be resolved before admission, not reloaded by a continuation. */
+    @JsonModel
+    public record RunSpec(
+            String taskId,
+            String taskRevision,
+            String configurationRevision,
+            TaskDefinition task,
+            Map<String, TaskDefinition.Value> inputs,
+            Map<String, String> pins,
+            List<String> claims,
+            String admittedAt,
+            RunBudgetLedger.Limits budget,
+            String action,
+            String text) {
+        public RunSpec {
+            inputs = Map.copyOf(inputs);
+            pins = Map.copyOf(pins);
+            claims = claims.stream().distinct().sorted().toList();
+        }
+    }
+
+    @JsonModel
+    public record Run(
+            String id,
+            RunSpec spec,
+            String source,
+            String intent,
+            RunStatus status,
+            long generation,
+            int invocation,
+            boolean claimsHeld,
+            boolean cancelRequested,
+            String attempt,
+            String boot,
+            long pid,
+            String processStart,
+            String leaseUntil,
+            String invocationDeadline,
+            String nextEligible,
+            TaskOutcome outcome,
+            Map<String, String> checkpoints,
+            String reason) {
+        public Run {
+            Objects.requireNonNull(status, "Run status is required");
+            checkpoints = checkpoints == null ? Map.of() : Map.copyOf(checkpoints);
+        }
+    }
+
+    @JsonModel
+    public record Schedule(
+            String id,
+            String revision,
+            String activatedAt,
+            String evaluatedThrough,
+            String pendingOccurrence,
+            String pendingInstant,
+            String expiredOccurrence,
+            boolean coalesced) {}
+
+    @JsonModel
+    public record Receipt(String binding, String runId) {}
+
+    @JsonModel
+    public record State(Map<String, Run> runs, Map<String, Schedule> schedules, Map<String, Receipt> receipts) {
+        public State {
+            runs = Map.copyOf(runs);
+            schedules = Map.copyOf(schedules);
+            receipts = Map.copyOf(receipts);
+        }
+    }
+
+    /** First committed terminal transition, not a worker assertion or a termination proof. */
+    @JsonModel
+    public record TerminalTransition(long generation, String terminalAt) {}
+
+    /** Flat envelope remains readable as State; missing terminal metadata in legacy commits stays unknown. */
+    @JsonModel
+    public record Commit(
+            Map<String, Run> runs,
+            Map<String, Schedule> schedules,
+            Map<String, Receipt> receipts,
+            Map<String, TerminalTransition> terminals) {
+        public Commit {
+            runs = Map.copyOf(runs);
+            schedules = Map.copyOf(schedules);
+            receipts = Map.copyOf(receipts);
+            terminals = terminals == null ? Map.of() : Map.copyOf(terminals);
+        }
+    }
+
+    /** Read projection deliberately excludes prompts, pinned policy/content, credentials and worker tokens. */
+    @JsonModel
+    public record RunView(
+            String id,
+            String taskId,
+            String taskRevision,
+            String source,
+            RunStatus status,
+            long generation,
+            int invocation,
+            boolean claimsHeld,
+            boolean cancelRequested,
+            String admittedAt,
+            String expiresAt,
+            String nextEligible,
+            String reason) {
+        public RunView {
+            Objects.requireNonNull(status, "Run status is required");
+        }
+    }
+
+    @JsonModel
+    public record Snapshot(long revision, List<RunView> runs, List<Schedule> schedules, boolean closed) {
+        public Snapshot {
+            runs = List.copyOf(runs);
+            schedules = List.copyOf(schedules);
+        }
+    }
+
+    /** Last committed observation only; does not establish controller liveness or worker termination. */
+    @JsonModel
+    public record Observation(long revision, boolean recorded, List<RunView> runs, List<Schedule> schedules) {
+        public Observation {
+            runs = List.copyOf(runs);
+            schedules = List.copyOf(schedules);
+        }
+    }
+
+    public record Task(String revision, TaskDefinition definition) {}
+
+    public record Automation(String revision, String activatedAt, AutomationDefinition definition) {}
+
+    public record Catalog(String revision, Map<String, Task> tasks, Map<String, Automation> automations) {
+        public Catalog {
+            tasks = Map.copyOf(tasks);
+            automations = Map.copyOf(automations);
+        }
+    }
+}

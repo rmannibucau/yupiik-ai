@@ -24,11 +24,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.yupiik.fusion.framework.api.ConfiguringContainer;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.fusion.testing.Fusion;
-import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.BtwConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -62,11 +61,15 @@ import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
 import io.yupiik.ia.agent.core.tools.builtin.SkillTool;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.spi.ConcurrencySlotTimeoutException;
 import io.yupiik.maven.knowledge.process.ProcessService;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -76,7 +79,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -88,17 +90,18 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 
 @ExtendWith(TestJsonMapper.class)
 class BtwAnswererTest {
-    // The module binds the ephemeral port before Fusion caches the root; setup takes ownership of the server.
-    private static final Map<Path, HttpServer> SERVERS = new ConcurrentHashMap<>();
     private static final Pattern TOOL_NAME = Pattern.compile("\"name\":\"([a-z_]+)\"");
     private static final Pattern ROLE_FIELD = Pattern.compile("\"role\"");
 
+    @TempDir
     private Path storageHome;
+
     private CodingAgentConfiguration baseline;
 
     /** A realistic DSML tool-call block as emitted by DeepSeek V4. */
@@ -130,11 +133,30 @@ class BtwAnswererTest {
     private final List<ProviderConcurrencyGates> gateRegistries = new ArrayList<>();
     private final CopyOnWriteArrayList<String> bodies = new CopyOnWriteArrayList<>();
 
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE)
+    private @interface ScenarioModule {
+        Class<? extends ConfigurationTestModule> value();
+    }
+
     @BeforeEach
-    void start(final JsonMapper mapper, @Fusion final CodingAgentConfiguration configuration) throws IOException {
-        this.mapper = mapper;
-        storageHome = Path.of(configuration.resolveStorageHome());
-        server = SERVERS.remove(storageHome);
+    void start(final JsonMapper mapper, final TestInfo testInfo) throws ReflectiveOperationException, IOException {
+        this.mapper = mapper; // Borrowed from TestJsonMapper; this fixture must not close it.
+        final var moduleType = testInfo.getTestClass()
+                .orElseThrow()
+                .getAnnotation(ScenarioModule.class)
+                .value();
+        // Own the server before module/container startup so @AfterEach also cleans up failed setup.
+        server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+        final var module =
+                moduleType.getDeclaredConstructor(Path.class, HttpServer.class).newInstance(storageHome, server);
+        // Only the immutable configuration escapes this scope. Neither resource belongs to JUnit's
+        // store.
+        try (final var container = ConfiguringContainer.of().register(module).start();
+                final var configurationInstance = container.lookup(CodingAgentConfiguration.class)) {
+            baseline = configurationInstance.instance();
+            storageHome = Path.of(baseline.resolveStorageHome());
+        }
         server.createContext("/v1/chat/completions", exchange -> {
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             bodies.add(body);
@@ -143,7 +165,6 @@ class BtwAnswererTest {
         serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
         server.setExecutor(serverExecutor);
         server.start();
-        baseline = configuration;
         sessionStore = TestSessionStores.ephemeral();
         usageTracker = new UsageTracker(null, null, null, Clock.systemUTC());
         toolRegistry = registry();
@@ -362,11 +383,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ToolsEnabledFeedbackUsesOwningServiceScenarioModule.class)
+    @ScenarioModule(ToolsEnabledFeedbackUsesOwningServiceScenarioModule.class)
     class ToolsEnabledFeedbackUsesOwningServiceScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void toolsEnabledFeedbackUsesOwningService() throws Exception {
             final var feedback = new UserFeedbackService();
@@ -406,11 +424,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ToolLessFeedbackAttemptNeverUsesGateScenarioModule.class)
+    @ScenarioModule(ToolLessFeedbackAttemptNeverUsesGateScenarioModule.class)
     class ToolLessFeedbackAttemptNeverUsesGateScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void toolLessFeedbackAttemptNeverUsesGate() throws Exception {
             final var feedback = new UserFeedbackService();
@@ -461,14 +476,8 @@ class BtwAnswererTest {
                 + "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}";
     }
 
-    private static Map<String, String> configurationValues(final Path directory, final Map<String, String> extra) {
-        final HttpServer server;
-        try {
-            server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
-        SERVERS.put(directory, server);
+    private static Map<String, String> configurationValues(
+            final Path directory, final HttpServer server, final Map<String, String> extra) {
         final var entries = new HashMap<String, String>();
         entries.put("yca.storageHome", directory.toString());
         entries.put("yca.home", directory.resolve("home").toString());
@@ -503,11 +512,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = MainAndDedicatedBtwClientUseTheSameBudgetScenarioModule.class)
+    @ScenarioModule(MainAndDedicatedBtwClientUseTheSameBudgetScenarioModule.class)
     class MainAndDedicatedBtwClientUseTheSameBudgetScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void mainAndDedicatedBtwClientUseTheSameBudget() throws Exception {
             final var bounded = answerer(baseline);
@@ -569,11 +575,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = AnswersOutOfBandWithoutPersistingScenarioModule.class)
+    @ScenarioModule(AnswersOutOfBandWithoutPersistingScenarioModule.class)
     class AnswersOutOfBandWithoutPersistingScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void answersOutOfBandWithoutPersisting() throws Exception {
             sessionStore.replace("s1", List.of(Message.user("hi"), Message.assistant("hello", List.of())));
@@ -591,7 +594,8 @@ class BtwAnswererTest {
             assertFalse(answer.retryable(), "a successful tool-less (default) answer is not retryable");
             final var body = bodies.getLast();
             assertTrue(body.contains("\"model\":\"test-model\""), body);
-            // the tiny default budget would starve reasoning: when not configured, it follows the provider
+            // the tiny default budget would starve reasoning: when not configured, it follows the
+            // provider
             assertFalse(body.contains("\"max_tokens\""), body);
             // /btw is tool-less in behavior but keeps the session's tool schema in the request (never
             // executed)
@@ -612,17 +616,15 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = AnswersWhenHistoryStartsWithOrphanToolResultScenarioModule.class)
+    @ScenarioModule(AnswersWhenHistoryStartsWithOrphanToolResultScenarioModule.class)
     class AnswersWhenHistoryStartsWithOrphanToolResultScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void answersWhenHistoryStartsWithOrphanToolResult() throws Exception {
             // the persisted session's tail can start mid-tool-round (a cancelled turn before /btw ran):
             // an orphan tool result at the head of the slice would reach Azure/litellm as a hard 400
             // ("messages with role 'tool' must be a response to a preceding message with 'tool_calls'").
-            // The repair must drop the orphan in memory (never persist - /btw is a read-only side channel).
+            // The repair must drop the orphan in memory (never persist - /btw is a read-only side
+            // channel).
             sessionStore.replace(
                     "s1",
                     List.of(
@@ -650,15 +652,14 @@ class BtwAnswererTest {
 
     @SuppressWarnings("unchecked")
     @Nested
-    @FusionSupport(modules = KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenarioModule.class)
+    @ScenarioModule(KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenarioModule.class)
     class KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void keepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCache() throws Exception {
-            // the /btw request must reuse the session's system prompt and the full wire tool schema (never
-            // executed) so the provider prompt-cache prefix stays byte-identical with the main agent loop.
+            // the /btw request must reuse the session's system prompt and the full wire tool schema
+            // (never
+            // executed) so the provider prompt-cache prefix stays byte-identical with the main agent
+            // loop.
             final var configuration = baseline;
             final var builder = new SystemPromptBuilder(
                     configuration, null, null, null, null, null, null, null, null, (configuration).resolveWorkingDir());
@@ -699,11 +700,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = BoundsInheritedHistoryScenarioModule.class)
+    @ScenarioModule(BoundsInheritedHistoryScenarioModule.class)
     class BoundsInheritedHistoryScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void boundsInheritedHistory() throws Exception {
             final var messages = new ArrayList<Message>();
@@ -723,11 +721,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ReplaysPriorExchangesAndHonorsRecallZeroScenarioModule.class)
+    @ScenarioModule(ReplaysPriorExchangesAndHonorsRecallZeroScenarioModule.class)
     class ReplaysPriorExchangesAndHonorsRecallZeroScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void replaysPriorExchangesAndHonorsRecallZero() throws Exception {
             sessionStore.replace("s1", List.of());
@@ -793,11 +788,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ModelOverrideAppliesScenarioModule.class)
+    @ScenarioModule(ModelOverrideAppliesScenarioModule.class)
     class ModelOverrideAppliesScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void modelOverrideApplies() throws Exception {
             answerer(baseline)
@@ -809,11 +801,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = NativeToolCallsRoundTripScenarioModule.class)
+    @ScenarioModule(NativeToolCallsRoundTripScenarioModule.class)
     class NativeToolCallsRoundTripScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void nativeToolCallsRoundTrip() throws Exception {
             sessionStore.replace("s1", List.of(Message.user("hi")));
@@ -848,11 +837,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenarioModule.class)
+    @ScenarioModule(SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenarioModule.class)
     class SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void sharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkill() throws Exception {
             final var first = rootFixture("first");
@@ -873,11 +859,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenarioModule.class)
+    @ScenarioModule(MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenarioModule.class)
     class MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void missingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectory() throws Exception {
             final var fallback = rootFixture("fallback");
@@ -900,11 +883,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenarioModule.class)
+    @ScenarioModule(ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenarioModule.class)
     class ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void toolLessRequestProjectsSessionRootWithoutExecutingTools() throws Exception {
             final var first = rootFixture("first");
@@ -942,11 +922,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenarioModule.class)
+    @ScenarioModule(SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenarioModule.class)
     class SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void sideRequestFreezesRootWhenBuilderAndMarkerChangeDuringTools() throws Exception {
             final var first = rootFixture("frozen");
@@ -1117,11 +1094,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ToolCallMarkupIsParsedAndExecutedScenarioModule.class)
+    @ScenarioModule(ToolCallMarkupIsParsedAndExecutedScenarioModule.class)
     class ToolCallMarkupIsParsedAndExecutedScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void toolCallMarkupIsParsedAndExecuted() throws Exception {
             sessionStore.replace("s1", List.of(Message.user("hi")));
@@ -1152,11 +1126,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = BashReadCommandRunsButDestructiveIsRefusedScenarioModule.class)
+    @ScenarioModule(BashReadCommandRunsButDestructiveIsRefusedScenarioModule.class)
     class BashReadCommandRunsButDestructiveIsRefusedScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void bashReadCommandRunsButDestructiveIsRefused() throws Exception {
             sessionStore.replace("s1", List.of(Message.user("hi")));
@@ -1212,11 +1183,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = NonReadToolIsRefusedWithoutRunningScenarioModule.class)
+    @ScenarioModule(NonReadToolIsRefusedWithoutRunningScenarioModule.class)
     class NonReadToolIsRefusedWithoutRunningScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void nonReadToolIsRefusedWithoutRunning() throws Exception {
             final var answer = answerer(withBtw(
@@ -1246,11 +1214,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenarioModule.class)
+    @ScenarioModule(ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenarioModule.class)
     class ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void toolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayed() throws Exception {
             sessionStore.replace("s1", List.of());
@@ -1296,11 +1261,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = BlankAnswerRetriesOnceThenReturnsRetryableNoteScenarioModule.class)
+    @ScenarioModule(BlankAnswerRetriesOnceThenReturnsRetryableNoteScenarioModule.class)
     class BlankAnswerRetriesOnceThenReturnsRetryableNoteScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void blankAnswerRetriesOnceThenReturnsRetryableNote() throws Exception {
             final var first = answerer(baseline)
@@ -1340,11 +1302,8 @@ class BtwAnswererTest {
     }
 
     @Nested
-    @FusionSupport(modules = ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenarioModule.class)
+    @ScenarioModule(ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenarioModule.class)
     class ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenario {
-        @TempDir
-        static Path directory;
-
         @Test
         void toolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryable() throws Exception {
             sessionStore.replace("s1", List.of(Message.user("hi")));
@@ -1359,8 +1318,10 @@ class BtwAnswererTest {
                             new DisabledSandbox(storageHome))
                     .toCompletableFuture()
                     .get(5, TimeUnit.SECONDS);
-            // the default mode never executes the stray in-band call; a model that reached for a tool (DSML
-            // markup in the text channel) must not look like a clean success - the leftover prose becomes a
+            // the default mode never executes the stray in-band call; a model that reached for a tool
+            // (DSML
+            // markup in the text channel) must not look like a clean success - the leftover prose becomes
+            // a
             // retryable note so the web/TUI Retry affordance is armed.
             assertTrue(answer.text().contains("the parsed answer"), answer.text());
             assertTrue(answer.text().contains("tried to call a tool"), answer.text());
@@ -1403,7 +1364,7 @@ class BtwAnswererTest {
                 baseline.metrics(),
                 baseline.maxLineLength(),
                 baseline.resumeAliases(),
-                new SlashCommandConfiguration(btw),
+                new SlashCommandConfiguration(btw, null),
                 baseline.prompt(),
                 baseline.labels(),
                 baseline.logging(),
@@ -1413,140 +1374,143 @@ class BtwAnswererTest {
                 null);
     }
 
-    public static class ToolsEnabledFeedbackUsesOwningServiceScenarioModule extends ConfigurationTestModule {
-        public ToolsEnabledFeedbackUsesOwningServiceScenarioModule() {
-            super(configurationValues(ToolsEnabledFeedbackUsesOwningServiceScenario.directory, Map.of()));
+    private static class ToolsEnabledFeedbackUsesOwningServiceScenarioModule extends ConfigurationTestModule {
+        private ToolsEnabledFeedbackUsesOwningServiceScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class ToolLessFeedbackAttemptNeverUsesGateScenarioModule extends ConfigurationTestModule {
-        public ToolLessFeedbackAttemptNeverUsesGateScenarioModule() {
-            super(configurationValues(ToolLessFeedbackAttemptNeverUsesGateScenario.directory, Map.of()));
+    private static class ToolLessFeedbackAttemptNeverUsesGateScenarioModule extends ConfigurationTestModule {
+        private ToolLessFeedbackAttemptNeverUsesGateScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class MainAndDedicatedBtwClientUseTheSameBudgetScenarioModule extends ConfigurationTestModule {
-        public MainAndDedicatedBtwClientUseTheSameBudgetScenarioModule() {
+    private static class MainAndDedicatedBtwClientUseTheSameBudgetScenarioModule extends ConfigurationTestModule {
+        private MainAndDedicatedBtwClientUseTheSameBudgetScenarioModule(final Path directory, final HttpServer server) {
             super(configurationValues(
-                    MainAndDedicatedBtwClientUseTheSameBudgetScenario.directory,
+                    directory,
+                    server,
                     Map.of("yca.llm.maxConcurrent", "1", "yca.llm.concurrencyAcquireTimeoutMs", "50")));
         }
     }
 
-    public static class AnswersOutOfBandWithoutPersistingScenarioModule extends ConfigurationTestModule {
-        public AnswersOutOfBandWithoutPersistingScenarioModule() {
-            super(configurationValues(AnswersOutOfBandWithoutPersistingScenario.directory, Map.of()));
+    private static class AnswersOutOfBandWithoutPersistingScenarioModule extends ConfigurationTestModule {
+        private AnswersOutOfBandWithoutPersistingScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class AnswersWhenHistoryStartsWithOrphanToolResultScenarioModule extends ConfigurationTestModule {
-        public AnswersWhenHistoryStartsWithOrphanToolResultScenarioModule() {
-            super(configurationValues(AnswersWhenHistoryStartsWithOrphanToolResultScenario.directory, Map.of()));
+    private static class AnswersWhenHistoryStartsWithOrphanToolResultScenarioModule extends ConfigurationTestModule {
+        private AnswersWhenHistoryStartsWithOrphanToolResultScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenarioModule
+    private static class KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenarioModule
             extends ConfigurationTestModule {
-        public KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenarioModule() {
-            super(configurationValues(
-                    KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenario.directory, Map.of()));
+        private KeepsSystemPromptAndToolSchemaByteIdenticalToMainLoopForCacheScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class BoundsInheritedHistoryScenarioModule extends ConfigurationTestModule {
-        public BoundsInheritedHistoryScenarioModule() {
-            super(configurationValues(BoundsInheritedHistoryScenario.directory, Map.of()));
+    private static class BoundsInheritedHistoryScenarioModule extends ConfigurationTestModule {
+        private BoundsInheritedHistoryScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class ReplaysPriorExchangesAndHonorsRecallZeroScenarioModule extends ConfigurationTestModule {
-        public ReplaysPriorExchangesAndHonorsRecallZeroScenarioModule() {
-            super(configurationValues(ReplaysPriorExchangesAndHonorsRecallZeroScenario.directory, Map.of()));
+    private static class ReplaysPriorExchangesAndHonorsRecallZeroScenarioModule extends ConfigurationTestModule {
+        private ReplaysPriorExchangesAndHonorsRecallZeroScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class ModelOverrideAppliesScenarioModule extends ConfigurationTestModule {
-        public ModelOverrideAppliesScenarioModule() {
-            super(configurationValues(
-                    ModelOverrideAppliesScenario.directory, Map.of("yca.slashcommands.btw.model", "btw-model")));
+    private static class ModelOverrideAppliesScenarioModule extends ConfigurationTestModule {
+        private ModelOverrideAppliesScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of("yca.slashcommands.btw.model", "btw-model")));
         }
     }
 
-    public static class NativeToolCallsRoundTripScenarioModule extends ConfigurationTestModule {
-        public NativeToolCallsRoundTripScenarioModule() {
-            super(configurationValues(NativeToolCallsRoundTripScenario.directory, Map.of()));
+    private static class NativeToolCallsRoundTripScenarioModule extends ConfigurationTestModule {
+        private NativeToolCallsRoundTripScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenarioModule
+    private static class SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenarioModule
             extends ConfigurationTestModule {
-        public SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenarioModule() {
-            super(configurationValues(
-                    SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenario.directory, Map.of()));
+        private SharedAnswererUsesBuilderAndPersistedRootsForReadBashAndSkillScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenarioModule
+    private static class MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenarioModule
             extends ConfigurationTestModule {
-        public MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenarioModule() {
-            super(configurationValues(
-                    MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenario.directory, Map.of()));
+        private MissingStaleAndInvalidMarkersFallBackToConfiguredWorkingDirectoryScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenarioModule
+    private static class ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenarioModule
             extends ConfigurationTestModule {
-        public ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenarioModule() {
-            super(configurationValues(
-                    ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenario.directory, Map.of()));
+        private ToolLessRequestProjectsSessionRootWithoutExecutingToolsScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenarioModule
+    private static class SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenarioModule
             extends ConfigurationTestModule {
-        public SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenarioModule() {
-            super(configurationValues(
-                    SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenario.directory, Map.of()));
+        private SideRequestFreezesRootWhenBuilderAndMarkerChangeDuringToolsScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class ToolCallMarkupIsParsedAndExecutedScenarioModule extends ConfigurationTestModule {
-        public ToolCallMarkupIsParsedAndExecutedScenarioModule() {
-            super(configurationValues(ToolCallMarkupIsParsedAndExecutedScenario.directory, Map.of()));
+    private static class ToolCallMarkupIsParsedAndExecutedScenarioModule extends ConfigurationTestModule {
+        private ToolCallMarkupIsParsedAndExecutedScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class BashReadCommandRunsButDestructiveIsRefusedScenarioModule extends ConfigurationTestModule {
-        public BashReadCommandRunsButDestructiveIsRefusedScenarioModule() {
-            super(configurationValues(BashReadCommandRunsButDestructiveIsRefusedScenario.directory, Map.of()));
+    private static class BashReadCommandRunsButDestructiveIsRefusedScenarioModule extends ConfigurationTestModule {
+        private BashReadCommandRunsButDestructiveIsRefusedScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class NonReadToolIsRefusedWithoutRunningScenarioModule extends ConfigurationTestModule {
-        public NonReadToolIsRefusedWithoutRunningScenarioModule() {
-            super(configurationValues(NonReadToolIsRefusedWithoutRunningScenario.directory, Map.of()));
+    private static class NonReadToolIsRefusedWithoutRunningScenarioModule extends ConfigurationTestModule {
+        private NonReadToolIsRefusedWithoutRunningScenarioModule(final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenarioModule
+    private static class ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenarioModule
             extends ConfigurationTestModule {
-        public ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenarioModule() {
-            super(configurationValues(
-                    ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenario.directory, Map.of()));
+        private ToolCallOnlyAnswerFallsBackToRawNoteAndIsNotReplayedScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class BlankAnswerRetriesOnceThenReturnsRetryableNoteScenarioModule extends ConfigurationTestModule {
-        public BlankAnswerRetriesOnceThenReturnsRetryableNoteScenarioModule() {
-            super(configurationValues(BlankAnswerRetriesOnceThenReturnsRetryableNoteScenario.directory, Map.of()));
+    private static class BlankAnswerRetriesOnceThenReturnsRetryableNoteScenarioModule extends ConfigurationTestModule {
+        private BlankAnswerRetriesOnceThenReturnsRetryableNoteScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 
-    public static class ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenarioModule
+    private static class ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenarioModule
             extends ConfigurationTestModule {
-        public ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenarioModule() {
-            super(configurationValues(
-                    ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenario.directory, Map.of()));
+        private ToolAttemptMarkupIsNeverExecutedAndSurfacesAsRetryableScenarioModule(
+                final Path directory, final HttpServer server) {
+            super(configurationValues(directory, server, Map.of()));
         }
     }
 }

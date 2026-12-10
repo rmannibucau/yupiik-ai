@@ -2,6 +2,34 @@
 
 Use `io.yupiik.ai:testing` only as a test-scoped dependency.
 
+== Isolated JSON mappers
+
+Add `fusion-api` and `fusion-json` to the consumer's test classpath when using JSON support; this module declares them as optional, provided dependencies.
+Register `io.yupiik.ia.agent.testing.TestJsonMapper` to inject a `JsonMapper` without booting the application:
+
+[source,java]
+----
+@ExtendWith(TestJsonMapper.class)
+class SerializationTest {
+    @Test
+    void roundTrip(@JsonModels({Request.class, Response.class}) final JsonMapper mapper) {
+        // Use the selected generated model codecs and the built-in JSON types.
+    }
+}
+----
+
+Import `io.yupiik.ia.agent.testing.JsonModels` for the parameter annotation.
+An absent or empty `@JsonModels` selects all discovered codecs.
+Selections use exact model classes, not packages or assignability, and dependencies of a model must be listed explicitly.
+The resolver shares a mapper only for equal unordered, deduplicated selections within the supplied JUnit context.
+JUnit 6 owns and closes the mapper when that context ends; do not close injected mappers manually.
+Class, method, nested-test and repeated-invocation contexts do not borrow each other's mapper.
+
+For programmatic tests and child-process fixtures, use `TestJsonMappers.create(configuration)` or `TestJsonMappers.forModels(configuration, Request.class, Response.class)` in try-with-resources.
+The caller owns these mappers; closing one releases both its lookup and its isolated Fusion container, even if destruction fails.
+Discovery is normal Fusion module discovery, filtered to JSON beans and default emitter/runtime support, with the supplied configuration and no application listeners.
+Selected JSON beans can still initialize on lookup, so this is not a sandbox for untrusted modules or codecs.
+
 == Intentional symbolic links in temporary directories
 
 JUnit's standard temporary-directory cleanup warns when deleting links to targets outside the temporary directory.

@@ -25,6 +25,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.IOException;
 import java.net.Authenticator;
 import java.net.CookieHandler;
@@ -119,7 +120,7 @@ class UnixProviderHttpClientTest {
         final var directory = Files.createDirectories(path.getParent());
         final var served = new CompletableFuture<Void>();
         try (final var listener = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
-                final var mapper = JsonMappers.create(ignored -> Optional.empty());
+                final var mapper = TestJsonMappers.create(ignored -> Optional.empty());
                 final var http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
                         .setDelegate(UnixProviderHttpClient.fromConfiguration(
                                 new NoNetworkClient(), nativeConfiguration)))) {

@@ -89,6 +89,69 @@ class ContextHttpServerTest {
     }
 
     @Test
+    void sharedGitGrammarRejectsWritesAndUnknownAliasesWithoutNativeGit() throws Exception {
+        try (final var fixture = new ContextTestSupport(temporary);
+                final var server = new ContextHttpServer(fixture.configuration(""), fixture.service(), fixture.json);
+                final var client = HttpClient.newHttpClient()) {
+            final var authorization = basic(server.credentials().get(ContextHttpServer.GIT_TOKEN_ENV));
+            for (final var route : Map.of(
+                            "unknown.git/git-receive-pack", 404,
+                            "unknown.git/info/refs?service=git-receive-pack", 405,
+                            "unknown.git/info/refs?service=git-upload-pack", 400)
+                    .entrySet()) {
+                final var response = client.send(
+                        HttpRequest.newBuilder(local(server, server.route() + "/git/" + route.getKey()))
+                                .header("Authorization", authorization)
+                                .GET()
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(route.getValue().intValue(), response.statusCode());
+                assertFalse(response.body().contains(authorization));
+            }
+            assertEquals(List.of("/repos/acme/primary"), fixture.requests);
+        }
+    }
+
+    @Test
+    void gitPasswordsAreFreshAndExpiryAndRevocationFenceBeforeNativeDispatch() throws Exception {
+        try (final var fixture = new ContextTestSupport(temporary);
+                final var client = HttpClient.newHttpClient()) {
+            final var firstService = fixture.service();
+            try (final var first = new ContextHttpServer(fixture.configuration(""), firstService, fixture.json);
+                    final var fresh =
+                            new ContextHttpServer(fixture.configuration(""), fixture.service(), fixture.json)) {
+                final var firstPassword = first.credentials().get(ContextHttpServer.GIT_TOKEN_ENV);
+                final var freshPassword = fresh.credentials().get(ContextHttpServer.GIT_TOKEN_ENV);
+                assertNotEquals(firstPassword, freshPassword);
+                final var firstRoute =
+                        local(first, first.route() + "/git/unknown.git/info/refs?service=git-upload-pack");
+                final var freshRoute =
+                        local(fresh, fresh.route() + "/git/unknown.git/info/refs?service=git-upload-pack");
+                // POST on discovery deliberately fails grammar after authentication, without invoking Git.
+                assertEquals(
+                        405, send(client, firstRoute, basic(firstPassword), "").statusCode());
+                assertEquals(
+                        401, send(client, freshRoute, basic(firstPassword), "").statusCode());
+                assertEquals(
+                        405, send(client, freshRoute, basic(freshPassword), "").statusCode());
+                firstService.close();
+                assertEquals(
+                        401,
+                        send(client, firstRoute, basic(firstPassword), "{broken")
+                                .statusCode());
+                assertEquals(
+                        405, send(client, freshRoute, basic(freshPassword), "").statusCode());
+                fixture.clock.advance(Duration.ofSeconds(60));
+                assertEquals(
+                        401,
+                        send(client, freshRoute, basic(freshPassword), "{broken")
+                                .statusCode());
+                assertEquals(List.of("/repos/acme/primary", "/repos/acme/primary"), fixture.requests);
+            }
+        }
+    }
+
+    @Test
     void typedEnvelopesPreserveWireShapeAndInteroperateWithContextClient() throws Exception {
         try (final var fixture = new ContextTestSupport(temporary);
                 final var server = new ContextHttpServer(fixture.configuration(""), fixture.service(), fixture.json);

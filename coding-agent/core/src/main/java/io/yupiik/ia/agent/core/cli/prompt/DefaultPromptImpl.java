@@ -16,13 +16,16 @@
 package io.yupiik.ia.agent.core.cli.prompt;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.BufferedReader;
+import java.io.Console;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -46,11 +49,16 @@ import java.util.concurrent.locks.ReentrantLock;
 @ApplicationScoped
 public class DefaultPromptImpl implements LinedPrompt {
     private final BufferedReader reader;
-    private final PrintStream out;
+    private final Stdout out;
     private final QueuePump pump;
+    private final Console console;
+    private final ReentrantLock inputLock = new ReentrantLock();
 
-    public DefaultPromptImpl() {
-        this(System.in, System.out, System.console() != null);
+    public DefaultPromptImpl(final Stdout stdout) {
+        this.reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        this.out = stdout;
+        this.console = System.console();
+        this.pump = console != null ? new QueuePump(reader) : null;
     }
 
     DefaultPromptImpl(final InputStream in, final PrintStream out) {
@@ -59,8 +67,35 @@ public class DefaultPromptImpl implements LinedPrompt {
 
     DefaultPromptImpl(final InputStream in, final PrintStream out, final boolean queueing) {
         this.reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-        this.out = out;
+        this.out = new Stdout(out);
+        this.console = null;
         this.pump = queueing ? new QueuePump(reader) : null;
+    }
+
+    @Override
+    public boolean hiddenInputAvailable() {
+        // The uncancellable stdin pump cannot safely hand off terminal ownership.
+        return console != null && console.isTerminal() && (pump == null || !pump.started);
+    }
+
+    @Override
+    public Optional<char[]> readHidden(final String prompt) throws IOException {
+        if (inputLock.isHeldByCurrentThread() || !inputLock.tryLock()) {
+            throw new IOException("Terminal input already in progress");
+        }
+        try {
+            if (!hiddenInputAvailable()) {
+                throw new IOException("Hidden input unavailable: exclusive terminal console required");
+            }
+            final var password = console.readPassword("%s", prompt);
+            if (password != null && password.length > 4096) {
+                Arrays.fill(password, '\0');
+                throw new IOException("Hidden input exceeds 4096 characters");
+            }
+            return Optional.ofNullable(password);
+        } finally {
+            inputLock.unlock();
+        }
     }
 
     @Override
@@ -70,21 +105,38 @@ public class DefaultPromptImpl implements LinedPrompt {
 
     @Override
     public Optional<String> readLine(final String prompt) throws IOException {
-        out.print(prompt);
-        out.flush();
+        startPump();
+        out.stream().print(prompt);
+        out.stream().flush();
         return pump == null ? Optional.ofNullable(reader.readLine()) : pump.awaitTurn();
     }
 
     @Override
     public Optional<String> readInteractionLine(final String prompt) throws IOException {
-        out.print(prompt);
-        out.flush();
+        startPump();
+        out.stream().print(prompt);
+        out.stream().flush();
         return pump == null ? Optional.ofNullable(reader.readLine()) : pump.awaitInteraction();
     }
 
     @Override
     public Optional<String> pollQueue() {
+        startPump();
         return pump == null ? Optional.empty() : pump.pollTurn();
+    }
+
+    private void startPump() {
+        inputLock.lock();
+        try {
+            if (pump != null && !pump.started) {
+                // Console secrets can be read before the first ordinary read.
+                // Once started, this uncancellable pump owns stdin permanently.
+                pump.started = true;
+                Thread.ofVirtual().name("yca-cli-stdin").start(pump::pumpLoop);
+            }
+        } finally {
+            inputLock.unlock();
+        }
     }
 
     @Override
@@ -239,11 +291,11 @@ public class DefaultPromptImpl implements LinedPrompt {
     private static final class QueuePump {
         private final BufferedReader reader;
         private final QueueRouter router;
+        private volatile boolean started;
 
         private QueuePump(final BufferedReader reader) {
             this.reader = reader;
             this.router = new QueueRouter();
-            Thread.ofVirtual().name("yca-cli-stdin").start(this::pumpLoop);
         }
 
         private void pumpLoop() {

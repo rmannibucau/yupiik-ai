@@ -152,8 +152,9 @@ class DockerRestrictedServicesTest {
         final var settings = settings();
         final var executable =
                 fake(policy, false, "if [ \"$1\" = create ]; then printf '%s\\n' \"$@\" > \"$0.create.args\"; fi\n");
+        // This verifies labels, not scheduling latency of the successful local readiness commands.
         final var services = new DockerRestrictedServices(
-                policy, executable.toString(), configuration("http://172.20.0.1:8080/v1"), Duration.ofMillis(500));
+                policy, executable.toString(), configuration("http://172.20.0.1:8080/v1"), Duration.ofSeconds(2));
         final var supplied = new HashMap<>(secrets(policy));
         services.start(runtime, settings, supplied);
         final var app = policy.applicationId();
@@ -214,22 +215,27 @@ class DockerRestrictedServicesTest {
         }
         new DockerRestrictedServices(policy, executable.toString(), config, Duration.ofSeconds(1))
                 .start(runtime, settings(), supplied);
-        final var entrypoint = policy.gateway().mainClass();
+        final var entrypoint = ExecutionPolicy.Gateway.MAIN_CLASS;
         final var args = Files.readAllLines(Path.of(executable + ".create.args"));
         assertTrue(args.contains(entrypoint));
+        assertEquals(
+                List.of(entrypoint, policy.gateway().mode(), "--config", "/services/config.json"),
+                args.subList(args.indexOf(entrypoint), args.size()));
+        assertTrue(args.contains("-Dfusion.launcher.useHook=true"));
         assertTrue(args.contains("type=bind,src=" + home.resolve("tls.p12") + ",dst=/services/tls.p12,readonly"));
         for (final var token : secrets().keySet()) {
             assertEquals(supplied.containsKey(token), args.contains(token), token);
         }
         assertFalse(args.stream().anyMatch(arg -> arg.contains("tls-secret") || arg.contains("p".repeat(43))));
         assertTrue(Files.readAllLines(Path.of(executable + ".calls")).stream()
-                .anyMatch(call ->
-                        call.startsWith("exec ") && call.contains(entrypoint + " --check /services/config.json")));
+                .anyMatch(call -> call.startsWith("exec ")
+                        && call.contains(
+                                entrypoint + " " + policy.gateway().mode() + " --check /services/config.json")));
         DockerRestrictedServices.stopOwned(policy, executable.toString(), Duration.ofSeconds(1), runtime);
     }
 
     @Test
-    void contextPolicyUsesGithubEntrypoint() throws Exception {
+    void contextPolicyUsesIsolatedRestrictedMode() throws Exception {
         nonRoot();
         final var executable = fake(true, "");
         final var services = new DockerRestrictedServices(
@@ -238,11 +244,11 @@ class DockerRestrictedServicesTest {
                 configuration("http://172.20.0.1:8080/v1"),
                 Duration.ofSeconds(1));
         services.start("yca-legacy-fixture", settings(), secrets());
-        final var entrypoint = "io.yupiik.ia.agent.github.execution.RestrictedServicesGateway";
+        final var entrypoint = ExecutionPolicy.Gateway.MAIN_CLASS;
         assertTrue(Files.readAllLines(Path.of(executable + ".create.args")).contains(entrypoint));
         assertTrue(Files.readAllLines(Path.of(executable + ".calls")).stream()
-                .anyMatch(call ->
-                        call.startsWith("exec ") && call.contains(entrypoint + " --check /services/config.json")));
+                .anyMatch(call -> call.startsWith("exec ")
+                        && call.contains(entrypoint + " restricted --check /services/config.json")));
         DockerRestrictedServices.stopOwned(
                 ExecutionPolicies.CONTEXT, executable.toString(), Duration.ofSeconds(1), "yca-legacy-fixture");
     }
@@ -655,9 +661,11 @@ class DockerRestrictedServicesTest {
                         "java",
                         "trusted-gateway",
                         "-Xmx128m",
+                        "-Dfusion.launcher.useHook=true",
                         "-cp",
                         "@/app/jib-classpath-file",
-                        "io.yupiik.ia.agent.github.execution.RestrictedServicesGateway",
+                        "io.yupiik.fusion.framework.api.main.Launcher",
+                        "restricted",
                         "--config",
                         "/services/config.json"),
                 create.subList(create.indexOf("--entrypoint"), create.size()));
@@ -666,7 +674,7 @@ class DockerRestrictedServicesTest {
                 < calls.indexOf("start yca-services-test-services"));
         final var check = "exec --user " + uid + ":" + gid
                 + " yca-services-test-services java -Xmx32m -cp @/app/jib-classpath-file"
-                + " io.yupiik.ia.agent.github.execution.RestrictedServicesGateway --check"
+                + " io.yupiik.fusion.framework.api.main.Launcher restricted --check"
                 + " /services/config.json";
         assertEquals(
                 List.of(check),

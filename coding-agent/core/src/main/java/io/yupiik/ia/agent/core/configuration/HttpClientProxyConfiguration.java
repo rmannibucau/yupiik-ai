@@ -30,29 +30,34 @@ public record HttpClientProxyConfiguration(
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Proxy host. Blank (the default) keeps the JDK default proxy selection (http.proxyHost system properties, HTTPS_PROXY environment, ...).")
+                        "Hostname of the explicit HTTP proxy. Leave blank (default) to keep default proxy selection, such as the JVM's "
+                                + "`http.proxyHost` setting.")
         String host,
 
         @Property(
                 defaultValue = "8080",
                 documentation =
-                        "Proxy port. Only used when the proxy host is set; for HTTPS_PROXY style URLs the port default is 8080 when the URL carries none.")
+                        "Port of the explicit proxy. Defaults to 8080. Used only when a proxy host is set; an `HTTPS_PROXY` URL without "
+                                + "a port also uses 8080.")
         int port,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Optional proxy user name for Basic proxy authentication (Proxy-Authorization). Blank means no credentials; when set together with a non-blank proxy host, the JDK challenges the proxy on 407 and retries with Basic credentials. Note the JDK disables Basic authentication for HTTPS CONNECT tunneling by default (jdk.http.auth.tunneling.disabledSchemes=Basic in conf/net.properties): start the JVM with -Djdk.http.auth.tunneling.disabledSchemes= to allow it.")
+                        "Username for Basic proxy authentication. Leave blank (default) for no credentials. With an explicit proxy, the "
+                                + "client can retry after an HTTP 407 challenge. The JVM disables Basic authentication for HTTPS tunnels by "
+                                + "default; enabling it requires setting `jdk.http.auth.tunneling.disabledSchemes` at JVM startup.")
         String user,
 
         @Property(
                 defaultValue = "\"\"",
-                documentation =
-                        "Optional proxy password for Basic proxy authentication, paired with the proxy user. Blank is ignored.")
+                documentation = "Password for the proxy username. Leave blank (default) if not required.")
         String password,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Hosts that bypass the proxy and are connected to directly, when a proxy host is set. Each entry is matched case-insensitively against the target host name (no port); forms: an exact host (api.internal.corp), a leading-dot domain suffix (.internal.corp matches internal.corp and any sub-domain), or a * wildcard pattern (*.internal.corp; a lone * bypasses every host). Blank or empty keeps today's behavior: every request goes through the proxy.")
+                        "Hostnames to connect to directly when an explicit proxy is set. Match an exact name, a suffix such as "
+                                + "`.internal.example` (including the bare domain), or a wildcard such as `*.internal.example`. A lone `*` "
+                                + "bypasses all hosts. Names are matched without ports and ignoring case. Defaults to no exceptions.")
         List<String> noProxyHosts) {}

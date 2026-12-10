@@ -27,7 +27,8 @@ import io.yupiik.fusion.httpserver.jre.JreHttpServer;
 import io.yupiik.fusion.httpserver.jre.JreHttpServerConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.github.configuration.ContextConfiguration;
-import java.io.ByteArrayInputStream;
+import io.yupiik.ia.agent.gitproxy.InvocationCredentials;
+import io.yupiik.ia.agent.gitproxy.ReadOnlyGitRequest;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -49,12 +50,9 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
-import java.util.zip.GZIPInputStream;
 
 /** Explicitly owned, isolated JRE listener. TLS and per-worker routing belong to the deployment. */
 public final class ContextHttpServer implements AutoCloseable {
-    private static final Pattern GIT_SERVICE_PATH =
-            Pattern.compile("[A-Za-z0-9-]{1,80}\\.git/(info/refs|git-upload-pack)");
     private static final Pattern CAPABILITY_TOKEN = Pattern.compile("[A-Za-z0-9_-]{43}");
     private static final Pattern CONTENT_LENGTH = Pattern.compile("[0-9]{1,10}");
 
@@ -66,7 +64,7 @@ public final class ContextHttpServer implements AutoCloseable {
     private final String path = "/context/" + UUID.randomUUID();
     private final String advertised;
     private final byte[] controlHash;
-    private final byte[] gitHash;
+    private final InvocationCredentials gitCredentials;
     private volatile Map<String, String> credentials;
     private final Semaphore concurrent = new Semaphore(4);
     private final Set<RequestLease> active = ConcurrentHashMap.newKeySet();
@@ -83,10 +81,11 @@ public final class ContextHttpServer implements AutoCloseable {
         this.json = json;
         advertised = ContextConfiguration.origin(conf.advertised()).toASCIIString();
         final var control = token();
-        final var git = token();
         controlHash = hash(control);
-        gitHash = hash(git);
-        credentials = Map.of(CONTROL_TOKEN_ENV, control, GIT_TOKEN_ENV, git);
+        gitCredentials = new InvocationCredentials(
+                "context",
+                service::check,
+                password -> credentials = Map.of(CONTROL_TOKEN_ENV, control, GIT_TOKEN_ENV, password));
         try {
             // Do not discover all DI endpoints: only this explicitly constructed context endpoint is served.
             server = new JreHttpServer(
@@ -99,6 +98,7 @@ public final class ContextHttpServer implements AutoCloseable {
             timer.scheduleWithFixedDelay(this::checkAuthority, 100, 100, TimeUnit.MILLISECONDS);
         } catch (final RuntimeException failure) {
             timer.shutdownNow();
+            gitCredentials.close();
             credentials = Map.of();
             throw failure;
         }
@@ -214,33 +214,24 @@ public final class ContextHttpServer implements AutoCloseable {
 
     private Response git(final Request request, final RequestLease lease) throws IOException {
         final var suffix = request.path().substring((path + "/git/").length());
-        if (!GIT_SERVICE_PATH.matcher(suffix).matches()) {
-            return failure(404, "UNKNOWN_GIT_ROUTE");
+        final ReadOnlyGitRequest git;
+        final byte[] body;
+        try {
+            git = ReadOnlyGitRequest.parse(
+                    suffix,
+                    request.method(),
+                    request.query(),
+                    request.header("content-type"),
+                    request.header("git-protocol"));
+            body = git.body(
+                    request.unwrapOrNull(InputStream.class),
+                    request.header("content-length"),
+                    request.header("content-encoding"));
+        } catch (final ReadOnlyGitRequest.Rejected rejected) {
+            return failure(rejected.status(), rejected.code());
         }
-        final var generation = suffix.substring(0, suffix.indexOf(".git/"));
-        final boolean discovery = suffix.endsWith("/info/refs");
-        if ((discovery && (!"GET".equals(request.method()) || !"service=git-upload-pack".equals(request.query())))
-                || (!discovery && (!"POST".equals(request.method()) || request.query() != null))) {
-            return failure(405, "GIT_READ_ONLY");
-        }
-        if (!discovery && !"application/x-git-upload-pack-request".equals(mediaType(request.header("content-type")))) {
-            return failure(415, "GIT_UPLOAD_PACK_REQUIRED");
-        }
-        final var protocol = request.header("git-protocol");
-        if (protocol != null && !List.of("version=1", "version=2").contains(protocol)) {
-            return failure(400, "UNSUPPORTED_GIT_PROTOCOL");
-        }
-        byte[] body = discovery ? new byte[0] : body(request, 64 * 1024);
-        final var encoding = request.header("content-encoding");
-        if (encoding != null) {
-            if (!"gzip".equals(encoding) || discovery) {
-                return failure(415, "UNSUPPORTED_GIT_ENCODING");
-            }
-            try (final var input = new GZIPInputStream(new ByteArrayInputStream(body))) {
-                body = bounded(input, 64 * 1024);
-            }
-        }
-        final var result = service.gitStream(generation, request.method(), request.query(), body, protocol);
+        gitCredentials.check();
+        final var result = service.gitStream(git.alias(), request.method(), request.query(), body, git.protocol());
         lease.bind(result);
         final var response = Response.of().status(result.status()).header("cache-control", "no-store");
         result.headers().forEach((key, value) -> {
@@ -254,7 +245,7 @@ public final class ContextHttpServer implements AutoCloseable {
                         int length;
                         while (true) {
                             lease.check();
-                            service.check();
+                            gitCredentials.check();
                             length = result.body().read(buffer);
                             if (length < 0) {
                                 break;
@@ -343,32 +334,14 @@ public final class ContextHttpServer implements AutoCloseable {
     }
 
     private boolean authenticate(final String authorization, final boolean control) {
-        if (authorization == null || authorization.length() > 256) {
+        if (!control) {
+            return gitCredentials.authenticate(authorization);
+        }
+        if (authorization == null || authorization.length() > 256 || !authorization.startsWith("Bearer ")) {
             return false;
         }
-        final String token;
-        if (control) {
-            if (!authorization.startsWith("Bearer ")) {
-                return false;
-            }
-            token = authorization.substring(7);
-        } else {
-            if (!authorization.startsWith("Basic ")) {
-                return false;
-            }
-            final String decoded;
-            try {
-                decoded = new String(Base64.getDecoder().decode(authorization.substring(6)), StandardCharsets.US_ASCII);
-            } catch (final IllegalArgumentException malformed) {
-                return false;
-            }
-            if (!decoded.startsWith("context:")) {
-                return false;
-            }
-            token = decoded.substring(8);
-        }
-        return CAPABILITY_TOKEN.matcher(token).matches()
-                && MessageDigest.isEqual(hash(token), control ? controlHash : gitHash);
+        final var token = authorization.substring(7);
+        return CAPABILITY_TOKEN.matcher(token).matches() && MessageDigest.isEqual(hash(token), controlHash);
     }
 
     private static boolean headers(final Request request) {
@@ -446,6 +419,7 @@ public final class ContextHttpServer implements AutoCloseable {
 
     private void revoke() {
         closed.set(true);
+        gitCredentials.close();
         credentials = Map.of();
         RuntimeException failure = null;
         for (final var lease : active) {

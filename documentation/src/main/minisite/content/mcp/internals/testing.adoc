@@ -12,7 +12,8 @@ only answers once the client responded on the SSE channel, so its invocation can
 
 == A first test
 
-Combine it with `fusion-testing`, which starts the container and a server on a random port:
+Combine it with `fusion-testing` to own the container and server lifecycle.
+Configure an ephemeral port explicitly in the test's configuration source; `FusionSupport` does not select one automatically.
 
 [source,java]
 ----
@@ -48,8 +49,39 @@ class MyToolsTest {
 <3> `io.yupiik.fusion.testing.assertion.JsonAsserts#assertJsonEquals` compares formatted JSON, so the assertion reads
 like the wire.
 
-The `URI` and `HttpClient` come from test beans - see `demo/src/test/java/.../test/TestBeans.java` and `RandomPort`
-in this repository for a two class setup binding the port to `0`.
+The `URI` and `HttpClient` come from test beans - see `mcp-server/src/test/java/.../test/TestBeans.java` in this repository.
+Bind the server port to `0` and build the endpoint from `OwnedOrBorrowedHttpServer.port()` after startup, not from the configured port.
+The container owns the produced HTTP client; an `MCPClient` borrowing it must not close it.
+
+For the fallback JRE listener, the test source can provide the following settings:
+
+[source,java]
+----
+@DefaultScoped
+public class TestConfiguration implements ConfigurationSource {
+    @Override
+    public String get(final String key) {
+        return switch (key) {
+            case "fusion.http-server.host" -> "127.0.0.1";
+            case "fusion.http-server.port" -> "0";
+            default -> null;
+        };
+    }
+}
+----
+
+An externally supplied `WebServer` remains responsible for its own host and port configuration.
+
+== Configuration and fixture ownership
+
+Use a separate `@FusionSupport` class or nested class for a different server configuration.
+For example, `MCPStrictSessionTest.RequireSessions` registers a `ConfigurationSource` through a test module to set `fusion.mcp.requireSession=true` only in that class's container.
+Do not mutate JVM system properties or share a singleton container across differently configured or filtered scenarios.
+
+A public `container.lookup(...)` or `container.lookups(...)` returns an owned handle, not just a value.
+Keep the handle open while using its instance and close it before its container, including when assertions or initialization fail.
+JSON-only fixtures can retain their filtered graph in a JUnit extension store so the test scope, rather than a JVM shutdown hook, owns teardown.
+Borrowed mappers and HTTP clients must remain open until their owning fixture or container closes them.
 
 == The API
 

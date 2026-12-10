@@ -9,7 +9,9 @@ package io.yupiik.ia.agent.core.sandbox.helper;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.InputStreamReader;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
@@ -79,7 +81,12 @@ class SandboxBridgeTest {
                                     .getCodeSource()
                                     .getLocation()
                                     .toURI())
-                            .toString(),
+                            + File.pathSeparator
+                            + Path.of(Stdout.class
+                                    .getProtectionDomain()
+                                    .getCodeSource()
+                                    .getLocation()
+                                    .toURI()),
                     HelperMain.class.getName(),
                     "--bridge",
                     socket.toString(),

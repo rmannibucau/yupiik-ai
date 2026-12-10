@@ -43,7 +43,7 @@ import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretVault;
 import io.yupiik.ia.agent.core.shell.CodexLoginDispatcherRegistrar;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.codex.CodexAgentIdentityConfig;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
 import io.yupiik.llm.client.codex.CodexOAuthConfig;

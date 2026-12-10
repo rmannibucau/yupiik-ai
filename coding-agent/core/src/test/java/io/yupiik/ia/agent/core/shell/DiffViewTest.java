@@ -29,10 +29,15 @@ import io.yupiik.ia.agent.core.cli.MarkdownColorizer;
 import io.yupiik.ia.agent.core.cli.Symbols;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.shell.slash.ConfigCommands;
 import io.yupiik.ia.agent.core.tools.FileMutation;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -260,7 +265,7 @@ class DiffViewTest {
                         .count());
     }
 
-    private static AnsiShellFrontend frontend(
+    private AnsiShellFrontend frontend(
             final JsonMapper mapper, final Sink sink, final boolean tty, final SecretRedactor redactor) {
         return new AnsiShellFrontend(
                 new MarkdownColorizer(false),
@@ -271,7 +276,9 @@ class DiffViewTest {
                 tty,
                 false,
                 ToolOutputVisibility.COLLAPSED,
-                sink);
+                sink,
+                stdout,
+                stderr);
     }
 
     private static final class Sink implements PromptOutput {
@@ -297,4 +304,9 @@ class DiffViewTest {
             return String.join("", parts);
         }
     }
+
+    private final ByteArrayOutputStream stdioOut = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream stdioErr = new ByteArrayOutputStream();
+    private final Stdout stdout = new Stdout(new PrintStream(stdioOut, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(stdioErr, true, StandardCharsets.UTF_8));
 }

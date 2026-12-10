@@ -18,8 +18,8 @@ package io.yupiik.ia.agent.bot.feedback;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.core.question.Question;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -313,6 +313,6 @@ class FeedbackMailboxTest {
     }
 
     static JsonMapper json() {
-        return JsonMappers.create(key -> Optional.empty());
+        return TestJsonMappers.create(key -> Optional.empty());
     }
 }

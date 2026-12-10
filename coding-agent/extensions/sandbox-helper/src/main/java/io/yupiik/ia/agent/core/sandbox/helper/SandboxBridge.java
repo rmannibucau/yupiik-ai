@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.core.sandbox.helper;
 
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -30,7 +31,8 @@ public final class SandboxBridge {
         // No instances.
     }
 
-    public static void run(final String socket, final long parentPid, final Map<Integer, String> bridges)
+    public static void run(
+            final String socket, final long parentPid, final Map<Integer, String> bridges, final Stdout stdout)
             throws Throwable {
         if (!Path.of(socket).isAbsolute()) {
             throw new IllegalArgumentException("Policy socket must be absolute");
@@ -66,8 +68,8 @@ public final class SandboxBridge {
                 for (final var entry : bridges.entrySet()) {
                     listeners.add(listen(selector, entry.getKey(), entry.getValue()));
                 }
-                System.out.println("READY");
-                System.out.flush();
+                stdout.stream().println("READY");
+                stdout.stream().flush();
                 while (true) {
                     // Bound allocations before accept: at most 64 clients and 128 relay tasks.
                     permits.acquire();

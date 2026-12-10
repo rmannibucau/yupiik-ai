@@ -23,6 +23,7 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.maven.knowledge.bytecode.BytecodeAnalyzer;
 import io.yupiik.maven.knowledge.bytecode.ClassApiCodeGraphs;
 import java.io.IOException;
@@ -44,14 +45,17 @@ import java.util.function.Predicate;
         description = "Build a compact binary code graph index from a jar (or comma-separated jars).")
 public class CodeGraphIndexCommand implements Runnable {
 
+    private final Stdout stdout;
     private final CodeGraphIndexConf conf;
     private final BytecodeAnalyzer bytecodeAnalyzer;
 
-    public CodeGraphIndexCommand(final CodeGraphIndexConf conf) {
-        this(conf, new BytecodeAnalyzer());
+    public CodeGraphIndexCommand(final CodeGraphIndexConf conf, final Stdout stdout) {
+        this(conf, new BytecodeAnalyzer(), stdout);
     }
 
-    public CodeGraphIndexCommand(final CodeGraphIndexConf conf, final BytecodeAnalyzer bytecodeAnalyzer) {
+    public CodeGraphIndexCommand(
+            final CodeGraphIndexConf conf, final BytecodeAnalyzer bytecodeAnalyzer, final Stdout stdout) {
+        this.stdout = stdout;
         this.conf = conf;
         this.bytecodeAnalyzer = bytecodeAnalyzer;
     }
@@ -100,7 +104,8 @@ public class CodeGraphIndexCommand implements Runnable {
             final var merged =
                     new IndexGraph(List.copyOf(symbols), List.copyOf(edges), Map.of(), System.currentTimeMillis());
             CodeGraphIndexWriter.write(merged, outputPath);
-            System.out.println("Wrote " + symbols.size() + " symbols / " + edges.size() + " edges to " + outputPath);
+            stdout.stream()
+                    .println("Wrote " + symbols.size() + " symbols / " + edges.size() + " edges to " + outputPath);
         } catch (final IOException ioe) {
             throw new IllegalStateException("Cannot build code graph index: " + ioe.getMessage(), ioe);
         }

@@ -19,6 +19,7 @@ import static io.yupiik.ia.agent.core.tools.Schemas.str;
 import static io.yupiik.ia.agent.core.tools.ToolArgs.arg;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
@@ -74,12 +75,12 @@ public class MemoryWriteTool implements EmbeddedTool {
                                 Schemas.bool("Whether this is an explicit keep directive (default true): importance 5, "
                                         + "bounded-no-prune. false stores it as a normal p2 observation."),
                         "p",
-                                Schemas.intProp(
-                                        "Optional explicit importance weight 1..5 (overrides keep). 5 = keep directive."),
+                                Schemas.intProp("Optional explicit importance weight 1..5 (overrides keep). 5 = keep"
+                                        + " directive."),
                         "topic", str("Optional space-separated topic keywords to aid retrieval (eg. `maven build`)."),
                         "path",
-                                str(
-                                        "Optional relative code path/package the fact is anchored to (eg. `src/main/App.java`).")),
+                                str("Optional relative code path/package the fact is anchored to (eg."
+                                        + " `src/main/App.java`).")),
                 "fact");
     }
 
@@ -89,11 +90,19 @@ public class MemoryWriteTool implements EmbeddedTool {
         if (fact == null || fact.isBlank()) {
             return ToolResult.error("fact is required");
         }
+        final var global = "global".equalsIgnoreCase(arg(args, "scope") == null ? "project" : arg(args, "scope"));
+        final var canonical = memoryStore.canonicalWrite(
+                global,
+                fact.strip(),
+                context == null ? null : context.projectDir(),
+                context == null ? CanonicalKnowledgeAccess.Selection.legacy() : context.knowledgeSelection());
+        if (canonical != null) {
+            return ToolResult.ok(canonical);
+        }
         final var sessionId = context == null ? null : context.sessionId();
         if (memoryProductionPolicy != null && sessionId != null && !memoryProductionPolicy.enabled(sessionId)) {
             return ToolResult.ok("memory production is disabled for this session - not stored");
         }
-        final var global = "global".equalsIgnoreCase(arg(args, "scope") == null ? "project" : arg(args, "scope"));
         // default to an explicit keep directive (p5); keep=false or an explicit p override downgrades it.
         // (optBool does not honor its default when the key is absent, so default the absence here)
         final var keep = !args.containsKey("keep") || ToolArgs.optBool(args, "keep", true);

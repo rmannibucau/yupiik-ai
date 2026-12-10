@@ -12,6 +12,7 @@ import io.yupiik.ia.agent.core.sandbox.helper.HelperMain;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
@@ -19,10 +20,15 @@ import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -39,6 +45,154 @@ public final class LinuxSandbox {
     private final Path helper;
     private final Path control;
     private final boolean nativeHelper;
+    private final boolean pinnedNativeHelper;
+
+    // The Bestie native build initializes this class in the image builder. Runtime
+    // configuration can select a helper, but cannot supply its attestation pin.
+    private static final class NativeHelperPin {
+        private static final String SHA256 = "buildtime".equals(System.getProperty("org.graalvm.nativeimage.imagecode"))
+                ? System.getProperty("yca.image.sandboxHelperSha256", "")
+                : "";
+    }
+
+    private static boolean matchesNativeHelperPin(final Path copied) throws IOException {
+        final var pin = NativeHelperPin.SHA256;
+        if (pin.length() != 64) {
+            return false;
+        }
+        for (final var directory :
+                List.of(copied.getParent(), copied.getParent().getParent())) {
+            if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
+                    || !Files.getOwner(directory, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(copied))
+                    || Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS).stream()
+                            .anyMatch(p ->
+                                    p == PosixFilePermission.GROUP_WRITE || p == PosixFilePermission.OTHERS_WRITE)) {
+                return false;
+            }
+        }
+        try (final var input = new DigestInputStream(
+                Files.newInputStream(copied, LinkOption.NOFOLLOW_LINKS), MessageDigest.getInstance("SHA-256"))) {
+            input.transferTo(OutputStream.nullOutputStream());
+            return pin.equals(HexFormat.of().formatHex(input.getMessageDigest().digest()));
+        } catch (final NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 unavailable", unavailable);
+        }
+    }
+
+    /** Only a handle issued here can witness local effects; arbitrary Command implementations cannot. */
+    public static boolean completedOfflineEffects(final Sandbox.Command command) {
+        return command instanceof OfflineCommand owned && owned.completed();
+    }
+
+    /** Local namespace effects only; the controller must independently account for bridge effects. */
+    public static boolean completedReadOnlyGitLocalEffects(
+            final Sandbox.Command command, final TaskGitCapability expectedCapability) {
+        return expectedCapability != null
+                && expectedCapability.authority() == TaskGitCapability.Authority.READ_ONLY_GIT_MEDIATION
+                && completedMediatedGitLocalEffects(command, expectedCapability);
+    }
+
+    /**
+     * Local namespace and cleanup only, for either trusted mediation mode. This proves neither
+     * remote read-only behavior nor publication success; controller ledger and bridge drains remain independent.
+     */
+    public static boolean completedMediatedGitLocalEffects(
+            final Sandbox.Command command, final TaskGitCapability expectedCapability) {
+        return command instanceof MediatedGitCommand owned
+                && owned.capability == expectedCapability
+                && owned.completed();
+    }
+
+    private static final class MediatedGitCommand implements Sandbox.Command {
+        private final SandboxCommand owned;
+        private final TaskGitCapability capability;
+        private volatile boolean closed;
+
+        private MediatedGitCommand(final SandboxCommand owned, final TaskGitCapability capability) {
+            this.owned = owned;
+            this.capability = capability;
+        }
+
+        @Override
+        public Process process() {
+            return owned.process();
+        }
+
+        @Override
+        public void close() {
+            owned.close();
+            closed = true;
+        }
+
+        private boolean completed() {
+            return closed && !process().isAlive() && process().exitValue() == 0;
+        }
+    }
+
+    private static final class OfflineCommand implements Sandbox.Command {
+        private final SandboxCommand owned;
+        private volatile boolean closed;
+
+        private OfflineCommand(final SandboxCommand owned) {
+            this.owned = owned;
+        }
+
+        @Override
+        public Process process() {
+            return owned.process();
+        }
+
+        @Override
+        public void close() {
+            owned.close();
+            closed = true;
+        }
+
+        private boolean completed() {
+            // Namespace teardown and proxy/environment cleanup, not just process.onExit.
+            return closed && !process().isAlive() && process().exitValue() == 0;
+        }
+    }
+
+    private static boolean localFilesystems(final List<Path> roots) {
+        try {
+            var remaining = 10_000;
+            for (final var root : roots) {
+                if (!localStore(root)) {
+                    return false;
+                }
+                try (final var paths = Files.walk(root)) {
+                    final var iterator = paths.iterator();
+                    while (iterator.hasNext()) {
+                        if (--remaining < 0) {
+                            return false;
+                        }
+                        final var path = iterator.next();
+                        final var attributes =
+                                Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                        if (attributes.isOther()) {
+                            return false;
+                        }
+                        if (!attributes.isSymbolicLink() && !localStore(path)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        } catch (final IOException | UncheckedIOException | SecurityException uncertain) {
+            return false;
+        }
+    }
+
+    private static boolean localStore(final Path path) {
+        try {
+            return Set.of("ext4", "xfs", "btrfs", "tmpfs", "overlay")
+                    .contains(Files.getFileStore(path).type());
+        } catch (final IOException | SecurityException uncertain) {
+            return false;
+        }
+    }
 
     public LinuxSandbox(final Path control, final String configuredHelper) throws IOException {
         this.control = control;
@@ -63,7 +217,10 @@ public final class LinuxSandbox {
             }
             Files.copy(source, helper);
             Files.setPosixFilePermissions(helper, PosixFilePermissions.fromString("r-x------"));
+            pinnedNativeHelper =
+                    System.getProperty("org.graalvm.nativeimage.imagecode") != null && matchesNativeHelperPin(helper);
         } else {
+            pinnedNativeHelper = false;
             try (final var jar = new JarOutputStream(Files.newOutputStream(helper))) {
                 for (final var resource : HelperMain.CLASS_RESOURCES) {
                     try (final var bytes = LinuxSandbox.class.getClassLoader().getResourceAsStream(resource)) {
@@ -80,12 +237,12 @@ public final class LinuxSandbox {
         }
         final var settings = control.resolve("maven-settings.xml");
         Files.writeString(settings, """
-        <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
-          <proxies><proxy><id>yca-sandbox</id><active>true</active><protocol>http</protocol>
-            <host>127.0.0.1</host><port>3128</port>
-          </proxy></proxies>
-        </settings>
-        """);
+            <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+              <proxies><proxy><id>yca-sandbox</id><active>true</active><protocol>http</protocol>
+                <host>127.0.0.1</host><port>3128</port>
+              </proxy></proxies>
+            </settings>
+            """);
         Files.setPosixFilePermissions(settings, PosixFilePermissions.fromString("r--------"));
     }
 
@@ -113,9 +270,41 @@ public final class LinuxSandbox {
             final SandboxEnvironmentConfiguration environment,
             final List<SandboxUnixSocketBridgeConfiguration> bridges)
             throws IOException {
-        final var tools = toolchains(original.environment());
-        final var env = environment(original.environment(), scratch, tools);
-        final var commandEnvironment = commandEnvironment(env, original.environment(), environment);
+        return launch(original, snapshot, scratch, released, environment, bridges, false);
+    }
+
+    /** Task namespaces additionally seal synthetic parents; only admitted writable binds remain writable. */
+    public Sandbox.Command launch(
+            final ProcessBuilder original,
+            final SessionSandbox.Snapshot snapshot,
+            final Path scratch,
+            final Runnable released,
+            final SandboxEnvironmentConfiguration environment,
+            final List<SandboxUnixSocketBridgeConfiguration> bridges,
+            final boolean task)
+            throws IOException {
+        return launch(original, snapshot, scratch, released, environment, bridges, task, null, null);
+    }
+
+    /** Explicit task and exact session capability; ordinary launches cannot issue Git local receipts. */
+    public Sandbox.Command launch(
+            final ProcessBuilder original,
+            final SessionSandbox.Snapshot snapshot,
+            final Path scratch,
+            final Runnable released,
+            final SandboxEnvironmentConfiguration environment,
+            final List<SandboxUnixSocketBridgeConfiguration> bridges,
+            final boolean task,
+            final TaskSandboxPolicy taskPolicy,
+            final TaskGitCapability capability)
+            throws IOException {
+        final var inherited = task ? Map.<String, String>of() : original.environment();
+        final var tools = toolchains(inherited);
+        final var env = environment(inherited, scratch, tools);
+        if (task && !environment.inherit().isEmpty()) {
+            throw new SecurityException("Task command environment cannot inherit ambient values");
+        }
+        final var commandEnvironment = commandEnvironment(env, task ? Map.of() : original.environment(), environment);
         validateBridges(bridges);
         final var implicit = new ArrayList<Path>();
         for (final var system : List.of(
@@ -236,6 +425,9 @@ public final class LinuxSandbox {
                 bind(args, Path.of(bridges.get(index).path()), "/yca/unix-" + index + ".sock", false);
             }
             env.forEach((key, value) -> args.addAll(List.of("--setenv", key, value)));
+            if (task) {
+                args.addAll(List.of("--remount-ro", "/", "--remount-ro", "/tmp"));
+            }
             args.addAll(List.of("--chdir", original.directory().toString(), "--"));
             if (nativeHelper) {
                 args.add("/yca/helper");
@@ -260,6 +452,37 @@ public final class LinuxSandbox {
             final var builder = new ProcessBuilder(args).redirectErrorStream(original.redirectErrorStream());
             builder.environment().clear();
             builder.environment().put("PATH", "/usr/bin:/bin");
+            final var roots = new ArrayList<Path>(snapshot.read());
+            roots.addAll(snapshot.write());
+            roots.add(scratch);
+            final var offline = task
+                    && (!nativeHelper || pinnedNativeHelper && matchesNativeHelperPin(helper))
+                    && snapshot.domains().isEmpty()
+                    && bridges.isEmpty()
+                    && environment.inherit().isEmpty()
+                    && environment.set().isEmpty()
+                    && implicit.stream().allMatch(LinuxSandbox::localStore)
+                    && localStore(helper)
+                    && (nativeHelper || localStore(Path.of(System.getProperty("java.home"))))
+                    && localFilesystems(roots);
+            final var mediatedGit = task
+                    && taskPolicy != null
+                    && capability != null
+                    && taskPolicy.git() == capability
+                    && taskPolicy.scopeId().equals(capability.session())
+                    && (capability.authority() == TaskGitCapability.Authority.READ_ONLY_GIT_MEDIATION
+                            || capability.authority() == TaskGitCapability.Authority.MEDIATED_GIT_PUBLICATION)
+                    && taskPolicy.credentials().isEmpty()
+                    && !nativeHelper
+                    && snapshot.domains().isEmpty()
+                    && bridges.size() == 1
+                    && bridges.getFirst().equals(capability.bridge())
+                    && environment.inherit().isEmpty()
+                    && environment.set().equals(capability.environment())
+                    && implicit.stream().allMatch(LinuxSandbox::localStore)
+                    && localStore(helper)
+                    && localStore(Path.of(System.getProperty("java.home")))
+                    && localFilesystems(roots);
             final var ownedEnvironmentFile = environmentFile;
             final var handle = new SandboxCommand(builder.start(), () -> {
                 try {
@@ -273,7 +496,12 @@ public final class LinuxSandbox {
                 }
             });
             handle.process().onExit().thenRun(handle::close);
-            return handle;
+            // Only the embedded JVM helper or the exact build-pinned native helper qualifies here.
+            // Special nodes and unknown/remote stores are not strictly local filesystem authority.
+            if (offline) {
+                return new OfflineCommand(handle);
+            }
+            return mediatedGit ? new MediatedGitCommand(handle, capability) : handle;
         } catch (final IOException | RuntimeException failure) {
             proxy.close();
             deleteEnvironmentFile(environmentFile);

@@ -28,148 +28,201 @@ import java.util.List;
 public record CodingAgentConfiguration(
         @Property(
                 defaultValue = "\"~/.yupiik/coding-agent\"",
-                documentation = "Storage root for sessions, memory, todos and the global config file.")
+                documentation =
+                        "Directory for saved sessions, memory, task lists, and the user-level configuration file. Defaults to "
+                                + "`~/.yupiik/coding-agent`.")
         String storageHome,
 
         @Property(
                 documentation =
-                        "Home/root used to resolve the global (user-level) context locations such as ~/.config/opencode and ~/.claude (AGENTS.md, skills). Defaults to the JVM user.home.")
+                        "Home directory used to find user-wide instructions and skills, such as those under `~/.config/opencode` and "
+                                + "`~/.claude`. Defaults to the Java process's `user.home`.")
         String home,
 
         @Property(
                 defaultValue = "\".\"",
                 documentation =
-                        "Working directory from which project files (AGENTS.md hierarchy, skills) are discovered. Defaults to the current directory.")
+                        "Directory from which YCA discovers project instructions (`AGENTS.md`) and skills. Defaults to the current "
+                                + "directory.")
         String workingDir,
 
         @Property(
                 documentation =
-                        "Target project directory the current task is about (where project files should be created or read). Defaults to the working directory. When it points at a fresh/empty directory, the agent behaves like a neutral scaffolder: it does not index an unrelated code graph nor inject an unrelated repository README.")
+                        "Project directory where the agent should read or create files. Defaults to the working directory. When pointed "
+                                + "at a new or empty directory, the agent does not index another repository or include its README in the prompt.")
         String projectDir,
 
         @Property(
                 documentation =
-                        "OpenAI compatible provider settings. Either a list of providers (providers + defaultProvider) or the convenience flat scalars below acting as a single implicit 'default' provider.")
+                        "Model providers and the default provider for new sessions. Configure named providers or use the flat settings "
+                                + "to define a single provider named `default`.")
         ProviderListConfiguration provider,
 
         @Property(
                 documentation =
-                        "Model overrides for compaction and pruning. Empty values fall back to the provider model.")
+                        "Models and request settings for background work such as compacting history, pruning old content, and "
+                                + "extracting memory. If omitted, YCA falls back to the applicable provider or session model.")
         ModelConfiguration model,
 
-        @Property(documentation = "LLM client resilience settings: retries, rate limiting and concurrency.")
+        @Property(
+                documentation =
+                        "How YCA sends model requests: retry and concurrency limits, context-overflow recovery, and safeguards for "
+                                + "turns that keep running without an answer.")
         LlmConfiguration llm,
 
-        @Property(documentation = "Context compaction settings.")
+        @Property(
+                documentation =
+                        "When YCA makes room in the model's context window and how it preserves or summarizes conversation history.")
         CompactionConfiguration compaction,
 
-        @Property(documentation = "Context pruning settings (applied before compaction).")
+        @Property(
+                documentation =
+                        "How YCA shortens old tool results and removes redundant calls. Automatic threshold-based pruning is off by "
+                                + "default; pruning rules can still be used during other context cleanup.")
         PruningConfiguration pruning,
 
         @Property(
                 documentation =
-                        "Model-driven context compression settings (compress tool, range summaries and usage nudges).")
+                        "How the model can use `compress` to replace parts of the conversation with summaries, and when YCA suggests "
+                                + "doing so.")
         CompressConfiguration compression,
 
-        @Property(documentation = "Auto memory settings.") MemoryConfiguration memory,
+        @Property(
+                documentation =
+                        "What YCA remembers across sessions, where it stores that information, and when it updates it.")
+        MemoryConfiguration memory,
 
-        @Property(documentation = "Todo list settings (guidance injection and auto-continuation on unfinished work).")
+        @Property(
+                documentation =
+                        "How task lists guide the model and when YCA automatically continues work on unfinished items.")
         TodoConfiguration todos,
 
-        @Property(documentation = "Tool output optimization settings (rtk style token reduction).")
+        @Property(
+                documentation =
+                        "How YCA filters and shortens tool results before passing them to the model to reduce token usage.")
         OptimizeConfiguration optimize,
 
-        @Property(documentation = "Tool permission settings.")
+        @Property(
+                documentation =
+                        "Rules that determine which tools and commands are allowed, denied, or require confirmation.")
         PermissionsConfiguration permissions,
 
         @Property(
                 documentation =
-                        "OS sandbox policy. Only trusted global configuration or CLI/environment/system settings may configure it. Use --sandbox true|false in any mode. See link:/yupiik-ai/coding-agent/sandboxing/overview.html[Sandboxing] and link:/yupiik-ai/coding-agent/sandboxing/helper.html[Sandbox helper] for installation, backend requirements and limitations.")
+                        "Operating-system restrictions on what agent commands can access. Set only in trusted user-level configuration "
+                                + "or via CLI, environment, or system properties. Use `--sandbox true|false` in any mode. See "
+                                + "link:/yupiik-ai/coding-agent/sandboxing/overview.html[Sandboxing] and "
+                                + "link:/yupiik-ai/coding-agent/sandboxing/helper.html[Sandbox helper] for setup and limitations.")
         SandboxConfiguration sandbox,
 
-        @Property(documentation = "MCP integration settings.")
+        @Property(documentation = "Model Context Protocol (MCP) servers that provide additional tools to the agent.")
         McpConfiguration mcp,
 
-        @Property(documentation = "Embedded Maven repository knowledge indexer settings (tool + skill loading).")
+        @Property(
+                documentation =
+                        "Indexing of documentation and skills packaged in dependencies in the local Maven repository.")
         MavenRepositoryKnowledgeConfiguration mavenRepositoryKnowledge,
 
-        @Property(documentation = "Structural code graph settings (symbol/call index of the project).")
+        @Property(
+                documentation =
+                        "Project source index used to look up symbols and relationships such as calls between methods.")
         StructuralCodeGraphConfiguration structuralCodeGraph,
 
-        @Property(documentation = "Session retention settings (age based cleanup and compression).")
+        @Property(documentation = "How long saved sessions are kept and when older session files are compressed.")
         SessionConfiguration sessions,
 
-        @Property(documentation = "Skills loading settings.")
+        @Property(
+                documentation =
+                        "Where YCA discovers reusable instructions (skills) and how it makes them available to the model.")
         SkillsConfiguration skills,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Custom agents. Each agent is mainly a prompt: inline text, or a file path whose content is used. Select one with --agent on run, /agent in the TUI, or a @<name> prompt prefix.")
+                        "Custom agent definitions, each with its own instructions and optional model and tools. None are configured by "
+                                + "default. Select one with `--agent`, `/agent`, or an `@name` prompt prefix.")
         List<AgentConfiguration> agents,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.AgentMode.PLAN",
                 documentation =
-                        "Agent access mode: build (all tools, any action) or plan (read-only tools only). Can be switched at runtime with /mode.")
+                        "Default agent mode: `plan` (the default) exposes only read-only tools; `build` also exposes tools that can "
+                                + "make changes, subject to permissions and sandbox rules. Switch modes with `/mode`.")
         AgentMode mode,
 
-        @Property(documentation = "Shared HTTP client settings used by webfetch, websearch and MCP servers over HTTP.")
+        @Property(
+                documentation =
+                        "Shared HTTP connection, proxy, and certificate settings for `webfetch`, `websearch`, and HTTP-based MCP "
+                                + "servers.")
         HttpClientConfiguration httpClient,
 
-        @Property(documentation = "Agent tool settings (built-in tool server and web search).")
+        @Property(
+                documentation =
+                        "Built-in and custom tools, including web search, tool output limits, and how tool calls run.")
         ToolsConfiguration tools,
 
-        @Property(documentation = "Sub-agent settings (spawn_subagent, check_subagents).")
+        @Property(
+                documentation =
+                        "How delegated agents start, what work they can do, and how their progress and results are reported.")
         SubagentConfiguration subagents,
 
         @Property(
                 defaultValue = "Math.clamp(Runtime.getRuntime().availableProcessors(), 1, 2)",
                 documentation =
-                        "Thread count of the shared application scheduler (ScheduledExecutorService) used by the code graph and the TUI git branch poller. Defaults to the CPU count clamped to 1..2 so both consumers get a thread on typical machines; set 1 to stay on a single thread.")
+                        "Threads shared by scheduled jobs such as source indexing and terminal Git branch polling. Defaults to the "
+                                + "available processor count, capped at two. Set to `1` to use a single thread.")
         int schedulerThreads,
 
-        @Property(documentation = "Metrics display settings (LLM calls, thinking duration, tool duration).")
+        @Property(documentation = "Which model request, reasoning, and tool timings appear in the interface.")
         MetricsConfiguration metrics,
 
         @Property(
                 defaultValue = "10000",
                 documentation =
-                        "Maximum line length in characters the TUI syntax highlighter tokenizes. Longer lines render as a single plain un-styled span to avoid pathological cost.")
+                        "Maximum number of characters per line eligible for syntax highlighting in the terminal UI. Longer lines "
+                                + "display as plain text. Defaults to 10,000 characters.")
         int maxLineLength,
 
         @Property(
                 defaultValue = "java.util.List.of(\"continue\", \"go\")",
                 documentation =
-                        "Prompts that resume the previous turn instead of sending a message: the agent loop is re-run on the existing history with no user message added or persisted (zero token overhead). Matching is case-insensitive on the stripped input.")
+                        "Inputs that resume work on the existing conversation without adding a user message. Defaults to `continue` and "
+                                + "`go`; matching ignores case and leading or trailing whitespace.")
         List<String> resumeAliases,
 
-        @Property(documentation = "Slash command tunables (e.g. side questions).")
+        @Property(
+                documentation = "Settings for commands entered with a leading `/`, such as `/btw` for side questions.")
         SlashCommandConfiguration slashcommands,
 
-        @Property(documentation = "Interactive prompt line rendering (CLI REPL).")
+        @Property(documentation = "How the input prompt looks in the interactive command-line interface.")
         PromptTemplateConfiguration prompt,
 
         @Property(
                 documentation =
-                        "Speaker labels rendered in the terminal transcript headers (CLI, TUI, run). UI only: the LLM conversation always keeps its hardcoded user/assistant roles regardless of these templates.")
+                        "Display names for speakers in terminal transcripts, including `run` output. These labels do not change the "
+                                + "message roles sent to the model.")
         LabelsConfiguration labels,
 
         @Property(
                 documentation =
-                        "java.util.logging settings: root level, record decoration and whether the runtime takes over System.out/System.err so nothing can corrupt the interactive prompt.")
+                        "Java logging level and formatting, and whether YCA redirects standard output and error to protect the "
+                                + "interactive prompt.")
         LoggingConfiguration logging,
 
-        @Property(documentation = "External-program hook callbacks bound to events (see the hooks reference).")
+        @Property(
+                documentation =
+                        "External programs to run when selected agent events occur, such as events listed in the hooks reference.")
         HooksConfiguration hooks,
 
-        @Property(documentation = "OS turn-end notifications (opt-in, disabled by default).")
+        @Property(
+                documentation =
+                        "Desktop notifications when an agent turn ends or needs attention. Disabled by default.")
         NotificationsConfiguration notifications,
 
-        @Property(documentation = "Secret redaction: detect local secrets and keep them off the LLM wire.")
+        @Property(documentation = "How YCA detects and masks configured secrets before sending content to the model.")
         SecretRedactionConfiguration secrets,
 
-        @Property(documentation = "Shared presentation settings for CLI, TUI and web.")
+        @Property(documentation = "Display preferences shared by the command line, terminal UI, and web interface.")
         ViewConfiguration view) {
 
     /** Whether the typed input is a resume alias (see {@code yca.resumeAliases}). */

@@ -1,10 +1,13 @@
 import { ContextBar, formatQuotaReset, quotaWindowLabel } from '../components/UsageBar';
 import { createContext, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router';
+import { SubagentRecentOutput } from '../components/SubagentRecentOutput';
+import { rollingTranscript } from '../api/subagentActivity';
 import { ToolCard } from '../components/ToolCard';
 import type { DiffMode } from '../assistant/tools/DiffViewer';
 import { VisibilityMenu, type Visibility } from '../components/VisibilityMenu';
 import { MarkdownContent } from '../components/MarkdownContent';
+import { LocalFilePreviewProvider } from '../components/LocalFilePreviewProvider';
 import { SessionMetadata } from '../components/SessionMetadata';
 import { UserMessageNavigation } from '../components/UserMessageNavigation';
 import { call } from '../api/rpc';
@@ -17,6 +20,7 @@ import {
   type Block,
 } from '../api/eventLog';
 import { applyWebCommand } from '../api/webCommands';
+import { htmlPreviews, isOpenDiffCommand, openDiffPreview } from '../api/htmlPreview';
 import { useSlashCompletion, applySuggestion } from '../api/useSlashCompletion';
 import { normalizeMarkdown, hasOpenInlineSpan, stripEchoedRefs } from '../lib/markdown';
 import { ComposerPrimitive, ThreadPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react';
@@ -91,7 +95,7 @@ export function ChatPage({
 }) {
   const { id } = useParams<{ id: string }>();
   const sessionId = id ?? activeSession;
-  const { events, connected, bootstrapped, reconnecting, status, moreReplayExists, loadEarlier: loadServerEarlier } =
+  const { events, activityAgents, connected, bootstrapped, reconnecting, status, moreReplayExists, loadEarlier: loadServerEarlier } =
     useSessionStream(sessionId);
   // true while a session page has mounted but its persisted history (the SSE snapshot) has not been
   // delivered yet: the pane is still empty and chat must stay locked so the user never races the
@@ -186,12 +190,23 @@ export function ChatPage({
   // global tool visibility: 'shown' | 'collapsed' | 'hidden' (mirrors TUI /tool-output states)
   const [toolVisibility, setToolVisibility] = useState<Visibility>('collapsed');
   const [diffMode, setDiffMode] = useState<DiffMode>('auto');
+  const [subagentMode, setSubagentMode] = useState<'rolling' | 'separate'>('rolling');
+  const [visibleAgents, setVisibleAgents] = useState(4);
+  const transcriptEvents = useMemo(() => subagentMode === 'rolling' ? rollingTranscript(events) : events, [events, subagentMode]);
   // Disclosure is display-only; /thinking still owns backend show/hide and never drops the log.
   const [thoughtVisibility, setThoughtVisibility] = useState<Visibility>('collapsed');
   const [metrics, setMetrics] = useState({ perTurn: true, session: true, full: false });
   const [subagentsContent, setSubagentsContent] = useState<string | null>(null);
   const [subagentReference, setSubagentReference] = useState('');
   const [tabsOpen, setTabsOpen] = useState(false);
+  const [diffFallback, setDiffFallback] = useState<string | null>(null);
+  useEffect(() => {
+    return () => {
+      if (sessionId) {
+        htmlPreviews.abandon(sessionId);
+      }
+    };
+  }, [sessionId]);
   const handledCommands = useRef(new WeakSet<WebEvent>());
   useEffect(() => {
     for (const event of events) {
@@ -201,6 +216,12 @@ export function ChatPage({
       handledCommands.current.add(event);
       const data = event.data ?? {};
       if (event.type === 'settings') {
+        if (typeof data.subagentActivityVisibleAgents === 'number' && Number.isSafeInteger(data.subagentActivityVisibleAgents) && data.subagentActivityVisibleAgents >= 0) {
+          setVisibleAgents(data.subagentActivityVisibleAgents);
+        }
+        if (data.subagentOutputMode === 'rolling' || data.subagentOutputMode === 'separate') {
+          setSubagentMode(data.subagentOutputMode);
+        }
         if (typeof data.showThinking === 'boolean') {
           setThoughtVisibility(current => data.showThinking ? (current === 'hidden' ? 'collapsed' : current) : 'hidden');
         }
@@ -214,6 +235,9 @@ export function ChatPage({
           setMetrics({ perTurn: data.metricsPerTurn, session: data.metricsSession, full: data.metricsMode === 'full' });
         }
       } else if (event.type === 'web-command') {
+        if (data.command === 'opendiff-failed') {
+          htmlPreviews.consume(event);
+        }
         applyWebCommand(data, {
           openSession: (id) => openSession(id, id),
           closeSession: () => {
@@ -227,7 +251,15 @@ export function ChatPage({
             localStorage.setItem('yca-theme', theme);
           },
           showSubagents: setSubagentsContent,
+          showHtmlPreview: () => {
+            const fallback = htmlPreviews.consume(event);
+            if (fallback !== null) {
+              setDiffFallback(fallback);
+            }
+          },
         });
+      } else {
+        htmlPreviews.consume(event);
       }
     }
   }, [events, openSession, closeSession, sessionId]);
@@ -546,8 +578,24 @@ export function ChatPage({
     scrollToTail(true);
   };
 
+  // Retain the authoritative title even after its event rotates out of the live window.
+  const generatedTitleRef = useRef<{ sessionId: string; title: string } | null>(null);
   useEffect(() => {
-    if (!onTitleChange || !sessionId) return;
+    if (!onTitleChange || !sessionId) {
+      return;
+    }
+    if (generatedTitleRef.current?.sessionId !== sessionId) {
+      generatedTitleRef.current = null;
+    }
+    const changed = events.findLast((ev) => ev.type === 'title-changed'
+      && ev.sessionId === sessionId && typeof ev.message === 'string' && ev.message.trim());
+    if (changed) {
+      generatedTitleRef.current = { sessionId, title: changed.message as string };
+    }
+    if (generatedTitleRef.current) {
+      onTitleChange(sessionId, generatedTitleRef.current.title);
+      return;
+    }
     // Compaction prepends a digest as a fresh user message wrapped in
     // <compacted-context>/<pruned-context>; treat it as historical state, not the
     // conversation's opening question, so it never leaks into the tab title as
@@ -632,7 +680,12 @@ export function ChatPage({
     setPrompt('');
     setCursor(0);
     setCompletionDismissed(false);
+    let preview: ReturnType<typeof htmlPreviews.begin> | undefined;
     try {
+      if (isOpenDiffCommand(text)) {
+        preview = htmlPreviews.begin(sessionId, text, events);
+        setDiffFallback(null);
+      }
       // Only exact known modal commands get special presentation. The server owns routing,
       // including slash-like paths and the correction/cancellation picker.
       if (isHelpCommand(text)) {
@@ -646,6 +699,9 @@ export function ChatPage({
       const { disposition } = await call<{ disposition: 'accepted' | 'correct' | 'cancel' }>(
         'session.input', { id: sessionId, text });
       if (disposition === 'correct' || disposition === 'cancel') {
+        if (preview) {
+          htmlPreviews.settle(sessionId, preview, 'cancelled');
+        }
         setPrompt(draft);
         setCursor(draft.length);
       } else {
@@ -654,9 +710,15 @@ export function ChatPage({
         refreshQueued();
       }
     } catch (error) {
+      if (preview) {
+        htmlPreviews.settle(sessionId, preview, 'failed');
+      }
       setSendError(String(error));
       setPrompt((current) => current || draft);
     } finally {
+      if (preview) {
+        htmlPreviews.settle(sessionId, preview);
+      }
       sendingRef.current = false;
       setSending(false);
     }
@@ -850,8 +912,17 @@ export function ChatPage({
   };
 
   return (
-    <YcaRuntime events={events} busy={busy} initializing={initializing} sending={sending} onNew={sendText} onCancel={cancel}>
+    <LocalFilePreviewProvider sessionId={sessionId} suspended={!!pending}>
+    <YcaRuntime events={transcriptEvents} busy={busy} initializing={initializing} sending={sending} onNew={sendText} onCancel={cancel}>
     <ThreadPrimitive.Root className="flex h-full flex-col">
+      {diffFallback !== null && <div role="status" className="border-b px-3 py-2 text-sm">
+        The diff tab could not be opened. Allow popups or click{' '}
+        <button type="button" className="underline" onClick={() => {
+          if (openDiffPreview(diffFallback)) {
+            setDiffFallback(null);
+          }
+        }}>Open diff</button>.
+      </div>}
       {/* Merged top bar: session info (connected/mode/model), TUI-format metrics and the
           global tool-visibility + collapse-all/open-all controls. */}
       <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1 text-sm" style={{ borderColor: 'var(--yca-border)', color: 'var(--yca-muted)' }}>
@@ -933,6 +1004,15 @@ export function ChatPage({
           )}
         </div>
       )}
+      <label className="flex shrink-0 items-center gap-2 px-3 text-xs">
+        Subagent output
+        <select aria-label="Subagent output" value={subagentMode} onChange={event => {
+          void call('session.slash', { id: sessionId, text: `/subagent-output ${event.target.value}` }).catch(() => undefined);
+        }}>
+          <option value="rolling">Rolling activity</option><option value="separate">Separate transcript</option>
+        </select>
+      </label>
+      {subagentMode === 'rolling' && <SubagentRecentOutput events={events} activityAgents={activityAgents} visibleAgents={visibleAgents} showThinking={thoughtVisibility !== 'hidden'} />}
       <div className="flex flex-1 overflow-hidden">
         <ThreadPrimitive.Viewport
           ref={scrollRef}
@@ -1178,6 +1258,7 @@ export function ChatPage({
       </ComposerPrimitive.TriggerPopoverRoot>
     </ThreadPrimitive.Root>
     </YcaRuntime>
+    </LocalFilePreviewProvider>
   );
 }
 
@@ -1838,10 +1919,15 @@ const BlockView = memo(function BlockView({ block, globalCollapsed }: { block: B
   const toggleCard = () => changeOverride(collapsed);
   if (block.kind === 'subagent') {
     return <div>
+      {block.speakerLabel && <div className="yca-speaker-label">{block.speakerLabel}</div>}
       <SubagentActivity agents={[{
         id: block.subagentId, name: block.name, model: block.model,
-        state: block.state === 'running' ? 'working' : block.state === 'failed' ? 'failed' : block.state === 'cancelled' ? 'waiting' : 'done',
-        label: block.state, description: block.state === 'running' ? block.task : undefined,
+        state: block.state === 'running' || block.state === 'continuing' ? 'working'
+          : block.state === 'failed' ? 'failed'
+          : block.state === 'cancelled' || block.state === 'budget_exhausted' || block.state === 'taken_over' ? 'waiting' : 'done',
+        label: block.state.split('_').join(' ')
+          + (block.invocation === undefined ? '' : ` (invocation ${block.invocation}, ${block.resumable ? 'resumable' : 'not resumable'})`),
+        description: block.state === 'running' || block.state === 'continuing' ? block.task : undefined,
       }]} />
       {block.summary && <Markdown content={block.summary} writing={false} />}
     </div>;

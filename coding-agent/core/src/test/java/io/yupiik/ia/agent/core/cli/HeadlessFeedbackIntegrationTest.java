@@ -29,6 +29,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.MemoryExtractor;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -36,8 +37,9 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.ContextWindowCache;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.llm.ChatClient;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.core.llm.ToolCallArgumentsRepairer;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
@@ -56,7 +58,9 @@ import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.builtin.AskUserTool;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.net.Authenticator;
 import java.net.CookieHandler;
 import java.net.ProxySelector;
@@ -151,6 +155,7 @@ class HeadlessFeedbackIntegrationTest {
                 final var mcp = new McpManager(configuration, mapper, List.of(new AskUserTool(mapper)), null, null);
                 try {
                     final var loop = new AgentLoop(
+                            new SubagentDeliveryBus(),
                             chat,
                             new ToolRegistry(mcp),
                             new ToolExecutionService(configuration, emitter, List.of()),
@@ -260,7 +265,9 @@ class HeadlessFeedbackIntegrationTest {
                                                 List.of(new Question("choice", "Pick?", List.of("yes", "no"), false)),
                                                 questions);
                                         return Map.of("choice", "yes");
-                                    })
+                                    },
+                                    stdout,
+                                    stderr)
                             .run();
                     assertEquals(1, answered.get());
                     assertEquals(2, transport.requests.size(), "one ask_user round and one final answer");
@@ -303,7 +310,7 @@ class HeadlessFeedbackIntegrationTest {
     }
 
     private static JsonMapper mapper() {
-        return JsonMappers.create(ignored -> Optional.empty());
+        return TestJsonMappers.create(ignored -> Optional.empty());
     }
 
     @SuppressWarnings("unchecked")
@@ -574,4 +581,9 @@ class HeadlessFeedbackIntegrationTest {
                     Map.entry("yca.mcp.servers.length", "0")));
         }
     }
+
+    private final ByteArrayOutputStream stdioOut = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream stdioErr = new ByteArrayOutputStream();
+    private final Stdout stdout = new Stdout(new PrintStream(stdioOut, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(stdioErr, true, StandardCharsets.UTF_8));
 }

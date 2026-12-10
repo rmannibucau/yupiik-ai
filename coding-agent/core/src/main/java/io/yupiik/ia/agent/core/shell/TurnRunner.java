@@ -22,6 +22,7 @@ import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.llm.CodexLoginService;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
 import java.util.List;
@@ -104,7 +105,34 @@ public class TurnRunner {
             String prompt,
             Supplier<List<Message>> history,
             BooleanSupplier cancelled,
-            Supplier<String> queuedPrompt) {
+            Supplier<String> queuedPrompt,
+            CanonicalKnowledgeAccess.Turn knowledgeTurn) {
+
+        /** Existing shells retain fixed-pin behavior until they explicitly supply a turn. */
+        public TurnRequest(
+                final AgentLoop loop,
+                final ShellEnv env,
+                final String sessionId,
+                final String agentName,
+                final String prompt,
+                final Supplier<List<Message>> history,
+                final BooleanSupplier cancelled,
+                final Supplier<String> queuedPrompt) {
+            this(loop, env, sessionId, agentName, prompt, history, cancelled, queuedPrompt, null);
+        }
+
+        public TurnRequest {
+            if (knowledgeTurn != null) {
+                if (loop != env.session().runtime().loop()) {
+                    throw new IllegalArgumentException("Turn loop does not belong to the session runtime");
+                }
+                knowledgeTurn.check(env.session().runtime().knowledgeSelection(), sessionId);
+                if (queuedPrompt != null) {
+                    throw new IllegalArgumentException(
+                            "Explicit canonical turns require separate requests, not queued prompts");
+                }
+            }
+        }
 
         public TurnRequest(
                 final AgentLoop loop,
@@ -286,15 +314,38 @@ public class TurnRunner {
             final BooleanSupplier cancelled)
             throws CodexNotAuthenticatedException {
         if (request.prompt() == null) {
-            loop.resume(request.agentName(), request.sessionId(), history, cancelled, request.queuedPrompt());
+            if (request.knowledgeTurn() == null) {
+                loop.resume(request.agentName(), request.sessionId(), history, cancelled, request.queuedPrompt());
+            } else {
+                loop.resume(
+                        request.agentName(),
+                        request.sessionId(),
+                        history,
+                        cancelled,
+                        request.queuedPrompt(),
+                        null,
+                        request.knowledgeTurn());
+            }
         } else {
-            loop.run(
-                    request.prompt(),
-                    request.agentName(),
-                    request.sessionId(),
-                    history,
-                    cancelled,
-                    request.queuedPrompt());
+            if (request.knowledgeTurn() == null) {
+                loop.run(
+                        request.prompt(),
+                        request.agentName(),
+                        request.sessionId(),
+                        history,
+                        cancelled,
+                        request.queuedPrompt());
+            } else {
+                loop.run(
+                        request.prompt(),
+                        request.agentName(),
+                        request.sessionId(),
+                        history,
+                        cancelled,
+                        request.queuedPrompt(),
+                        null,
+                        request.knowledgeTurn());
+            }
         }
     }
 }

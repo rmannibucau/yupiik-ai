@@ -17,6 +17,9 @@ package io.yupiik.ia.agent.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.testing.Fusion;
@@ -34,11 +37,50 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SubagentRegistryTest {
+    @Test
+    void partialResultsAreBoundedAndInvocationDecorationIsAnImmutableCopy() {
+        final var artifacts = new ArrayList<String>();
+        for (int i = 0; i < 140; i++) {
+            artifacts.add("artifact".repeat(1_000));
+        }
+        final var partial = SubagentRegistry.SubagentResult.budgetExhausted(
+                "s".repeat(20_000), "c".repeat(80_000), artifacts, "limit");
+        artifacts.clear();
+        assertEquals(16_384, partial.summary().length());
+        assertEquals(65_536, partial.fullConversation().length());
+        assertEquals(128, partial.artifacts().size());
+        assertEquals(4_096, partial.artifacts().getFirst().length());
+        assertThrows(
+                UnsupportedOperationException.class, () -> partial.artifacts().add("extra"));
+        final var decorated = partial.withInvocation(42, true);
+        assertEquals(1, partial.invocation());
+        assertFalse(partial.resumable());
+        assertEquals(42, decorated.invocation());
+        assertTrue(decorated.resumable());
+        assertEquals(partial.summary(), decorated.summary());
+        assertEquals(partial.fullConversation(), decorated.fullConversation());
+        assertEquals(partial.artifacts(), decorated.artifacts());
+        assertEquals(partial.status(), decorated.status());
+        assertEquals("limit", decorated.error());
+        final var legacy = SubagentRegistry.SubagentResult.budgetExhausted("conversation", "limit");
+        assertNull(legacy.summary());
+        assertEquals(List.of(), legacy.artifacts());
+        assertEquals("conversation", legacy.fullConversation());
+    }
+
     /** A fake provider package with the given maxConcurrent, resolvable by id ("default"). */
     private ProviderManager providerManager(final int maxConcurrent) {
         return providerManager("default", maxConcurrent);
@@ -89,6 +131,451 @@ class SubagentRegistryTest {
     class Defaults {
         @TempDir
         static Path storageHome;
+
+        @ParameterizedTest
+        @ValueSource(strings = {"complete", "cancel", "parent-cancel", "close"})
+        void retainedCleanupCanEnterAnotherAdmissionWithoutLockInversion(
+                final String action, @Fusion final CodingAgentConfiguration configuration) throws Exception {
+            try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                final var registry = new SubagentRegistry(configuration, providerManager(3));
+                try {
+                    final var child = registry.start(
+                                    new AgentRunSpec("parent", "task", "worker", null, null, null, null, null),
+                                    "default",
+                                    new SubagentBudget(1))
+                            .state();
+                    final var cleaned = new AtomicInteger();
+                    registry.retain(child.id(), 1, () -> {}, () -> {
+                        final var admission = executor.submit(() -> registry.start(
+                                new AgentRunSpec("other", "task", "worker", null, null, null, null, null),
+                                "default",
+                                new SubagentBudget(1)));
+                        try {
+                            // Guard only: success never waits for a timer or sleeps. Old lock-held cleanup
+                            // cannot let this independent admission finish until the callback returns.
+                            admission.get(1, TimeUnit.SECONDS);
+                            cleaned.incrementAndGet();
+                        } catch (final Exception failure) {
+                            throw new AssertionError("Retained cleanup held the registry admission lock", failure);
+                        }
+                    });
+                    switch (action) {
+                        case "complete" ->
+                            registry.complete(
+                                    child.id(), 1, SubagentRegistry.SubagentResult.success("done", "", List.of()));
+                        case "cancel" -> registry.cancel("parent", child.id());
+                        case "parent-cancel" -> registry.cancelByParentSession("parent");
+                        case "close" -> registry.close();
+                        default -> throw new IllegalArgumentException(action);
+                    }
+                    assertEquals(1, cleaned.get());
+                } finally {
+                    registry.close();
+                }
+            }
+        }
+
+        @Test
+        void retainedInvocationSurvivesCollectionAndRejectsLateCompletion(
+                @Fusion final CodingAgentConfiguration configuration) {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(3))) {
+                final var budget = new SubagentBudget(1);
+                final var child = registry.start(
+                                new AgentRunSpec("parent", "task", "worker", null, null, null, null, null),
+                                "default",
+                                budget)
+                        .state();
+                final var resumed = new AtomicInteger();
+                final var closed = new AtomicInteger();
+                registry.retain(child.id(), 1, resumed::incrementAndGet, closed::incrementAndGet);
+                assertEquals(1, child.invocation());
+                assertEquals(0, child.continues());
+                final var partial = SubagentRegistry.SubagentResult.budgetExhausted(
+                        "partial", "conversation", List.of("report.txt"), "limit");
+                assertTrue(registry.complete(child.id(), 1, partial));
+                assertFalse(partial.resumable(), "acceptance must not mutate the supplied result");
+                final var collected = registry.collect("parent", child.id()).orElseThrow();
+                assertEquals(1, collected.invocation());
+                assertTrue(collected.resumable());
+                assertEquals("partial", collected.summary());
+                assertEquals(List.of("report.txt"), collected.artifacts());
+                assertTrue(registry.collect("parent", child.id()).isEmpty());
+                assertSame(child, registry.get("parent", child.id()).orElseThrow());
+                assertEquals(List.of(child), registry.listAll("parent"));
+                assertEquals(1, budget.available());
+                assertEquals(0, registry.providerActive("default"));
+                assertSame(child, registry.resume("parent", child.id(), 1).state());
+                assertEquals(2, child.invocation());
+                assertEquals(1, child.continues());
+                assertEquals(1, resumed.get());
+                assertNull(child.result());
+                assertFalse(child.isDone());
+                assertTrue(registry.collect(child.id()).isEmpty());
+                assertEquals(0, budget.available());
+                assertEquals(1, registry.providerActive("default"));
+                assertFalse(registry.complete(child.id(), 1, partial));
+                assertTrue(registry.complete(
+                        child.id(), 2, SubagentRegistry.SubagentResult.success("done", "full", List.of())));
+                assertFalse(registry.complete(child.id(), 2, partial));
+                assertEquals(1, closed.get());
+                assertEquals(1, budget.available());
+                assertEquals(0, registry.providerActive("default"));
+                final var done = registry.collect(child.id()).orElseThrow();
+                assertEquals(2, done.invocation());
+                assertFalse(done.resumable());
+                assertTrue(registry.collect(child.id()).isEmpty());
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(
+                strings = {"success", "error", "budget", "cancel", "parent-cancel", "close", "cancel-during-complete"})
+        void terminalPublicationFollowsRetainedCleanup(
+                final String action, @Fusion final CodingAgentConfiguration configuration) throws Exception {
+            try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                final var registry = new SubagentRegistry(configuration, providerManager(3));
+                final var allowCleanup = new CountDownLatch(1);
+                try {
+                    final var budget = new SubagentBudget(1);
+                    final var child = registry.start(
+                                    new AgentRunSpec("parent", "task", "worker", null, null, null, null, null),
+                                    "default",
+                                    budget)
+                            .state();
+                    final var cleanupEntered = new CountDownLatch(1);
+                    final var cleaned = new AtomicInteger();
+                    registry.retain(child.id(), 1, () -> {}, () -> {
+                        cleanupEntered.countDown();
+                        try {
+                            assertTrue(allowCleanup.await(5, TimeUnit.SECONDS), "Cleanup was not released");
+                            cleaned.incrementAndGet();
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(e);
+                        }
+                    });
+                    final var partial = SubagentRegistry.SubagentResult.budgetExhausted("partial", "limit");
+                    if ("budget".equals(action)) {
+                        for (var i = 0; i < configuration.subagents().maxContinues(); i++) {
+                            assertTrue(registry.complete(child.id(), child.invocation(), partial));
+                            assertTrue(registry.collect("parent", child.id())
+                                    .orElseThrow()
+                                    .resumable());
+                            assertEquals(0, cleaned.get(), "Partial publication must retain continuation resources");
+                            assertTrue(registry.resume("parent", child.id(), child.invocation())
+                                    .admitted());
+                        }
+                    }
+                    final var invocation = child.invocation();
+                    final var success = SubagentRegistry.SubagentResult.success("done", "", List.of());
+                    final var terminal = executor.submit(() -> {
+                        switch (action) {
+                            case "success", "cancel-during-complete" ->
+                                assertTrue(registry.complete(child.id(), invocation, success));
+                            case "error" ->
+                                assertTrue(registry.complete(
+                                        child.id(), invocation, SubagentRegistry.SubagentResult.error("failed", "")));
+                            case "budget" -> assertTrue(registry.complete(child.id(), invocation, partial));
+                            case "cancel" -> registry.cancel("parent", child.id());
+                            case "parent-cancel" -> registry.cancelByParentSession("parent");
+                            case "close" -> registry.close();
+                            default -> throw new IllegalArgumentException(action);
+                        }
+                    });
+                    assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS));
+                    assertFalse(child.isDone());
+                    assertNull(child.result());
+                    assertEquals(0, cleaned.get());
+                    assertTrue(registry.collect("parent", child.id()).isEmpty());
+                    assertFalse(
+                            registry.complete(child.id(), invocation, success), "Pending completion must be fenced");
+                    assertFalse(
+                            registry.resume("parent", child.id(), invocation).admitted());
+                    if ("cancel-during-complete".equals(action)) {
+                        registry.cancel("parent", child.id());
+                        assertTrue(child.isCancelled(), "Cancellation must latch while cleanup is pending");
+                        assertFalse(child.isDone(), "Cancellation must not bypass pending cleanup");
+                        assertNull(child.result());
+                    }
+                    final var waiterEntered = new CountDownLatch(1);
+                    final var waiter = executor.submit(() -> {
+                        waiterEntered.countDown();
+                        final var result = child.awaitResult();
+                        assertEquals(1, cleaned.get());
+                        return result;
+                    });
+                    assertTrue(waiterEntered.await(5, TimeUnit.SECONDS));
+                    assertFalse(waiter.isDone());
+                    allowCleanup.countDown();
+                    terminal.get(5, TimeUnit.SECONDS);
+                    final var result = waiter.get(5, TimeUnit.SECONDS);
+                    assertTrue(child.isDone());
+                    assertEquals(1, cleaned.get());
+                    assertEquals(1, budget.available());
+                    assertEquals(0, registry.providerActive("default"));
+                    if (child.isCancelled()) {
+                        assertNull(result);
+                        assertTrue(registry.collect("parent", child.id()).isEmpty());
+                    } else {
+                        assertFalse(result.resumable());
+                        assertSame(
+                                result, registry.collect("parent", child.id()).orElseThrow());
+                    }
+                } finally {
+                    allowCleanup.countDown();
+                    registry.close();
+                }
+            }
+        }
+
+        @Test
+        void continuationAdmissionIsOwnedFencedAndReacquiresBothLimits(
+                @Fusion final CodingAgentConfiguration configuration) {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(2))) {
+                final var budget = new SubagentBudget(1);
+                final var child = registry.start(
+                                new AgentRunSpec("parent", "task", null, null, null, null, null, null),
+                                "default",
+                                budget)
+                        .state();
+                registry.retain(child.id(), 1, () -> {}, () -> {});
+                registry.complete(child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("full", "limit"));
+                for (final var owner : new String[] {null, "", " ", "other"}) {
+                    assertEquals(
+                            SubagentRegistry.RefusalReason.NOT_RESUMABLE,
+                            registry.resume(owner, child.id(), 1).reason());
+                }
+                assertEquals(
+                        SubagentRegistry.RefusalReason.STALE_INVOCATION,
+                        registry.resume("parent", child.id(), 0).reason());
+                final var blocker = registry.start("other", "blocker").orElseThrow();
+                assertEquals(
+                        SubagentRegistry.RefusalReason.PROVIDER_FULL,
+                        registry.resume("parent", child.id(), 1).reason());
+                assertEquals(1, budget.available(), "provider refusal must not acquire session budget");
+                registry.cancel(blocker.id());
+                assertTrue(budget.tryAcquire());
+                assertEquals(
+                        SubagentRegistry.RefusalReason.SESSION_FULL,
+                        registry.resume("parent", child.id(), 1).reason());
+                assertEquals(0, registry.providerActive("default"));
+                assertEquals(1, child.invocation());
+                assertTrue(child.isDone());
+                budget.release();
+                assertTrue(registry.resume("parent", child.id(), 1).admitted());
+                assertEquals(0, budget.available());
+                assertEquals(1, registry.providerActive("default"));
+                child.cancel();
+                child.cancel();
+                assertEquals(1, budget.available());
+                assertEquals(0, registry.providerActive("default"));
+            }
+        }
+
+        @Test
+        void continuationLimitClosesRetainedResources(@Fusion final CodingAgentConfiguration configuration) {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(10))) {
+                final var child = registry.start("parent", "task").orElseThrow();
+                final var resumed = new AtomicInteger();
+                final var closed = new AtomicInteger();
+                registry.retain(child.id(), 1, resumed::incrementAndGet, closed::incrementAndGet);
+                final var exhausted = SubagentRegistry.SubagentResult.budgetExhausted("full", "limit");
+                for (long invocation = 1; invocation <= 3; invocation++) {
+                    assertTrue(registry.complete(child.id(), invocation, exhausted));
+                    assertEquals(invocation < 3, child.result().resumable());
+                    if (invocation < 3) {
+                        assertTrue(registry.resume("parent", child.id(), invocation)
+                                .admitted());
+                    }
+                }
+                assertEquals(2, child.continues());
+                assertEquals(2, resumed.get());
+                assertEquals(1, closed.get());
+                assertEquals(
+                        SubagentRegistry.RefusalReason.CONTINUATION_LIMIT,
+                        registry.resume("parent", child.id(), 3).reason());
+                registry.cancel(child.id());
+                assertEquals(1, closed.get());
+            }
+        }
+
+        @Test
+        void parentCancelProbeIsCheckedBeforeReset(@Fusion final CodingAgentConfiguration configuration) {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(10))) {
+                final var cancelled = new AtomicBoolean();
+                final var budget = new SubagentBudget(1);
+                final var child = registry.start(
+                                new AgentRunSpec(
+                                        "parent",
+                                        "task",
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        "default",
+                                        budget,
+                                        null,
+                                        new SubagentScope(2, "default", model -> true, model -> true, cancelled::get)),
+                                "default",
+                                budget)
+                        .state();
+                final var closed = new AtomicInteger();
+                registry.retain(
+                        child.id(),
+                        1,
+                        () -> {
+                            throw new AssertionError("must not resume");
+                        },
+                        closed::incrementAndGet);
+                registry.complete(child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("full", "limit"));
+                cancelled.set(true);
+                assertEquals(
+                        SubagentRegistry.RefusalReason.PARENT_CANCELLED,
+                        registry.resume("parent", child.id(), 1).reason());
+                assertTrue(child.isCancelled());
+                assertEquals(1, child.invocation());
+                assertEquals(0, child.continues());
+                assertFalse(child.result().resumable());
+                assertEquals(1, closed.get());
+                assertEquals(1, budget.available());
+                assertEquals(0, registry.providerActive("default"));
+            }
+        }
+
+        @Test
+        void concurrentResumeAdmitsExactlyOnceAndCallbackRunsOutsideAdmissionLock(
+                @Fusion final CodingAgentConfiguration configuration) throws Exception {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(10));
+                    final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                final var child = registry.start("parent", "task").orElseThrow();
+                final var resumed = new AtomicInteger();
+                registry.retain(
+                        child.id(),
+                        1,
+                        () -> {
+                            resumed.incrementAndGet();
+                            try {
+                                executor.submit(() -> registry.start("other", "lock probe")
+                                                .orElseThrow())
+                                        .get(5, TimeUnit.SECONDS);
+                            } catch (final Exception failure) {
+                                throw new AssertionError("resume callback must not hold admission lock", failure);
+                            }
+                        },
+                        () -> {});
+                registry.complete(child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("full", "limit"));
+                final var barrier = new CyclicBarrier(2);
+                final var first = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return registry.resume("parent", child.id(), 1);
+                });
+                final var second = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return registry.resume("parent", child.id(), 1);
+                });
+                final var outcomes = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+                assertEquals(
+                        1,
+                        outcomes.stream()
+                                .filter(SubagentRegistry.StartResult::admitted)
+                                .count());
+                assertEquals(
+                        SubagentRegistry.RefusalReason.STALE_INVOCATION,
+                        outcomes.stream()
+                                .filter(result -> !result.admitted())
+                                .findFirst()
+                                .orElseThrow()
+                                .reason());
+                assertEquals(1, resumed.get());
+                assertFalse(child.isDone(), "callback failure would have completed the invocation");
+            }
+        }
+
+        @Test
+        void directCancellationAndParentDisposalCloseDoneContinuationsExactlyOnce(
+                @Fusion final CodingAgentConfiguration configuration) {
+            final var registry = new SubagentRegistry(configuration, providerManager(10));
+            final var budget = new SubagentBudget(2);
+            final var closed = new AtomicInteger();
+            final var first = registry.start(
+                            new AgentRunSpec("parent", "one", null, null, null, null, null, null), "default", budget)
+                    .state();
+            final var second = registry.start(
+                            new AgentRunSpec("parent", "two", null, null, null, null, null, null), "default", budget)
+                    .state();
+            for (final var child : List.of(first, second)) {
+                registry.retain(child.id(), 1, () -> {}, closed::incrementAndGet);
+                registry.complete(child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("full", "limit"));
+            }
+            assertTrue(first.cancel());
+            assertFalse(first.cancel());
+            assertTrue(first.isCancelled());
+            assertEquals(1, closed.get());
+            assertEquals(1, registry.cancelByParentSession("parent"));
+            assertTrue(second.isCancelled());
+            assertEquals(2, closed.get());
+            registry.close();
+            registry.close();
+            assertEquals(2, closed.get());
+            assertEquals(2, budget.available());
+            assertEquals(0, registry.providerActive("default"));
+            assertTrue(registry.start("parent", "after close").isEmpty());
+        }
+
+        @Test
+        void staleRetentionFailureAndEvictionCleanUpCapabilities(@Fusion final CodingAgentConfiguration configuration) {
+            try (final var registry = new SubagentRegistry(configuration, providerManager(10))) {
+                final var closed = new AtomicInteger();
+                final var child = registry.start("parent", "task").orElseThrow();
+                registry.retain(child.id(), 0, () -> {}, closed::incrementAndGet);
+                assertEquals(1, closed.get());
+                registry.retain(
+                        child.id(),
+                        1,
+                        () -> {
+                            throw new IllegalStateException("broken");
+                        },
+                        closed::incrementAndGet);
+                registry.complete(child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("full", "limit"));
+                assertTrue(registry.resume("parent", child.id(), 1).admitted());
+                assertTrue(child.isDone());
+                assertEquals(
+                        SubagentRegistry.SubagentResult.Status.FAILED,
+                        child.result().status());
+                assertEquals(2, closed.get());
+                final var retained = registry.start("parent", "retained").orElseThrow();
+                registry.retain(retained.id(), 1, () -> {}, closed::incrementAndGet);
+                registry.complete(retained.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("full", "limit"));
+                registry.collect(retained.id());
+                for (int i = 0; i < registry.maxConcurrent() * 3 + 2; i++) {
+                    final var extra = registry.start("parent", "extra").orElseThrow();
+                    registry.complete(
+                            extra.id(), 1, SubagentRegistry.SubagentResult.success("done", "full", List.of()));
+                }
+                assertTrue(registry.get(retained.id()).isEmpty());
+                assertEquals(3, closed.get());
+            }
+        }
+
+        @Test
+        void exhaustedWithoutCapabilityIsNotResumableAndShutdownClosesRetainedChildren(
+                @Fusion final CodingAgentConfiguration configuration) {
+            final var registry = new SubagentRegistry(configuration, providerManager(10));
+            final var child = registry.start("parent", "task").orElseThrow();
+            registry.complete(child.id(), 1, SubagentRegistry.SubagentResult.budgetExhausted("full", "limit"));
+            assertEquals(
+                    SubagentRegistry.RefusalReason.NOT_RESUMABLE,
+                    registry.resume("parent", child.id(), 1).reason());
+            final var closed = new AtomicInteger();
+            registry.retain(child.id(), 1, () -> {}, closed::incrementAndGet);
+            assertTrue(child.result().resumable());
+            registry.close();
+            assertEquals(1, closed.get());
+            assertTrue(child.isCancelled());
+            assertTrue(registry.listAll("parent").isEmpty());
+        }
 
         @Test
         void cancellationReclaimsTheEntireTreeAndItsSharedBudgetOnce(
@@ -320,8 +807,36 @@ class SubagentRegistryTest {
         }
 
         @Test
-        void transcriptUsesStoredIdentityThenFallsBackToProcessCurrent(
+        void captureResolvesLateChildIdentityAndFreezesEachFeedbackTime(
                 @Fusion final CodingAgentConfiguration configuration) {
+            final var labels =
+                    new SpeakerLabels(List.of(new FormatDatePromptHelper(Clock.systemUTC())), configuration, null);
+            final var registry = new SubagentRegistry(configuration, providerManager(4), labels);
+            final var state = registry.start("parent", "task").orElseThrow();
+            final var transcript = registry.transcriptOf(state.id());
+            registry.setTranscriptIdentity(state.id(), "child-provider", "child-model");
+            final var workdir = storageHome.toAbsolutePath().normalize();
+            transcript.onEvent(new AgentEvent.FeedbackStarted("text", 1000, "parent", state.id(), "child", workdir));
+            transcript.onEvent(new AgentEvent.TextDelta("first", "parent", state.id(), "child", workdir));
+            transcript.onEvent(
+                    new AgentEvent.FeedbackStarted("thinking", 2000, "parent", state.id(), "child", workdir));
+            transcript.onEvent(new AgentEvent.ThinkingDelta("why", "parent", state.id(), "child", workdir));
+            transcript.onEvent(new AgentEvent.FeedbackStarted("text", 3000, "parent", state.id(), "child", workdir));
+            transcript.onEvent(new AgentEvent.TextDelta("last", "parent", state.id(), "child", workdir));
+            transcript.onEvent(new AgentEvent.TurnDone("last", "parent", state.id(), "child", workdir));
+            final var rendered = transcript.markdown("", "");
+            for (final var at : List.of(1000L, 2000L, 3000L)) {
+                final var expected = labels.assistantLabel(
+                        new SpeakerLabels.Ctx("child-model", "child-provider", null, null, state.childSessionId(), null)
+                                .at(at));
+                assertTrue(rendered.contains(expected), rendered);
+            }
+            assertFalse(rendered.contains("default::model"), rendered);
+            assertSame(rendered, transcript.markdown("", ""));
+        }
+
+        @Test
+        void transcriptUsesStoredIdentityThenFallsBackToUnknown(@Fusion final CodingAgentConfiguration configuration) {
             // a $provider/model spawn runs on a provider other than the process-wide current one:
             // the runner stores the effective tuple, the lazily created transcript must use it
             final var labels = new SpeakerLabels(
@@ -332,10 +847,10 @@ class SubagentRegistryTest {
             final var transcript = registry.transcriptOf(state.id());
             assertTrue(
                     transcript.assistantLabel().endsWith("child-provider::child-model"), transcript.assistantLabel());
-            // after dropTranscript the identity is gone: a fresh transcript falls back to the process current
+            // After dropping the captured identity, never attribute the child to the parent provider.
             registry.dropTranscript(state.id());
             final var fresh = registry.transcriptOf(state.id());
-            assertTrue(fresh.assistantLabel().endsWith("default::model"), fresh.assistantLabel());
+            assertEquals("Assistant", fresh.assistantLabel());
         }
 
         @Test
@@ -346,8 +861,8 @@ class SubagentRegistryTest {
             registry.setTranscriptIdentity(null, "p", "m");
             registry.setTranscriptIdentity("", "p", "m");
             registry.setTranscriptIdentity("   ", "p", "m");
-            // no exception, no entry stored: a real transcript still falls back to the process current
-            assertTrue(registry.transcriptOf("any").assistantLabel().endsWith("default::model"));
+            // No entry stored: a real transcript has unknown identity, not the parent's current model.
+            assertEquals("Assistant", registry.transcriptOf("any").assistantLabel());
         }
     }
 
@@ -575,6 +1090,58 @@ class SubagentRegistryTest {
     class TwoSlots {
         @TempDir
         static Path storageHome;
+
+        @Test
+        void scopedOperationsFailClosedAndDoNotRemoveRunningChildren(
+                @Fusion final CodingAgentConfiguration configuration) {
+            final var registry = new SubagentRegistry(configuration, providerManager(5));
+            final var child = registry.start("parent", "task").orElseThrow();
+            final var foreign = registry.start("other", "task").orElseThrow();
+            final var nested = registry.start(child.childSessionId(), "nested").orElseThrow();
+            assertEquals(List.of(child), registry.listActive("parent"));
+            assertEquals(List.of(nested), registry.listActive(child.childSessionId()));
+            for (final var owner : new String[] {null, "", "  ", "other"}) {
+                assertTrue(registry.get(owner, child.id()).isEmpty());
+                assertTrue(registry.collect(owner, child.id()).isEmpty());
+                registry.cancel(owner, child.id());
+            }
+            assertTrue(registry.listActive((String) null).isEmpty());
+            assertTrue(registry.listActive(" ").isEmpty());
+            assertTrue(registry.collect("parent", child.id()).isEmpty());
+            assertTrue(registry.get("parent", child.id()).isPresent());
+            assertFalse(child.isDone());
+            registry.cancel("parent", nested.id());
+            assertFalse(nested.isDone());
+            registry.cancel(child.childSessionId(), nested.id());
+            assertTrue(nested.isCancelled());
+            assertFalse(foreign.isDone());
+        }
+
+        @Test
+        void cachedResultsRetainOwnerAfterEviction(@Fusion final CodingAgentConfiguration configuration) {
+            final var registry = new SubagentRegistry(configuration, providerManager(5));
+            final var children = new ArrayList<SubagentRegistry.SubagentState>();
+            for (int i = 0; i < 10; i++) {
+                final var extra = registry.start("parent", "task").orElseThrow();
+                children.add(extra);
+                registry.complete(extra.id(), SubagentRegistry.SubagentResult.success("secret", "full", List.of()));
+                assertTrue(registry.collect("other", extra.id()).isEmpty());
+                registry.cancel("other", extra.id());
+            }
+            final var child = children.stream()
+                    .filter(state -> registry.get(state.id()).isEmpty())
+                    .findFirst()
+                    .orElseThrow();
+            assertTrue(registry.get(child.id()).isEmpty());
+            for (final var owner : new String[] {null, "", "  ", "other"}) {
+                assertTrue(registry.collect(owner, child.id()).isEmpty());
+                registry.cancel(owner, child.id());
+            }
+            assertEquals(
+                    "secret",
+                    registry.collect("parent", child.id()).orElseThrow().summary());
+            assertTrue(registry.collect("parent", child.id()).isEmpty());
+        }
 
         @Test
         void collectReturnsResultEvenAfterStateEvictedByCleanup(@Fusion final CodingAgentConfiguration configuration) {

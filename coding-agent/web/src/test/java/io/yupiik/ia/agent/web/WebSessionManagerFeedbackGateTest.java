@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
@@ -100,6 +101,7 @@ class WebSessionManagerFeedbackGateTest {
 
         final var sessionStore = new SessionStore() {};
         final var runtimeFactory = new SessionRuntimeFactory(
+                new SubagentDeliveryBus(),
                 null,
                 null,
                 null,
@@ -128,7 +130,8 @@ class WebSessionManagerFeedbackGateTest {
                 configuration,
                 runtimeFactory,
                 new NoopShellRegistry(),
-                new WebSlashCommands(new SlashRegistry(List.of(new BtwSlashCommands(answerer))), null, sessionStore),
+                new WebSlashCommands(
+                        new SlashRegistry(List.of(new BtwSlashCommands(answerer))), null, sessionStore, null, mapper),
                 new TurnRunner() {},
                 sessionStore,
                 new SessionLifecycle(sessionStore),
@@ -145,7 +148,11 @@ class WebSessionManagerFeedbackGateTest {
 
                     @Override
                     public void onInputRequired(
-                            final String session, final String title, final int count, final String source) {
+                            final String session,
+                            final String title,
+                            final int count,
+                            final String source,
+                            final BooleanSupplier closed) {
                         alerts.add(session + ":input:" + count + ":" + source);
                     }
 
@@ -155,7 +162,8 @@ class WebSessionManagerFeedbackGateTest {
                             final String title,
                             final String tool,
                             final String source,
-                            final ApprovalGate.Origin origin) {
+                            final ApprovalGate.Origin origin,
+                            final BooleanSupplier closed) {
                         alerts.add(session + ":approval:" + tool + ":" + source);
                     }
                 });

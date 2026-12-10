@@ -28,11 +28,15 @@ public record ProviderGateConfiguration(
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider gate maximum summarizer attempts; a negative value (the default) inherits the global yca.compaction.gate.maxAttempts.")
+                        "Maximum summarizer attempts before automatic compaction reports that it cannot shorten the context"
+                                + " further. Set to 0 to disable the gate. Omit it or use a negative value to inherit"
+                                + " yca.compaction.gate.maxAttempts.")
         Integer maxAttempts,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider gate wall-clock budget in ms; a negative value (the default) inherits the global yca.compaction.gate.maxDurationMs.")
+                        "Time in milliseconds automatic compaction can spend before reporting failure, even if attempts remain."
+                                + " Set to 0 for no time limit. Omit it or use a negative value to inherit"
+                                + " yca.compaction.gate.maxDurationMs.")
         Integer maxDurationMs) {}

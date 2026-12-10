@@ -23,11 +23,13 @@ import io.yupiik.ia.agent.core.context.ContextCompression;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
+import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.SessionMetadata;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import java.nio.file.Path;
@@ -61,6 +63,7 @@ public final class SessionRuntime {
     // SessionRuntimeFactory so a closed session releases its entry (no leak in the singleton)
     private final MemoryProductionPolicy memoryProductionPolicy;
     private final String memoryProductionKey;
+    private final SecretRedactor secretRedactor;
 
     public SessionRuntime(
             final AgentLoop loop,
@@ -101,6 +104,36 @@ public final class SessionRuntime {
             final String memoryProductionKey,
             final Path workdir,
             final Sandbox sandbox) {
+        this(
+                loop,
+                permissions,
+                feedback,
+                usage,
+                todos,
+                status,
+                contextManager,
+                systemPromptBuilder,
+                memoryProductionPolicy,
+                memoryProductionKey,
+                workdir,
+                sandbox,
+                null);
+    }
+
+    SessionRuntime(
+            final AgentLoop loop,
+            final PermissionService permissions,
+            final UserFeedbackService feedback,
+            final UsageTracker usage,
+            final TodoStore todos,
+            final StatusReporter status,
+            final ContextManager contextManager,
+            final SystemPromptBuilder systemPromptBuilder,
+            final MemoryProductionPolicy memoryProductionPolicy,
+            final String memoryProductionKey,
+            final Path workdir,
+            final Sandbox sandbox,
+            final SecretRedactor secretRedactor) {
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
         this.loop = loop;
@@ -115,6 +148,7 @@ public final class SessionRuntime {
         this.systemPromptBuilder = systemPromptBuilder;
         this.memoryProductionPolicy = memoryProductionPolicy;
         this.memoryProductionKey = memoryProductionKey;
+        this.secretRedactor = secretRedactor;
     }
 
     private final Sandbox sandbox;
@@ -122,6 +156,20 @@ public final class SessionRuntime {
 
     public Sandbox sandbox() {
         return sandbox;
+    }
+
+    public CanonicalKnowledgeAccess.Selection knowledgeSelection() {
+        return systemPromptBuilder == null
+                ? CanonicalKnowledgeAccess.Selection.legacy()
+                : systemPromptBuilder.knowledgeSelection();
+    }
+
+    /** Capture on the submitting/controller thread, before confirmation callbacks or executor dispatch. */
+    public CanonicalKnowledgeAccess.Turn knowledgeTurn(final String session, final String turn) {
+        if (closed.get()) {
+            throw new IllegalStateException("Session is closed");
+        }
+        return knowledgeSelection().turn(session, turn);
     }
 
     public Path workdir() {
@@ -226,20 +274,35 @@ public final class SessionRuntime {
         loop.refreshUsage();
     }
 
+    /** Whether this runtime has begun closing, including while its teardown is still in progress. */
+    public boolean isClosed() {
+        return closed.get();
+    }
+
     /** Releases the session: fires the {@code yca.hooks.SessionEnded} hook once (idempotent like the loop). */
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        permissions.subagentRoutes().close();
         try {
+            // Revoke task egress/processes before loop cleanup can block or run close observers.
+            if (sandbox.taskPolicy() != null) {
+                sandbox.revoke();
+            }
+            permissions.subagentRoutes().close();
             loop.close();
         } finally {
-            sandbox.close();
-        }
-        // release the per-session memory-production flag so the application-scoped policy never leaks
-        if (memoryProductionPolicy != null && memoryProductionKey != null && !memoryProductionKey.isBlank()) {
-            memoryProductionPolicy.clear(memoryProductionKey);
+            try {
+                sandbox.close();
+            } finally {
+                if (secretRedactor != null) {
+                    secretRedactor.closeSession(memoryProductionKey);
+                }
+                // Release the per-session flag even if loop or sandbox cleanup fails.
+                if (memoryProductionPolicy != null && memoryProductionKey != null && !memoryProductionKey.isBlank()) {
+                    memoryProductionPolicy.clear(memoryProductionKey);
+                }
+            }
         }
     }
 }

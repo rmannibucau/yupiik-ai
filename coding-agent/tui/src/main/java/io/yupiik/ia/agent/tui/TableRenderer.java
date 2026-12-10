@@ -28,9 +28,9 @@ import org.jline.utils.WCWidth;
  * Renders a markdown GFM table as a bordered grid of {@link Line}s that never
  * exceeds the available width: column widths are computed from the natural
  * content measured in terminal display cells (East Asian wide and emoji glyphs
- * count 2), scaled down proportionally when the table is wider than the pane
- * (per-column floors, the last column absorbing the remainder) and long cells
- * are word-wrapped (overlong tokens hard-split). Every physical grid row stays
+ * count 2). When the table is wider than the pane, compact columns keep their
+ * natural width when possible and wider columns share the remaining space.
+ * Long cells are word-wrapped (overlong tokens hard-split). Every physical grid row stays
  * a separate {@link Line} so the output participates in the transcript's
  * text pipeline (search rows, click hit-areas, Ctrl+O overlay, Ctrl+Y modes).
  *
@@ -55,6 +55,9 @@ public final class TableRenderer {
     private static final char RIGHT_T = '┤';
     /** Horizontal padding of each cell: one space on each side. */
     private static final int CELL_PAD = 2;
+
+    private static final int COMPACT_COLUMN_WIDTH = 16;
+    private static final int PREFERRED_MIN_WIDTH = 4;
     /** Matches Unicode characters with Emoji_Presentation = Yes (rendered on one cell, displayed on two by most terminals). */
     private static final Pattern EMOJI_PRESENTATION = Pattern.compile("\\p{IsEmoji_Presentation}");
     /** Variation selector 16: turns the preceding text-presentation glyph into an emoji-presentation one. */
@@ -214,18 +217,40 @@ public final class TableRenderer {
     /**
      * Scales the natural widths to fit {@code budget}: when the natural total
      * already fits, the natural widths are kept (the table stays content-tight,
-     * never stretched to the full pane); otherwise a proportional shrink with
-     * per-column floors (4 then 3/2/1) applies, trimming from the widest columns
-     * when even the floor-1 minimum is too large. The last column absorbs any
-     * rounding remainder so the grid borders always line up.
+     * never stretched to the full pane). Otherwise, keep compact columns intact
+     * if wider columns can still get their preferred minimum. On narrower panes,
+     * fall back to proportional shrink with floors of 4, then 3, 2, and 1.
      */
     static int[] fit(final int[] natural, final int budget, final int columns) {
         final var widths = natural.clone();
-        var total = sum(widths);
+        final var total = sum(widths);
         if (total <= budget) {
             return widths;
         }
-        for (int floor = 4; floor >= 1; floor--) {
+
+        final var reserved = new int[columns];
+        for (int i = 0; i < columns; i++) {
+            reserved[i] = natural[i] <= COMPACT_COLUMN_WIDTH ? natural[i] : PREFERRED_MIN_WIDTH;
+        }
+        final var reservedTotal = sum(reserved);
+        if (reservedTotal <= budget) {
+            var remaining = budget - reservedTotal;
+            var unmet = total - reservedTotal;
+            for (int i = 0; i < columns; i++) {
+                final var extra = natural[i] - reserved[i];
+                if (extra > 0) {
+                    // Allocate against the remaining demand so rounding never
+                    // gives a column more than its natural width.
+                    final var share = (int) ((long) remaining * extra / unmet);
+                    reserved[i] += share;
+                    remaining -= share;
+                    unmet -= extra;
+                }
+            }
+            return reserved;
+        }
+
+        for (int floor = PREFERRED_MIN_WIDTH; floor >= 1; floor--) {
             final var next = new int[columns];
             var t = 0;
             for (int i = 0; i < columns; i++) {

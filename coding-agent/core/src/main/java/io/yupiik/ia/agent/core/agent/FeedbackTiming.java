@@ -99,6 +99,34 @@ public final class FeedbackTiming {
         return blocks.stream().anyMatch(it -> kind.equals(it.get("kind")));
     }
 
+    /** Align raw reasoning boundaries with persistence trimming; never guess across a content scrub. */
+    public synchronized void reconcileThinking(final String streamed, final String persisted) {
+        if (streamed == null || streamed.isEmpty()) {
+            return; // non-streaming reasoning already entered capture in its persisted form
+        }
+        final var stripped = streamed.strip();
+        if (!stripped.equals(persisted)) {
+            // Interior scrub removals cannot be located from lengths alone. Use unknown-time replay.
+            blocks.removeIf(block -> "thinking".equals(block.get("kind")));
+            return;
+        }
+        final var leading = streamed.length() - streamed.stripLeading().length();
+        for (int i = 0; i < blocks.size(); i++) {
+            final var block = blocks.get(i);
+            if ("thinking".equals(block.get("kind"))) {
+                blocks.set(
+                        i,
+                        Map.of(
+                                "kind",
+                                "thinking",
+                                "at",
+                                block.get("at"),
+                                "offset",
+                                Math.clamp(((Number) block.get("offset")).intValue() - leading, 0, stripped.length())));
+            }
+        }
+    }
+
     /** Align a boundary-sized final suffix using offsets only, never another copy of streamed text. */
     public synchronized void reconcile(final String text) {
         if (text == null || text.length() >= textOffset) {

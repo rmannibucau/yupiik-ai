@@ -28,6 +28,6 @@ public record TuiLogLevelConfiguration(
         @Property(
                 defaultValue = "\"auto\"",
                 documentation =
-                        "Log color (hex) for this level, e.g. red for severe or yellow for warning; "
-                                + "auto follows the closest palette accent (error for severe, warning for warning, info otherwise).")
+                        "Hex color for messages at this log level. Leave it blank or use auto (default) for the theme's color for"
+                                + " that level.")
         String color) {}

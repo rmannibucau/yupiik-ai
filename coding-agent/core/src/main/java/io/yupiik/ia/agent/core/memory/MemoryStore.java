@@ -19,10 +19,13 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
@@ -30,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -87,6 +91,29 @@ public class MemoryStore {
         return Objects.hash(readGlobal(), readProject(root));
     }
 
+    public int version(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
+        return Objects.hash(readGlobal(selection), readProject(root, selection));
+    }
+
+    /** Canonical content has no Markdown path; inspection must not fabricate one. */
+    public Path globalFile(final CanonicalKnowledgeAccess.Selection selection) {
+        rejectCanonicalFileAccess(selection);
+        return globalFile();
+    }
+
+    public Path projectMemoryFile(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
+        rejectCanonicalFileAccess(selection);
+        return projectMemoryFile(root);
+    }
+
+    private void rejectCanonicalFileAccess(final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        if (selection.canonicalRequired()) {
+            throw new UnsupportedOperationException("Canonical knowledge has no raw Markdown path");
+        }
+        rejectCanonicalFileAccess();
+    }
+
     private static long mtime(final Path file) {
         try {
             return Files.isRegularFile(file) ? Files.getLastModifiedTime(file).toMillis() : -1;
@@ -104,10 +131,11 @@ public class MemoryStore {
     }
 
     public Path globalFile() {
+        rejectCanonicalFileAccess();
         return Path.of(configuration.resolveStorageHome(), "memory", "MEMORY.md");
     }
 
-    /** Project memory file for a specific session working directory (per-session root). */
+    /** Legacy coding layout only. Runtime consumers must use {@link #projectMemoryFile(Path)}. */
     public static Path projectFile(final Path root) {
         return Objects.requireNonNull(root, "workdir")
                 .resolve(".yca")
@@ -115,13 +143,55 @@ public class MemoryStore {
                 .resolve("MEMORY.md");
     }
 
+    /**
+     * Resolves project storage without changing the real session workdir. Isolated roots never fall
+     * back to the repository's legacy memory. Identity is lexical (normalized absolute path), not
+     * realpath: this neither follows symlinks nor requires an existing checkout.
+     */
+    public Path projectMemoryFile(final Path root) {
+        rejectCanonicalFileAccess();
+        Objects.requireNonNull(root, "workdir");
+        if (configuration == null || configuration.memory().projectMemoryRoot().isBlank()) {
+            return projectFile(root);
+        }
+        if (!root.isAbsolute()) {
+            throw new IllegalArgumentException("workdir must be absolute: " + root);
+        }
+        try {
+            final var key = HexFormat.of()
+                    .formatHex(MessageDigest.getInstance("SHA-256")
+                            .digest(root.normalize().toString().getBytes(StandardCharsets.UTF_8)));
+            return Path.of(configuration.memory().projectMemoryRoot(), key, "MEMORY.md");
+        } catch (final NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public String readGlobal(final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        return selection.canonicalRequired() ? selection.access().memory(true, null) : readGlobal();
+    }
+
+    public String readProject(final Path root, final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        return selection.canonicalRequired() ? selection.access().memory(false, root) : readProject(root);
+    }
+
     public String readGlobal() {
+        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
+        if (canonical != null) {
+            return canonical.memory(true, null);
+        }
         return read(globalFile());
     }
 
     /** Reads the project memory under the given session root, or an empty string. */
     public String readProject(final Path root) {
-        return read(projectFile(root));
+        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
+        if (canonical != null) {
+            return canonical.memory(false, root);
+        }
+        return read(projectMemoryFile(root));
     }
 
     /**
@@ -168,6 +238,25 @@ public class MemoryStore {
             return "";
         }
         return buildMemorySection(global, project, prompt, budget, currentPaths);
+    }
+
+    public String promptSection(
+            final String prompt,
+            final int budget,
+            final Path root,
+            final List<String> paths,
+            final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        if (!selection.canonicalRequired()) {
+            return promptSection(prompt, budget, root, paths);
+        }
+        Objects.requireNonNull(root, "workdir");
+        if (configuration == null || !configuration.memory().enabled() || budget < 500) {
+            return "";
+        }
+        final var global = readGlobal(selection);
+        final var project = readProject(root, selection);
+        return global.isBlank() && project.isBlank() ? "" : buildMemorySection(global, project, prompt, budget, paths);
     }
 
     private String buildMemorySection(
@@ -686,11 +775,12 @@ public class MemoryStore {
      */
     /** Writes project facts under the session root; null retains the configured default. Global storage is unchanged. */
     public synchronized List<String> append(final boolean global, final List<String> facts, final Path root) {
+        rejectCanonicalFileAccess();
         Objects.requireNonNull(root, "workdir");
         if (facts == null || facts.isEmpty()) {
             return List.of();
         }
-        final var file = global ? globalFile() : projectFile(root);
+        final var file = global ? globalFile() : projectMemoryFile(root);
         try {
             Files.createDirectories(file.getParent());
             final var existing = new LinkedHashSet<String>(existingLines(file));
@@ -893,9 +983,10 @@ public class MemoryStore {
      */
     /** Root-aware atomic replacement, including a backup beside the selected memory file. */
     public synchronized long replace(final boolean global, final List<String> bullets, final Path root) {
+        rejectCanonicalFileAccess();
         Objects.requireNonNull(root, "workdir");
         try {
-            final var file = global ? globalFile() : projectFile(root);
+            final var file = global ? globalFile() : projectMemoryFile(root);
             Files.createDirectories(file.getParent());
             if (Files.exists(file)) {
                 Files.copy(file, file.resolveSibling(file.getFileName() + ".bak"), StandardCopyOption.REPLACE_EXISTING);
@@ -918,6 +1009,33 @@ public class MemoryStore {
             return content.length();
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Null means the ordinary coding backend; otherwise the result describes a durable canonical decision. */
+    public String canonicalWrite(final boolean global, final String fact, final Path root) {
+        final var canonical = CanonicalKnowledgeAccess.resolve(configuration);
+        return canonical == null
+                ? null
+                : Objects.requireNonNull(canonical.write(global, fact, root), "Canonical write returned no decision");
+    }
+
+    public String canonicalWrite(
+            final boolean global,
+            final String fact,
+            final Path root,
+            final CanonicalKnowledgeAccess.Selection selection) {
+        Objects.requireNonNull(selection, "knowledgeSelection");
+        return selection.canonicalRequired()
+                ? Objects.requireNonNull(
+                        selection.access().write(global, fact, root), "Canonical write returned no decision")
+                : canonicalWrite(global, fact, root);
+    }
+
+    private void rejectCanonicalFileAccess() {
+        if (CanonicalKnowledgeAccess.resolve(configuration) != null) {
+            throw new UnsupportedOperationException(
+                    "Canonical knowledge requires publication, not raw Markdown access");
         }
     }
 

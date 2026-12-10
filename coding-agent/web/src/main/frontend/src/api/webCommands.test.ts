@@ -2,10 +2,17 @@ import { describe, expect, it, vi } from 'vitest';
 import { applyWebCommand } from './webCommands';
 
 function controls() {
-  return { openSession: vi.fn(), closeSession: vi.fn(), showTabs: vi.fn(), setTheme: vi.fn(), showSubagents: vi.fn() };
+  return { openSession: vi.fn(), closeSession: vi.fn(), showTabs: vi.fn(), setTheme: vi.fn(), showSubagents: vi.fn(), showHtmlPreview: vi.fn() };
 }
 
 describe('web command actions', () => {
+  it('delivers HTML only for a valid preview payload', () => {
+    const effects = controls();
+    applyWebCommand({ command: 'opendiff', html: '<html>diff</html>', path: '/session/diff.html' }, effects);
+    applyWebCommand({ command: 'opendiff', html: 42, path: '/session/diff.html' }, effects);
+    applyWebCommand({ command: 'opendiff', html: '<html>diff</html>' }, effects);
+    expect(effects.showHtmlPreview.mock.calls).toEqual([['<html>diff</html>', '/session/diff.html']]);
+  });
   it('opens new/resumed sessions through browser navigation and closes quit/exit through the tab controller', () => {
     const effects = controls();
     applyWebCommand({ command: 'open-session', id: 'new-session' }, effects);

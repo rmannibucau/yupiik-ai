@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.core.wiring.SessionAwareLogRecord;
+import io.yupiik.llm.client.LlmProtocolException;
 import io.yupiik.llm.client.model.LlmMessage;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.LlmStreamEvent.TextDelta;
@@ -31,6 +32,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
@@ -403,6 +405,35 @@ class LlmWireTest {
      * {@code throwable.toString()}: the latter is uninformative for a message-less NPE and reads like
      * a transport drop even when the fault escaped the caller's {@code onDelta} consumer.
      */
+    @Test
+    void protocolFailurePassesThroughBlockingJoinAndMidStreamUnwrapped() {
+        final var protocol = new LlmProtocolException("Mixed response protocols");
+        final var wrapped = new IOException("transport wrapper", new CompletionException(protocol));
+        Assertions.assertSame(
+                protocol,
+                Assertions.assertThrows(
+                        LlmProtocolException.class, () -> LlmWire.join(CompletableFuture.failedFuture(wrapped))));
+        for (final var partial : List.of(false, true)) {
+            final Flow.Publisher<LlmStreamEvent> failing =
+                    subscriber -> subscriber.onSubscribe(new Flow.Subscription() {
+                        @Override
+                        public void request(final long n) {
+                            if (partial) {
+                                subscriber.onNext(new TextDelta("partial answer"));
+                            }
+                            subscriber.onError(wrapped);
+                        }
+
+                        @Override
+                        public void cancel() {}
+                    });
+            Assertions.assertSame(
+                    protocol,
+                    Assertions.assertThrows(
+                            LlmProtocolException.class, () -> LlmWire.pump(failing, event -> {}, () -> false)));
+        }
+    }
+
     @Test
     void midStreamFailureMessageNamesTheCauseClass() {
         final Flow.Publisher<LlmStreamEvent> failing = subscriber -> subscriber.onSubscribe(new Flow.Subscription() {

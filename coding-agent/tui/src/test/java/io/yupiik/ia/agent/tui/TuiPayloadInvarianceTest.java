@@ -34,7 +34,7 @@ import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmRequest;
 import io.yupiik.llm.client.openai.OpenAIResponsesDialect;
 import io.yupiik.llm.client.spi.ProviderSpec;

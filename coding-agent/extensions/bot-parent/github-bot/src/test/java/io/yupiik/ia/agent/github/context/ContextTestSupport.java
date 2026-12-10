@@ -23,11 +23,12 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.github.client.GitHubClient;
 import io.yupiik.ia.agent.github.configuration.ContextConfiguration;
 import io.yupiik.ia.agent.github.configuration.WorkerOptions;
-import io.yupiik.ia.agent.github.context.git.TrustedGitStore;
 import io.yupiik.ia.agent.github.store.MutableTask;
 import io.yupiik.ia.agent.github.support.BotJsonMapper;
 import io.yupiik.ia.agent.github.support.TaskFixtures;
 import io.yupiik.ia.agent.github.support.TestJava;
+import io.yupiik.ia.agent.gitproxy.Gits;
+import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -54,6 +55,7 @@ import java.util.function.BooleanSupplier;
 
 /** Loopback-only upstream and private native Git fixture shared by the context integration tests. */
 final class ContextTestSupport implements AutoCloseable {
+    static final String GIT = Gits.resolve(System.getenv("PATH")).toString();
     static final Instant NOW = Instant.parse("2026-11-15T12:00:00Z");
     static final String PIN = "a".repeat(40);
     static final String OTHER_PIN = "b".repeat(40);
@@ -84,7 +86,8 @@ final class ContextTestSupport implements AutoCloseable {
                                     "/repos/acme/extra/commits/release/stable" ->
                                 "{\"sha\":\"" + additionalPin.get() + "\"}";
                             case "/repos/acme/primary/issues/7/comments?per_page=100&page=1" ->
-                                "[{\"id\":1,\"body\":\"fixed task comment\",\"html_url\":\"https://untrusted.invalid\"}]";
+                                "[{\"id\":1,\"body\":\"fixed task"
+                                        + " comment\",\"html_url\":\"https://untrusted.invalid\"}]";
                             default -> null;
                         };
                 final var bytes = (body == null ? "{\"message\":\"unexpected test route\"}" : body)
@@ -108,7 +111,7 @@ final class ContextTestSupport implements AutoCloseable {
                 0,
                 "https://worker.example.invalid",
                 "",
-                "/usr/bin/git",
+                GIT,
                 repositories,
                 4096,
                 16 * 1024 * 1024,
@@ -216,16 +219,16 @@ final class ContextTestSupport implements AutoCloseable {
             throws IOException {
         // Rotate positional arguments once: no eval, word splitting or reparsing of Git arguments.
         Files.writeString(executable, """
-                #!/bin/sh
-                for argument do
-                    shift
-                    case "$argument" in
-                        %s) argument=%s ;;
-                    esac
-                    set -- "$@" "$argument"
-                done
-                exec /usr/bin/git -c protocol.file.allow=always "$@"
-                """.formatted(remotes, quote(repository)));
+            #!/bin/sh
+            for argument do
+                shift
+                case "$argument" in
+                    %s) argument=%s ;;
+                esac
+                set -- "$@" "$argument"
+            done
+            exec %s -c protocol.file.allow=always "$@"
+            """.formatted(remotes, quote(repository), quote(GIT)));
         Files.setPosixFilePermissions(executable, PosixFilePermissions.fromString("rwx------"));
         return executable;
     }
@@ -271,7 +274,7 @@ final class ContextTestSupport implements AutoCloseable {
     }
 
     static String git(final Path directory, final String... arguments) throws Exception {
-        final var command = new ArrayList<>(List.of("/usr/bin/git", "-c", "core.hooksPath=/dev/null"));
+        final var command = new ArrayList<>(List.of(GIT, "-c", "core.hooksPath=/dev/null"));
         command.addAll(List.of(arguments));
         final var builder = new ProcessBuilder(command)
                 .directory(directory.toFile())

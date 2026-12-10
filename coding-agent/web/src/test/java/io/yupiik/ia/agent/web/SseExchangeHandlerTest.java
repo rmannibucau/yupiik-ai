@@ -362,8 +362,19 @@ class SseExchangeHandlerTest {
     void slowConsumerNeverBlocksTheEmitterAndNeverLosesStructuralFrames(final JsonMapper mapper) throws Exception {
         final var broker = new SseBroker(mapper);
         final var s = start(broker);
-        final var tab = stream(url(s, "/api/stream?session=slow"));
-        await(() -> firstEvent(tab) != null, 3, TimeUnit.SECONDS);
+        final var drained = new CountDownLatch(1);
+        final var tab = stream(url(s, "/api/stream?session=slow"), line -> {
+            if (line.equals("data: {\"id\":\"slow-consumer-drained\"}")) {
+                drained.countDown();
+            }
+        });
+        await(
+                () -> "event: snapshot".equals(firstEvent(tab))
+                        && !broker.subscriptions("slow").isEmpty(),
+                3,
+                TimeUnit.SECONDS);
+        assertEquals("event: snapshot", firstEvent(tab), "connection must receive its initial snapshot");
+        assertFalse(broker.subscriptions("slow").isEmpty(), "connection must be registered before the burst");
 
         // burst well above the 1024-frame connection queue while the reader is still catching up:
         // 1100 droppable status frames - these may be trimmed on overflow, and above all must not
@@ -385,7 +396,15 @@ class SseExchangeHandlerTest {
         broker.pushAgentEvent(
                 "slow", new AgentEvent.ToolFinished("read", "done", true, "slow", null, null, eventWorkdir));
 
-        await(() -> framesPeek(tab).stream().anyMatch(l -> l.contains("read")), 5, TimeUnit.SECONDS);
+        // Seeing tool-started (which also contains "read") does not mean the asynchronous reader
+        // has recorded tool-finished. This FIFO marker establishes completion independently of
+        // either structural assertion, so a missing tool frame still fails after the drain.
+        broker.pushRpc("slow", Map.of("id", "slow-consumer-drained"));
+        assertTrue(drained.await(5, TimeUnit.SECONDS), "connection must deliver the trailing drain marker");
+        assertFalse(framesPeek(tab).stream().anyMatch(l -> l.startsWith("!error:")), "reader must not fail");
+        assertTrue(
+                framesPeek(tab).stream().anyMatch(l -> l.contains("\"tool-started\"") && l.contains("read")),
+                "structural tool-started frame must survive the burst, got: " + framesPeek(tab));
         assertTrue(
                 framesPeek(tab).stream().anyMatch(l -> l.contains("\"tool-finished\"") && l.contains("read")),
                 "structural tool-finished frame must survive the burst, got: " + framesPeek(tab));

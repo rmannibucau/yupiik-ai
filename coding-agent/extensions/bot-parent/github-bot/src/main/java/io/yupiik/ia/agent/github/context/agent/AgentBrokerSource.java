@@ -15,16 +15,31 @@
  */
 package io.yupiik.ia.agent.github.context.agent;
 
+import io.yupiik.fusion.framework.api.ConfiguringContainer;
+import io.yupiik.fusion.framework.api.Instance;
+import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.configuration.Configuration;
+import io.yupiik.fusion.framework.api.container.FusionBean;
+import io.yupiik.fusion.framework.api.container.FusionListener;
+import io.yupiik.fusion.framework.api.container.FusionModule;
+import io.yupiik.fusion.framework.api.container.bean.BaseBean;
+import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.container.configuration.ConfigurationImpl;
+import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.fusion.json.internal.framework.JsonModule;
+import io.yupiik.fusion.json.serialization.JsonCodec;
+import io.yupiik.ia.agent.core.io.StandardStreamsProducer;
+import io.yupiik.ia.agent.core.io.Stdout;
+import io.yupiik.ia.agent.github.GithubBotModule;
 import io.yupiik.ia.agent.github.configuration.AgentContextConfiguration;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.lang.reflect.ParameterizedType;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -52,8 +67,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiPredicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** Packaged, secret-free entry point. All network Git uses native smart HTTPS against the broker only. */
 public final class AgentBrokerSource {
@@ -73,37 +90,121 @@ public final class AgentBrokerSource {
     private final long deadline;
     private final JsonMapper json;
     private final Configuration sources;
+    private final Stdout stdout;
     private final Properties state = new Properties();
     private String stage = "validation";
 
-    private AgentBrokerSource(final Options options, final JsonMapper json, final Configuration sources) {
+    private AgentBrokerSource(
+            final Options options, final JsonMapper json, final Configuration sources, final Stdout stdout) {
         this.options = options;
         this.json = json;
         this.sources = sources;
+        this.stdout = stdout;
         this.repository = Path.of("repository").toAbsolutePath().normalize();
         this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(options.timeout());
     }
 
     public static void main(final String... args) {
+        // Borrow process streams once; the scoped application never owns their closure.
+        final var streams = new StandardStreamsProducer();
+        final var stdout = streams.stdout();
+        final var stderr = streams.stderr();
         AgentBrokerSource source = null;
-        try (final var json = JsonMappers.forModels(ignored -> Optional.empty(), ContextClient.RpcResponse.class)) {
-            final var sources = new ConfigurationImpl(List.of());
+        try {
             final var options = Options.parse(args);
-            if (options.command().equals("credential")) {
-                credential(options, System.in, sources);
-            } else {
-                source = new AgentBrokerSource(options, json, sources);
-                source.run();
+            final var credential = options.command().equals("credential");
+            final var configuring =
+                    ConfiguringContainer.of().disableAutoDiscovery(true).register(new BrokerModule(options, stdout));
+            if (!credential) {
+                configuring.register(new JsonModule(), new GithubBotModule());
+            }
+            try (final var container = configuring.start()) {
+                if (credential) {
+                    // Git callbacks neither register JSON modules nor resolve a mapper.
+                    try (final var configuration = container.lookup(Configuration.class);
+                            final var output = container.lookup(Stdout.class)) {
+                        credential(System.in, options, configuration.instance(), output.instance());
+                    }
+                } else {
+                    try (final var operation = container.lookup(AgentBrokerSource.class)) {
+                        source = operation.instance();
+                        source.run();
+                    }
+                }
             }
         } catch (final Exception failure) {
             // Git and HTTP exceptions can contain credentials, URLs or server-controlled text.
             final var code = failure instanceof SourceFailure classified
                     ? classified.code
                     : failure instanceof InterruptedException ? FailureCode.CANCELLED : FailureCode.REJECTED;
-            System.err.println("Broker source operation failed: stage=" + (source == null ? "validation" : source.stage)
-                    + " code=" + code + " processors=" + Runtime.getRuntime().availableProcessors()
-                    + " commonPoolParallelism=" + ForkJoinPool.getCommonPoolParallelism());
+            stderr.stream()
+                    .println("Broker source operation failed: stage="
+                            + (source == null ? "validation" : source.stage)
+                            + " code=" + code + " processors="
+                            + Runtime.getRuntime().availableProcessors()
+                            + " commonPoolParallelism=" + ForkJoinPool.getCommonPoolParallelism());
             System.exit(1);
+        }
+    }
+
+    /** Local composition only: never discovered by another application sharing this artifact. */
+    private static final class BrokerModule implements FusionModule {
+        private final List<FusionBean<?>> beans;
+
+        private BrokerModule(final Options options, final Stdout stdout) {
+            final var sources = new ConfigurationImpl(List.of());
+            final Configuration configuration =
+                    key -> key.startsWith("fusion.json.") ? Optional.empty() : sources.get(key);
+            final var bindings = new ArrayList<FusionBean<?>>();
+            bindings.add(new ProvidedInstanceBean<>(DefaultScoped.class, Options.class, () -> options));
+            bindings.add(new ProvidedInstanceBean<>(DefaultScoped.class, Stdout.class, () -> stdout));
+            // Preserve the standalone mapper's defaults without hiding credential configuration.
+            bindings.add(new ProvidedInstanceBean<>(DefaultScoped.class, Configuration.class, () -> configuration));
+            if (!options.command().equals("credential")) {
+                bindings.add(new SourceBean());
+            }
+            beans = List.copyOf(bindings);
+        }
+
+        @Override
+        public Stream<FusionBean<?>> beans() {
+            return beans.stream();
+        }
+
+        @Override
+        public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
+            return (_, bean) -> {
+                if (beans.stream().anyMatch(owned -> owned == bean)) {
+                    return true;
+                }
+                final var type = bean.type();
+                return type == Emitter.class
+                        || type == RuntimeContainer.class
+                        || type == JsonMapper.class
+                        || type instanceof ParameterizedType parameterized
+                                && parameterized.getRawType() == JsonCodec.class
+                                && parameterized.getActualTypeArguments()[0] == ContextClient.RpcResponse.class;
+            };
+        }
+
+        @Override
+        public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
+            return (_, _) -> false;
+        }
+    }
+
+    private static final class SourceBean extends BaseBean<AgentBrokerSource> {
+        private SourceBean() {
+            super(AgentBrokerSource.class, DefaultScoped.class, 1000, Map.of());
+        }
+
+        @Override
+        public AgentBrokerSource create(final RuntimeContainer container, final List<Instance<?>> dependents) {
+            return new AgentBrokerSource(
+                    lookup(container, Options.class, dependents),
+                    lookup(container, JsonMapper.class, dependents),
+                    lookup(container, Configuration.class, dependents),
+                    lookup(container, Stdout.class, dependents));
         }
     }
 
@@ -529,21 +630,47 @@ public final class AgentBrokerSource {
         boolean interrupted = Thread.interrupted();
         final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         try {
-            process.descendants().forEach(child -> children.put(child.pid(), child));
-            children.values().forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
-            io.shutdownNow();
+            try {
+                process.descendants().forEach(child -> children.put(child.pid(), child));
+                children.values().forEach(ProcessHandle::destroyForcibly);
+            } finally {
+                try {
+                    process.destroyForcibly();
+                } finally {
+                    io.shutdownNow();
+                }
+            }
             // Process.waitFor reaps the direct child. All waits share a separate, bounded cleanup allowance.
-            while (process.isAlive() || !io.isTerminated()) {
-                final long remaining = until - System.nanoTime();
+            while (process.isAlive()
+                    || !io.isTerminated()
+                    || children.values().stream().anyMatch(ProcessHandle::isAlive)) {
+                long remaining = until - System.nanoTime();
                 if (remaining <= 0) {
                     throw new SourceFailure(FailureCode.CLEANUP_FAILED);
                 }
                 try {
                     process.waitFor(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS);
-                    io.awaitTermination(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS);
+                    remaining = until - System.nanoTime();
+                    if (remaining > 0) {
+                        io.awaitTermination(
+                                Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS);
+                    }
+                    for (final var child : children.values()) {
+                        remaining = until - System.nanoTime();
+                        if (remaining <= 0) {
+                            break;
+                        }
+                        if (child.isAlive()) {
+                            child.onExit()
+                                    .get(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS);
+                        }
+                    }
                 } catch (final InterruptedException failure) {
                     interrupted = true;
+                } catch (final TimeoutException failure) {
+                    // A termination request is not proof of death; retry within the original allowance.
+                } catch (final ExecutionException failure) {
+                    throw new SourceFailure(FailureCode.CLEANUP_FAILED);
                 }
             }
         } finally {
@@ -620,7 +747,8 @@ public final class AgentBrokerSource {
         return "'" + value.replace("'", "'\"'\"'") + "'";
     }
 
-    private static void credential(final Options options, final InputStream input, final Configuration sources)
+    private static void credential(
+            final InputStream input, final Options options, final Configuration sources, final Stdout stdout)
             throws IOException {
         if (!options.arguments().equals(List.of("get"))) {
             return; // store/erase never persist credentials
@@ -706,7 +834,7 @@ public final class AgentBrokerSource {
         if (secret == null || secret.isBlank() || secret.indexOf('\r') >= 0 || secret.indexOf('\n') >= 0) {
             throw new IOException("Git credentials unavailable.");
         }
-        System.out.print("username=context\npassword=" + secret + "\n\n");
+        stdout.stream().print("username=context\npassword=" + secret + "\n\n");
     }
 
     private List<String> paths(final List<String> values) throws IOException {

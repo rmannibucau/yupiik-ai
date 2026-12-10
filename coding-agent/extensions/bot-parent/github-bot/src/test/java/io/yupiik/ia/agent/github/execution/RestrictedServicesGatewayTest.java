@@ -20,10 +20,12 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpServer;
 import io.yupiik.fusion.framework.api.configuration.Configuration;
+import io.yupiik.ia.agent.bot.gateway.transport.GatewayTransport;
 import io.yupiik.ia.agent.core.configuration.ProviderBudgetConfiguration;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.github.support.TestJava;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
@@ -550,66 +552,19 @@ class RestrictedServicesGatewayTest {
     }
 
     private static int check(final Settings settings, final String password) throws Exception {
-        final var config = Files.createTempFile(directory, "check-", ".json");
-        try (final var json = JsonMappers.create(ignored -> Optional.empty())) {
-            Files.writeString(config, json.toString(settings));
-        }
-        final var classpath = System.getProperty("java.class.path");
-        final var builder = new ProcessBuilder(TestJava.javaCommand(
-                "-XX:ActiveProcessorCount=2",
-                "-XX:+UseSerialGC",
-                "-Xmx32m",
-                "-D" + settings.keyStorePasswordEnv() + "=" + password,
-                "-cp",
-                classpath,
-                RestrictedServicesGateway.class.getName(),
-                "--check",
-                config.toString()));
-        builder.environment().clear();
-        // The standalone Fusion configuration must prefer the JVM property to this conflicting environment value.
-        builder.environment().put(settings.keyStorePasswordEnv(), "wrong-environment-password");
-        final var output = Files.createTempFile(directory, "check-", ".log");
-        final var process = builder.redirectErrorStream(true)
-                .redirectOutput(output.toFile())
-                .start();
         try {
-            // Include cold JVM/PKCS12 initialization under parallel reactor load; socket waits stay 2 seconds.
-            assertTrue(process.waitFor(15, TimeUnit.SECONDS));
-            assertEquals("", Files.readString(output));
-            return process.exitValue();
-        } finally {
-            process.destroyForcibly();
-        }
-    }
-
-    @Test
-    void mainReadsSettingsAndKeepsProcessAliveUntilExpiry() throws Exception {
-        try (final var fixture = new Fixture();
-                final var json = JsonMappers.create(ignored -> Optional.empty())) {
-            final var config = directory.resolve("services.json");
-            Files.writeString(config, json.toString(settings(fixture, 1, 1, 1024, 1024)));
-            final var classpath = System.getProperty("java.class.path");
-            final var builder = new ProcessBuilder(TestJava.javaCommand(
-                    "-cp", classpath, RestrictedServicesGateway.class.getName(), "--config", config.toString()));
-            builder.environment().putAll(secrets());
-            builder.redirectErrorStream(true)
-                    .redirectOutput(directory.resolve("main.log").toFile());
-            final long start = System.nanoTime();
-            final var process = builder.start();
-            try {
-                assertTrue(process.waitFor(8, TimeUnit.SECONDS));
-                assertEquals(0, process.exitValue());
-                assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(900));
-            } finally {
-                process.destroyForcibly();
-            }
+            final var context = GatewayTransport.tls(settings.keyStore(), settings.serverName(), password);
+            GatewayTransport.check(context, settings.serverName(), settings.port());
+            return 0;
+        } catch (final Exception unavailable) {
+            return 1;
         }
     }
 
     @Test
     void settingsRejectDnsPublicAndAmbiguousTargetsAndRoundTripJson() throws Exception {
         try (final var fixture = new Fixture();
-                final var json = JsonMappers.create(ignored -> Optional.empty())) {
+                final var json = TestJsonMappers.create(ignored -> Optional.empty())) {
             final var good = settings(fixture, 20, 5, 1024, 1024);
             assertEquals(good, json.fromString(Settings.class, json.toString(good)));
             for (final var target : List.of(
@@ -654,10 +609,11 @@ class RestrictedServicesGatewayTest {
                     1,
                     1,
                     1);
-            assertThrows(
-                    IOException.class,
+            final var unavailable = assertThrows(
+                    UncheckedIOException.class,
                     () -> new RestrictedServicesGateway(
                             wrong, Configuration.of(secrets()), new ProviderBudgetConfiguration(null, null, null)));
+            assertTrue(unavailable.getCause() instanceof IOException);
         }
     }
 

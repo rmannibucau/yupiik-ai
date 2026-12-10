@@ -27,13 +27,15 @@ public record ModelStyleConfiguration(
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Optional model display color (hex, eg. #e0a458). When blank the provider base tone is used, then a tone derived from the provider id.")
+                        "Model display color as a hex value such as `#e0a458`. Leave blank to use the provider color or, if absent, a "
+                                + "color derived from the provider ID.")
         String color,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Optional bold override (tri-state): true, false or blank. When blank the implicit rule applies: the first two listed models of a provider are bold.")
+                        "Whether to display this model in bold. Use `true` or `false`; leave blank to bold the provider's first two "
+                                + "listed models only.")
         String bold) {
 
     /** Tri-state bold: null when blank/unset, else the parsed boolean. */

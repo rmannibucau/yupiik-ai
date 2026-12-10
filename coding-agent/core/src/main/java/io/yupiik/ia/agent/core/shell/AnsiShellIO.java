@@ -21,6 +21,8 @@ import io.yupiik.ia.agent.core.cli.prompt.LinedPrompt;
 import io.yupiik.ia.agent.core.cli.prompt.Prompt;
 import io.yupiik.ia.agent.core.cli.prompt.PromptInterruptException;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
 import io.yupiik.ia.agent.core.question.Question;
@@ -69,13 +71,13 @@ public class AnsiShellIO implements ShellIO {
      */
     private final PromptOutput output;
 
-    public AnsiShellIO(final Prompt prompt, final Symbols symbols, final Runnable onInterrupt) {
-        this(prompt, symbols, onInterrupt, () -> {}, () -> {}, new ReentrantLock());
-    }
-
     public AnsiShellIO(
-            final Prompt prompt, final Symbols symbols, final Runnable onInterrupt, final Runnable onInteractionStart) {
-        this(prompt, symbols, onInterrupt, onInteractionStart, () -> {}, new ReentrantLock());
+            final Prompt prompt,
+            final Symbols symbols,
+            final Runnable onInterrupt,
+            final Stdout stdout,
+            final Stderr stderr) {
+        this(prompt, symbols, onInterrupt, () -> {}, () -> {}, new ReentrantLock(), stdout, stderr);
     }
 
     public AnsiShellIO(
@@ -83,8 +85,9 @@ public class AnsiShellIO implements ShellIO {
             final Symbols symbols,
             final Runnable onInterrupt,
             final Runnable onInteractionStart,
-            final Runnable onInteractionEnd) {
-        this(prompt, symbols, onInterrupt, onInteractionStart, onInteractionEnd, new ReentrantLock());
+            final Stdout stdout,
+            final Stderr stderr) {
+        this(prompt, symbols, onInterrupt, onInteractionStart, () -> {}, new ReentrantLock(), stdout, stderr);
     }
 
     public AnsiShellIO(
@@ -93,7 +96,20 @@ public class AnsiShellIO implements ShellIO {
             final Runnable onInterrupt,
             final Runnable onInteractionStart,
             final Runnable onInteractionEnd,
-            final Lock renderLock) {
+            final Stdout stdout,
+            final Stderr stderr) {
+        this(prompt, symbols, onInterrupt, onInteractionStart, onInteractionEnd, new ReentrantLock(), stdout, stderr);
+    }
+
+    public AnsiShellIO(
+            final Prompt prompt,
+            final Symbols symbols,
+            final Runnable onInterrupt,
+            final Runnable onInteractionStart,
+            final Runnable onInteractionEnd,
+            final Lock renderLock,
+            final Stdout stdout,
+            final Stderr stderr) {
         this.prompt = prompt;
         this.lined = prompt instanceof LinedPrompt lp ? lp : null;
         this.symbols = symbols;
@@ -102,7 +118,7 @@ public class AnsiShellIO implements ShellIO {
         this.onInteractionEnd = onInteractionEnd;
         this.renderLock = renderLock;
         final var sink = prompt.externalOutput();
-        this.output = sink == null ? PromptOutput.raw() : sink;
+        this.output = sink == null ? PromptOutput.raw(stdout, stderr) : sink;
     }
 
     /** Prints one line of interaction chrome on stdout through the prompt sink. */
@@ -128,6 +144,28 @@ public class AnsiShellIO implements ShellIO {
      */
     private Optional<String> interactionLine(final String promptText) throws IOException {
         return lined == null ? prompt.readLine(promptText) : lined.readInteractionLine(promptText);
+    }
+
+    @Override
+    public boolean hiddenInputAvailable() {
+        return prompt.hiddenInputAvailable();
+    }
+
+    @Override
+    public CompletionStage<Optional<char[]>> readHidden(final String promptText) {
+        if (!hiddenInputAvailable()) {
+            return CompletableFuture.failedFuture(new UnsupportedOperationException("Hidden input unavailable"));
+        }
+        return interact(() -> {
+            try {
+                return CompletableFuture.completedStage(prompt.readHidden(promptText));
+            } catch (final PromptInterruptException e) {
+                onInterrupt.run();
+                return CompletableFuture.completedStage(Optional.empty());
+            } catch (final IOException | RuntimeException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        });
     }
 
     @Override

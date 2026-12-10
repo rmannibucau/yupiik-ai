@@ -7,17 +7,21 @@ import { CodeGraphPage } from './pages/CodeGraphPage';
 import { McpPage } from './pages/McpPage';
 import { ToolsPage } from './pages/ToolsPage';
 import { MemoryPage } from './pages/MemoryPage';
+import { contributionPages, type UiContribution } from './uiContributions';
 
 type SessionSummary = { id: string; title: string; modifiedAt: number; sizeBytes: number };
 
 export type Tab = { id: string; title: string; mode: 'plan' | 'build' };
 
-export function App() {
+export function App({ contribution }: { contribution?: UiContribution } = {}) {
+  const pages = contributionPages(contribution);
+  const productTitle = contribution?.title ?? 'YCA';
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeSession, setActiveSession] = useState<string | undefined>();
   const [windowBlocks, setWindowBlocks] = useState(1024);
   const navigate = useNavigate();
   const location = useLocation();
+  useEffect(() => { document.title = productTitle; }, [productTitle]);
 
   // Fetch the web command's tunable frontend settings on boot (transcript pagination window size).
   useEffect(() => {
@@ -96,9 +100,9 @@ export function App() {
     if (!t) return;
     setTabs((prev) => prev.map((tab) => (tab.id === id ? { ...tab, title: t } : tab)));
     if (activeSession === id) {
-      document.title = `${t} — YCA`;
+      document.title = `${t} — ${productTitle}`;
     }
-  }, [activeSession]);
+  }, [activeSession, productTitle]);
 
   // Issue #1: a session opened by direct navigation / a page refresh / a rundown/back button on
   // /session/:id never went through SessionsPage's openSession, so its tab was never registered in
@@ -190,6 +194,7 @@ export function App() {
   return (
     <div className="yca-app-shell">
       <TabBar
+        contribution={contribution}
         tabs={tabs}
         active={activeSession}
         onSelect={selectTab}
@@ -198,6 +203,9 @@ export function App() {
       />
       <div className="yca-app-content">
         <Routes>
+          {pages.map(({ id, component: Page }) => (
+            <Route key={id} path={`/manage/${id}/*`} element={<Page />} />
+          ))}
           <Route path="/" element={<SessionsPage openSession={openSession} />} />
           <Route
             path="/session/:id"
@@ -236,12 +244,14 @@ const NAV_ITEMS = [
 ];
 
 function TabBar({
+  contribution,
   tabs,
   active,
   onSelect,
   onClose,
   onCreate,
 }: {
+  contribution?: UiContribution;
   tabs: Tab[];
   active?: string;
   onSelect: (id: string) => void;
@@ -289,7 +299,7 @@ function TabBar({
         >
           <span className="max-w-40 truncate">
             <span className="text-xs font-bold" style={{ color: 'var(--yca-muted)' }}>▤</span>{' '}
-            Sessions <span className="text-[11px]" style={{ color: 'var(--yca-muted)' }}>▾</span>
+            {contribution?.title ?? 'Sessions'} <span className="text-[11px]" style={{ color: 'var(--yca-muted)' }}>▾</span>
           </span>
         </div>
         {menuOpen && (
@@ -297,7 +307,9 @@ function TabBar({
             className="absolute left-0 top-full z-50 mt-1 min-w-44 overflow-hidden rounded border shadow-lg"
             style={{ background: 'var(--yca-panel)', borderColor: 'var(--yca-border)' }}
           >
-            {NAV_ITEMS.map((item) => {
+            {[...NAV_ITEMS, ...contributionPages(contribution).map(page => ({
+              to: `/manage/${page.id}`, label: page.label,
+            }))].map((item) => {
               const isActive = location.pathname === item.to;
               return (
                 <div

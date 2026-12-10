@@ -197,14 +197,14 @@ class HackStdIoTest {
     @Test
     void controlCtorDoesNotInstall() {
         final var capturedOut = System.out;
-        final var control = new StdIoControl(Optional.empty());
+        final var control = new StdIoControl(Optional.empty(), Optional.empty());
         assertSame(capturedOut, System.out, "the control ctor must not take the streams over");
         assertFalse(control.hackStdIo().installed(), "the produced control must start uninstalled");
     }
 
     @Test
     void controlInstallsWhenAutoIsDefaultedOrEnabled() {
-        final var control = new StdIoControl(Optional.empty());
+        final var control = new StdIoControl(Optional.empty(), Optional.empty());
         try {
             control.install(registration(Map.of()));
             assertInstanceOf(
@@ -223,7 +223,7 @@ class HackStdIoTest {
     @Test
     void controlLeavesTheStreamsAloneWhenAutoIsDisabled() {
         final var capturedOut = System.out;
-        final var control = new StdIoControl(Optional.empty());
+        final var control = new StdIoControl(Optional.empty(), Optional.empty());
         control.install(registration(Map.of("yca.logging.auto", "false")));
         assertSame(capturedOut, System.out, "yca.logging.auto=false must never install");
         assertFalse(
@@ -236,7 +236,7 @@ class HackStdIoTest {
     void controlLeavesProtocolStreamsAloneForAcp() {
         final var capturedOut = System.out;
         final var capturedErr = System.err;
-        final var control = new StdIoControl(Optional.of(new Args(List.of("acp"))));
+        final var control = new StdIoControl(Optional.of(new Args(List.of("acp"))), Optional.empty());
         try {
             control.install(registration(Map.of("yca.logging.auto", "true")));
             assertFalse(control.hackStdIo().installed(), "ACP must skip the terminal takeover even with auto logging");
@@ -253,7 +253,7 @@ class HackStdIoTest {
     void controlStopListenerRestoresTheStreams() {
         final var capturedOut = System.out;
         final var capturedErr = System.err;
-        final var control = new StdIoControl(Optional.empty());
+        final var control = new StdIoControl(Optional.empty(), Optional.empty());
         control.install(registration(Map.of()));
         assertInstanceOf(HackStdIo.HijackedPrintStream.class, System.out, "the takeover must be active");
         control.uninstall(new Stop());
@@ -263,6 +263,27 @@ class HackStdIoTest {
                 System.out instanceof HackStdIo.HijackedPrintStream,
                 "the wrapper must be gone after the Stop listener ran");
         assertFalse(control.hackStdIo().installed(), "the control must report uninstalled");
+    }
+
+    @Test
+    void explicitInstallationDoesNotReadConfigurationDuringRegistration() {
+        final var original = System.out;
+        final var control = new StdIoControl(Optional.empty(), Optional.of(StdIoControl.Installation.EXPLICIT));
+        try {
+            control.install(new ConfigurationRegistration(
+                    key -> {
+                        throw new AssertionError("Configuration is still being constructed");
+                    },
+                    ignored -> {}));
+            assertSame(original, System.out);
+            assertFalse(control.hackStdIo().installed());
+            control.install(Configuration.of(Map.of("yca.logging.auto", "true")));
+            assertTrue(control.hackStdIo().installed());
+            control.install(Configuration.of(Map.of("yca.logging.auto", "true")));
+        } finally {
+            control.uninstall(new Stop());
+        }
+        assertSame(original, System.out);
     }
 
     private static ConfigurationRegistration registration(final Map<String, String> values) {

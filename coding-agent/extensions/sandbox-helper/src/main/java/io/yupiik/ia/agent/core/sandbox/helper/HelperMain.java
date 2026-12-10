@@ -6,6 +6,9 @@
  */
 package io.yupiik.ia.agent.core.sandbox.helper;
 
+import io.yupiik.ia.agent.core.io.StandardStreamsProducer;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -30,13 +33,22 @@ public final class HelperMain {
     public static final List<String> CLASS_RESOURCES = List.of(
             "io/yupiik/ia/agent/core/sandbox/helper/HelperMain.class",
             "io/yupiik/ia/agent/core/sandbox/helper/LinuxNative.class",
-            "io/yupiik/ia/agent/core/sandbox/helper/SandboxBridge.class");
+            "io/yupiik/ia/agent/core/sandbox/helper/SandboxBridge.class",
+            "io/yupiik/ia/agent/core/io/StandardStreamsProducer.class",
+            "io/yupiik/ia/agent/core/io/Stdout.class",
+            "io/yupiik/ia/agent/core/io/Stderr.class");
 
     private HelperMain() {
         // No instances.
     }
 
     public static void main(final String[] args) {
+        // Disposable JDK-only child process: explicit wiring, without a container or agent runtime.
+        final var streams = new StandardStreamsProducer();
+        run(args, streams.stdout(), streams.stderr());
+    }
+
+    public static void run(final String[] args, final Stdout stdout, final Stderr stderr) {
         Process bridge = null;
         try {
             if (args.length == 1 && "--probe".equals(args[0])) {
@@ -75,7 +87,7 @@ public final class HelperMain {
                 if (index != args.length) {
                     throw new IllegalArgumentException("Invalid bridge option");
                 }
-                SandboxBridge.run(args[1], Long.parseLong(args[2]), bridges);
+                SandboxBridge.run(args[1], Long.parseLong(args[2]), bridges, stdout);
                 return;
             }
             if (index < args.length && "--command-environment".equals(args[index])) {
@@ -122,7 +134,7 @@ public final class HelperMain {
             if (bridge != null) {
                 bridge.destroyForcibly();
             }
-            System.err.println("Sandbox helper failed: " + failure);
+            stderr.stream().println("Sandbox helper failed: " + failure);
             System.exit(125);
         }
     }

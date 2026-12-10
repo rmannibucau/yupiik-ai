@@ -17,6 +17,8 @@ package io.yupiik.ia.agent.web;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.llm.Message;
+import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -34,6 +36,45 @@ public record WebEventDto(
 
     public static WebEventDto of(final AgentEvent event) {
         return of(event, UnaryOperator.identity());
+    }
+
+    /** Child headers use captured child identity, never the observing parent's current settings. */
+    public static WebEventDto withSpeakerLabels(final AgentEvent event, final SpeakerLabels labels) {
+        final var dto = of(event);
+        final Message.Identity identity;
+        final Long at;
+        switch (event) {
+            case AgentEvent.SubagentInvocationChanged t -> {
+                identity = t.identity();
+                at = t.occurredAt();
+            }
+            case AgentEvent.SubagentCompleted t -> {
+                identity = t.identity();
+                at = t.occurredAt();
+            }
+            case AgentEvent.SubagentStarted _ -> {
+                identity = null;
+                at = null;
+            }
+            default -> {
+                return dto;
+            }
+        }
+        if (labels == null) {
+            return dto;
+        }
+        final var data = new LinkedHashMap<String, Object>(dto.data());
+        data.put(
+                "speakerLabel",
+                labels.assistantLabel(new SpeakerLabels.Ctx(
+                                identity == null ? (String) data.get("model") : identity.model(),
+                                identity == null ? null : identity.provider(),
+                                identity == null ? null : identity.agent(),
+                                null,
+                                event.subagentId(),
+                                null)
+                        .at(at)));
+        return new WebEventDto(dto.type(), dto.sessionId(), dto.subagentId(), dto.subagentName(), dto.message(), data);
     }
 
     public static WebEventDto of(final AgentEvent event, final UnaryOperator<String> displayPolicy) {
@@ -74,6 +115,7 @@ public record WebEventDto(
 
     private static String typeOf(final AgentEvent event) {
         return switch (event) {
+            case AgentEvent.TitleChanged _ -> "title-changed";
             case AgentEvent.FeedbackStarted _ -> "feedback-started";
             case AgentEvent.TextDelta _ -> "text-delta";
             case AgentEvent.TextReset _ -> "text-reset";
@@ -96,8 +138,10 @@ public record WebEventDto(
             case AgentEvent.Error _ -> "error";
             case AgentEvent.SubagentStarted _ -> "subagent-started";
             case AgentEvent.SubagentCompleted _ -> "subagent-completed";
+            case AgentEvent.SubagentInvocationChanged _ -> "subagent-invocation-changed";
             case AgentEvent.SubagentDelivered _ -> "subagent-delivered";
             case AgentEvent.PromptIntegrated _ -> "prompt-integrated";
+            case AgentEvent.UserIntegrated _ -> "user-integrated";
             case AgentEvent.ToolTimingEvent _ -> "tool-timing";
             case AgentEvent.Phase _ -> "phase";
         };
@@ -105,6 +149,7 @@ public record WebEventDto(
 
     private static String messageOf(final AgentEvent event) {
         return switch (event) {
+            case AgentEvent.TitleChanged t -> t.title();
             case AgentEvent.FeedbackStarted t -> t.kind();
             case AgentEvent.TextDelta t -> t.delta();
             case AgentEvent.TextReset t -> null;
@@ -127,8 +172,10 @@ public record WebEventDto(
             case AgentEvent.Error t -> t.message();
             case AgentEvent.SubagentStarted t -> t.task();
             case AgentEvent.SubagentCompleted t -> t.summary();
+            case AgentEvent.SubagentInvocationChanged t -> t.summary();
             case AgentEvent.SubagentDelivered t -> t.summary();
             case AgentEvent.PromptIntegrated t -> t.text();
+            case AgentEvent.UserIntegrated t -> t.text();
             case AgentEvent.ToolTimingEvent t -> t.toolName();
             case AgentEvent.Phase t -> t.name();
         };
@@ -137,6 +184,7 @@ public record WebEventDto(
     private static Map<String, Object> dataOf(final AgentEvent event) {
         return switch (event) {
             case AgentEvent.FeedbackStarted t -> Map.of("startedAt", t.startedAt(), "kind", t.kind());
+            case AgentEvent.UserIntegrated t -> Map.of("startedAt", t.occurredAt());
             case AgentEvent.Phase t -> Map.of("phase", t.name());
             case AgentEvent.ToolStarted t -> Map.of("args", t.args(), "ordinal", t.ordinal());
             case AgentEvent.ToolDiagnostic t ->
@@ -250,6 +298,16 @@ public record WebEventDto(
                 data.put("outputEstimated", throughput.outputEstimated());
                 yield data;
             }
+            case AgentEvent.SubagentInvocationChanged t -> {
+                final var data = new LinkedHashMap<String, Object>();
+                data.put("state", t.state());
+                data.put("invocation", t.invocation());
+                data.put("resumable", t.resumable());
+                data.put("subagentId", t.subagentId() == null ? "" : t.subagentId());
+                data.put("subagentName", t.subagentName() == null ? "" : t.subagentName());
+                childPresentation(data, t.occurredAt(), t.identity());
+                yield data;
+            }
             case AgentEvent.SubagentStarted t -> {
                 final var data = new LinkedHashMap<String, Object>();
                 data.put("subagentId", t.subagentId() == null ? "" : t.subagentId());
@@ -268,6 +326,7 @@ public record WebEventDto(
                 if (t.model() != null) {
                     data.put("model", t.model());
                 }
+                childPresentation(data, t.occurredAt(), t.identity());
                 yield data;
             }
             case AgentEvent.SubagentDelivered t ->
@@ -285,5 +344,15 @@ public record WebEventDto(
             }
             default -> Map.of();
         };
+    }
+
+    private static void childPresentation(
+            final Map<String, Object> data, final Long at, final Message.Identity identity) {
+        if (at != null) {
+            data.put("startedAt", at);
+        }
+        if (identity != null && identity.model() != null) {
+            data.put("model", identity.model());
+        }
     }
 }

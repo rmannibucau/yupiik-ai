@@ -25,7 +25,7 @@ final class ExecutionPolicies {
     static final ExecutionPolicy CONTEXT = new ExecutionPolicy(
             "fixture.context",
             new ExecutionPolicy.Gateway(
-                    "io.yupiik.ia.agent.github.execution.RestrictedServicesGateway",
+                    "restricted",
                     Set.of(
                             "YCA_CONTEXT_TOKEN",
                             "YCA_CONTEXT_GIT_TOKEN",
@@ -39,7 +39,7 @@ final class ExecutionPolicies {
     static final ExecutionPolicy PROVIDER = new ExecutionPolicy(
             "fixture.provider",
             new ExecutionPolicy.Gateway(
-                    "io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway",
+                    "provider",
                     Set.of("YCA_SERVICES_PROVIDER_TOKEN", "YCA_SERVICES_UPSTREAM_TOKEN"),
                     Set.of("YCA_SERVICES_PROVIDER_TOKEN")));
 

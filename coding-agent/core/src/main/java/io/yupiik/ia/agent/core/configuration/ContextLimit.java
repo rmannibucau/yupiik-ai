@@ -30,16 +30,16 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record ContextLimit(
         @Property(
                 defaultValue = "\"50000\"",
-                documentation = "Soft working-context limit (estimated tokens after compression): below it no "
-                        + "compression nudge is emitted. Accepts a plain token count or a percentage "
-                        + "string like \"40%\" of the context window.")
+                documentation =
+                        "Soft limit below which YCA does not suggest compression. Defaults to an estimated 50,000 tokens after "
+                                + "compression. Use a token count or a percentage of the context window, such as `40%`.")
         String min,
 
         @Property(
                 defaultValue = "\"100000\"",
-                documentation = "Hard working-context limit (estimated tokens after compression) above which the "
-                        + "model is strongly told to compress. Accepts a plain token count or a "
-                        + "percentage string like \"80%\" of the context window.")
+                documentation =
+                        "Hard limit at which YCA strongly recommends compression. Defaults to an estimated 100,000 tokens after "
+                                + "compression. Use a token count or a percentage of the context window, such as `80%`.")
         String max) {
 
     /** Default soft limit: below it no compression nudge is emitted. */

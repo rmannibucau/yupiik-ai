@@ -15,6 +15,9 @@
  */
 package io.yupiik.ia.agent.core.cli.prompt;
 
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
+
 /**
  * Single write path for everything the REPL prints while a prompt backend may
  * own the terminal: the streamed answer, the turn cleanup (todos, usage,
@@ -71,7 +74,7 @@ public interface PromptOutput {
      * piped or scripted output): everything goes to the raw streams, exactly
      * like the pre-sink behavior.
      */
-    static PromptOutput raw() {
-        return RawPromptOutput.INSTANCE;
+    static PromptOutput raw(final Stdout stdout, final Stderr stderr) {
+        return new RawPromptOutput(stdout, stderr);
     }
 }

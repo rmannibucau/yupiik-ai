@@ -671,6 +671,50 @@ class PermissionServiceTest {
     }
 
     @Test
+    void customToolCommandInputDoesNotReceiveBashRuleOrCommandAllowGrants() {
+        final var service = service(PermissionMode.ASK, List.of("ls *"), List.of());
+        final var request = new AtomicReference<ApprovalGate.Request>();
+        service.setGate(approval -> {
+            request.set(approval);
+            return ApprovalGate.Result.DENY;
+        });
+        assertTrue(service.check("bash", ToolCategory.BASH, Map.of("command", "ls -la"))
+                .allowed());
+        assertFalse(service.check("mail_lookup", ToolCategory.CUSTOM, Map.of("command", "ls -la"), true)
+                .allowed());
+        assertNotNull(request.get());
+        assertEquals("mail_lookup", request.get().title());
+        assertTrue(request.get().detail().contains("command: ls -la"));
+    }
+
+    @Test
+    void customToolsRequireReadOnlyInPlanEvenWithExplicitAllowOrYolo() {
+        final var service = service(PermissionMode.YOLO, List.of("mail_send"), List.of("mail_denied"));
+        service.setMode(AgentMode.PLAN);
+        assertFalse(
+                service.check("mail_send", ToolCategory.CUSTOM, Map.of(), false).allowed());
+        assertTrue(service.check("mail_lookup", ToolCategory.CUSTOM, Map.of(), true)
+                .allowed());
+        assertFalse(service.check("mail_denied", ToolCategory.CUSTOM, Map.of(), true)
+                .allowed());
+    }
+
+    @Test
+    void customToolsUseExactToolPermissionAndChildModeCeilings() {
+        final var service = service(PermissionMode.ASK, List.of("mail_lookup"), List.of("mail_denied"));
+        assertTrue(service.check("mail_lookup", ToolCategory.CUSTOM, Map.of(), true)
+                .allowed());
+        assertFalse(
+                service.check("mail_other", ToolCategory.CUSTOM, Map.of(), true).allowed());
+        service.setMode(AgentMode.PLAN);
+        final var child = service.forkForChild();
+        assertFalse(
+                child.check("mail_send", ToolCategory.CUSTOM, Map.of(), false).allowed());
+        assertTrue(
+                child.check("mail_lookup", ToolCategory.CUSTOM, Map.of(), true).allowed());
+    }
+
+    @Test
     void sessionGrantAppliesToCommandFamilyInProject() {
         final var service = service(PermissionMode.ASK, List.of(), List.of());
         assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "mvn install"))

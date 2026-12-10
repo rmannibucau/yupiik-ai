@@ -25,6 +25,11 @@
   <dependencies>
     <dependency>
       <groupId>io.yupiik.ai</groupId>
+      <artifactId>git-proxy</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
       <artifactId>bot-gateway-transport</artifactId>
       <version>${project.version}</version>
     </dependency>

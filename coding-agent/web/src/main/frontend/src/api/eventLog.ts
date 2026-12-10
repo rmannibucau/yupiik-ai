@@ -1,4 +1,4 @@
-import { eventKey, type WebEvent } from './useSessionStream';
+import { eventKey, type WebEvent, type SubagentInvocationState } from './useSessionStream';
 import { parseFileChanges, type FileChange } from '../lib/fileChanges';
 
 /**
@@ -15,6 +15,8 @@ export type Block = { id?: string; startedAt?: number; speakerLabel?: string } &
       content: string;
       state?: string;
       output?: string;
+      // Submission is visible immediately, but only integration supplies its captured header time.
+      pendingIntegration?: boolean;
       // true while a live stream is still appending to this block (text-delta/thinking-delta since the
       // last non-streaming event). Renderers debounce such blocks so a half-open markdown span (an
       // inline-code backtick whose closer is still streaming) is never parsed into a bogus pairing.
@@ -41,12 +43,14 @@ export type Block = { id?: string; startedAt?: number; speakerLabel?: string } &
       files?: FileChange[];
     }
   | {
-      // A spawned sub-agent card: 'running' while the child works (async, outlives the parent
-      // turn), finalized by its own subagent-completed (never by a turn boundary). The final
-      // summary renders as markdown; the model is the effective one resolved by the runner.
+      // A spawned sub-agent card: async, outlives the parent turn. Invocation markers own the
+      // state once available; unversioned legacy markers are only a compatibility fallback.
+      // A budget stop is neutral and resumable, not a final failure.
       kind: 'subagent';
-      // 'running' while live, then 'done' (success), 'failed' or 'cancelled' from the completion.
-      state: 'running' | 'done' | 'failed' | 'cancelled';
+      // 'done' is the legacy successful completion name; invocation success is 'succeeded'.
+      state: SubagentInvocationState | 'done';
+      invocation?: number;
+      resumable?: boolean;
       subagentId: string;
       name: string;
       // the spawn task, present while running
@@ -224,6 +228,8 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
   const blocks: Block[] = [];
   idFor ??= blockIds(events);
   const runningTools = new Map<string, number[]>();
+  const pendingUsers = new Map<string, Block[]>();
+  const userKey = (event: WebEvent) => JSON.stringify([event.sessionId, event.subagentId ?? '', event.message ?? '']);
   let feedback: { startedAt?: number; speakerLabel?: string } | undefined;
   const feedbackOf = (event: WebEvent) => ({
     ...(typeof event.data?.startedAt === 'number' ? { startedAt: event.data.startedAt } : {}),
@@ -368,7 +374,47 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
         toolBlock.success = ev.data?.success !== false;
         toolBlock.pending = ev.data?.pending === true;
       }
+    } else if (ev.type === 'subagent-invocation-changed') {
+      const state = ev.data?.state;
+      const invocation = ev.data?.invocation;
+      if (!state || !['running', 'continuing', 'budget_exhausted', 'succeeded', 'failed', 'cancelled', 'taken_over'].includes(state)
+          || typeof invocation !== 'number' || !Number.isSafeInteger(invocation) || invocation < 1) {
+        continue;
+      }
+      const id = ev.subagentId ?? '';
+      const existing = blocks.findLast((b) => b.kind === 'subagent' && b.subagentId === id);
+      const card = existing?.kind === 'subagent' ? existing : undefined;
+      const phase = (value: string) => value === 'running' ? 0 : value === 'continuing' ? 1 : value === 'budget_exhausted' ? 2 : 3;
+      if (card?.invocation !== undefined && (invocation < card.invocation
+          || (invocation === card.invocation && phase(state) <= phase(card.state)))) {
+        continue;
+      }
+      settle();
+      if (card) {
+        card.state = state;
+        card.invocation = invocation;
+        card.resumable = ev.data?.resumable === true;
+        card.summary = ev.message ?? undefined;
+        Object.assign(card, feedbackOf(ev));
+        if (typeof ev.data?.model === 'string') {
+          card.model = ev.data.model;
+        }
+        if (ev.data?.subagentName) {
+          card.name = ev.data.subagentName as string;
+        }
+      } else {
+        blocks.push({
+          id: idFor(ev, 'subagent'), kind: 'subagent', state, invocation,
+          resumable: ev.data?.resumable === true, subagentId: id,
+          name: (ev.data?.subagentName as string) || id, summary: ev.message ?? undefined,
+          model: typeof ev.data?.model === 'string' ? ev.data.model : undefined,
+          ...feedbackOf(ev),
+        });
+      }
     } else if (ev.type === 'subagent-started') {
+      if (blocks.some((b) => b.kind === 'subagent' && b.subagentId === (ev.subagentId ?? ''))) {
+        continue;
+      }
       settle();
       blocks.push({
         id: idFor(ev, 'subagent'),
@@ -377,6 +423,8 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
         subagentId: ev.subagentId ?? '',
         name: (ev.data?.subagentName as string) || ev.subagentId || '',
         task: ev.message ?? '',
+        model: typeof ev.data?.model === 'string' ? ev.data.model : undefined,
+        ...feedbackOf(ev),
       });
     } else if (ev.type === 'subagent-completed') {
       settle();
@@ -397,8 +445,13 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       const model = (ev.data?.model as string) || undefined;
       if (target >= 0) {
         const b = blocks[target] as Extract<Block, { kind: 'subagent' }>;
+        if (b.invocation !== undefined) {
+          // Legacy completions cannot identify their invocation. Never let them regress a card.
+          continue;
+        }
         b.state = finalState;
         b.summary = summary;
+        Object.assign(b, feedbackOf(ev));
         if (ev.data?.subagentName) {
           b.name = ev.data.subagentName as string;
         }
@@ -412,11 +465,34 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
           name: (ev.data?.subagentName as string) || id,
           summary,
           model,
+          ...feedbackOf(ev),
         });
       }
     } else if (ev.type === 'user') {
       settle();
-      blocks.push({ id: idFor(ev, 'user'), kind: 'user', content: ev.message ?? '', ...timing });
+      const block: Block = { id: idFor(ev, 'user'), kind: 'user', content: ev.message ?? '', ...feedbackOf(ev) };
+      if (ev.data?.pendingIntegration === true) {
+        block.pendingIntegration = true;
+        // Same-text submissions are distinct: integration consumes the oldest pending one only.
+        const key = userKey(ev);
+        const pending = pendingUsers.get(key) ?? [];
+        pending.push(block);
+        pendingUsers.set(key, pending);
+      }
+      blocks.push(block);
+    } else if (ev.type === 'user-integrated') {
+      const key = userKey(ev);
+      const pending = pendingUsers.get(key);
+      const block = pending?.shift();
+      if (pending?.length === 0) {
+        pendingUsers.delete(key);
+      }
+      if (block?.kind === 'user') {
+        Object.assign(block, feedbackOf(ev));
+        delete block.pendingIntegration;
+      }
+      // This is metadata for a submitted user, not another prompt/assistant stream boundary.
+      // A replayed user already carries its header and is never pending.
     } else if (ev.type === 'transcript') {
       // A server-emitted standalone fragment (e.g. the Codex authorize URL pushed through
       // WebShellFrontend.transcript during login). It becomes its own 'notice' block so it is never

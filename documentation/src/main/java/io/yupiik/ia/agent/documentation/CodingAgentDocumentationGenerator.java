@@ -18,14 +18,12 @@ package io.yupiik.ia.agent.documentation;
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
 import io.yupiik.fusion.framework.api.Instance;
 import io.yupiik.fusion.framework.api.RuntimeContainer;
-import io.yupiik.fusion.framework.api.configuration.ConfigurationSource;
 import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.lifecycle.Start;
 import io.yupiik.fusion.framework.api.lifecycle.Stop;
 import io.yupiik.fusion.framework.api.main.ArgsConfigSource;
-import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.ia.agent.core.cli.PromptHandlebarsHelper;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
@@ -37,10 +35,10 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.BiPredicate;
 import java.util.stream.Stream;
 
@@ -58,15 +56,9 @@ public class CodingAgentDocumentationGenerator implements Runnable {
         try (final var container = ConfiguringContainer.of()
                 .register(new ProvidedInstanceBean<>(
                         DefaultScoped.class, ArgsConfigSource.class, () -> new ArgsConfigSource(List.of())))
-                .register(new ProvidedInstanceBean<>(
-                        ApplicationScoped.class, ConfigurationSource.class, () -> new ConfigurationSource() {
-                            @Override
-                            public String get(final String key) {
-                                return null;
-                            }
-                        }))
                 .register(
-                        new FusionModule() { // disable start/stop events to not launch side effects (McpManager, ...)
+                        new FusionModule() { // skip application Start/Stop callbacks; lookups can still initialize
+                            // beans
                             @Override
                             public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
                                 return (r, l) -> l.eventType() != Start.class && l.eventType() != Stop.class;
@@ -80,73 +72,71 @@ public class CodingAgentDocumentationGenerator implements Runnable {
     }
 
     private void writePromptHelpers(final RuntimeContainer container) {
-        final var helpers = container
-                .lookups(
-                        PromptHandlebarsHelper.class,
-                        it -> it.stream()
-                                .map(Instance::instance)
-                                .sorted(Comparator.comparing(PromptHandlebarsHelper::name))
-                                .toList())
-                .instance();
-        if (helpers.isEmpty()) {
-            return;
+        try (final var helpersInstance = container.lookups(PromptHandlebarsHelper.class, List::copyOf)) {
+            final var helpers = helpersInstance.instance().stream()
+                    .map(Instance::instance)
+                    .sorted(Comparator.comparing(PromptHandlebarsHelper::name))
+                    .toList();
+            if (helpers.isEmpty()) {
+                return;
+            }
+            final var sb = new StringBuilder();
+            for (final var helper : helpers) {
+                sb.append("`{{").append(helper.name()).append("}}`::\n");
+                sb.append("  ")
+                        .append(
+                                helper.description() == null
+                                                || helper.description().isBlank()
+                                        ? "No description."
+                                        : helper.description())
+                        .append("\n\n");
+            }
+            writePartial("prompt-helpers.adoc", sb.toString());
         }
-        final var sb = new StringBuilder();
-        for (final var helper : helpers) {
-            sb.append("`{{").append(helper.name()).append("}}`::\n");
-            sb.append("  ")
-                    .append(
-                            helper.description() == null || helper.description().isBlank()
-                                    ? "No description."
-                                    : helper.description())
-                    .append("\n\n");
-        }
-        writePartial("prompt-helpers.adoc", sb.toString());
     }
 
     private void writeTools(final RuntimeContainer container) {
         final var workdir = sourceBase.toAbsolutePath().normalize();
-        final var tools = container
-                .lookups(
-                        EmbeddedTool.class,
-                        it -> it.stream()
-                                .map(Instance::instance)
-                                .sorted(Comparator.comparing(EmbeddedTool::name))
-                                .toList())
-                .instance();
-        final var sb = new StringBuilder();
-        for (final var category : Stream.of(ToolCategory.values())
-                .sorted(Comparator.comparing(Enum::name))
-                .toList()) {
-            final var inCategory =
-                    tools.stream().filter(t -> t.category() == category).toList();
-            if (inCategory.isEmpty()) {
-                continue;
-            }
-            sb.append("== ")
-                    .append(capitalize(category.name().toLowerCase(Locale.ROOT)))
-                    .append(" tools\n\n");
-            for (final var tool : inCategory) {
-                sb.append("=== `").append(tool.name()).append("`\n\n");
-                final var description = tool.description(workdir);
-                sb.append(description == null || description.isBlank() ? "No description." : description)
-                        .append("\n\n");
-                if (tool.readonly()) {
-                    sb.append("NOTE: Read-only tool: it never modifies the working copy.\n\n");
+        try (final var toolsInstance = container.lookups(EmbeddedTool.class, List::copyOf)) {
+            final var tools = toolsInstance.instance().stream()
+                    .map(Instance::instance)
+                    .sorted(Comparator.comparing(EmbeddedTool::name))
+                    .toList();
+            final var sb = new StringBuilder();
+            for (final var category : Stream.of(ToolCategory.values())
+                    .sorted(Comparator.comparing(Enum::name))
+                    .toList()) {
+                final var inCategory =
+                        tools.stream().filter(t -> t.category() == category).toList();
+                if (inCategory.isEmpty()) {
+                    continue;
                 }
-                sb.append("[%collapsible]\n");
-                sb.append(".JSON schema\n====\n[source,json]\n----\n")
-                        .append(prettyJson(tool.schema()))
-                        .append("\n----\n====\n\n");
+                sb.append("== ")
+                        .append(capitalize(category.name().toLowerCase(Locale.ROOT)))
+                        .append(" tools\n\n");
+                for (final var tool : inCategory) {
+                    sb.append("=== `").append(tool.name()).append("`\n\n");
+                    final var description = tool.description(workdir);
+                    sb.append(description == null || description.isBlank() ? "No description." : description)
+                            .append("\n\n");
+                    if (tool.readonly()) {
+                        sb.append("NOTE: Read-only tool: it never modifies the working copy.\n\n");
+                    }
+                    sb.append("[%collapsible]\n");
+                    sb.append(".JSON schema\n====\n[source,json]\n----\n")
+                            .append(prettyJson(tool.schema()))
+                            .append("\n----\n====\n\n");
+                }
             }
+            writePartial("embedded-tools.adoc", sb.toString());
         }
-        writePartial("embedded-tools.adoc", sb.toString());
     }
 
     private void writeSlashCommands(final RuntimeContainer container) {
-        try (final var providersInstance = container.lookups(
-                SlashCommandSet.class, it -> it.stream().map(Instance::instance).toList())) {
-            final var providers = providersInstance.instance();
+        try (final var providersInstance = container.lookups(SlashCommandSet.class, List::copyOf)) {
+            final var providers = providersInstance.instance().stream()
+                    .map(Instance::instance)
+                    .toList();
             if (providers.isEmpty()) {
                 return;
             }
@@ -206,7 +196,7 @@ public class CodingAgentDocumentationGenerator implements Runnable {
     private static void append(final StringBuilder sb, final Object value, final int indent) {
         if (value instanceof Map<?, ?> map) {
             sb.append("{\n");
-            final var entries = new LinkedHashMap<String, Object>((Map<String, Object>) map);
+            final var entries = new TreeMap<String, Object>((Map<String, Object>) map);
             final var flat =
                     entries.entrySet().stream().map(entry -> entry.getKey()).toList();
             for (final var key : flat) {

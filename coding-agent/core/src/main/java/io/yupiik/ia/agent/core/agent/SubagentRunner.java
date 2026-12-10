@@ -32,12 +32,17 @@ import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.session.InMemorySessionStore;
+import io.yupiik.ia.agent.core.session.SessionEntry;
+import io.yupiik.ia.agent.core.session.SessionEvidence;
+import io.yupiik.ia.agent.core.session.SessionInvocationEvidence;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.todo.TodoStore;
@@ -50,19 +55,24 @@ import io.yupiik.ia.agent.core.usage.QuotaSnapshotStore;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @ApplicationScoped
 public class SubagentRunner {
+    private final SubagentDeliveryBus deliveryBus;
+    private final List<SubagentSessionHook> sessionHooks;
     protected final ChatClient chatClient;
     protected final ToolRegistry toolRegistry;
     protected final ToolExecutionService toolExecutionService;
@@ -86,6 +96,8 @@ public class SubagentRunner {
     protected final QuotaSnapshotStore quotaStore;
 
     public SubagentRunner(
+            final SubagentDeliveryBus deliveryBus,
+            final List<SubagentSessionHook> sessionHooks,
             final ChatClient chatClient,
             final ToolRegistry toolRegistry,
             final ToolExecutionService toolExecutionService,
@@ -107,6 +119,8 @@ public class SubagentRunner {
             final BackoffSleeper backoffSleeper,
             final SecretRedactor secretRedactor,
             final QuotaSnapshotStore quotaStore) {
+        this.deliveryBus = Objects.requireNonNull(deliveryBus, "deliveryBus");
+        this.sessionHooks = List.copyOf(sessionHooks);
         this.chatClient = chatClient;
         this.toolRegistry = toolRegistry;
         this.toolExecutionService = toolExecutionService;
@@ -131,6 +145,8 @@ public class SubagentRunner {
     }
 
     protected SubagentRunner() {
+        this.deliveryBus = null;
+        this.sessionHooks = List.of();
         this.chatClient = null;
         this.toolRegistry = null;
         this.toolExecutionService = null;
@@ -168,99 +184,365 @@ public class SubagentRunner {
             final TodoStore parentTodoStore,
             final ToolContext parentContext,
             final BooleanSupplier cancelled) {
+        final var retained = new RetainedChild(state, parentContext);
+        subagentRegistry.retain(
+                state.id(),
+                state.invocation(),
+                () -> schedule(state, parentSnapshotStore, parentContext, cancelled, retained),
+                retained::close);
+        schedule(state, parentSnapshotStore, parentContext, cancelled, retained);
+    }
+
+    private void schedule(
+            final SubagentRegistry.SubagentState state,
+            final SnapshotStore parentSnapshotStore,
+            final ToolContext parentContext,
+            final BooleanSupplier cancelled,
+            final RetainedChild retained) {
+        final var invocation = state.invocation();
         final var workdir =
                 Objects.requireNonNull(parentContext, "parentContext").projectDir();
         final BooleanSupplier parentCancelled =
                 () -> cancelled.getAsBoolean() || parentContext.isCancelled() || parentContext.isCallCancelled();
-        if (parentCancelled.getAsBoolean() || state.isCancelled()) {
-            subagentRegistry.complete(state.id(), SubagentRegistry.SubagentResult.cancelled(""));
+        if (parentCancelled.getAsBoolean() || state.isCancelled() || retained.closed) {
+            publish(state, invocation, SubagentRegistry.SubagentResult.cancelled(""), parentContext);
             return;
         }
         final var name = state.name() != null ? state.name() : state.id();
-        emitter.emit(new AgentEvent.SubagentStarted(state.task(), state.parentSessionId(), state.id(), name, workdir));
+        if (invocation == 1) {
+            emitter.emit(
+                    new AgentEvent.SubagentStarted(state.task(), state.parentSessionId(), state.id(), name, workdir));
+        }
+        SubagentInvocationHistory.emit(
+                emitter,
+                new AgentEvent.SubagentInvocationChanged(
+                        invocation == 1 ? "running" : "continuing",
+                        invocation,
+                        false,
+                        state.task(),
+                        state.parentSessionId(),
+                        state.id(),
+                        name,
+                        workdir,
+                        clock.millis(),
+                        identityOf(state)),
+                parentContext.knowledgeSelection(),
+                state.childSessionId());
         try {
-            executor.execute(() -> {
-                try {
-                    final var result = runSubagent(state, parentSnapshotStore, parentContext, parentCancelled);
-                    subagentRegistry.complete(state.id(), result);
-                    emitter.emit(new AgentEvent.SubagentCompleted(
-                            result.summary() != null ? result.summary() : result.error(),
-                            result.success(),
-                            result.cancelled(),
-                            state.parentSessionId(),
-                            state.id(),
-                            name,
-                            modelOf(state),
-                            workdir));
-                    deliverToParent(
-                            state,
-                            result.summary(),
-                            result.success(),
-                            result.cancelled(),
-                            parentContext.subagentId() != null);
-                } catch (final Exception e) {
-                    final var message = "Subagent failed: " + e.getMessage();
-                    final var wasCancelled = state.isCancelled() || parentCancelled.getAsBoolean();
-                    subagentRegistry.complete(
-                            state.id(),
-                            wasCancelled
-                                    ? SubagentRegistry.SubagentResult.cancelled("")
-                                    : SubagentRegistry.SubagentResult.error(message, ""));
-                    emitter.emit(new AgentEvent.SubagentCompleted(
-                            message,
-                            false,
-                            wasCancelled,
-                            state.parentSessionId(),
-                            state.id(),
-                            name,
-                            modelOf(state),
-                            workdir));
-                    deliverToParent(state, message, false, wasCancelled, parentContext.subagentId() != null);
+            final var parentKnowledge = parentContext.knowledgeSelection().canonicalRequired()
+                    ? parentContext.knowledgeSelection()
+                    : CanonicalKnowledgeAccess.capture(configuration);
+            final var execution = parentContext.subagentExecution();
+            if (parentKnowledge.canonicalRequired() && execution == null) {
+                throw new IllegalStateException("Canonical children require explicit qualified child execution");
+            }
+            final var histories = retained.histories;
+            final var child = execution == null
+                    ? null
+                    : execution.prepareChild(
+                            parentContext, state, entry -> retained.session.append(state.childSessionId(), entry));
+            final var childKnowledge = child == null
+                    ? parentKnowledge.child(state.childSessionId(), state.id(), state.profile())
+                    : child.knowledge();
+            try {
+                executor.execute(() -> {
+                    SubagentRegistry.SubagentResult result;
+                    try {
+                        result = runSubagent(
+                                state,
+                                parentSnapshotStore,
+                                parentContext,
+                                parentCancelled,
+                                childKnowledge,
+                                child,
+                                histories,
+                                retained);
+                        // A registry outcome is not resource-closure proof. In particular, a failed
+                        // history/sandbox close must retain the parent's child ownership debt.
+                        if (child != null) {
+                            child.completed();
+                        }
+                    } catch (final Exception e) {
+                        final var wasCancelled = state.isCancelled() || parentCancelled.getAsBoolean();
+                        result = wasCancelled
+                                ? SubagentRegistry.SubagentResult.cancelled("")
+                                : SubagentRegistry.SubagentResult.error("Subagent failed: " + e.getMessage(), "");
+                    }
+                    publish(state, invocation, result, parentContext);
+                });
+            } catch (final RuntimeException schedulingFailure) {
+                if (child != null) {
+                    child.completed();
                 }
-            });
-        } catch (final RejectedExecutionException e) {
-            final var message = "Subagent could not be scheduled: " + e.getMessage();
-            final var result = SubagentRegistry.SubagentResult.error(message, "");
-            subagentRegistry.complete(state.id(), result);
-            emitter.emit(new AgentEvent.SubagentCompleted(
-                    message, false, false, state.parentSessionId(), state.id(), name, modelOf(state), workdir));
-            deliverToParent(state, message, false, false, parentContext.subagentId() != null);
+                throw schedulingFailure;
+            }
+        } catch (final RuntimeException e) {
+            publish(
+                    state,
+                    invocation,
+                    SubagentRegistry.SubagentResult.error(
+                            "Subagent could not be authorized or scheduled: " + e.getMessage(), ""),
+                    parentContext);
         }
     }
 
-    /** The effective model of a sub-agent once its runner resolved the routing, or {@code null} before that. */
-    private String modelOf(final SubagentRegistry.SubagentState state) {
+    private void publish(
+            final SubagentRegistry.SubagentState state,
+            final long invocation,
+            final SubagentRegistry.SubagentResult outcome,
+            final ToolContext parentContext) {
+        if (parentContext.knowledgeSelection().access() instanceof SessionInvocationEvidence evidence) {
+            evidence.publishInvocation(() -> publishOwned(state, invocation, outcome, parentContext));
+        } else {
+            publishOwned(state, invocation, outcome, parentContext);
+        }
+    }
+
+    private void publishOwned(
+            final SubagentRegistry.SubagentState state,
+            final long invocation,
+            final SubagentRegistry.SubagentResult outcome,
+            final ToolContext parentContext) {
+        if (!subagentRegistry.complete(state.id(), invocation, outcome)) {
+            return;
+        }
+        // Resume resets state.result to null; never dereference it twice across that boundary.
+        final var result = state.result();
+        if (result == null
+                || result.invocation() != invocation
+                || state.invocation() != invocation
+                || state.isCancelled()) {
+            return;
+        }
+        final var summary = result.summary() == null ? result.error() : result.summary();
+        final var name = state.name() == null ? state.id() : state.name();
+        final var identity = identityOf(state);
+        SubagentInvocationHistory.emit(
+                emitter,
+                new AgentEvent.SubagentInvocationChanged(
+                        result.status().name().toLowerCase(Locale.ROOT),
+                        invocation,
+                        result.resumable(),
+                        summary,
+                        state.parentSessionId(),
+                        state.id(),
+                        name,
+                        parentContext.projectDir(),
+                        clock.millis(),
+                        identity),
+                parentContext.knowledgeSelection(),
+                state.childSessionId());
+        if (!result.budgetExhausted()) {
+            emitter.emit(new AgentEvent.SubagentCompleted(
+                    summary,
+                    result.success(),
+                    result.cancelled(),
+                    state.parentSessionId(),
+                    state.id(),
+                    name,
+                    identity == null ? null : identity.model(),
+                    parentContext.projectDir(),
+                    clock.millis(),
+                    identity));
+        }
+        if (state.invocation() != invocation
+                || state.isCancelled()
+                || parentContext.isCancelled()
+                || parentContext.isCallCancelled()) {
+            return;
+        }
+        deliveryBus.deliver(
+                state.parentSessionId(),
+                new SubagentDeliveryBus.Delivery(
+                        state.id(),
+                        state.name(),
+                        result,
+                        () -> subagentRegistry
+                                .resume(state.parentSessionId(), state.id(), invocation)
+                                .admitted(),
+                        () -> subagentRegistry
+                                .get(state.parentSessionId(), state.id())
+                                .map(current -> !current.isDone())
+                                .orElse(false),
+                        identity),
+                parentContext.subagentId() != null);
+    }
+
+    /** No live loop or sandbox survives an invocation; only history, todos and the original ceilings. */
+    private final class RetainedChild implements AutoCloseable {
+        private final SubagentRegistry.SubagentState state;
+        private final ToolContext parent;
+        private final ReentrantLock historyLock = new ReentrantLock();
+        private List<String> artifacts = List.of();
+        private final List<SubagentSessionHook.History> histories = new ArrayList<>();
+        private final InMemorySessionStore session = new InMemorySessionStore(clock) {
+            @Override
+            public void append(final String id, final SessionEntry entry) {
+                historyLock.lock();
+                try {
+                    if (!closed) {
+                        histories.forEach(history -> history.append(entry));
+                        super.append(id, entry);
+                    }
+                } finally {
+                    historyLock.unlock();
+                }
+            }
+
+            @Override
+            public void replace(final String id, final List<Message> messages) {
+                historyLock.lock();
+                try {
+                    if (!closed) {
+                        super.replace(id, messages);
+                    }
+                } finally {
+                    historyLock.unlock();
+                }
+            }
+        };
+        private final InMemoryTodoStore todos = new InMemoryTodoStore();
+        private final PermissionService permissions;
+        private volatile boolean closed;
+        private Set<String> tools;
+        private EffectiveAgentModel model;
+
+        private RetainedChild(final SubagentRegistry.SubagentState state, final ToolContext parent) {
+            this.state = state;
+            this.parent = parent;
+            final var parentRegistry = parent.toolRegistry() == null ? toolRegistry : parent.toolRegistry();
+            final var registry = parent.subagentExecution() == null
+                    ? parentRegistry
+                    : parent.subagentExecution().delegableRegistry(parentRegistry);
+            final var visible = registry == null
+                    ? Set.<String>of()
+                    : registry
+                            .toWireTools(
+                                    parent.projectDir(),
+                                    tool -> parent.permissions() == null
+                                            || parent.permissions().mode() != AgentMode.PLAN
+                                            || parent.permissions().permissionMode() == PermissionMode.FULL_YOLO
+                                            || tool.category() != ToolCategory.EDIT)
+                            .stream()
+                            .map(tool -> tool.function().name())
+                            .collect(Collectors.toUnmodifiableSet());
+            this.tools = intersectToolCeilings(visible, parent.allowedTools());
+            this.permissions = parent.permissions() == null
+                    ? new PermissionService(configuration, emitter, parent.projectDir())
+                    : parent.permissions().forkForChild();
+            // Retain the original consent ceiling even if the parent subsequently relaxes its mode.
+            this.permissions.setPermissionMode(this.permissions.permissionMode());
+        }
+
+        private void boundHistory() {
+            historyLock.lock();
+            try {
+                if (!closed) {
+                    session.replace(state.childSessionId(), boundedHistory(session.load(state.childSessionId())));
+                }
+            } finally {
+                historyLock.unlock();
+            }
+        }
+
+        @Override
+        public void close() {
+            final boolean notifyCancellation;
+            historyLock.lock();
+            try {
+                notifyCancellation = !closed && state.isCancelled();
+                closed = true;
+                session.delete(state.childSessionId());
+                artifacts = List.of();
+                if (secretRedactor != null) {
+                    secretRedactor.closeSession(state.childSessionId());
+                }
+            } finally {
+                historyLock.unlock();
+            }
+            if (notifyCancellation) {
+                SubagentInvocationHistory.emit(
+                        emitter,
+                        new AgentEvent.SubagentInvocationChanged(
+                                "cancelled",
+                                state.invocation(),
+                                false,
+                                "Sub-agent cancelled",
+                                state.parentSessionId(),
+                                state.id(),
+                                state.name(),
+                                parent.projectDir(),
+                                clock.millis(),
+                                identityOf(state)),
+                        parent.knowledgeSelection(),
+                        state.childSessionId());
+                if (!parent.isCancelled() && !parent.isCallCancelled()) {
+                    deliveryBus.deliver(
+                            state.parentSessionId(),
+                            new SubagentDeliveryBus.Delivery(
+                                    state.id(),
+                                    state.name(),
+                                    SubagentRegistry.SubagentResult.cancelled("")
+                                            .withInvocation(state.invocation(), false),
+                                    null,
+                                    null,
+                                    identityOf(state)),
+                            parent.subagentId() != null);
+                }
+            }
+        }
+    }
+
+    /** The child's resolved routing, never the parent's current settings or a requested model guess. */
+    private Message.Identity identityOf(final SubagentRegistry.SubagentState state) {
         return subagentRegistry
                 .identityOf(state.id())
-                .map(SubagentRegistry.TranscriptIdentity::model)
+                .map(identity -> new Message.Identity(identity.provider(), identity.model(), state.profile()))
                 .orElse(null);
     }
 
-    /**
-     * Pushes a finished sub-agent's result to its parent turn through the {@link SubagentDeliveryBus}
-     * and emits a {@link AgentEvent.SubagentDelivered} so frontends can surface the delivery. Routing is
-     * by the immediate parent's own session id, including when that parent is itself a sub-agent.
-     */
-    private void deliverToParent(
-            final SubagentRegistry.SubagentState state,
-            final String summary,
-            final boolean success,
-            final boolean cancelled,
-            final boolean nested) {
-        // the AgentLoop.integrateSubagentDeliveries emits the SubagentDelivered event when the parent
-        // drains the queue (on its next round); we only publish the payload here.
-        SubagentDeliveryBus.get()
-                .deliver(
-                        state.parentSessionId(),
-                        new SubagentDeliveryBus.Delivery(state.id(), state.name(), summary, success, cancelled),
-                        nested);
-    }
-
+    @SuppressWarnings("try") // The task-only resource owns cleanup, including failed AgentLoop construction.
     private SubagentRegistry.SubagentResult runSubagent(
             final SubagentRegistry.SubagentState state,
             final SnapshotStore parentSnapshotStore,
             final ToolContext parentContext,
-            final BooleanSupplier cancelled) {
+            final BooleanSupplier cancelled,
+            final CanonicalKnowledgeAccess.Selection childKnowledge,
+            final SubagentExecution.Child child,
+            final List<SubagentSessionHook.History> histories,
+            final RetainedChild retained) {
+        try {
+            // Only this child's bounded history is replayed; parent provenance is never inherited.
+            return runChild(
+                    state, parentSnapshotStore, parentContext, cancelled, childKnowledge, child, histories, retained);
+        } finally {
+            try {
+                retained.boundHistory();
+            } finally {
+                histories.clear();
+                if (retained.closed && secretRedactor != null) {
+                    secretRedactor.closeSession(state.childSessionId());
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("try")
+    private SubagentRegistry.SubagentResult runChild(
+            final SubagentRegistry.SubagentState state,
+            final SnapshotStore parentSnapshotStore,
+            final ToolContext parentContext,
+            final BooleanSupplier cancelled,
+            final CanonicalKnowledgeAccess.Selection childKnowledge,
+            final SubagentExecution.Child child,
+            final List<SubagentSessionHook.History> histories,
+            final RetainedChild retained) {
+        final var effectiveClient = parentContext.subagentExecution() == null
+                ? chatClient
+                : parentContext.subagentExecution().client();
+        final var effectiveExecutions = parentContext.subagentExecution() == null
+                ? toolExecutionService
+                : parentContext.subagentExecution().tools();
         final var subagentSessionId = state.childSessionId();
         final var subagentName = state.name() != null ? state.name() : state.id();
         final var parentWorkdir =
@@ -268,8 +550,10 @@ public class SubagentRunner {
         if (cancelled.getAsBoolean() || state.isCancelled()) {
             return SubagentRegistry.SubagentResult.cancelled("");
         }
-        final var effectiveToolRegistry =
-                parentContext.toolRegistry() == null ? toolRegistry : parentContext.toolRegistry();
+        final var parentRegistry = parentContext.toolRegistry() == null ? toolRegistry : parentContext.toolRegistry();
+        final var effectiveToolRegistry = parentContext.subagentExecution() == null
+                ? parentRegistry
+                : parentContext.subagentExecution().delegableRegistry(parentRegistry);
         final var profile =
                 state.profile() == null || state.profile().isBlank() ? null : agentProvider.byName(state.profile());
         if (state.profile() != null && profile == null) {
@@ -278,7 +562,9 @@ public class SubagentRunner {
         final Set<String> profileTools = profile == null ? null : agentProvider.allowedTools(profile.name());
         Set<String> requestedTools = state.allowedTools();
         if (state.parentAllowedTools() != null || profileTools != null || state.allowedTools() != null) {
-            final var tools = effectiveToolRegistry == null ? List.<EmbeddedTool>of() : effectiveToolRegistry.tools();
+            // Validate requests against the parent's vocabulary; the descendant registry/ceilings below
+            // still remove owner-only authority even when it was explicitly requested.
+            final var tools = parentRegistry == null ? List.<EmbeddedTool>of() : parentRegistry.tools();
             final var registered = tools.stream().map(EmbeddedTool::name).collect(Collectors.toSet());
             final var available = tools.stream()
                     .filter(tool -> tool.usable(parentWorkdir))
@@ -296,6 +582,9 @@ public class SubagentRunner {
                 unknown.addAll(state.parentAllowedTools());
             }
             unknown.removeAll(available);
+            if (parentContext.subagentExecution() != null) {
+                unknown.removeIf(parentContext.subagentExecution()::ownerOnlyTool);
+            }
             if (!unknown.isEmpty()) {
                 return SubagentRegistry.SubagentResult.error(
                         "Requested tools are not available: " + String.join(", ", unknown), "");
@@ -318,20 +607,20 @@ public class SubagentRunner {
                 parentContext.allowedTools(),
                 state.parentAllowedTools(),
                 profileTools,
-                requestedTools);
+                requestedTools,
+                retained.tools);
+        retained.tools = effectiveAllowedTools;
 
         // Create isolated services for this subagent: explicit instances built from shared infrastructure and
         // child-owned policy/history/todo state. The parent approval UI and usage aggregation are reused.
-        final var subagentSessionStore = new InMemorySessionStore(clock);
-        final var subagentTodoStore = new InMemoryTodoStore();
+        final var subagentSessionStore = retained.session;
+        final var subagentTodoStore = retained.todos;
         final var parentUsage = parentContext.usage() != null
                 ? parentContext.usage()
-                : new UsageTracker(providerManager, chatClient, contextWindowCache, clock);
+                : new UsageTracker(providerManager, effectiveClient, contextWindowCache, clock);
         final var subagentUsageTracker = new SubagentUsageTracker(parentUsage, state.id());
         final var subagentStatusReporter = new StatusReporter();
-        final var subagentPermissions = parentContext.permissions() != null
-                ? parentContext.permissions().forkForChild()
-                : new PermissionService(configuration, emitter, parentWorkdir);
+        final var subagentPermissions = retained.permissions;
 
         final var subagentSystemPromptBuilder = new SystemPromptBuilder(
                 configuration,
@@ -343,12 +632,14 @@ public class SubagentRunner {
                 todoPromptResolver,
                 mavenRepositoryKnowledge,
                 secretRedactor,
-                parentWorkdir);
+                parentWorkdir,
+                childKnowledge);
+        subagentSystemPromptBuilder.attachSession(subagentSessionId);
 
         final var subagentContextView = new ContextView(configuration.compression());
         final var subagentCompactionCoordinator = new CompactionCoordinator(
                 configuration,
-                chatClient,
+                effectiveClient,
                 subagentUsageTracker,
                 providerManager,
                 emitter,
@@ -358,130 +649,293 @@ public class SubagentRunner {
         final var subagentContextManager =
                 new ContextManager(configuration, subagentUsageTracker, subagentCompactionCoordinator);
 
-        // Borrow the parent boundary: nested agents cannot widen it, and approvals/revocations are shared.
-        // Only the root SessionRuntime closes this sandbox.
-        final var agentLoop = new AgentLoop(
-                chatClient,
-                effectiveToolRegistry,
-                toolExecutionService,
-                configuration,
-                subagentPermissions,
-                subagentUsageTracker,
-                quotaStore,
-                subagentContextManager,
-                subagentContextView,
-                subagentSessionStore,
-                subagentSystemPromptBuilder,
-                null, // sub-agents never run memory extraction: no user instructions there, and the parent
-                // session's extractor (same shared MemoryStore) already captures durable facts surfaced
-                // through the sub-agent result; a per-subagent extractor would only add duplicate calls
-                subagentStatusReporter,
-                emitter,
-                mapper,
-                structuralCodeGraph,
-                providerManager,
-                agentProvider,
-                clock,
-                parentSnapshotStore, // snapshot store can be shared (per-session isolation)
-                subagentTodoStore,
-                executor,
-                state.parentSessionId(),
-                state.id(),
-                subagentName,
-                parentContext.feedback(),
-                precisionDurationMarker,
-                null,
-                null,
-                null,
-                null,
-                null,
-                parentWorkdir,
-                parentContext.sandbox().approvalView(subagentPermissions));
-        agentLoop.subagentBudget(parentContext.subagentBudget());
-        SubagentDeliveryBus.get().open(subagentSessionId);
-        try {
-            // Tool-admitted children use exactly the approved settings, even if the parent changes model
-            // while they queue. The fallback is for standalone registry callers without tool admission.
-            final var requested = state.model();
-            final var baseSettings = agentLoop.chatSettings().inheritFrom(parentContext.settings());
-            final var resolver =
-                    agentModelResolver == null ? new AgentModelResolver(providerManager) : agentModelResolver;
-            final var effectiveModel = state.admittedModel() != null
-                    ? state.admittedModel()
-                    : resolver.resolve(
-                            baseSettings,
-                            profile,
-                            requested,
-                            parentContext.settings() == null || providerManager == null
-                                    ? null
-                                    : providerManager.provider(parentContext
-                                                            .settings()
-                                                            .providerId())
-                                                    == null
-                                            ? null
-                                            : providerManager.effectiveSubagentDefault(parentContext.settings()));
-            final var subagentSettings = effectiveModel.settings();
-            agentLoop.subagentScope(
-                    state.spec().subagentScope() != null
-                            ? state.spec().subagentScope()
-                            : new SubagentScope(
-                                    1,
-                                    subagentSettings.providerId(),
-                                    candidate -> true,
-                                    candidate -> false,
-                                    cancelled));
-            agentLoop.updateChatSettings(subagentSettings);
-            // The transcript identity must reflect this child's effective provider/model, even when
-            // the UI created the transcript before model resolution finished.
-            subagentRegistry.setTranscriptIdentity(
+        // Legacy sessions borrow the boundary; mandatory tasks allocate an independently owned child scope.
+        final var childSandbox = parentContext.sandbox().approvalView(subagentPermissions);
+        try (final var ownedSandbox = childSandbox.taskPolicy() == null ? null : childSandbox) {
+            final var childExecution = child == null ? null : child.bind(subagentUsageTracker, childSandbox);
+            final var agentLoop = new AgentLoop(
+                    deliveryBus,
+                    effectiveClient,
+                    effectiveToolRegistry,
+                    effectiveExecutions,
+                    configuration,
+                    subagentPermissions,
+                    subagentUsageTracker,
+                    quotaStore,
+                    subagentContextManager,
+                    subagentContextView,
+                    subagentSessionStore,
+                    subagentSystemPromptBuilder,
+                    null, // sub-agents never run memory extraction: no user instructions there, and the parent
+                    // session's extractor (same shared MemoryStore) already captures durable facts surfaced
+                    // through the sub-agent result; a per-subagent extractor would only add duplicate calls
+                    subagentStatusReporter,
+                    emitter,
+                    mapper,
+                    structuralCodeGraph,
+                    providerManager,
+                    agentProvider,
+                    clock,
+                    parentSnapshotStore, // snapshot store can be shared (per-session isolation)
+                    subagentTodoStore,
+                    executor,
+                    state.parentSessionId(),
                     state.id(),
-                    effectiveModel.resolved() != null
-                                    && effectiveModel.resolved().provider() != null
-                            ? effectiveModel.resolved().provider().id()
-                            : subagentSettings.providerId(),
-                    effectiveModel.reference());
-            agentLoop.agentModelTuning(profile == null ? null : profile.model());
-            agentLoop.skipConfiguredAgentModel(true);
-            agentLoop.allowedTools(effectiveAllowedTools);
-            final var configuredCap = configuration.subagents() == null
-                    ? null
-                    : configuration.subagents().maxIterations();
-            final var maxIterationsCap =
-                    resolveMaxIterationsCap(configuredCap, configuration.llm().maxIterations(), state.maxTurns());
-            agentLoop.maxIterationsCap(maxIterationsCap);
+                    subagentName,
+                    parentContext.feedback(),
+                    precisionDurationMarker,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    parentWorkdir,
+                    childSandbox);
+            try {
+                if (childExecution != null) {
+                    agentLoop.subagentExecution(childExecution);
+                }
+                agentLoop.subagentBudget(parentContext.subagentBudget());
+                deliveryBus.open(subagentSessionId);
+                // Tool-admitted children use exactly the approved settings, even if the parent changes model
+                // while they queue. The fallback is for standalone registry callers without tool admission.
+                final var requested = state.model();
+                final var baseSettings = agentLoop.chatSettings().inheritFrom(parentContext.settings());
+                final var resolver =
+                        agentModelResolver == null ? new AgentModelResolver(providerManager) : agentModelResolver;
+                final var effectiveModel = retained.model != null
+                        ? retained.model
+                        : state.admittedModel() != null
+                                ? state.admittedModel()
+                                : resolver.resolve(
+                                        baseSettings,
+                                        profile,
+                                        requested,
+                                        parentContext.settings() == null || providerManager == null
+                                                ? null
+                                                : providerManager.provider(parentContext
+                                                                        .settings()
+                                                                        .providerId())
+                                                                == null
+                                                        ? null
+                                                        : providerManager.effectiveSubagentDefault(
+                                                                parentContext.settings()));
+                retained.model = effectiveModel;
+                final var subagentSettings = effectiveModel.settings();
+                childKnowledge.checkActive();
+                if (childKnowledge.canonicalRequired()) {
+                    childKnowledge.access().checkRoute(subagentSettings);
+                }
+                for (final var hook : sessionHooks) {
+                    histories.add(Objects.requireNonNull(hook.open(new SubagentSessionHook.Origin(
+                            state.parentSessionId(),
+                            subagentSessionId,
+                            state.id(),
+                            parentWorkdir,
+                            subagentSettings,
+                            childKnowledge))));
+                }
+                agentLoop.subagentScope(
+                        state.spec().subagentScope() != null
+                                ? state.spec().subagentScope()
+                                : new SubagentScope(
+                                        1,
+                                        subagentSettings.providerId(),
+                                        candidate -> true,
+                                        candidate -> false,
+                                        cancelled));
+                agentLoop.updateChatSettings(subagentSettings);
+                // The transcript identity must reflect this child's effective provider/model, even when
+                // the UI created the transcript before model resolution finished.
+                subagentRegistry.setTranscriptIdentity(
+                        state.id(),
+                        effectiveModel.resolved() != null
+                                        && effectiveModel.resolved().provider() != null
+                                ? effectiveModel.resolved().provider().id()
+                                : subagentSettings.providerId(),
+                        effectiveModel.reference());
+                agentLoop.agentModelTuning(profile == null ? null : profile.model());
+                agentLoop.skipConfiguredAgentModel(true);
+                agentLoop.allowedTools(effectiveAllowedTools);
+                final var configuredCap = configuration.subagents() == null
+                        ? null
+                        : configuration.subagents().maxIterations();
+                final var maxIterationsCap = resolveMaxIterationsCap(
+                        configuredCap,
+                        configuration.llm().maxIterations(),
+                        state.invocation() == 1 ? state.maxTurns() : null);
+                agentLoop.maxIterationsCap(maxIterationsCap);
 
-            final var fullConversation = new StringBuilder();
-            fullConversation
-                    .append("System: ")
-                    .append(subagentSystemPromptBuilder.build(state.task(), profile))
-                    .append("\n\n");
-            fullConversation.append("User: ").append(state.task()).append("\n\n");
+                final var history = subagentSessionStore.load(subagentSessionId);
+                final var input = state.invocation() == 1
+                        ? state.task()
+                        : "Continue and finish the original task using your retained history and todos. "
+                                + "Do not repeat completed work. Original task: " + state.task();
+                final BooleanSupplier subagentCancelled = () -> cancelled.getAsBoolean() || state.isCancelled();
+                final var childTurn = childKnowledge.canonicalRequired()
+                                && childKnowledge.access().requiresExplicitTurn()
+                        ? childKnowledge.turn(subagentSessionId, state.id() + ":" + state.invocation())
+                        : null;
+                final var result = childTurn == null
+                        ? agentLoop.run(input, state.profile(), subagentSessionId, history, subagentCancelled)
+                        : agentLoop.run(
+                                input,
+                                state.profile(),
+                                subagentSessionId,
+                                history,
+                                subagentCancelled,
+                                null,
+                                null,
+                                childTurn);
+                if (childTurn != null
+                        && childTurn.selection().access() instanceof SessionEvidence evidence
+                        && !evidence.toolResources().drained()) {
+                    throw new IllegalStateException("Child turn resources have not terminated");
+                }
 
-            final BooleanSupplier subagentCancelled = () -> cancelled.getAsBoolean() || state.isCancelled();
-            final var result =
-                    agentLoop.run(state.task(), state.profile(), subagentSessionId, List.of(), subagentCancelled);
+                final var messages = subagentSessionStore.load(subagentSessionId);
+                final var systemPrompt = subagentSystemPromptBuilder.build(state.task(), profile);
+                final var systemTranscript =
+                        "System: " + systemPrompt.substring(0, Math.min(systemPrompt.length(), 16_384)) + "\n\n";
+                final var fullConversation =
+                        systemTranscript + progress(messages, false, 65_536 - systemTranscript.length());
+                // Preserve landed artifacts even when old history is trimmed before a continuation.
+                final var artifacts = Stream.concat(
+                                retained.artifacts.stream(),
+                                extractArtifacts(subagentSessionStore, subagentSessionId).stream())
+                        .map(path -> path.substring(0, Math.min(path.length(), 4096)))
+                        .distinct()
+                        .limit(128)
+                        .toList();
+                retained.artifacts = artifacts;
+                subagentUsageTracker.mergeToParent();
+                if (subagentCancelled.getAsBoolean()) {
+                    return SubagentRegistry.SubagentResult.cancelled(fullConversation.toString());
+                }
 
-            fullConversation
-                    .append("Assistant: ")
-                    .append(result != null ? result : "[no result]")
-                    .append("\n");
-
-            // Extract artifacts from subagent's session (file paths from write/edit/apply_patch tools).
-            final var artifacts = extractArtifacts(subagentSessionStore, subagentSessionId);
-            subagentUsageTracker.mergeToParent();
-
-            if (result == null) {
-                return nullRunResult(
-                        fullConversation.toString(),
-                        state.isCancelled() || cancelled.getAsBoolean(),
-                        agentLoop.iterationLimitReached());
+                if (result == null) {
+                    if (agentLoop.iterationLimitReached()) {
+                        return SubagentRegistry.SubagentResult.budgetExhausted(
+                                progress(messages, true, 16_384),
+                                fullConversation,
+                                artifacts,
+                                "Maximum subagent iteration budget reached");
+                    }
+                    return nullRunResult(fullConversation, false, false);
+                }
+                return SubagentRegistry.SubagentResult.success(result, fullConversation, artifacts);
+            } finally {
+                try {
+                    try {
+                        agentLoop.close();
+                    } finally {
+                        // Close every observer even if another product observer fails cleanup.
+                        RuntimeException failure = null;
+                        for (final var history : histories.reversed()) {
+                            try {
+                                history.close();
+                            } catch (final RuntimeException e) {
+                                if (failure == null) {
+                                    failure = e;
+                                } else {
+                                    failure.addSuppressed(e);
+                                }
+                            }
+                        }
+                        if (failure != null) {
+                            throw failure;
+                        }
+                    }
+                } finally {
+                    try {
+                        subagentRegistry.cancelByParentSession(subagentSessionId);
+                    } finally {
+                        try {
+                            deliveryBus.close(subagentSessionId);
+                        } finally {
+                            if (childExecution != null) {
+                                childExecution.closeChildren();
+                            }
+                        }
+                    }
+                }
             }
-            return SubagentRegistry.SubagentResult.success(result, fullConversation.toString(), artifacts);
-        } finally {
-            agentLoop.close();
-            subagentRegistry.cancelByParentSession(subagentSessionId);
-            SubagentDeliveryBus.get().close(subagentSessionId);
         }
+    }
+
+    /** Keep complete assistant/tool blocks so replay never grants authority to orphan tool output. */
+    private List<Message> boundedHistory(final List<Message> messages) {
+        final var blocks = new ArrayList<List<Message>>();
+        var size = 0;
+        var count = 0;
+        for (var end = messages.size(); end > 0; ) {
+            var start = end - 1;
+            while (start > 0 && "tool".equals(messages.get(start).role())) {
+                start--;
+            }
+            final var block = messages.subList(start, end);
+            end = start;
+            final var first = block.getFirst();
+            if ("system".equals(first.role()) || "tool".equals(first.role())) {
+                continue;
+            }
+            if (first.toolCalls() != null && !first.toolCalls().isEmpty()) {
+                final var landed = block.stream()
+                        .filter(m -> "tool".equals(m.role()))
+                        .map(Message::toolCallId)
+                        .collect(Collectors.toSet());
+                if (first.toolCalls().stream().anyMatch(call -> !landed.contains(call.id()))) {
+                    continue;
+                }
+            }
+            final var blockSize = mapper.toString(block).length();
+            if (size + blockSize > 262_144 || count + block.size() > 256) {
+                break;
+            }
+            blocks.add(List.copyOf(block));
+            size += blockSize;
+            count += block.size();
+        }
+        return blocks.reversed().stream().flatMap(List::stream).toList();
+    }
+
+    private String progress(final List<Message> messages, final boolean partial, final int limit) {
+        final var lines = new ArrayList<String>();
+        var remaining = limit;
+        final var names = Message.toolNames(messages);
+        for (final var message : messages.reversed()) {
+            if ("system".equals(message.role())
+                    || partial && !Set.of("assistant", "tool").contains(message.role())) {
+                continue;
+            }
+            final var text = message.content() == null ? "" : message.content().toString();
+            final var line = new StringBuilder(message.role()).append(": ");
+            if ("tool".equals(message.role())) {
+                line.append(names.getOrDefault(message.toolCallId(), "tool")).append(": ");
+            }
+            line.append(text, 0, Math.min(text.length(), 4096));
+            if (message.toolCalls() != null) {
+                for (final var call : message.toolCalls()) {
+                    if (call.function() != null) {
+                        line.append(" [tool: ").append(call.function().name()).append(']');
+                    }
+                }
+            }
+            if (text.isBlank()
+                    && (message.toolCalls() == null || message.toolCalls().isEmpty())) {
+                continue;
+            }
+            line.append('\n');
+            final var length = Math.min(remaining, line.length());
+            lines.add(line.substring(0, length));
+            remaining -= length;
+            if (remaining == 0) {
+                break;
+            }
+        }
+        return lines.isEmpty()
+                ? (partial ? "No assistant or tool progress recorded." : "")
+                : String.join("", lines.reversed());
     }
 
     private Set<String> normalizeRequestedTools(

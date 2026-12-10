@@ -21,17 +21,21 @@ import java.util.List;
 
 @JsonModel
 public record McpConfiguration(
-        @Property(defaultValue = "true", documentation = "Enable MCP servers loading.")
+        @Property(
+                defaultValue = "true",
+                documentation = "Load configured Model Context Protocol (MCP) servers. On by default.")
         boolean enabled,
 
-        @Property(defaultValue = "java.util.List.of()", documentation = "MCP servers to connect to.")
+        @Property(
+                defaultValue = "java.util.List.of()",
+                documentation = "MCP server definitions. No servers are configured by default.")
         List<McpServerConfiguration> servers,
 
         @Property(
                 defaultValue = "60",
                 documentation =
-                        "Timeout in seconds (yca.mcp.callTimeoutSeconds) for HTTP/SSE tools/call requests and all "
-                                + "stdio requests and notification writes, including initialization and discovery. "
-                                + "Stdio shares one deadline across discovery pages and across each request's write and response; "
-                                + "nonpositive stdio values fall back to 60 seconds (HTTP/SSE behavior is unchanged).")
+                        "Timeout in seconds for HTTP or SSE tool calls, and for all standard-input/output transport requests and "
+                                + "notification writes. Defaults to 60. A standard-input/output request shares one deadline across writing and "
+                                + "reading its reply; discovery pages also share a deadline. Values at or below `0` use 60 seconds for that "
+                                + "transport.")
         int callTimeoutSeconds) {}

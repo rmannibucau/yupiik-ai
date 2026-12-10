@@ -24,6 +24,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.Schemas;
+import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
@@ -40,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
@@ -186,6 +188,7 @@ public class BashTool implements EmbeddedTool {
                     context.projectDir()));
             final var out = new StringBuilder();
             final var streamed = new AtomicInteger();
+            final var readerDrained = new AtomicBoolean();
             final var reader = new Thread(() -> {
                 try (BufferedReader r =
                         new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -209,7 +212,9 @@ public class BashTool implements EmbeddedTool {
                     }
                 } catch (final IOException e) {
                     // stream closed
+                    return;
                 }
+                readerDrained.set(true);
             });
             reader.setDaemon(true);
             reader.start();
@@ -252,16 +257,20 @@ public class BashTool implements EmbeddedTool {
                 Thread.currentThread().interrupt();
             }
             final var code = process.exitValue();
+            if (code == 0
+                    && !reader.isAlive()
+                    && readerDrained.get()
+                    && !Thread.currentThread().isInterrupted()
+                    && !context.isCancelled()
+                    && !context.isCallCancelled()) {
+                handle.close();
+                TaskToolEvidence.recordBashCompletion(context, handle);
+            }
             return ToolResult.ok(withNotice(joinNotices(pbNotice, workdirNotice), snapshot(out, maxOutputChars))
                     + "\nExit code: " + code);
         }
     }
 
-    /**
-     * The session-level working-directory candidates to try (in precedence order) when the call carries
-     * no explicit {@code workdir} arg: the session's project root, then the configured working directory.
-     * Missing or null candidates are skipped by the caller via {@link java.nio.file.Files#isDirectory}.
-     */
     /** Prepends the (shell/workdir) deviation notice (when any) as the first line of the tool output. */
     private static String withNotice(final StringBuilder notice, final String output) {
         return notice.length() == 0 ? output : notice + "\n" + output;

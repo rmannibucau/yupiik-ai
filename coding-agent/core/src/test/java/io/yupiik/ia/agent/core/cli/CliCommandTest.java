@@ -20,46 +20,26 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.shell.AnsiShellFrontend;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.function.Consumer;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 
-@ResourceLock(Resources.SYSTEM_OUT)
-@ResourceLock(Resources.SYSTEM_ERR)
 @ExtendWith(TestJsonMapper.class)
 class CliCommandTest {
     @TempDir
     private static Path eventWorkdir;
 
-    private PrintStream originalOut;
-    private PrintStream originalErr;
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
-
-    @BeforeEach
-    void capture() {
-        originalOut = System.out;
-        originalErr = System.err;
-        System.setOut(new PrintStream(ByteArrayOutputStream.nullOutputStream(), true, StandardCharsets.UTF_8));
-        System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
-    }
-
-    @AfterEach
-    void restore() {
-        System.setOut(originalOut);
-        System.setErr(originalErr);
-    }
 
     @Test
     void diagnosticIsVisibleEvenWithHiddenTools(final JsonMapper mapper) {
@@ -109,7 +89,7 @@ class CliCommandTest {
         assertTrue(conf.autoOpenBrowser(), "cli.autoOpenBrowser must default to true");
     }
 
-    private static Consumer<AgentEvent> dispatcher(
+    private Consumer<AgentEvent> dispatcher(
             final String presentation, final ToolOutputVisibility showToolOutput, final JsonMapper mapper) {
         final var frontend = new AnsiShellFrontend(
                 new MarkdownColorizer(false),
@@ -119,7 +99,13 @@ class CliCommandTest {
                 CliVerbosity.parse(presentation),
                 false,
                 false,
-                showToolOutput);
+                showToolOutput,
+                stdout,
+                stderr);
         return frontend::onEvent;
     }
+
+    private final ByteArrayOutputStream stdioOut = new ByteArrayOutputStream();
+    private final Stdout stdout = new Stdout(new PrintStream(stdioOut, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(err, true, StandardCharsets.UTF_8));
 }

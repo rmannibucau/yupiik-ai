@@ -21,29 +21,38 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 @JsonModel
 public record ModelConfiguration(
         @Property(
-                documentation = "Model + tuning used to compact the context. `name` is the model (eg. "
-                        + "\\\"qwen3-0.6b\\\"); this is the model name on this background path, "
-                        + "NOT a display variant qualifier. `reasoningEffort`=\\\"none\\\" disables "
-                        + "thinking on compaction, `maxTokens` caps its output, `temperature` "
-                        + "overrides sampling. When `name` is blank the compact model falls back "
-                        + "to the provider model.")
+                documentation =
+                        "Model and request settings for summarizing older history. Use the actual model ID in `name`, not a variant "
+                                + "name. `reasoningEffort=none` disables reasoning where supported; `maxTokens` and `temperature` tune the "
+                                + "request. A blank name falls back to the provider model.")
         ModelVariantConfiguration compact,
 
         @Property(
-                documentation = "Model + tuning used to prune the context. `name` is the model name on this "
-                        + "background path (eg. \\\"qwen3-0.6b\\\"). `reasoningEffort`=\\\"none\\\" "
-                        + "disables thinking on pruning. `maxTokens` caps its output, `temperature` "
-                        + "overrides sampling. When `name` is blank the compact model is used, then "
-                        + "the provider model when both are blank.")
+                documentation =
+                        "Model and request settings for pruning history. Use a model ID in `name`. Leave it blank to use the compaction "
+                                + "model, then the provider model. The same tuning fields as `compact` apply.")
         ModelVariantConfiguration prune,
 
         @Property(
-                documentation = "Model + tuning used for the memory write path (extraction and rewrite). `name` "
-                        + "is the model name on this background path (eg. \\\"qwen3-0.6b\\\"). "
-                        + "`reasoningEffort`=\\\"none\\\" disables thinking on memory, `maxTokens` caps "
-                        + "its output, `temperature` overrides sampling. When `name` is blank the "
-                        + "compact model is used, then the provider model.")
-        ModelVariantConfiguration memory) {
+                documentation =
+                        "Model and request settings for extracting and rewriting saved memory. Use a model ID in `name`. Leave it blank "
+                                + "to use the compaction model, then the provider model. The same tuning fields as `compact` apply.")
+        ModelVariantConfiguration memory,
+
+        @Property(
+                documentation =
+                        "Optional model and request settings for generating session titles. Title generation requires a concrete model "
+                                + "in the selected provider's `backgroundModelOverrides.title`; a blank name, `default`, or `inherit` disables "
+                                + "it. The global `yca.model.title` is not a fallback.")
+        ModelVariantConfiguration title) {
+
+    /** Compatibility constructor for the compact/prune/memory background paths. */
+    public ModelConfiguration(
+            final ModelVariantConfiguration compact,
+            final ModelVariantConfiguration prune,
+            final ModelVariantConfiguration memory) {
+        this(compact, prune, memory, null);
+    }
 
     /** The model name to use for pruning, defaulting to the compact model name when blank. */
     public String resolvedPrune() {

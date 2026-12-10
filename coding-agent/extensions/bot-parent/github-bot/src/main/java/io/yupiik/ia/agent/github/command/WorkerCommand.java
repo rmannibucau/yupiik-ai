@@ -75,7 +75,8 @@ public class WorkerCommand implements Runnable {
                         "",
                         "github-bot",
                         false,
-                        "Task " + task.id() + " in " + task.repository() + " requires operator attention.");
+                        "Task " + task.id() + " in " + task.repository() + " requires operator attention.",
+                        () -> false);
             }
         }
     }

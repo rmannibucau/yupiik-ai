@@ -31,6 +31,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.MemoryExtractor;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -505,6 +506,7 @@ class SlackContextAgentLoopTest {
                         final var mcp = new McpManager(configuration, json, List.of(tool), null, null);
                         try {
                             final var loop = new AgentLoop(
+                                    new SubagentDeliveryBus(),
                                     chat,
                                     new ToolRegistry(mcp),
                                     new ToolExecutionService(configuration, emitter, List.of()),

@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -134,7 +135,8 @@ public class NotificationService {
             final String model,
             final String provider,
             final boolean success,
-            final String body) {
+            final String body,
+            final BooleanSupplier closed) {
         if (!enabled || !on.event().turnEnd()) {
             return;
         }
@@ -143,12 +145,17 @@ public class NotificationService {
                 title,
                 body,
                 success ? "emblem-default" : "dialog-error",
-                env(sessionId, title, model, provider, success, body));
+                env(sessionId, title, model, provider, success, body),
+                closed);
     }
 
     /** Pending input: only counts and session labels, never question text or choices. */
     public void onInputRequired(
-            final String sessionId, final String sessionTitle, final int questionCount, final String source) {
+            final String sessionId,
+            final String sessionTitle,
+            final int questionCount,
+            final String source,
+            final BooleanSupplier closed) {
         if (!enabled || !("btw".equals(source) ? on.tools().btw() : on.tools().ask_user())) {
             return;
         }
@@ -161,7 +168,8 @@ public class NotificationService {
                 source,
                 "Input required: " + count + (count == 1 ? " question waiting." : " questions waiting.")
                         + "\nReturn to YCA to answer.",
-                null);
+                null,
+                closed);
     }
 
     /** Pending approval: only the tool label, never its arguments or permission details. */
@@ -170,7 +178,8 @@ public class NotificationService {
             final String sessionTitle,
             final String tool,
             final String source,
-            final ApprovalGate.Origin origin) {
+            final ApprovalGate.Origin origin,
+            final BooleanSupplier closed) {
         if (!enabled || !on.event().approval()) {
             return;
         }
@@ -185,7 +194,8 @@ public class NotificationService {
                                 ? "Sandbox approval required"
                                 : "Tool permission approval required")
                         + (label.isEmpty() ? "" : " for " + label) + ".\nReturn to YCA to review.",
-                origin);
+                origin,
+                closed);
     }
 
     /** Clears existing session reminders in custom sinks, without creating a desktop popup. */
@@ -207,7 +217,8 @@ public class NotificationService {
                         ENV_MODEL, "",
                         ENV_PROVIDER, "",
                         ENV_SUCCESS, "",
-                        ENV_TOOL, ""));
+                        ENV_TOOL, ""),
+                () -> false);
     }
 
     private void interaction(
@@ -217,7 +228,8 @@ public class NotificationService {
             final String tool,
             final String source,
             final String message,
-            final ApprovalGate.Origin origin) {
+            final ApprovalGate.Origin origin,
+            final BooleanSupplier closed) {
         final var title = label(sessionId, 64)
                 + (sessionTitle == null || sessionTitle.isBlank() ? "" : " - " + label(sessionTitle, 120));
         final var body = ("btw".equals(source) ? "/btw: " : "") + message;
@@ -243,7 +255,7 @@ public class NotificationService {
         if (origin != null) {
             env.put(ENV_ORIGIN, origin.name());
         }
-        deliver(sessionId, title, body, "dialog-warning", env);
+        deliver(sessionId, title, body, "dialog-warning", env, closed);
     }
 
     private static String label(final String value, final int limit) {
@@ -264,7 +276,11 @@ public class NotificationService {
             final String title,
             final String body,
             final String icon,
-            final Map<String, String> env) {
+            final Map<String, String> env,
+            final BooleanSupplier closed) {
+        if (closed.getAsBoolean()) {
+            return;
+        }
         // Stamp before scheduling: publisher processes can start or arrive out of order.
         // Keep successive events distinct even when the wall clock has not ticked yet.
         final var timestamp =
@@ -274,9 +290,9 @@ public class NotificationService {
         final var payload = Map.copyOf(stamped);
         try {
             if (executor == null) {
-                runAndSwallow(() -> deliverNow(sessionId, title, body, icon, payload));
+                runAndSwallow(() -> deliverNow(sessionId, title, body, icon, payload, closed));
             } else {
-                executor.execute(() -> runAndSwallow(() -> deliverNow(sessionId, title, body, icon, payload)));
+                executor.execute(() -> runAndSwallow(() -> deliverNow(sessionId, title, body, icon, payload, closed)));
             }
         } catch (final Throwable e) {
             LOGGER.log(Level.FINE, "notification could not be scheduled", e);
@@ -288,7 +304,12 @@ public class NotificationService {
             final String title,
             final String body,
             final String icon,
-            final Map<String, String> env) {
+            final Map<String, String> env,
+            final BooleanSupplier closed) {
+        // Capture the runtime, not a session-id lookup: reopening must not revive old queued work.
+        if (closed.getAsBoolean()) {
+            return;
+        }
         final List<String> argv;
         if (custom) {
             // the custom command receives the payload via env only, its argv stays as configured.
@@ -323,7 +344,9 @@ public class NotificationService {
             args[sink.length + 3] = body == null ? "" : body;
             argv = List.of(args);
         }
-        run(argv, env);
+        if (!closed.getAsBoolean()) {
+            run(argv, env);
+        }
     }
 
     private static String replaceId(final String sessionId) {

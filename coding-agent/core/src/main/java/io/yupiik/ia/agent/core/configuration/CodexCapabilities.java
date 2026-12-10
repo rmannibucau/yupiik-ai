@@ -27,18 +27,19 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record CodexCapabilities(
         @Property(
                 defaultValue = "160",
-                documentation =
-                        "The Codex client version this provider advertises for model gating. Internal only (never sent on the wire). Formerly carried in providerSpecificOptions under the key codex_client_version.")
+                documentation = "Codex client version YCA uses to decide which models are available. Defaults to 160.")
         int clientVersion,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Whether the provider opts into the encrypted-reasoning include directive (requesting the opaque reasoning.encrypted_content blob for multi-turn continuity). The ChatGPT/Codex and stricter Codex/gov edges reject the directive with an unknown-parameter 400, and the base Responses dialect auto-downgrades once when a gateway rejects it anyway. Internal only (never sent on the wire). Formerly carried in providerSpecificOptions under the key reasoning_include.")
+                        "Ask a compatible API for encrypted reasoning so it can carry reasoning across turns. Off by default."
+                                + " Leave it off for endpoints that reject reasoning.encrypted_content.")
         boolean includeReasoning,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Whether yca should query this provider's account usage/rate-limit backend. When true (and the provider is a Codex-flavored one - baseUrl pointing at the Codex backend) the /usage slash command and the sidebar quota gauge are available for sessions running on this provider. Enabling it lets yca contact the codex quota endpoint with the session stored in the provider's codex.auth.json (see /codex login).")
+                        "Query the Codex account's usage and rate limits for /usage and the sidebar quota gauge. Off by default."
+                                + " Requires a Codex backend URL and a saved login for this provider (see /codex login).")
         boolean enableUsage) {}

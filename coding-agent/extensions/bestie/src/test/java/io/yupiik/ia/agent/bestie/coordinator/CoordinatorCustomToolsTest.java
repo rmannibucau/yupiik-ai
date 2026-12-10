@@ -1,0 +1,730 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.bestie.coordinator;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
+import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
+import io.yupiik.ia.agent.bestie.observability.BestieObservation;
+import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
+import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.runtime.BestieCustomTools;
+import io.yupiik.ia.agent.bestie.runtime.WorkerSessionPin;
+import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskValidationService;
+import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
+import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
+import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
+import io.yupiik.ia.agent.core.security.SecretRegistry;
+import io.yupiik.ia.agent.core.tools.ToolContext;
+import io.yupiik.ia.agent.core.tools.ToolResult;
+import io.yupiik.ia.agent.core.tools.custom.CustomToolCatalog;
+import io.yupiik.ia.agent.core.tools.custom.CustomToolExecutor;
+import io.yupiik.maven.knowledge.process.ProcessService;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class CoordinatorCustomToolsTest {
+    @TempDir
+    Path directory;
+
+    @Test
+    void chargedReservationDurableReplayRevisionRevocationAndToolIsolationFailClosed() throws Exception {
+        run(directory.resolve("normal"), "normal");
+    }
+
+    @Test
+    void realCustomTransportRejectsCredentialGenerationSequenceAndProcessForgery() throws Exception {
+        for (final var mode : List.of("credential", "generation", "replay", "pid")) {
+            run(directory.resolve(mode), mode);
+        }
+    }
+
+    @Test
+    void workerCannotSpoofResolvedEffectsForFailedConsumedInvocations() throws Exception {
+        run(directory.resolve("effects-missing"), "effects-missing");
+    }
+
+    @Test
+    void completionRequiresEveryExactDurableReceiptIncludingAfterCheckpointRecovery() throws Exception {
+        // Synthetic trusted receipts isolate the coordinator join from executable/protocol parsing.
+        // The real executable-to-receipt path is exercised separately below.
+        for (final var mode : List.of(
+                "effects-accepted",
+                "effects-later-only",
+                "effects-malformed-acceptance",
+                "effects-foreign-binding",
+                "effects-purged-acceptance",
+                "effects-purged-consumed")) {
+            run(directory.resolve(mode), mode);
+        }
+    }
+
+    @Test
+    void successfulSynchronousCompletionIsDurableBeforeAcknowledgmentAndAllowsCompletion() throws Exception {
+        run(directory.resolve("effects-executable"), "effects-executable");
+    }
+
+    @Test
+    void businessFailureNeverAcceptsItsOwnOrPreviousInvocation() throws Exception {
+        run(directory.resolve("effects-business-failure"), "effects-business-failure");
+        run(directory.resolve("effects-failed-previous"), "effects-failed-previous");
+    }
+
+    @Test
+    void longCustomCallRenewsLeasesAndAcceptsOnlyOnceBeforeFinalReply() throws Exception {
+        run(directory.resolve("long-success"), "long-success");
+    }
+
+    @Test
+    void configuredCoreDeadlineRemainsAuthoritativeDuringAsyncPolling() throws Exception {
+        run(directory.resolve("long-timeout"), "long-timeout");
+    }
+
+    @Test
+    void cancellationDoesNotWaitForCustomExecutionOrAcceptItsLateSuccess() throws Exception {
+        run(directory.resolve("long-cancel"), "long-cancel");
+    }
+
+    @Test
+    void remainingInvocationAndTaskLifetimeFenceLateCustomSuccess() throws Exception {
+        run(directory.resolve("long-deadline"), "long-deadline");
+        run(directory.resolve("long-expiry"), "long-expiry");
+    }
+
+    private void run(final Path root, final String mode) throws Exception {
+        final var longCall = mode.startsWith("long-");
+        final var fenced = Set.of("long-cancel", "long-deadline", "long-expiry").contains(mode);
+        final var executable = Set.of("effects-executable", "effects-business-failure", "effects-failed-previous")
+                .contains(mode);
+        Files.createDirectories(
+                root, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        try (final var support = new ArtifactTestSupport(root)) {
+            final var mapper = support.mapper();
+            final var calls = new AtomicInteger();
+            final var coreClock = new AtomicLong();
+            final var clockOffset = new AtomicLong();
+            final var controllerClock = new Clock() {
+                @Override
+                public ZoneId getZone() {
+                    return ZoneOffset.UTC;
+                }
+
+                @Override
+                public Clock withZone(final ZoneId zone) {
+                    return Clock.offset(Clock.system(zone), Duration.ofSeconds(clockOffset.get()));
+                }
+
+                @Override
+                public Instant instant() {
+                    return Instant.now().plusSeconds(clockOffset.get());
+                }
+            };
+            final var entered = new CountDownLatch(1);
+            final var release = new CountDownLatch(1);
+            final var finished = new CountDownLatch(1);
+            final var events = new TestBestieEmitter();
+            final var raw = new HashMap<>(Map.<String, Object>of(
+                    "tools",
+                            Map.of(
+                                    "custom",
+                                    List.of(Map.of(
+                                            "name",
+                                            "mail",
+                                            "description",
+                                            "Mail reader",
+                                            "jsonSchema",
+                                            "{\"type\":\"object\"}",
+                                            "binary",
+                                            "/private/not-launched",
+                                            "enabled",
+                                            true,
+                                            "timeoutSeconds",
+                                            60,
+                                            "maxInputBytes",
+                                            1024,
+                                            "maxOutputBytes",
+                                            1024))),
+                    "sandbox", Map.of("enabled", true, "trustedIntegrations", List.of("custom:mail"))));
+            if (executable || longCall) {
+                raw.put(
+                        "sandbox",
+                        Map.of(
+                                "enabled",
+                                true,
+                                "trustedIntegrations",
+                                List.of("custom:mail"),
+                                "helper",
+                                Map.of("executable", "/private/not-used"),
+                                "macOs",
+                                Map.of("experimental", false),
+                                "environment",
+                                Map.of("inherit", List.of(), "set", Map.of()),
+                                "unix",
+                                Map.of("socketBridges", List.of()),
+                                "network",
+                                Map.of("allowedDomains", List.of()),
+                                "filesystem",
+                                Map.of(
+                                        "allowRead",
+                                        List.of(),
+                                        "allowWrite",
+                                        List.of(),
+                                        "denyRead",
+                                        List.of(),
+                                        "denyWrite",
+                                        List.of())));
+                raw.put(
+                        "tools",
+                        Map.of(
+                                "custom",
+                                List.of(Map.of(
+                                        "name",
+                                        "mail",
+                                        "description",
+                                        "Mail reader",
+                                        "jsonSchema",
+                                        "{\"type\":\"object\"}",
+                                        "binary",
+                                        "/bin/sh",
+                                        "args",
+                                        List.of(
+                                                "-c",
+                                                longCall
+                                                        ? "printf ready > \"$2.tool-ready\"; i=0; "
+                                                                + "while [ ! -f \"$2.tool-release\" ] && [ \"$i\" -lt 500 ]; do "
+                                                                + "sleep 0.02; i=$((i + 1)); done; "
+                                                                + "[ -f \"$2.tool-release\" ] || exit 9; "
+                                                                + "printf '%s' '{\"success\":true,\"result\":\"Done\"}'"
+                                                        : "if [ \"$1\" = effects-business-failure ] || { [ \"$1\" = effects-failed-previous ] && [ ! -f \"$2\" ]; }; then "
+                                                                + "touch \"$2\"; printf '%s' '{\"success\":false,\"error\":\"Mailbox access denied\",\"result\":\"Business failure\",\"data\":{\"value\":42}}'; "
+                                                                + "else printf '%s' '{\"success\":true,\"result\":\"Done\",\"data\":{\"value\":42}}'; fi",
+                                                "custom-fixture",
+                                                mode,
+                                                root.resolve("first-call").toString()),
+                                        "enabled",
+                                        true,
+                                        "timeoutSeconds",
+                                        longCall ? ("long-timeout".equals(mode) ? 30 : 120) : 60,
+                                        "maxInputBytes",
+                                        1024,
+                                        "maxOutputBytes",
+                                        1024,
+                                        "outputProtocol",
+                                        "simple-json"))));
+            }
+            if (longCall) {
+                final var tools =
+                        new HashMap<>(Map.<String, Object>of("custom", ((Map<?, ?>) raw.get("tools")).get("custom")));
+                tools.put(
+                        "workerControl",
+                        Map.of(
+                                "heartbeatIntervalMillis", 100,
+                                "leaseMillis", 1000,
+                                "exchangeTimeoutMillis", 1000,
+                                "pollIntervalMillis", 20,
+                                "authorityCheckIntervalMillis", 20));
+                raw.put("tools", tools);
+            }
+            final var runtime = mapper.fromString(CodingAgentConfiguration.class, mapper.toString(raw));
+            final var settings = mapper.fromString(BestieConfiguration.class, "{\"customTools\":{\"enabled\":true}}");
+            final var resolved = new BestieConfigurationService.Resolved(raw, Map.of(), null, null, settings);
+            final var custom = new BestieCustomTools(
+                    () -> resolved,
+                    runtime,
+                    new CustomToolCatalog(
+                            runtime,
+                            mapper,
+                            longCall
+                                    ? new CustomToolExecutor(mapper, new ProcessService()) {
+                                        @Override
+                                        protected long nanoTime() {
+                                            return coreClock.get();
+                                        }
+
+                                        @Override
+                                        public ToolResult execute(
+                                                final CustomToolConfiguration config,
+                                                final Map<String, Object> arguments,
+                                                final ToolContext context) {
+                                            calls.incrementAndGet();
+                                            entered.countDown();
+                                            try {
+                                                if (!fenced) {
+                                                    return super.execute(config, arguments, context);
+                                                }
+                                                // Deliberately uncooperative integration: revocation must fence even
+                                                // a successful result returned after interruption/cancellation.
+                                                final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                                                while (release.getCount() != 0) {
+                                                    try {
+                                                        if (!release.await(
+                                                                Math.max(1, deadline - System.nanoTime()),
+                                                                TimeUnit.NANOSECONDS)) {
+                                                            throw new AssertionError(
+                                                                    "Blocked custom fixture timed out");
+                                                        }
+                                                    } catch (final InterruptedException ignored) {
+                                                        // Keep work blocked until the parent explicitly releases it.
+                                                    }
+                                                }
+                                                return new ToolResult(ToolResult.Status.OK, "Done", List.of(), true);
+                                            } finally {
+                                                finished.countDown();
+                                            }
+                                        }
+                                    }
+                                    : executable
+                                            ? new CustomToolExecutor(mapper, new ProcessService())
+                                            : new CustomToolExecutor(mapper, null) {
+                                                @Override
+                                                public ToolResult execute(
+                                                        final CustomToolConfiguration config,
+                                                        final Map<String, Object> arguments,
+                                                        final ToolContext context) {
+                                                    calls.incrementAndGet();
+                                                    throw new AssertionError(
+                                                            "Rejected controller invocation reached executable");
+                                                }
+                                            }),
+                    mapper);
+            final var task = mapper.fromString(TaskDefinition.class, """
+                    {"name":"Audit","agent":"auditor","project":"project","prompt":"Audit mail",
+                     "executionPolicy":"audit","mode":"BUILD","modelRef":"model",
+                     "restrictions":{"tools":["mail"]},
+                     "limits":{"maxDuration":"PT1H","maxInvocationDuration":"PT5M","maxModelRoundsPerInvocation":4,
+                               "maxRequests":8,"maxInputTokens":1000,"maxOutputTokens":1000,"maxToolCalls":3,
+                               "maxResultBytes":65536,"maxArtifactBytes":100000}}
+                    """);
+            final var catalog = new CoordinatorModels.Catalog(
+                    "v1", Map.of("audit", new CoordinatorModels.Task("v1", task)), Map.of());
+            final var authority = new AdmissionAuthority() {
+                @Override
+                public Pin authorize(
+                        final CoordinatorModels.Catalog definitions,
+                        final String taskId,
+                        final TaskDefinition definition,
+                        final Map<String, TaskDefinition.Value> inputs) {
+                    return new Pin(
+                            new TaskValidationService.Bindings(
+                                    Set.of("auditor"),
+                                    Set.of("project"),
+                                    Set.of("audit"),
+                                    Set.of("model"),
+                                    Set.of(),
+                                    Set.of(),
+                                    Map.of(),
+                                    Map.of(),
+                                    "admission"),
+                            Map.of(
+                                    BestieCustomTools.PIN,
+                                    mapper.toString(custom.select(definition)),
+                                    WorkerSessionPin.KEY,
+                                    mapper.toString(Map.of(
+                                            "taskDirectory",
+                                            root.toString(),
+                                            "workspace",
+                                            root.toString(),
+                                            "sandbox",
+                                            runtime.sandbox(),
+                                            "filesystem",
+                                            List.of(),
+                                            "domains",
+                                            List.of(),
+                                            "tools",
+                                            List.of("mail")))),
+                            List.of());
+                }
+
+                @Override
+                public void revalidate(final CoordinatorModels.RunSpec spec) {
+                    custom.revalidate(spec);
+                }
+            };
+            try (final var workers = WorkerLauncher.create(
+                            root.resolve("control"),
+                            mapper,
+                            List.of(
+                                    Path.of(System.getProperty("java.home"), "bin", "java")
+                                            .toString(),
+                                    "-XX:TieredStopAtLevel=1",
+                                    "-cp",
+                                    System.getProperty(
+                                            "surefire.test.class.path", System.getProperty("java.class.path")),
+                                    CustomToolWorkerProcess.class.getName(),
+                                    root.toString(),
+                                    mode),
+                            TestBestieEmitter.DISCARD);
+                    final var coordinator = new BestieCoordinator(
+                            support.journal(),
+                            mapper,
+                            controllerClock,
+                            () -> catalog,
+                            authority,
+                            workers,
+                            new ResultSanitizer(
+                                    new PersistentContentSecrets(new SecretRegistry(null, List.of(), null, List.of()))),
+                            1,
+                            20,
+                            null,
+                            null,
+                            custom,
+                            longCall ? events : TestBestieEmitter.DISCARD)) {
+                final var run = coordinator.runNow("owner", "once", "audit", "v1", Map.of());
+                coordinator.tick();
+                if (longCall) {
+                    try {
+                        assertTrue(entered.await(8, TimeUnit.SECONDS), "Custom executor never entered");
+                        assertEquals(
+                                1,
+                                support.journal().snapshot().entries().stream()
+                                        .filter(entry -> entry.kind().equals("custom-invocation"))
+                                        .count(),
+                                "The no-replay receipt must be durable before executor entry");
+                        if (fenced) {
+                            if ("long-cancel".equals(mode)) {
+                                final var cancelled = CompletableFuture.supplyAsync(() -> coordinator.cancel(
+                                        "owner",
+                                        "cancel",
+                                        run.id(),
+                                        coordinator.task(run.id()).generation()));
+                                assertTrue(
+                                        cancelled.get(2, TimeUnit.SECONDS).cancelRequested(),
+                                        "Cancellation must return while execution is still blocked");
+                            } else {
+                                clockOffset.set("long-deadline".equals(mode) ? 301 : 3601);
+                                awaitFile(root, "ready");
+                            }
+                            assertEquals(1, finished.getCount());
+                            release.countDown();
+                        } else {
+                            awaitFile(root, "first-call.tool-ready");
+                            coreClock.set(TimeUnit.SECONDS.toNanos(60));
+                            if ("long-success".equals(mode)) {
+                                final var heartbeatsBefore = events.events().stream()
+                                        .filter(BestieObservation.WorkerOwnerObserved.class::isInstance)
+                                        .map(BestieObservation.WorkerOwnerObserved.class::cast)
+                                        .filter(event -> event.heartbeatAt() != null)
+                                        .count();
+                                // Intentionally cross the former 3s RPC watchdog and several 1s leases,
+                                // but not the configured 120s core deadline.
+                                final var until = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                                while (System.nanoTime() < until) {
+                                    assertEquals(1, finished.getCount(), "Healthy tool ended before release");
+                                    assertFalse(Files.exists(root.resolve("ready")), "Final reply arrived early");
+                                    assertFalse(
+                                            Files.exists(root.resolve("fixture-failure")),
+                                            "Worker lost authority during healthy execution");
+                                    Thread.sleep(20);
+                                }
+                                assertTrue(
+                                        events.events().stream()
+                                                        .filter(BestieObservation.WorkerOwnerObserved.class::isInstance)
+                                                        .map(BestieObservation.WorkerOwnerObserved.class::cast)
+                                                        .filter(event -> event.heartbeatAt() != null)
+                                                        .count()
+                                                >= heartbeatsBefore + 4,
+                                        "Real WorkerControl must renew the lease repeatedly during execution");
+                                Files.writeString(root.resolve("first-call.tool-release"), "release");
+                            }
+                        }
+                        assertTrue(finished.await(3, TimeUnit.SECONDS), "Executor did not finish");
+                        awaitFile(root, "ready");
+                        final var consumed = support.journal().snapshot().entries().stream()
+                                .filter(entry -> entry.kind().equals("custom-invocation"))
+                                .toList();
+                        final var accepted = support.journal().snapshot().entries().stream()
+                                .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
+                                .toList();
+                        assertEquals(1, consumed.size());
+                        assertEquals(
+                                "long-success".equals(mode) ? 1 : 0,
+                                accepted.size(),
+                                "Only a live successful invocation can receive acceptance before its final reply");
+                        if (!accepted.isEmpty()) {
+                            assertEquals(
+                                    consumed.getFirst().entityId(),
+                                    accepted.getFirst().entityId());
+                            assertEquals(
+                                    hash("custom-effect-acceptance|"
+                                            + consumed.getFirst().transactionId()),
+                                    accepted.getFirst().transactionId());
+                            assertTrue(accepted.getFirst().sequence()
+                                    > consumed.getFirst().sequence());
+                        }
+                        Files.writeString(root.resolve("continue"), "continue");
+                        workers.onExit().get(20, TimeUnit.SECONDS);
+                        assertEquals(
+                                "long-success".equals(mode)
+                                        ? "Done,DUPLICATE"
+                                        : "long-timeout".equals(mode) ? "TIMEOUT,DUPLICATE" : "revoked",
+                                Files.readString(root.resolve("observed")));
+                        coordinator.tick();
+                        assertEquals(1, calls.get(), "Polling, duplicate IDs and cancellation must never replay work");
+                        assertEquals(
+                                1,
+                                new RunBudgetLedger(support.journal(), Clock.systemUTC())
+                                        .state(run.id())
+                                        .toolCalls(),
+                                "Polling/replay must not introduce another charge");
+                        assertEquals(
+                                1,
+                                support.journal().snapshot().entries().stream()
+                                        .filter(entry -> entry.kind().equals("custom-invocation"))
+                                        .count());
+                        assertEquals(
+                                "long-success".equals(mode) ? 1 : 0,
+                                support.journal().snapshot().entries().stream()
+                                        .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
+                                        .count());
+                    } finally {
+                        release.countDown();
+                        Files.writeString(root.resolve("first-call.tool-release"), "release");
+                    }
+                    return;
+                }
+                if (mode.startsWith("effects-")) {
+                    final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (!Files.exists(root.resolve("ready"))) {
+                        if (Files.exists(root.resolve("fixture-failure"))) {
+                            fail(Files.readString(root.resolve("fixture-failure")));
+                        }
+                        assertTrue(System.nanoTime() < deadline, "Worker did not reach receipt setup: " + mode);
+                        Thread.sleep(10);
+                    }
+                    final var consumed = support.journal().snapshot().entries().stream()
+                            .filter(entry -> entry.kind().equals("custom-invocation"))
+                            .toList();
+                    assertEquals(2, consumed.size());
+                    assertEquals(
+                            consumed.getFirst().entityId(), consumed.getLast().entityId());
+                    assertNotEquals(
+                            consumed.getFirst().transactionId(),
+                            consumed.getLast().transactionId());
+                    for (final var entry : consumed) {
+                        assertTrue(entry.entityId().matches("[0-9a-f]{64}"));
+                        assertNotEquals(entry.entityId(), entry.transactionId());
+                        assertEquals(
+                                mapper.fromString(
+                                        Object.class,
+                                        mapper.toString(Map.of(
+                                                "version",
+                                                1,
+                                                "binding",
+                                                entry.entityId(),
+                                                "invocation",
+                                                entry.transactionId(),
+                                                "consumed",
+                                                true))),
+                                mapper.fromBytes(
+                                        Object.class,
+                                        support.journal()
+                                                .readBlob(entry.digests().getFirst())));
+                    }
+                    assertEquals(
+                            "effects-executable".equals(mode) ? 2 : "effects-failed-previous".equals(mode) ? 1 : 0,
+                            support.journal().snapshot().entries().stream()
+                                    .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
+                                    .count(),
+                            "Only successful synchronous calls receive acceptance receipts before acknowledgment");
+                    if (executable) {
+                        for (var index = 0; index < consumed.size(); index++) {
+                            final var entry = consumed.get(index);
+                            final var acceptanceId = hash("custom-effect-acceptance|" + entry.transactionId());
+                            final var acceptance = support.journal().snapshot().entries().stream()
+                                    .filter(candidate -> acceptanceId.equals(candidate.transactionId()))
+                                    .findFirst();
+                            final var success = !"effects-business-failure".equals(mode)
+                                    && !(index == 0 && "effects-failed-previous".equals(mode));
+                            assertEquals(
+                                    success,
+                                    acceptance.isPresent(),
+                                    "Acceptance belongs only to its own successful invocation: " + mode);
+                            if (success) {
+                                final var receipt = acceptance.orElseThrow();
+                                assertEquals("custom-effect-acceptance", receipt.kind());
+                                assertEquals(entry.entityId(), receipt.entityId());
+                                assertTrue(receipt.sequence() > entry.sequence());
+                                assertEquals(1, receipt.digests().size());
+                                assertEquals(
+                                        mapper.fromString(
+                                                Object.class,
+                                                mapper.toString(Map.of(
+                                                        "version",
+                                                        1,
+                                                        "binding",
+                                                        entry.entityId(),
+                                                        "invocation",
+                                                        entry.transactionId(),
+                                                        "success",
+                                                        true,
+                                                        "accepted",
+                                                        true))),
+                                        mapper.fromBytes(
+                                                Object.class,
+                                                support.journal()
+                                                        .readBlob(receipt.digests()
+                                                                .getFirst())));
+                            }
+                        }
+                    }
+                    if (!"effects-missing".equals(mode) && !executable) {
+                        for (var index = 0; index < consumed.size(); index++) {
+                            if (index == 0 && "effects-later-only".equals(mode)) {
+                                continue;
+                            }
+                            final var entry = consumed.get(index);
+                            final var binding = "effects-foreign-binding".equals(mode)
+                                    ? hash("different-attempt")
+                                    : entry.entityId();
+                            final var acceptance = support.journal()
+                                    .commit(
+                                            hash("custom-effect-acceptance|" + entry.transactionId()),
+                                            support.journal().snapshot().revision(),
+                                            "custom-effect-acceptance",
+                                            binding,
+                                            mapper.toBytes(Map.of(
+                                                    "version",
+                                                    1,
+                                                    "binding",
+                                                    binding,
+                                                    "invocation",
+                                                    entry.transactionId(),
+                                                    "success",
+                                                    !(index == 0 && "effects-malformed-acceptance".equals(mode)),
+                                                    "accepted",
+                                                    true)));
+                            if (index == 0 && "effects-purged-acceptance".equals(mode)) {
+                                support.journal()
+                                        .purge(
+                                                hash("purge-acceptance"),
+                                                support.journal().snapshot().revision(),
+                                                Set.copyOf(acceptance.digests()));
+                            }
+                        }
+                        if ("effects-purged-consumed".equals(mode)) {
+                            support.journal()
+                                    .purge(
+                                            hash("purge-consumed"),
+                                            support.journal().snapshot().revision(),
+                                            Set.copyOf(consumed.getFirst().digests()));
+                        }
+                        if ("effects-accepted".equals(mode)) {
+                            // Unaccepted debt belonging to another exact attempt must not interfere.
+                            final var foreign = hash("unrelated-attempt");
+                            final var invocation = hash("unrelated-invocation");
+                            support.journal()
+                                    .commit(
+                                            invocation,
+                                            support.journal().snapshot().revision(),
+                                            "custom-invocation",
+                                            foreign,
+                                            mapper.toBytes(Map.of(
+                                                    "version",
+                                                    1,
+                                                    "binding",
+                                                    foreign,
+                                                    "invocation",
+                                                    invocation,
+                                                    "consumed",
+                                                    true)));
+                        }
+                    }
+                    // Exercise the journal's lossless recovery path, not disposable projections.
+                    support.journal().checkpoint();
+                    Files.writeString(root.resolve("continue"), "continue");
+                }
+                workers.onExit().get(20, TimeUnit.SECONDS);
+                assertEquals(0, calls.get());
+                if (mode.startsWith("effects-")) {
+                    final var accepted = "effects-accepted".equals(mode) || "effects-executable".equals(mode);
+                    assertEquals(accepted ? "accepted" : "held", Files.readString(root.resolve("observed")), mode);
+                    assertEquals(
+                            accepted ? RunStatus.FINISHING : RunStatus.RECONCILIATION_REQUIRED,
+                            coordinator.task(run.id()).status(),
+                            mode);
+                    if (!accepted) {
+                        assertEquals(
+                                "effects-unconfirmed",
+                                coordinator.task(run.id()).reason(),
+                                mode);
+                    }
+                    coordinator.tick();
+                    assertFalse(coordinator.task(run.id()).status().terminal(), mode);
+                    assertEquals(0, calls.get(), "Reconciliation must never redispatch consumed invocations");
+                } else if ("normal".equals(mode)) {
+                    assertEquals(
+                            "BUDGET_EXHAUSTED,REVOKED,DUPLICATE,REVOKED,LIMIT",
+                            Files.readString(root.resolve("observed")));
+                    assertEquals(
+                            3,
+                            new RunBudgetLedger(support.journal(), Clock.systemUTC())
+                                    .state(run.id())
+                                    .toolCalls());
+                    assertEquals(
+                            2,
+                            support.journal().snapshot().entries().stream()
+                                    .filter(entry -> entry.kind().equals("custom-invocation"))
+                                    .count());
+                } else {
+                    assertEquals("rejected", Files.readString(root.resolve("observed")), mode);
+                    assertEquals(
+                            1,
+                            new RunBudgetLedger(support.journal(), Clock.systemUTC())
+                                    .state(run.id())
+                                    .toolCalls(),
+                            mode);
+                    assertEquals(
+                            0,
+                            support.journal().snapshot().entries().stream()
+                                    .filter(entry -> entry.kind().equals("custom-invocation"))
+                                    .count(),
+                            mode);
+                }
+            }
+        }
+    }
+
+    private static void awaitFile(final Path root, final String name) throws Exception {
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!Files.exists(root.resolve(name))) {
+            if (Files.exists(root.resolve("fixture-failure"))) {
+                fail(Files.readString(root.resolve("fixture-failure")));
+            }
+            assertTrue(System.nanoTime() < deadline, "Fixture did not reach " + name);
+            Thread.sleep(10);
+        }
+    }
+
+    private static String hash(final String value) throws Exception {
+        return HexFormat.of()
+                .formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+    }
+}

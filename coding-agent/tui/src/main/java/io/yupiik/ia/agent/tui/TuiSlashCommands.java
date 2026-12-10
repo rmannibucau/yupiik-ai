@@ -25,8 +25,11 @@ import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.SlashAction;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommandSet;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /**
  * TUI-contributed slash commands: the TUI-only theme switch and the TUI key
@@ -39,6 +42,8 @@ public class TuiSlashCommands implements SlashCommandSet {
     private static final String SHORTCUTS = KeymapCatalog.markdown();
 
     private final TabManager tabManager;
+    private final Optional<TuiUiContribution> contribution;
+    private final List<TuiUiContribution.Page> pages;
 
     /** Implemented by the TUI command once the widget stack is up. */
     public interface ThemeSwitcher {
@@ -52,9 +57,26 @@ public class TuiSlashCommands implements SlashCommandSet {
 
     private volatile ThemeSwitcher themeSwitcher;
     private volatile SubagentViewer subagentViewer;
+    private volatile SubagentViewer subagentOutput;
 
-    public TuiSlashCommands(final TabManager tabManager) {
+    public TuiSlashCommands(final TabManager tabManager, final Optional<TuiUiContribution> contribution) {
         this.tabManager = tabManager;
+        this.contribution = contribution;
+        this.pages = contribution.map(it -> List.copyOf(it.pages())).orElseGet(List::of);
+        if (pages.stream().map(TuiUiContribution.Page::id).distinct().count() != pages.size()
+                || pages.stream().map(TuiUiContribution.Page::label).distinct().count() != pages.size()) {
+            throw new IllegalArgumentException("Duplicate management page");
+        }
+    }
+
+    protected TuiSlashCommands() {
+        this.tabManager = null;
+        this.contribution = Optional.empty();
+        this.pages = List.of();
+    }
+
+    public Optional<TuiUiContribution> contribution() {
+        return contribution;
     }
 
     public void bind(final ThemeSwitcher switcher) {
@@ -65,6 +87,10 @@ public class TuiSlashCommands implements SlashCommandSet {
         this.subagentViewer = viewer;
     }
 
+    public void bindSubagentOutput(final SubagentViewer control) {
+        this.subagentOutput = control;
+    }
+
     @Override
     public String title() {
         return "TUI commands";
@@ -72,7 +98,7 @@ public class TuiSlashCommands implements SlashCommandSet {
 
     @Override
     public List<SlashCommand> commands() {
-        return List.of(
+        final var commands = new ArrayList<>(List.of(
                 SlashCommand.of(
                         new SlashCommandSpec(
                                 "/theme",
@@ -99,7 +125,46 @@ public class TuiSlashCommands implements SlashCommandSet {
                                 "list the session subagents, or open the transcript of the given subagent",
                                 SlashGroup.SESSION),
                         ArgCompletion.wholeArgument("subagent", ArgCompletion.Env::subagents),
-                        SlashAction.sync(this::subagentsOutcome)));
+                        SlashAction.sync(this::subagentsOutcome)),
+                SlashCommand.of(
+                        new SlashCommandSpec(
+                                "/subagent-output",
+                                "rolling|separate|previous|next|pause|resume",
+                                "control the session's active subagent recent-output panel",
+                                SlashGroup.SESSION),
+                        List.of("rolling", "separate", "previous", "next", "pause", "resume"),
+                        SlashAction.sync((arg, env) -> {
+                            final var control = subagentOutput;
+                            return control == null
+                                    ? ShellOutcome.status("subagent output panel is not available yet")
+                                    : control.open(arg);
+                        }))));
+        if (!pages.isEmpty()) {
+            commands.add(SlashCommand.of(
+                    new SlashCommandSpec("/manage", "[page]", "open management views", SlashGroup.CONFIG),
+                    pages.stream().map(TuiUiContribution.Page::id).toList(),
+                    this::manage));
+        }
+        return List.copyOf(commands);
+    }
+
+    private CompletionStage<ShellOutcome> manage(final String arg, final ShellEnv env) {
+        if (arg != null && !arg.isBlank()) {
+            return pages.stream()
+                    .filter(it -> it.id().equals(arg.strip()))
+                    .findFirst()
+                    .map(it -> it.action().open(env))
+                    .orElseGet(() -> CompletableFuture.completedFuture(ShellOutcome.error("Unknown management page")));
+        }
+        return env.io()
+                .pick(
+                        contribution.orElseThrow().title(),
+                        pages.stream().map(TuiUiContribution.Page::label).toList())
+                .thenCompose(selected -> selected.flatMap(label -> pages.stream()
+                                .filter(it -> it.label().equals(label))
+                                .findFirst())
+                        .map(it -> it.action().open(env))
+                        .orElseGet(() -> CompletableFuture.completedFuture(ShellOutcome.none())));
     }
 
     private ShellOutcome subagentsOutcome(final String arg, final ShellEnv env) {

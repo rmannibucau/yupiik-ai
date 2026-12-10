@@ -17,6 +17,8 @@ package io.yupiik.llm.client.openai;
 
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.llm.client.LlmEmptyToolCallsException;
+import io.yupiik.llm.client.LlmProtocolException;
 import io.yupiik.llm.client.LlmResponseParseException;
 import io.yupiik.llm.client.model.LlmMessage;
 import io.yupiik.llm.client.model.LlmModels;
@@ -45,6 +47,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -55,6 +58,7 @@ public class OpenAICompletionsDialect extends AbstractDialect {
 
     private static final Logger LOGGER = Logger.getLogger(OpenAICompletionsDialect.class.getName());
 
+    private final AtomicBoolean responsesCompatibilityWarningLogged = new AtomicBoolean();
     private volatile Consumer<String> onRawLine;
 
     /**
@@ -128,8 +132,16 @@ public class OpenAICompletionsDialect extends AbstractDialect {
             final var payload = encodeRequest(request, true);
             return openStream(payload, cancelled)
                     .thenCompose(attempt -> attempt.ok()
-                            ? CompletableFuture.completedFuture(
-                                    Streams.toEvents(attempt.live(), cancelled, this::mapEvent, () -> null, onRawLine))
+                            ? CompletableFuture.<Flow.Publisher<LlmStreamEvent>>completedFuture(subscriber -> {
+                                final var decoder = new CompletionStreamDecoder();
+                                Streams.toEvents(
+                                                attempt.live(),
+                                                cancelled,
+                                                decoder::decode,
+                                                () -> decoder.finish(cancelled != null && cancelled.getAsBoolean()),
+                                                onRawLine)
+                                        .subscribe(subscriber);
+                            })
                             : streamError(attempt));
         } catch (final RuntimeException e) {
             return failed(e);
@@ -383,18 +395,161 @@ public class OpenAICompletionsDialect extends AbstractDialect {
         return new LlmResponse(response.id(), response.model(), null, choices, usage, null);
     }
 
-    private List<LlmStreamEvent> mapEvent(final SseParser.Event event) {
-        final var data = event.data();
-        if (data == null || "[DONE]".equals(data)) {
-            return List.of();
+    /** State is scoped to one subscription, never shared by concurrent provider requests. */
+    private final class CompletionStreamDecoder {
+        private final OpenAIResponsesStreamDecoder responses = new OpenAIResponsesStreamDecoder(mapper);
+        private final HashSet<Integer> toolChoices = new HashSet<>();
+        private boolean responsesSeen;
+        private boolean completionsSeen;
+        private boolean responsesProductive;
+        private boolean completionsProductive;
+        private boolean unknownEnvelope;
+        private boolean missingToolCalls;
+        private LlmStreamEvent.End pendingEnd;
+
+        @SuppressWarnings("unchecked")
+        private List<LlmStreamEvent> decode(final SseParser.Event event) {
+            final var data = event.data();
+            if (data == null || data.isBlank() || "[DONE]".equals(data)) {
+                return List.of();
+            }
+            final Map<String, Object> root;
+            try {
+                root = mapper.fromString(Map.class, data);
+            } catch (final RuntimeException failure) {
+                throw new LlmProtocolException("OpenAI SSE event could not be decoded as a JSON object");
+            }
+            if (root == null) {
+                throw new LlmProtocolException("OpenAI SSE event is not a JSON object");
+            }
+            final var bodyType = root.get("type") instanceof String type ? type : "";
+            final var eventType = event.event() == null ? "" : event.event();
+            final var responseEnvelope = bodyType.startsWith("response.")
+                    || eventType.startsWith("response.")
+                    || "error".equals(bodyType)
+                    || "error".equals(eventType)
+                    || root.get("error") instanceof Map<?, ?>;
+            if (responseEnvelope) {
+                if (root.get("choices") instanceof List<?>) {
+                    final List<LlmStreamEvent> completionEvents;
+                    try {
+                        completionEvents = mapChunk(mapper.fromString(ChatChunk.class, data));
+                    } catch (final RuntimeException failure) {
+                        throw new LlmProtocolException("OpenAI SSE event has conflicting response envelopes");
+                    }
+                    if (completionEvents.stream().anyMatch(CompletionStreamDecoder::isProductive)) {
+                        throw mixedProtocols();
+                    }
+                }
+                final var mapped = responses.decode(
+                        root.get("error") instanceof Map<?, ?> && bodyType.isEmpty() && eventType.isEmpty()
+                                ? "error"
+                                : eventType,
+                        root);
+                if (!responsesSeen) {
+                    responsesSeen = true;
+                    pendingEnd = null;
+                    if (responsesCompatibilityWarningLogged.compareAndSet(false, true)) {
+                        LOGGER.warning("Received Responses SSE on a Completions exchange; decoding this stream "
+                                + "with Responses compatibility. Endpoint and request format are unchanged.");
+                    }
+                }
+                final var productive = mapped.stream().anyMatch(CompletionStreamDecoder::isProductive);
+                if (productive && completionsProductive) {
+                    throw mixedProtocols();
+                }
+                responsesProductive |= productive;
+                return completionsProductive ? List.of() : mapped;
+            }
+            if (!(root.get("choices") instanceof List<?>) && !(root.get("usage") instanceof Map<?, ?>)) {
+                unknownEnvelope |= !root.isEmpty();
+                return List.of();
+            }
+            completionsSeen = true;
+            final ChatChunk chunk;
+            try {
+                chunk = mapper.fromString(ChatChunk.class, data);
+            } catch (final RuntimeException failure) {
+                throw new LlmProtocolException("OpenAI Completions SSE chunk could not be decoded");
+            }
+            final var mapped = mapChunk(chunk);
+            final var productive = mapped.stream().anyMatch(CompletionStreamDecoder::isProductive);
+            if (productive && responsesProductive) {
+                throw mixedProtocols();
+            }
+            if (productive) {
+                completionsProductive = true;
+            }
+            // A gateway can wrap its Responses stream with empty Completions choices, finish and
+            // usage chunks. Such wrappers must not overwrite the actual Responses terminal event.
+            if (responsesSeen && !completionsProductive) {
+                return List.of();
+            }
+            if (chunk.choices() != null) {
+                for (final var choice : chunk.choices()) {
+                    final var index = choice.index();
+                    if (choice.delta() != null
+                            && choice.delta().toolCalls() != null
+                            && !choice.delta().toolCalls().isEmpty()) {
+                        toolChoices.add(index);
+                    }
+                    if ("tool_calls".equals(choice.finishReason()) && !toolChoices.contains(index)) {
+                        missingToolCalls = true;
+                    }
+                }
+            }
+            if (!completionsProductive) {
+                // Defer empty terminal wrappers until EOF: a following Responses envelope can still
+                // select compatibility mode. Retain a single summary, not an unbounded event queue.
+                for (final var item : mapped) {
+                    if (item instanceof LlmStreamEvent.End end) {
+                        pendingEnd = new LlmStreamEvent.End(
+                                end.finishReason() != null
+                                        ? end.finishReason()
+                                        : pendingEnd == null ? null : pendingEnd.finishReason(),
+                                end.usage() != null ? end.usage() : pendingEnd == null ? null : pendingEnd.usage());
+                    }
+                }
+                return List.of();
+            }
+            pendingEnd = null;
+            return mapped;
         }
-        final ChatChunk chunk;
-        try {
-            chunk = mapper.fromString(ChatChunk.class, data);
-        } catch (final RuntimeException e) {
-            warnMapEventFailure("completions", data, e);
-            return List.of();
+
+        private LlmStreamEvent finish(final boolean cancelled) {
+            if (missingToolCalls && (!responsesSeen || completionsProductive)) {
+                if (toolChoices.isEmpty() && !responsesSeen && !unknownEnvelope) {
+                    // Some gateways intermittently lose the entire tool-call payload. Keep this
+                    // distinct from partial/mixed output; text and reasoning are only provisional
+                    // when the announced tool calls are absent. The request owner decides to retry.
+                    throw new LlmEmptyToolCallsException();
+                }
+                throw new LlmProtocolException(
+                        "OpenAI Completions stream ended with finish_reason=tool_calls without tool-call deltas");
+            }
+            if (cancelled) {
+                return null;
+            }
+            if (unknownEnvelope && !responsesSeen && !completionsSeen) {
+                throw new LlmProtocolException("OpenAI SSE stream contained no recognized response envelope");
+            }
+            return responsesSeen ? null : pendingEnd;
         }
+
+        private static boolean isProductive(final LlmStreamEvent event) {
+            return event instanceof LlmStreamEvent.TextDelta
+                    || event instanceof LlmStreamEvent.ReasoningDelta
+                    || event instanceof LlmStreamEvent.ToolCallDelta
+                    || event instanceof LlmStreamEvent.ReasoningItem;
+        }
+
+        private static LlmProtocolException mixedProtocols() {
+            return new LlmProtocolException(
+                    "OpenAI SSE stream mixed substantive Completions and Responses output; refusing ambiguous output");
+        }
+    }
+
+    private List<LlmStreamEvent> mapChunk(final ChatChunk chunk) {
         final var out = new ArrayList<LlmStreamEvent>();
         final var choices = chunk.choices();
         final var finishPresent = choices != null && choices.stream().anyMatch(c -> c.finishReason() != null);

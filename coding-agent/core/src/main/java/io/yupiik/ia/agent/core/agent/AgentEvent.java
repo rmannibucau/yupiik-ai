@@ -17,6 +17,7 @@ package io.yupiik.ia.agent.core.agent;
 
 import io.yupiik.ia.agent.core.context.CompactionResult.Mode;
 import io.yupiik.ia.agent.core.context.ContextMeasurement;
+import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.tools.FileMutation;
 import io.yupiik.ia.agent.core.usage.CodexUsageSnapshot;
@@ -34,6 +35,9 @@ import java.util.Objects;
  * Workdirs are resolved at the session/invocation boundary, never inferred by observers.
  */
 public sealed interface AgentEvent {
+    /** Display metadata only: never part of the conversation or model context. */
+    record TitleChanged(String title, String sessionId, Path workdir) implements AgentEvent {}
+
     /** Ephemeral frontend-only detail. Never use in model messages, history, hooks, or logs. */
     record ToolDiagnostic(
             String name,
@@ -804,12 +808,59 @@ public sealed interface AgentEvent {
     }
 
     /**
+     * Invocation-aware lifecycle marker, including resumable budget stops (not failures).
+     * occurredAt is producer-clock epoch milliseconds; null means unknown, as does a null child identity.
+     */
+    record SubagentInvocationChanged(
+            String state,
+            long invocation,
+            boolean resumable,
+            String summary,
+            String sessionId,
+            String subagentId,
+            String subagentName,
+            Path workdir,
+            Long occurredAt,
+            Message.Identity identity)
+            implements AgentEvent {
+        /** Legacy callers have unknown timing and identity, never observation-time metadata. */
+        public SubagentInvocationChanged(
+                final String state,
+                final long invocation,
+                final boolean resumable,
+                final String summary,
+                final String sessionId,
+                final String subagentId,
+                final String subagentName,
+                final Path workdir) {
+            this(state, invocation, resumable, summary, sessionId, subagentId, subagentName, workdir, null, null);
+        }
+
+        public SubagentInvocationChanged {
+            Objects.requireNonNull(workdir, "workdir");
+            if (!workdir.isAbsolute() || !workdir.equals(workdir.normalize())) {
+                throw new IllegalArgumentException("workdir must be absolute and normalized: " + workdir);
+            }
+            Objects.requireNonNull(state, "state");
+            switch (state) {
+                case "running", "continuing", "budget_exhausted", "succeeded", "failed", "cancelled", "taken_over" -> {}
+                default -> throw new IllegalArgumentException("Unknown subagent invocation state: " + state);
+            }
+            if (invocation < 1) {
+                throw new IllegalArgumentException("invocation must be positive");
+            }
+        }
+    }
+
+    /**
      * A sub-agent finished (success, failure or cancellation). The parent transcript records a
      * marker; the detailed conversation stays reachable through {@code /subagents}.
      *
      * @param cancelled the sub-agent stopped on a cancel (parent interrupt or an explicit
      *                  {@code cancel_subagent}), not on a failure: reported separately so a
      *                  cancelled child never renders as a red error card
+     * @param occurredAt producer-clock epoch milliseconds, or null when unknown
+     * @param identity effective child identity, or null when unresolved; never inherited from the parent
      */
     record SubagentCompleted(
             String summary,
@@ -819,8 +870,22 @@ public sealed interface AgentEvent {
             String subagentId,
             String subagentName,
             String model,
-            Path workdir)
+            Path workdir,
+            Long occurredAt,
+            Message.Identity identity)
             implements AgentEvent {
+        public SubagentCompleted(
+                final String summary,
+                final boolean success,
+                final boolean cancelled,
+                final String sessionId,
+                final String subagentId,
+                final String subagentName,
+                final String model,
+                final Path workdir) {
+            this(summary, success, cancelled, sessionId, subagentId, subagentName, model, workdir, null, null);
+        }
+
         public SubagentCompleted {
             Objects.requireNonNull(workdir, "workdir");
             if (!workdir.isAbsolute() || !workdir.equals(workdir.normalize())) {
@@ -878,6 +943,24 @@ public sealed interface AgentEvent {
                 final String sessionId,
                 final Path workdir) {
             this(summary, success, cancelled, sessionId, null, null, workdir);
+        }
+    }
+
+    /** A human prompt entered the conversation, with the same captured metadata as its message. */
+    record UserIntegrated(
+            String text,
+            long occurredAt,
+            Message.Identity identity,
+            String sessionId,
+            String subagentId,
+            String subagentName,
+            Path workdir)
+            implements AgentEvent {
+        public UserIntegrated {
+            Objects.requireNonNull(workdir, "workdir");
+            if (!workdir.isAbsolute() || !workdir.equals(workdir.normalize())) {
+                throw new IllegalArgumentException("workdir must be absolute and normalized: " + workdir);
+            }
         }
     }
 

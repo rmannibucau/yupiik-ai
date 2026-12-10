@@ -20,8 +20,10 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 
 @JsonModel
 public record LogNoisePatternConfiguration(
-        @Property(documentation = "Regular expression matching a log line to include or exclude.")
+        @Property(
+                documentation =
+                        "Regular expression that identifies a log line to keep or omit, depending on which list contains the rule.")
         String pattern,
 
-        @Property(documentation = "Optional human-readable explanation of this log matching rule.")
+        @Property(documentation = "Optional note explaining why the rule keeps or omits matching lines.")
         String comment) {}

@@ -54,7 +54,8 @@ import java.util.regex.Pattern;
  * filesystem locking protocol, with its root owned by UID 10001 and mode 0700 (no fsGroup rewriting).
  * The agent must NEVER mount this PVC or receive these private secrets.
  * The TLS Secret must contain gateway.p12, valid for tlsServerName, and its public CA must be trusted
- * by the agent image. The trusted image must contain java and @/app/jib-classpath-file.
+ * by the agent image. The trusted image must be the isolated bot-gateway-launcher Jib image,
+ * including java and @/app/jib-classpath-file, never a general bot or egress image.
  * No DNS egress is allowed: the returned host alias must be installed on the agent Pod.
  *
  * State lives in Kubernetes, not this instance. Failed/uncertain creation deliberately retains the
@@ -73,7 +74,7 @@ public final class KubernetesProviderServices {
     private static final String RUNTIME = "yca-provider-runtime";
     private static final String FINALIZER = "yca.yupiik.io/provider-terminal-confirmed";
     private static final String SETTINGS = "/private/settings.json";
-    private static final String MAIN = "io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway";
+    private static final String MAIN = "io.yupiik.fusion.framework.api.main.Launcher";
     private static final String PROVIDER = "YCA_SERVICES_PROVIDER_TOKEN";
     private static final String UPSTREAM = "YCA_SERVICES_UPSTREAM_TOKEN";
     private static final String PASSWORD = "YCA_SERVICES_KEYSTORE_PASSWORD";
@@ -436,8 +437,10 @@ public final class KubernetesProviderServices {
         final var container = Map.ofEntries(
                 Map.entry("name", "gateway"),
                 Map.entry("image", config.gatewayImage()),
-                Map.entry("command", List.of("java", "-cp", "@/app/jib-classpath-file", MAIN)),
-                Map.entry("args", List.of("--config", SETTINGS)),
+                Map.entry(
+                        "command",
+                        List.of("java", "-Dfusion.launcher.useHook=true", "-cp", "@/app/jib-classpath-file", MAIN)),
+                Map.entry("args", List.of("provider", "--config", SETTINGS)),
                 Map.entry("env", env),
                 Map.entry("securityContext", security),
                 Map.entry(
@@ -460,7 +463,14 @@ public final class KubernetesProviderServices {
                                 "exec",
                                 Map.of(
                                         "command",
-                                        List.of("java", "-cp", "@/app/jib-classpath-file", MAIN, "--check", SETTINGS)),
+                                        List.of(
+                                                "java",
+                                                "-cp",
+                                                "@/app/jib-classpath-file",
+                                                MAIN,
+                                                "provider",
+                                                "--check",
+                                                SETTINGS)),
                                 "periodSeconds",
                                 1,
                                 "timeoutSeconds",

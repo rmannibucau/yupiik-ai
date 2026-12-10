@@ -27,7 +27,8 @@ class WeatherAgentTest {
 }
 ----
 
-Two beans are all the plumbing needed - the port and the host come from the surefire configuration:
+The endpoint and HTTP-client beans below borrow the running protocol host.
+Configure an ephemeral loopback listener explicitly in the test's configuration source; `FusionSupport` does not select a random port on its own.
 
 [source,java]
 ----
@@ -35,7 +36,7 @@ Two beans are all the plumbing needed - the port and the host come from the sure
 public class TestBeans {
     @Bean
     @ApplicationScoped
-    public URI agent(final WebServer.Configuration configuration) {
+    public URI agent(final OwnedOrBorrowedHttpServer configuration) {
         return URI.create("http://localhost:" + configuration.port());
     }
 
@@ -46,6 +47,9 @@ public class TestBeans {
     }
 }
 ----
+The endpoint uses the running server's actual port, not the configured port (`0` when the operating system selects one).
+The container owns the produced `HttpClient`; clients and test methods borrowing it must not close it.
+
 
 [source,java]
 ----
@@ -53,8 +57,13 @@ public class TestBeans {
 public class TestConfiguration implements ConfigurationSource {
     @Override
     public String get(final String key) {
-        // a stable, absolute url so the card assertions do not depend on the random port
-        return "fusion.a2a.publicUrl".equals(key) ? "https://agent.example.com" : null;
+        return switch (key) {
+            case "fusion.http-server.host" -> "127.0.0.1";
+            case "fusion.http-server.port" -> "0";
+            // A stable public URL keeps card assertions independent of the listener port.
+            case "fusion.a2a.publicUrl" -> "https://agent.example.com";
+            default -> null;
+        };
     }
 }
 ----
@@ -64,6 +73,14 @@ rethrows the original failure - not a `CompletionException` wrapping it - so `as
 works.
 
 == What to assert
+
+Use a separate `@FusionSupport(modules = MyScenarioModule.class)` class or nested class for each configuration variant.
+The module can register a map-backed `ConfigurationSource` using `ProvidedInstanceBean`; do not mutate system properties to configure an HTTP test.
+Keep per-scenario containers for filtered bean graphs and different configuration sources instead of moving them indiscriminately to a shared `MonoFusionSupport` container.
+
+For a focused test creating `A2AThreads` directly, call `init()` before using it and `close()` in a `finally` block.
+Normally inject it: Fusion calls `@Init` on the real bean and `@Destroy` at container shutdown, while constructing its application-scope proxy allocates no executor.
+An `AutoCloseable` class alone does not register a Fusion destruction callback.
 
 [options="header",cols="1,3"]
 |===

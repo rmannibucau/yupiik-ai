@@ -19,19 +19,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
+import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -43,11 +45,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 
 @ExtendWith(TestJsonMapper.class)
-@ResourceLock(Resources.SYSTEM_OUT)
-@ResourceLock(Resources.SYSTEM_ERR)
 @ResourceLock("java.util.logging")
 class RunShellFrontendTest {
     private static final Pattern PARENT_DELTA = Pattern.compile(".*P\\d+ .*");
@@ -57,8 +56,193 @@ class RunShellFrontendTest {
     private static Path eventWorkdir;
 
     @Test
+    void groupedChildBlocksNeverInterleaveAndUseOriginalFeedbackTimes() {
+        final var frontend = new RunShellFrontend(true, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
+        frontend.subagentOutput(SubagentOutputMode.GROUPED);
+        frontend.eventFeedbackLabel((event, at) -> "[" + at + "] model-for-" + event.subagentId());
+        frontend.onEvent(new AgentEvent.FeedbackStarted("text", 1000, "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.FeedbackStarted("text", 2000, "s", "b", "Beta", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("alpha ", "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("beta ", "s", "b", "Beta", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("answer", "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("answer", "s", "b", "Beta", eventWorkdir));
+        assertTrue(logs.isEmpty());
+        frontend.onEvent(new AgentEvent.ToolStarted("read", "{}", 1, "s", "a", "Alpha", eventWorkdir));
+        assertEquals(List.of("INFO [Alpha] [1000] model-for-a text:\nalpha answer"), logs);
+        frontend.onEvent(new AgentEvent.TurnDone("", "s", "b", "Beta", eventWorkdir));
+        assertEquals("INFO [Beta] [2000] model-for-b text:\nbeta answer", logs.getLast());
+        assertEquals(List.of(1000L, 2000L), logTimes);
+        frontend.onEvent(new AgentEvent.TextDelta("exact\nproduct", "s", eventWorkdir));
+        frontend.onEvent(new AgentEvent.FeedbackStarted("thinking", 3000, "s", "a", "Alpha", eventWorkdir));
+        frontend.onEvent(new AgentEvent.ThinkingDelta("final thought", "s", "a", "Alpha", eventWorkdir));
+        frontend.disposeSession("s");
+        assertEquals("INFO [Alpha] [3000] model-for-a thinking:\nfinal thought", logs.getLast());
+        assertEquals(3000L, logTimes.getLast());
+        frontend.endTurn();
+        assertEquals(3, logs.size(), "final blocks must not be dropped or repeated");
+        assertEquals("exact\nproduct", out.toString(StandardCharsets.UTF_8));
+        assertEquals(
+                "", err.toString(StandardCharsets.UTF_8), "child feedback goes through stderr logging, not raw writes");
+    }
+
+    @Test
+    void concurrentGroupedChildrenPublishOneContiguousBlockPerVoice() throws InterruptedException {
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
+        frontend.subagentOutput(SubagentOutputMode.GROUPED);
+        final var barrier = new CyclicBarrier(2);
+        final var threads = new ArrayList<Thread>();
+        for (final var id : List.of("a", "b")) {
+            threads.add(Thread.ofVirtual().start(() -> {
+                for (int i = 0; i < 20; i++) {
+                    try {
+                        barrier.await();
+                    } catch (final Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                    frontend.onEvent(new AgentEvent.TextDelta(id + i + " ", "s", id, id, eventWorkdir));
+                }
+                frontend.onEvent(new AgentEvent.TurnDone("", "s", id, id, eventWorkdir));
+            }));
+        }
+        for (final var thread : threads) {
+            thread.join();
+        }
+        assertEquals(2, logs.size(), logs.toString());
+        for (final var id : List.of("a", "b")) {
+            final var expected = new StringBuilder("INFO [" + id + "] text:\n");
+            for (int i = 0; i < 20; i++) {
+                expected.append(id).append(i).append(' ');
+            }
+            assertTrue(logs.contains(expected.toString()), logs.toString());
+        }
+        assertEquals("", out.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void childDiagnosticsNeverContaminateTheRawStdoutProductInEitherMode() {
+        for (final var mode : SubagentOutputMode.values()) {
+            out.reset();
+            logs.clear();
+            final var frontend = new RunShellFrontend(true, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
+            frontend.subagentOutput(mode);
+            frontend.onEvent(new AgentEvent.TextDelta("raw ", "s", eventWorkdir));
+            frontend.onEvent(new AgentEvent.TextDelta("child ", "s", "a", "Alpha", eventWorkdir));
+            frontend.onEvent(new AgentEvent.TextDelta("text", "s", "a", "Alpha", eventWorkdir));
+            frontend.onEvent(new AgentEvent.ThinkingDelta("child thought", "s", "a", "Alpha", eventWorkdir));
+            frontend.onEvent(new AgentEvent.TextDelta("product\n", "s", eventWorkdir));
+            if (mode == SubagentOutputMode.SEPARATE) {
+                assertEquals(3, logs.size(), "compatibility mode emits child diagnostics immediately");
+            } else {
+                assertEquals(1, logs.size(), "kind change flushes the joined text, thinking remains buffered");
+                assertTrue(logs.getFirst().contains("child text"), logs.toString());
+            }
+            frontend.endTurn();
+            assertEquals("raw product\n", out.toString(StandardCharsets.UTF_8));
+            assertTrue(String.join("\n", logs).contains("child thought"), logs.toString());
+            assertEquals("", err.toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void registryBindingFencesCallbacksFromPriorLifetimeEvenWhenSessionIdIsReused() {
+        final var sinks = new ArrayList<Consumer<AgentEvent>>();
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr) {
+            @Override
+            public Consumer<AgentEvent> bindSession(final String id) {
+                final var sink = super.bindSession(id);
+                sinks.add(sink);
+                return sink;
+            }
+        };
+        final var registry = new ShellRegistry(new Emitter() {
+            @Override
+            public <T> void emit(final T event) {}
+        });
+        final var env = new ShellEnv(frontend, null, new ShellSession().sessionId("same"), null);
+        registry.register(env);
+        registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 5, false, "completed", "same", "child", "Worker", eventWorkdir));
+        registry.register(env); // idempotent registration is not a new display generation.
+        registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "obsolete", "same", "child", "Worker", eventWorkdir));
+        assertEquals(1, logs.size());
+        assertEquals(1, sinks.size());
+        registry.unregister(env);
+        registry.register(env);
+        sinks.getFirst().accept(new AgentEvent.TextDelta("obsolete callback", "same", eventWorkdir));
+        registry.onEvent(new AgentEvent.TextDelta("new owner", "same", eventWorkdir));
+        registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "fresh", "same", "child", "Worker", eventWorkdir));
+        assertEquals("new owner", out.toString(StandardCharsets.UTF_8));
+        assertEquals(2, logs.size());
+        registry.unregister(env);
+    }
+
+    @Test
+    void registryDisposesAndRebindsRunOwnerWithoutBreakingSubclassMetricsDispatch() {
+        final var delivered = new ArrayList<AgentEvent>();
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr) {
+            @Override
+            public void onEvent(final AgentEvent event) {
+                super.onEvent(event);
+                delivered.add(event);
+            }
+        };
+        final var registry = new ShellRegistry(new Emitter() {
+            @Override
+            public <T> void emit(final T event) {}
+        });
+        for (int i = 0; i < 130; i++) {
+            final var id = "session-" + i;
+            final var env = new ShellEnv(frontend, null, new ShellSession().sessionId(id), null);
+            registry.register(env);
+            registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "running", 1, false, "live", id, "child", "Worker", eventWorkdir));
+            frontend.endTurn();
+            frontend.beginTurn();
+            registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "succeeded", 1, false, "late terminal", id, "child", "Worker", eventWorkdir));
+            registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "running", 1, false, "obsolete", id, "child", "Worker", eventWorkdir));
+            registry.unregister(env);
+            registry.onEvent(new AgentEvent.TextDelta("retired bus work", id, eventWorkdir));
+            frontend.onEvent(new AgentEvent.TextDelta("retired direct work", id, eventWorkdir));
+        }
+        assertEquals(260, logs.size());
+        assertEquals(520, delivered.size());
+        assertEquals("", out.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void lateTerminalSurvivesTurnAndReplayWhileDisposalFencesOldSessionOnly() {
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
+        frontend.beginTurn();
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, null, "s1", "child", "Worker", eventWorkdir));
+        frontend.endTurn();
+        frontend.onReplay("history");
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 1, false, "late terminal", "s1", "child", "Worker", eventWorkdir));
+        assertEquals(2, logs.size());
+        assertTrue(logs.getLast().contains("late terminal"));
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "stale", "s1", "child", "Worker", eventWorkdir));
+        assertEquals(2, logs.size());
+        frontend.disposeSession("s1");
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "disposed", "s1", "unseen", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("disposed", "s1", eventWorkdir));
+        assertEquals(2, logs.size());
+        assertEquals("", out.toString(StandardCharsets.UTF_8));
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "running", 1, false, "new session", "s2", "child", "Worker", eventWorkdir));
+        assertEquals(3, logs.size());
+        assertTrue(logs.getLast().contains("new session"));
+    }
+
+    @Test
     void diagnosticBypassesLoggingAndStdoutAndRemainsVisibleWithHiddenTools() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
         frontend.onEvent(new AgentEvent.ToolDiagnostic(
                 "mcp_example", "private failure\nsecond line", 42, "s1", "child", "Worker", eventWorkdir));
         final var stderr = err.toString(StandardCharsets.UTF_8);
@@ -71,7 +255,7 @@ class RunShellFrontendTest {
 
     @Test
     void responseMarkersUseCapturedJulTimeWithoutChangingTheStdoutProduct() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
         frontend.onEvent(new AgentEvent.FeedbackStarted("text", 1000, "s1", null, null, eventWorkdir));
         frontend.onEvent(new AgentEvent.TextDelta("exact", "s1", eventWorkdir));
         frontend.onEvent(new AgentEvent.TextDelta("\nproduct", "s1", eventWorkdir));
@@ -83,10 +267,25 @@ class RunShellFrontendTest {
         assertEquals(List.of(1000L, 3000L), logTimes);
     }
 
+    @Test
+    void invocationLifecycleLogsNeutralBudgetsAndIgnoresOldAndDuplicateEvents() {
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "budget_exhausted", 1, true, "partial", "s1", "child", "Worker", eventWorkdir));
+        assertTrue(logs.getFirst().startsWith("INFO "), logs.toString());
+        assertTrue(logs.getFirst().contains("budget_exhausted (invocation 1, resumable)"), logs.toString());
+        final var next = new AgentEvent.SubagentInvocationChanged(
+                "continuing", 2, false, "next", "s1", "child", "Worker", eventWorkdir);
+        frontend.onEvent(next);
+        frontend.onEvent(next);
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "failed", 1, false, "late", "s1", "child", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.SubagentCompleted("legacy", false, "s1", "child", "Worker", eventWorkdir));
+        assertEquals(2, logs.size());
+        assertEquals("", out.toString(StandardCharsets.UTF_8));
+    }
+
     private ToolPresenter presenter;
-    private PrintStream originalOut;
-    private PrintStream originalErr;
-    private final InheritableThreadLocal<Boolean> captureOutput = new InheritableThreadLocal<>();
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
     private final List<String> logs = new ArrayList<>();
@@ -98,11 +297,6 @@ class RunShellFrontendTest {
     @BeforeEach
     void capture(final JsonMapper mapper) {
         presenter = new ToolPresenter(mapper);
-        originalOut = System.out;
-        originalErr = System.err;
-        captureOutput.set(true);
-        System.setOut(captureStream(out, originalOut));
-        System.setErr(captureStream(err, originalErr));
         handler = new Handler() {
             @Override
             public void publish(final LogRecord record) {
@@ -133,67 +327,29 @@ class RunShellFrontendTest {
 
     @AfterEach
     void restore() {
-        System.setOut(originalOut);
-        System.setErr(originalErr);
-        captureOutput.remove();
         final var logger = Logger.getLogger(RunShellFrontend.class.getName());
         logger.removeHandler(handler);
         logger.setLevel(previousLevel);
         logger.setUseParentHandlers(previousUseParentHandlers);
     }
 
-    private PrintStream captureStream(final ByteArrayOutputStream captured, final PrintStream fallback) {
-        // Resource locks only coordinate participating tests, not unrelated JUL writers.
-        // Capture this test's execution (including its virtual child threads), never other
-        // tests' bytes. Route by ownership only; all captured content remains unmodified.
-        return new PrintStream(
-                new OutputStream() {
-                    private OutputStream target() {
-                        return Boolean.TRUE.equals(captureOutput.get()) ? captured : fallback;
-                    }
-
-                    @Override
-                    public void write(final int value) throws IOException {
-                        target().write(value);
-                    }
-
-                    @Override
-                    public void write(final byte[] bytes, final int offset, final int length) throws IOException {
-                        target().write(bytes, offset, length);
-                    }
-
-                    @Override
-                    public void flush() {
-                        fallback.flush();
-                    }
-                },
-                true,
-                StandardCharsets.UTF_8);
-    }
-
     @Test
-    void captureSeparatesUnrelatedWritersWithoutChangingBytes() throws InterruptedException {
-        final var captured = new ByteArrayOutputStream();
-        final var unrelated = new ByteArrayOutputStream();
-        try (final var fallback = new PrintStream(unrelated, true, StandardCharsets.UTF_8);
-                final var stream = captureStream(captured, fallback)) {
-            // Model a concurrent test worker, not a child of this test's execution.
-            final var other = Thread.ofVirtual()
-                    .inheritInheritableThreadLocals(false)
-                    .start(() -> stream.print("unrelated JUL warning\n"));
-            other.join();
-            stream.print("thinking...");
-            final var child = Thread.ofVirtual().start(() -> stream.print("\nchild\tthought"));
-            child.join();
-
-            assertEquals("thinking...\nchild\tthought", captured.toString(StandardCharsets.UTF_8));
-            assertEquals("unrelated JUL warning\n", unrelated.toString(StandardCharsets.UTF_8));
-        }
+    void configuredChildFeedbackAndLifecycleLabelsStayOffStdoutAndKeepEventTimes() {
+        final var frontend = new RunShellFrontend(true, ToolOutputVisibility.HIDDEN, presenter, stdout, stderr);
+        frontend.eventFeedbackLabel((event, at) -> "[" + at + "] " + event.subagentId());
+        frontend.onEvent(new AgentEvent.FeedbackStarted("text", 1000, "s", "child", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "succeeded", 1, false, "result", "s", "child", "Worker", eventWorkdir, 3000L, null));
+        frontend.onEvent(new AgentEvent.TextDelta("raw answer", "s", eventWorkdir));
+        assertEquals("raw answer", out.toString(StandardCharsets.UTF_8));
+        assertTrue(logs.getFirst().contains("[1000] child text response started"), logs.toString());
+        assertTrue(logs.getLast().contains("[3000] child [subagent] succeeded"), logs.toString());
+        assertEquals(List.of(1000L, 3000L), logTimes);
     }
 
     @Test
     void answerStreamsOnStdoutAndEventsAreLogged() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.COLLAPSED, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.COLLAPSED, presenter, stdout, stderr);
 
         frontend.onEvent(new AgentEvent.TextDelta("hel", "s1", eventWorkdir));
         frontend.onEvent(new AgentEvent.TextDelta("lo", "s1", eventWorkdir));
@@ -212,7 +368,7 @@ class RunShellFrontendTest {
 
     @Test
     void toolOutputPrintsOnceWhenNotStreamedAndEnabled() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter, stdout, stderr);
 
         frontend.onEvent(new AgentEvent.ToolFinished("read", "line1\nline2", true, "s1", eventWorkdir));
 
@@ -222,7 +378,7 @@ class RunShellFrontendTest {
 
     @Test
     void streamedToolOutputIsNotReprinted() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter, stdout, stderr);
 
         frontend.onEvent(new AgentEvent.ToolStream("bash", "streamed line", "s1", eventWorkdir));
         frontend.onEvent(new AgentEvent.ToolFinished("bash", "streamed line", true, "s1", eventWorkdir));
@@ -233,7 +389,7 @@ class RunShellFrontendTest {
 
     @Test
     void failuresAndNoticesUseTheRightLevels() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.COLLAPSED, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.COLLAPSED, presenter, stdout, stderr);
 
         frontend.onEvent(new AgentEvent.ToolFinished("bash", "oops", false, "s1", eventWorkdir));
         frontend.onEvent(AgentEvent.Notice.warn("careful", "s1", eventWorkdir));
@@ -245,7 +401,7 @@ class RunShellFrontendTest {
 
     @Test
     void thinkingStreamStaysRawOnStderrWhenEnabled() {
-        final var frontend = new RunShellFrontend(true, ToolOutputVisibility.COLLAPSED, presenter);
+        final var frontend = new RunShellFrontend(true, ToolOutputVisibility.COLLAPSED, presenter, stdout, stderr);
 
         frontend.onEvent(new AgentEvent.ThinkingDelta("thinking...", "s1", eventWorkdir));
 
@@ -259,7 +415,7 @@ class RunShellFrontendTest {
      */
     @Test
     void concurrentThoughtsNeverShareALine() throws InterruptedException {
-        final var frontend = new RunShellFrontend(true, ToolOutputVisibility.COLLAPSED, presenter);
+        final var frontend = new RunShellFrontend(true, ToolOutputVisibility.COLLAPSED, presenter, stdout, stderr);
         for (int i = 0; i < 200; i++) {
             final var barrier = new CyclicBarrier(2);
             final var parent = Thread.ofVirtual().start(() -> {
@@ -300,7 +456,7 @@ class RunShellFrontendTest {
     void hiddenAndCollapsedRespectSuccessfulStreamsAndFinalVisibility() {
         for (final var visibility : List.of(ToolOutputVisibility.HIDDEN, ToolOutputVisibility.COLLAPSED)) {
             logs.clear();
-            final var frontend = new RunShellFrontend(false, visibility, presenter);
+            final var frontend = new RunShellFrontend(false, visibility, presenter, stdout, stderr);
             frontend.onEvent(new AgentEvent.ToolStarted(
                     "bash", "{\"command\":\"secret request\"}", 9, "s", null, null, eventWorkdir));
             frontend.onEvent(new AgentEvent.ToolStream("bash", "secret output\n", 9, "s", null, null, eventWorkdir));
@@ -321,7 +477,7 @@ class RunShellFrontendTest {
     void failuresRemainDiagnosticRegardlessOfVisibilityButPendingIsNotFailure() {
         for (final var visibility : ToolOutputVisibility.values()) {
             logs.clear();
-            final var frontend = new RunShellFrontend(false, visibility, presenter);
+            final var frontend = new RunShellFrontend(false, visibility, presenter, stdout, stderr);
             frontend.onEvent(new AgentEvent.ToolStarted(
                     "bash", "{\"command\":\"private command\"}", 9, "s", null, null, eventWorkdir));
             frontend.onEvent(new AgentEvent.ToolStream("bash", "error body\n", 9, "s", null, null, eventWorkdir));
@@ -347,7 +503,7 @@ class RunShellFrontendTest {
 
     @Test
     void collapsedActivityKeepsRequestSummaryAndNonzeroExitIsSeparate() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.COLLAPSED, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.COLLAPSED, presenter, stdout, stderr);
         frontend.onEvent(
                 new AgentEvent.ToolStarted("read", "{\"path\":\"pom.xml\"}", 3, "s", null, null, eventWorkdir));
         frontend.onEvent(new AgentEvent.ToolFinished(
@@ -361,7 +517,7 @@ class RunShellFrontendTest {
 
     @Test
     void perInvocationStreamsKeepWhitespaceAndDoNotDropFinalDiagnostics() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter, stdout, stderr);
         frontend.onEvent(new AgentEvent.ToolStarted("bash", "{}", 1, "s", null, null, eventWorkdir));
         frontend.onEvent(new AgentEvent.ToolStarted("bash", "{}", 2, "s", null, null, eventWorkdir));
         frontend.onEvent(new AgentEvent.ToolStarted("bash", "{}", 1, "s", "kid", "worker", eventWorkdir));
@@ -386,7 +542,7 @@ class RunShellFrontendTest {
 
     @Test
     void legacyFallbackIsPerNameAndActorAndRemainderFlushesOnEndTurn() {
-        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter);
+        final var frontend = new RunShellFrontend(false, ToolOutputVisibility.SHOWN, presenter, stdout, stderr);
         frontend.onEvent(new AgentEvent.ToolStarted("bash", "{}", "s", eventWorkdir));
         frontend.onEvent(new AgentEvent.ToolStream("bash", "trailing  ", "s", eventWorkdir));
         frontend.onEvent(new AgentEvent.ToolStarted("read", "{}", "s", eventWorkdir));
@@ -396,4 +552,7 @@ class RunShellFrontendTest {
         assertTrue(joined.contains("read result"), joined);
         assertTrue(joined.contains("output: trailing  "), joined);
     }
+
+    private final Stdout stdout = new Stdout(new PrintStream(out, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(err, true, StandardCharsets.UTF_8));
 }

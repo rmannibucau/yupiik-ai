@@ -10,10 +10,12 @@
   <artifactId>sandbox-helper</artifactId>
   <name>Yupiik AI :: Coding Agent :: Extensions :: Sandbox Helper</name>
   <description>Standalone Linux seccomp and proxy bridge helper using the JDK Foreign Function and Memory API.</description>
-  <properties>
-    <graalvm.version>25.0.2</graalvm.version>
-  </properties>
   <dependencies>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>coding-agent-io</artifactId>
+      <version>${project.version}</version>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

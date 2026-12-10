@@ -16,9 +16,11 @@
 package io.yupiik.ia.agent.tui;
 
 import static java.time.Duration.ofMillis;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -29,6 +31,7 @@ import dev.tamboui.tui.event.KeyCode;
 import dev.tamboui.tui.event.KeyEvent;
 import dev.tamboui.tui.event.KeyModifiers;
 import dev.tamboui.tui.event.PasteEvent;
+import dev.tamboui.tui.event.ResizeEvent;
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
 import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.configuration.impl.MapConfigSource;
@@ -56,7 +59,7 @@ import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.wiring.AutoLogConfigurer;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.ia.agent.tui.prompt.SlashCommandCompleter;
 import java.io.IOException;
 import java.lang.reflect.Type;
@@ -64,6 +67,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -74,8 +80,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Delayed;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -127,6 +137,7 @@ class TuiCommandHeadlessTest {
 
     private HeadlessBackend backend;
     private long textPollMillis = 50;
+    private Clock uiClock = Clock.systemUTC();
     private CountDownLatch quietTextPoll;
     private final AtomicReference<TuiRunner> tuiRef = new AtomicReference<>();
     private Thread uiThread;
@@ -239,6 +250,168 @@ class TuiCommandHeadlessTest {
             assertNotNull(runtimeFactory.instance());
             assertNotNull(completer.instance());
             assertNotNull(factory.instance());
+        }
+    }
+
+    @Test
+    void exitingTuiKeepsTheBorrowedExecutorUsable() throws Exception {
+        final var deps = lookupDeps(container);
+        final var command = newUiCommand(container, deps);
+        uiThread = new Thread(command::run, "borrowed-executor-test");
+        uiThread.setDaemon(true);
+        uiThread.start();
+        awaitTui();
+        awaitText("yca coding agent");
+        tuiRef.get().quit();
+        uiThread.join(TIMEOUT_MS);
+        assertFalse(uiThread.isAlive());
+        assertFalse(deps.executor().isShutdown(), "the application, not the command, owns the executor");
+        assertEquals(
+                "still usable", deps.executor().submit(() -> "still usable").get(5, TimeUnit.SECONDS));
+        try (final var shells = container.lookup(ShellRegistry.class)) {
+            assertTrue(shells.instance().sessions().isEmpty(), "exiting must unregister the command's shells");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pollerCleanupFailureStillRestoresTheTerminalAndLogger(final boolean terminalCloseFails) throws Exception {
+        final var cleanupFailure = new IllegalStateException("poller cancellation failed");
+        final var terminalFailure = new IllegalStateException("terminal close failed");
+        final var failure = new AtomicReference<Throwable>();
+        final var terminalClosed = new AtomicBoolean();
+        final var logger = Logger.getLogger("io.yupiik");
+        final var handlers = logger.getHandlers();
+        final var useParentHandlers = logger.getUseParentHandlers();
+        assertEquals(0, handlers.length, "the test must exercise UI log redirection");
+        assertTrue(useParentHandlers, "the test must exercise UI log redirection");
+        backend.onClose(() -> {
+            terminalClosed.set(true);
+            if (terminalCloseFails) {
+                throw terminalFailure;
+            }
+        });
+        try (final var scheduler = failingPollerScheduler(null, cleanupFailure)) {
+            final var command = newUiCommand(
+                    container,
+                    deps,
+                    new TuiCommand.TuiConf("", "", KeyBindingPreset.STANDARD, true, "dark"),
+                    null,
+                    scheduler);
+            uiThread = new Thread(
+                    () -> {
+                        try {
+                            command.run();
+                        } catch (final Throwable error) {
+                            failure.set(error);
+                        }
+                    },
+                    "tui-poller-cleanup-failure");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("yca coding agent");
+            assertFalse(logger.getUseParentHandlers(), "logging must be redirected while the TUI runs");
+            assertEquals(1, logger.getHandlers().length);
+            tuiRef.get().quit();
+            uiThread.join(TIMEOUT_MS);
+
+            assertFalse(uiThread.isAlive(), "cleanup must finish even when the poller throws");
+            assertSame(cleanupFailure, failure.get(), "the original cleanup failure must escape unchanged");
+            // The caller's failure is preserved even when the backend handles its own close failure.
+            assertTrue(terminalClosed.get(), "the runner must release its backend after cleanup fails");
+            assertTrue(
+                    backend.raw().contains(TuiRunnerFactory.MOUSE_MOTION_DISABLE),
+                    "terminal restoration after the failing poller must still run");
+            assertArrayEquals(handlers, logger.getHandlers());
+            assertEquals(useParentHandlers, logger.getUseParentHandlers());
+            assertFalse(deps.executor().isShutdown(), "cleanup must not shut down the borrowed executor");
+            assertEquals(
+                    "still usable", deps.executor().submit(() -> "still usable").get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void pollerInitializationFailureDisposesTheTabAndClosesTheAcquiredTerminal() throws Exception {
+        final var startupFailure = new IllegalStateException("poller scheduling failed");
+        final var failure = new AtomicReference<Throwable>();
+        final var terminalClosed = new AtomicBoolean();
+        final var logger = Logger.getLogger("io.yupiik");
+        final var handlers = logger.getHandlers();
+        final var useParentHandlers = logger.getUseParentHandlers();
+        backend.onClose(() -> terminalClosed.set(true));
+        try (final var scheduler = failingPollerScheduler(startupFailure, null);
+                final var shells = container.lookup(ShellRegistry.class);
+                final var tabs = container.lookup(TabManager.class)) {
+            final var command = newUiCommand(
+                    container,
+                    deps,
+                    new TuiCommand.TuiConf("", "", KeyBindingPreset.STANDARD, true, "dark"),
+                    null,
+                    scheduler);
+            uiThread = new Thread(
+                    () -> {
+                        try {
+                            command.run();
+                        } catch (final Throwable error) {
+                            failure.set(error);
+                        }
+                    },
+                    "tui-poller-initialization-failure");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            uiThread.join(TIMEOUT_MS);
+
+            assertFalse(uiThread.isAlive(), "initialization failure must not leave the UI running");
+            assertSame(startupFailure, failure.get());
+            assertNotNull(tuiRef.get(), "the terminal must have been acquired before the failure");
+            assertTrue(terminalClosed.get(), "initialization failure must release the acquired terminal");
+            assertTrue(
+                    shells.instance().sessions().isEmpty(), "initialization failure must unregister the tab's shell");
+            assertTrue(tabs.instance().isEmpty(), "initialization failure must dispose the acquired tab");
+            assertArrayEquals(handlers, logger.getHandlers());
+            assertEquals(useParentHandlers, logger.getUseParentHandlers());
+            assertFalse(deps.executor().isShutdown());
+            assertEquals(
+                    "still usable", deps.executor().submit(() -> "still usable").get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private ScheduledExecutorService failingPollerScheduler(
+            final RuntimeException startupFailure, final RuntimeException cleanupFailure) {
+        return new ScheduledThreadPoolExecutor(1) {
+            @Override
+            public ScheduledFuture<?> scheduleWithFixedDelay(
+                    final Runnable command, final long initialDelay, final long delay, final TimeUnit unit) {
+                if (startupFailure != null) {
+                    throw startupFailure;
+                }
+                return new FailingPollTask(cleanupFailure);
+            }
+        };
+    }
+
+    private static final class FailingPollTask extends FutureTask<Void> implements ScheduledFuture<Void> {
+        private final RuntimeException failure;
+
+        private FailingPollTask(final RuntimeException failure) {
+            super(() -> null);
+            this.failure = failure;
+        }
+
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) {
+            throw failure;
+        }
+
+        @Override
+        public long getDelay(final TimeUnit unit) {
+            return 0;
+        }
+
+        @Override
+        public int compareTo(final Delayed other) {
+            return Long.compare(getDelay(TimeUnit.NANOSECONDS), other.getDelay(TimeUnit.NANOSECONDS));
         }
     }
 
@@ -644,18 +817,50 @@ class TuiCommandHeadlessTest {
 
     @Test
     void idleTicksAreSkippedButHeartbeatAndMutationsStillRepaint() throws Exception {
-        // dedicated container with a shortened safety repaint (120ms) so the test observes the
-        // idle-skip and the heartbeat while staying well under half a second
-        try (final var isolated = bootContainer(Map.of("yca.tui.heartbeatMillis", "120"))) {
+        // Advance only the heartbeat clock: host scheduling delays must not turn an idle
+        // observation into a legitimate heartbeat render during a concurrent build.
+        final var millis = new AtomicLong(1000);
+        uiClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(final ZoneId zone) {
+                return Clock.fixed(instant(), zone);
+            }
+
+            @Override
+            public Instant instant() {
+                return Instant.ofEpochMilli(millis.get());
+            }
+        };
+        try (final var pollerScheduler = Executors.newSingleThreadScheduledExecutor();
+                final var isolated = bootContainer(Map.of("yca.tui.heartbeatMillis", "120"))) {
             final var isolatedDeps = lookupDeps(isolated);
             assertEquals(120, isolatedDeps.tuiConfiguration().heartbeatMillis());
-            final var command = newUiCommand(isolated, isolatedDeps);
+            final var command = newUiCommand(
+                    isolated,
+                    isolatedDeps,
+                    new TuiCommand.TuiConf("", "", KeyBindingPreset.STANDARD, true, "dark"),
+                    null,
+                    pollerScheduler);
 
             uiThread = new Thread(command::run, "tui-headless-heartbeat");
             uiThread.setDaemon(true);
             uiThread.start();
             awaitTui();
             awaitText("yca coding agent");
+            // The first branch poll can queue a dirty action even when its value was already
+            // visible in the first frame. Terminal silence alone cannot settle that no-op paint.
+            // Fence the initial poll on its own executor, then acknowledge a setup repaint after
+            // its queued mutation. Resize events, unlike ticks, retain FIFO order with runLater.
+            pollerScheduler.submit(() -> {}).get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            tuiRef.get().dispatch(ResizeEvent.of(HeadlessBackend.WIDTH, HeadlessBackend.HEIGHT));
+            final var startupPainted = new CompletableFuture<Void>();
+            tuiRef.get().runLater(() -> startupPainted.complete(null));
+            startupPainted.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
             drainFrames();
 
             // idle: no render cycle, no terminal write while the screen cannot change
@@ -663,6 +868,7 @@ class TuiCommandHeadlessTest {
             assertFalse(backend.awaitFrame(50), "an idle tick must not repaint the frame");
             assertEquals(baseCycles, renderCycles.get(), "an idle tick must not run a render cycle");
             // ...until the safety heartbeat forces a render cycle even though the frame is a no-op
+            millis.addAndGet(120);
             awaitRenderCycle(baseCycles, 200);
             // a no-op heartbeat frame diffed away by TamboUI: still no terminal write
             assertFalse(backend.awaitFrame(30), "a no-op heartbeat must not write to the terminal");
@@ -739,6 +945,15 @@ class TuiCommandHeadlessTest {
             final TuiDeps d,
             final TuiCommand.TuiConf conf,
             final SlashRegistry recordingRegistry) {
+        return newUiCommand(container, d, conf, recordingRegistry, null);
+    }
+
+    private TuiCommand newUiCommand(
+            final RuntimeContainer container,
+            final TuiDeps d,
+            final TuiCommand.TuiConf conf,
+            final SlashRegistry recordingRegistry,
+            final ScheduledExecutorService pollerScheduler) {
         // share the container-managed instances with the SlashRegistry so "/tabs"
         // dispatched through it mutates the same TabManager the TUI renders from
         try (final var tabManagerInstance = container.lookup(TabManager.class);
@@ -751,11 +966,9 @@ class TuiCommandHeadlessTest {
                 final var autoLogConfigurer = container.lookup(AutoLogConfigurer.class)) {
             final var tabManager = tabManagerInstance.instance();
             final var tuiSlashCommands = slashCommandsInstance.instance();
-            // a fresh executor per run: TuiCommand.run() shuts the executor down when the TUI
-            // quits, and the container-managed ExecutorService bean is also used by the
-            // agent beans (TurnRunner, ChatClient...). Passing a dedicated one lets every test
-            // reuse the shared @BeforeAll container without poisoning the other tests.
-            final var runExecutor = Executors.newVirtualThreadPerTaskExecutor();
+            // A command borrows the application's executor; exiting one TUI must not disable
+            // the other application services or a later TUI run.
+            final var runExecutor = d.executor();
             return new TuiCommand(
                     conf,
                     d.tuiConfiguration(),
@@ -781,7 +994,7 @@ class TuiCommandHeadlessTest {
                     headlessFactory(),
                     tuiSlashCommands,
                     recordingRegistry == null ? slashRegistry.instance() : recordingRegistry,
-                    Clock.systemUTC(),
+                    uiClock,
                     new AskUserCardRenderer(new AskUserAnswersFormatter(formatMapper)),
                     new ToolOutputFormat(formatMapper),
                     new BtwAnswerer(
@@ -803,7 +1016,7 @@ class TuiCommandHeadlessTest {
                     tabManager,
                     new SubagentRegistry(d.configuration(), d.providerManager()),
                     new ScrollService(d.tuiConfiguration()),
-                    scheduler.instance(),
+                    pollerScheduler == null ? scheduler.instance() : pollerScheduler,
                     formatMapper,
                     null);
         }
@@ -913,6 +1126,8 @@ class TuiCommandHeadlessTest {
         final var sessionId = "sinitialresume";
         deps.sessionStore().append(sessionId, SessionEntry.of(1, "user", "already asked", null, null));
         deps.sessionStore().append(sessionId, SessionEntry.of(2, "assistant", "already answered", null, null));
+        final var preview = deps.sessionStore().path(sessionId).getParent().resolve("preview.html");
+        Files.writeString(preview, "keep on resume");
         final var requestsBefore = llm.requests().size();
         // `continue` is a resume alias by default (yca.resumeAliases): the turn restarts the
         // loop on the persisted history, so it reaches the model without any new user message
@@ -940,6 +1155,7 @@ class TuiCommandHeadlessTest {
                         .noneMatch(
                                 e -> "user".equals(e.role()) && "continue".contentEquals(String.valueOf(e.content()))),
                 "a resume turn must not persist the alias as a user message");
+        assertEquals("keep on resume", Files.readString(preview));
 
         tuiRef.get().dispatch(KeyEvent.ofChar('c', KeyModifiers.CTRL));
         uiThread.join(TIMEOUT_MS);
@@ -947,6 +1163,10 @@ class TuiCommandHeadlessTest {
 
     @Test
     void initialPromptListIsSubmittedInOrder() throws Exception {
+        final var id = "sinitialordered";
+        deps.sessionStore().append(id, SessionEntry.of(1, "user", "existing session", null, null));
+        final var preview = deps.sessionStore().path(id).getParent().resolve("preview.html");
+        Files.writeString(preview, "remove on accepted prompt");
         final var requestsBefore = llm.requests().size();
         // two prompts: the first one starts a turn and the second one waits for that turn
         // to end, so they are two turns and not one merged type-ahead turn
@@ -954,7 +1174,7 @@ class TuiCommandHeadlessTest {
                 container,
                 deps,
                 new TuiCommand.TuiConf(
-                        "",
+                        id,
                         "",
                         KeyBindingPreset.STANDARD,
                         true,
@@ -969,6 +1189,7 @@ class TuiCommandHeadlessTest {
         awaitTui();
         awaitText("injected second");
         awaitText("ready");
+        assertFalse(Files.exists(preview));
 
         final var sent = List.copyOf(
                 llm.requests().subList(requestsBefore, llm.requests().size()));

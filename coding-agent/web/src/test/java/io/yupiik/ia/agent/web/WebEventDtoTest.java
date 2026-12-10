@@ -32,6 +32,17 @@ import org.junit.jupiter.api.io.TempDir;
 /** Mapping of the tool lifecycle events to the flat SSE DTO the browser consumes. */
 class WebEventDtoTest {
     @Test
+    void titleChangeCarriesSessionAndTitleWithoutTranscriptPayload() {
+        final var dto = WebEventDto.of(new AgentEvent.TitleChanged("Generated title", "s", eventWorkdir));
+        assertEquals("title-changed", dto.type());
+        assertEquals("s", dto.sessionId());
+        assertEquals("Generated title", dto.message());
+        assertNull(dto.subagentId());
+        assertNull(dto.subagentName());
+        assertEquals(Map.of(), dto.data());
+    }
+
+    @Test
     void diagnosticUsesDedicatedDisplayPayload() {
         final var dto = WebEventDto.of(new AgentEvent.ToolDiagnostic(
                 "mcp_example", "private failure", 42, "s", "child", "Worker", eventWorkdir));
@@ -145,6 +156,19 @@ class WebEventDtoTest {
         assertEquals("sub-1", completed.data().get("subagentId"));
         assertEquals("child", completed.data().get("subagentName"));
         assertEquals("gpt-5.5", completed.data().get("model"), "the effective model must ride the payload");
+    }
+
+    @Test
+    void invocationMarkerCarriesVersionAndResumabilityWithoutFailureFlags() {
+        final var dto = WebEventDto.of(new AgentEvent.SubagentInvocationChanged(
+                "budget_exhausted", 2, true, "partial", "s1", "child", "Worker", eventWorkdir));
+        assertEquals("subagent-invocation-changed", dto.type());
+        assertEquals("child", dto.subagentId());
+        assertEquals("partial", dto.message());
+        assertEquals("budget_exhausted", dto.data().get("state"));
+        assertEquals(2L, dto.data().get("invocation"));
+        assertEquals(true, dto.data().get("resumable"));
+        assertNull(dto.data().get("success"));
     }
 
     @Test

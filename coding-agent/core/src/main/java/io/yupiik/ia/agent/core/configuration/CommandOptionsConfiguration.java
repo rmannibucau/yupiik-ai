@@ -26,8 +26,8 @@ public record CommandOptionsConfiguration(
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Tokens of this option set, comma separated (eg. `git,status` for a command start or `-i,--in-place` for excluded options)."
-                                + " Entries containing spaces are split on whitespace too, so `git status` and `git,status` are equivalent.")
+                        "Tokens to match, such as `git,status` for a command prefix or `-i,--in-place` for excluded options. Entries "
+                                + "with spaces are split into tokens too, so `git status` and `git,status` are equivalent. Defaults to no tokens.")
         List<String> options) {
     private static final Pattern OPTION_SEPARATOR = Pattern.compile("[,\\s]+");
 

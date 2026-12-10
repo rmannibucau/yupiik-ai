@@ -1,0 +1,364 @@
+= Bestie implementation status
+
+Bestie combines an interactive assistant with reusable custom tasks, a background controller, reports and owner management.
+This distribution composes shared bootstrap, canonical knowledge, bounded learning, coordinator, worker, report and management services through Fusion.
+Start with xref:custom-tasks.adoc[creating, running and following custom tasks].
+Product-wide production qualification remains incomplete.
+It is not a dependency of ordinary YCA, whose scratch selection remains unchanged.
+
+== Execution architecture
+
+Bestie is the long-running controller; an admitted agent task runs through a child YCA runtime, not a separate agent engine.
+The controller owns durable task and schedule state, finite attempt counts, concurrency, workspace bindings, cumulative LLM reservations, controlled artifact storage and retention.
+Workers use the existing portable YCA sandbox abstraction, including Bubblewrap on the qualified Linux command path.
+There is no second outer worker sandbox or mandatory additional kernel-wide containment layer.
+The controller tracks the processes it launches and combines their exit with authenticated runtime cleanup receipts before releasing live ownership.
+Missing cleanup, surviving owned resources or uncertain external effects remain visible rather than becoming successful completion merely because a process exited.
+Recovery preserves the logical task's original budget and deadline and retries only within its persisted attempt ceiling and safe effect disposition.
+Persistent workspaces and unpublished changes are preserved; temporary cleanup is limited to controller-owned scopes no longer in use.
+Controlled-content limits are not an assertion of a hard filesystem quota for arbitrary builds; unsupported backend resource limits are reported explicitly.
+
+== Implementation and verification
+
+See xref:release-matrix.adoc[the consolidated A-F requirement-to-test and 40-scenario release matrix] for current evidence identities, platform boundaries and outstanding joined gates.
+The full release remains blocked; passing isolated components does not establish full-scope qualification.
+The xref:qualification-closure-plan.adoc[2026-11-30 closure plan] proposes controller-owned hourly/daily learning batches for paid and free providers, a shared opt-in `extensions/git-proxy` embedded independently by Bestie and the GitHub bot, and the remaining active-service, joined privacy/recovery/frontend and inline-image native report acceptance gates.
+It also specifies a Bestie-global encrypted secret catalog with write-only owner management, masked previews and `${secrets.NAME}` task-environment completion; Bestie's proxy runs inside the controller with task-lifetime scopes, not as a separate service.
+Encrypted secret management, task-environment references with name completion and the embedded Git proxy are implemented; their remaining runtime and operational qualification is tracked separately in the release matrix.
+
+Use xref:custom-tasks.adoc[the custom-task workflow], xref:onboarding.adoc[model-free onboarding and troubleshooting] and the xref:pr-maintenance.adoc[owner-reviewable PR maintenance procedure] without treating them as activation or qualification.
+For deployment, follow xref:service-lifecycle.adoc[systemd installation and data-preserving replacement].
+The xref:configuration-fingerprints.adoc[cross-process configuration fingerprint boundary] explains stable identities and fail-closed handling of older pins and reviewed grants.
+The xref:free-provider-policy.adoc[explicit free-provider worker policy] explains reusable owner-wide route trust without disabling execution safeguards or claiming hard token accounting.
+
+See xref:coordinator.adoc[coordinator integration], xref:artifacts.adoc[reports, inbox and diagnostics], xref:browser-qualification.adoc[focused real Firefox qualification], and xref:service.adoc[service activation boundaries].
+See xref:native-worker-launch.adoc[same-artifact worker launch] and xref:native-task-transport.adoc[the separately exercised native single-attempt transport fixture]; neither establishes complete native worker/provider qualification.
+The versioned held-out corpus and explicitly unqualified scripted scoring checks are described in xref:utility-qualification.adoc[learning utility qualification].
+The exact controlled-copy boundary and pending transcript cleanup are described in xref:privacy-purge.adoc[privacy purge status].
+
+== Bootstrap and configuration
+
+Bestie uses declarative Fusion configuration and startup observers, with an application-scoped highest-priority constraint source shared by registration and consumers.
+It leaves ordinary YCA configuration-source registration intact; it does not replace Fusion's `Configuration` bean or create a nested container.
+Configuration parsing and HTTP/CLI serialization borrow the container-owned Fusion `JsonMapper`; typed request models use generated `@JsonModel` codecs.
+The configuration envelope still rejects duplicate keys, nulls, excessive nesting and oversized input before accepting decoded values.
+The configuration source registers a class-proxied JSON loader without constructing its injected mapper during `ConfigurationRegistration`.
+Only the first eligible application-setting read invokes that loader after configuration construction; framework keys and mandatory constraints do not read JSON.
+Bestie explicitly installs shared stdio control at startup, while ordinary YCA retains registration-time installation.
+Each container retains ownership of its mapper and stream lifecycle.
+
+The pre-overlay profile is immutable and container-local, and duplicate registration is rejected.
+Mandatory constraints disable core YCA memory and extraction, project-local configuration, automatic logging takeover, session startup cleanup and implicit interactive provider login, and restrict skill roots to the Bestie home.
+Invocation, base and overlay values cannot relax those constraints.
+The worker additionally masks telemetry credentials and collector addresses and disables exporters.
+Startup validates the bound isolation settings before initializing private scratch, without starting a foreground conversation, worker, coordinator or provider login.
+Resource-owning stop listeners remain active and close only the resources they own.
+
+Serialization-only fixtures filter discovery to codecs, the mapper, configuration infrastructure and explicit fixture overrides, and reject lifecycle listeners.
+They do not enumerate modules or construct generated bindings.
+Those fixtures close mapper handles before containers and owned output streams last; partial-construction cleanup failures are suppressed on the original failure.
+Foreground exchanges retain restricted collaborators and private transport ownership, and transport sharing must not weaken shutdown or positive termination verification.
+It captures the ordinary base home and configuration file first, then selects `<base-home>/bestie` or the trusted `yca.bestie.home` override.
+The base is never confused with the optional Bestie overlay and is never rewritten by overlay edits.
+Provider settings retain the YCA schema.
+Only declared typed objects merge by presence, lists replace, providers merge by stable ID, and Bestie definition-map entries replace completely.
+Explicit inherited-removal markers and reset-to-inherited edits are supported.
+Nulls, duplicate JSON keys/provider IDs, normalized property aliases, unknown bootstrap Bestie properties, and selected dangling references are rejected.
+Configuration and definition validation do not themselves admit a task, authorize spending, qualify a route or activate an automation.
+
+`BestieConfigurationService` provides immutable resolutions, conservative redacted snapshots, origin files, source hashes and revision-checked overlay imports/property edits.
+Imports use a stable OS-backed writer lock, private temporary files, atomic replacement and filesystem flushing.
+Cooperating writers get compare-and-set semantics; arbitrary text editors still have a residual check-to-rename race.
+Invalid files fail each new resolution instead of returning stale successful settings.
+Existing bootstrap configurations remain pinned until a new runtime is constructed.
+The foreground project-resolution hook admits only a small ordinary presentation/model-field allowlist and rejects trusted-policy overrides, including provider helpers/credentials, storage, permissions, hooks, MCP, sandbox and Bestie settings.
+No project file is evaluated during background/bootstrap inspection.
+Relative scratch paths resolve against the defining file; other runtime path integrations still need their schema-specific consumers to use the origin-aware resolver.
+
+A bare launch, `help`, `--help`, and `bestie --help` use Fusion's standard usage behavior with the model-free command catalog.
+`bestie configuration`, `bestie activity`, `bestie config export`, `bestie config import`, `bestie tasks list`, `bestie automation preview`, `bestie inbox list`, `bestie inbox acknowledge`, and `bestie runs list` are the implemented product commands here.
+`bestie configuration` prints validated redacted configuration and explicitly reports that the runtime is not integrated.
+`bestie activity` reads bounded storage/JVM telemetry; unavailable coordinator counts are unknown, not fabricated zeros.
+The same read-only activity service is available through `bestie tui` with `/management activity`.
+Bundled dependency command descriptors remain discoverable; their presence does not grant foreground or task authority.
+There is no blanket dependency-listener filter: each listener follows its own typed startup gate, and Bestie explicitly retains private scratch startup.
+`bestie controller` explicitly performs a bounded controller iteration and `bestie serve` explicitly owns its serving lifecycle; inspection never starts either.
+`bestie cli` provides the trusted foreground entry with no tools by default, while `bestie learning status`, `bestie learning consent` and `bestie learn` separate observation, explicit expiring authorization and bounded assessment.
+`bestie tui` uses the shared full-screen terminal through trusted Bestie foreground attachments; see xref:tui.adoc[the terminal guide].
+Enter submits the human's current text, and `/send <human prompt>` is also supported.
+Use `/manage [page]` or `/management [page]` to inspect management and `/quit` to leave; startup, navigation and quit do not dispatch.
+The terminal accepts `--resume`, `--project`, `--working-dir`, `--provider`, `--model` and the trusted persona-only `--profile`, uses the existing foreground authority, and retains the same canonical pin across sends without historical prompt replay.
+Changed settings require leaving and reopening; failed transport drainage preserves ownership debt and is not automatically retried.
+The foreground entry defaults to no tools; explicit trusted ceilings can separately admit the bounded local PLAN/BUILD and child-control subsets through mandatory narrowed sandboxing.
+Persona profiles do not grant tools or change routes, and hooks remain excluded.
+Synchronous context compaction is enabled by default and uses the same pinned provider and model as the turn; workers charge summary requests to the same run budget as ordinary requests.
+The trusted YCA configuration can disable automatic compaction or select local-only `no_llm` compaction.
+Recorded synthetic tests cover local read/write/edit/patch, root/nested child accounting, source evidence, revocation and failed-closure debt; this is not unrestricted builtin/integration parity or live-route qualification.
+The child source boundaries retain the same private-home admission gate at every nesting depth; a completed control tool does not prove child termination.
+See xref:foreground-integration.adoc[foreground integration] and xref:release-matrix.adoc[the precise current evidence and remaining BTW/frontend gates].
+Cooperating configuration writes and final tool/provider admissions share the private-home gate: a completed revocation fences later admissions, while an already admitted synchronous invocation may finish.
+`bestie backup list`, `bestie backup create` and `bestie backup repair` operate on controlled journal references, not arbitrary filesystem paths or journal rollback.
+
+`bestie tasks list` reads bounded, deterministically sorted task/automation summaries from the current resolved configuration through the shared `BestieDefinitions` service.
+It excludes prompts, workspace paths, input values and credential bindings and identifies the output as definitions, not admission or execution status.
+`bestie automation preview --id <id> [--after <ISO-8601 instant>] [--count <1-100>]` uses the existing pure calendar calculator, defaults to five occurrences after the current instant, and also supports disabled definitions.
+Its output is explicitly hypothetical: it does not persist an activation anchor, evaluate missed work, acquire a coordinator lock, or activate a schedule.
+Both commands refresh the configuration revision on every read without constructing a worker or model client.
+Command configuration roots follow the command paths, for example `bestie.automation.preview`.
+Fusion accepts short local options such as `--count` and their fully prefixed forms such as `--bestie-automation-preview-count`.
+
+`bestie runs list` reads the last committed, redacted coordinator projection without acquiring controller ownership or starting workers.
+Activity counts derived from that projection are marked `last-recorded`; they are not heartbeat, readiness, termination or permission-to-restart evidence.
+An absent or unreadable projection remains unavailable rather than falling back to old data or invented zero counts.
+
+`bestie inbox list --owner-id <owner> [--unread-only true] [--attention-only true]` reads bounded journal-backed inbox content without acknowledging it.
+The owner identifier selects a read marker; it is not an authentication credential, and these local commands rely on the private Bestie home boundary.
+`bestie inbox acknowledge --owner-id <owner> --id <item> --revision <presented-content-revision> --expected-journal-revision <revision> --transaction-id <stable-request-id>` acknowledges only the presented content revision.
+A delayed acknowledgment cannot mark newer content read or clear its attention requirement, and duplicate requests retain their original receipt.
+The inbox shares the profile's journal and effective retention ceiling; content is checked against the current runtime secret inventory before persistence and again before disclosure, without reversible placeholders or outbound-redaction exclusions.
+Listing may durably record non-content expiry fences so clock rollback or a later longer policy cannot revive observed expired items; it does not acknowledge content.
+The returned journal revision is sampled before listing and remains conservative if expiry fencing advances the journal during the read.
+This does not identify every unknown or encoded secret or activate a coordinator merely by listing its inbox.
+
+== Paired local management
+
+`bestie management [--host 127.0.0.1] [--port 6061]` explicitly starts the loopback-only management listener.
+The initialized Bestie home must be private and owned by the current user.
+The command prints a short-lived, single-use pairing credential to the local control terminal, not a URL or a persisted log.
+The browser exchanges that credential for an in-memory bearer capability; the `local-owner` read-marker identity is not a credential.
+To edit configuration, start management with `--allow-configuration true` and pair using the separate Configuration credential printed in the terminal.
+The Configuration tab offers Guided controls and a JSON editor for the same revision-bound draft.
+Guided starts in Bestie settings, which apply only to Bestie.
+Open the advanced section to view or edit shared defaults, when writable.
+In **AI provider and spending**, connect an AI provider using its HTTPS address, choose a model, give a model a shortcut name, or decide whether Bestie should check spending.
+To edit a named provider's model or a learning source's data policy, select a writable layer that already contains that provider or source.
+In **Learning from your files**, choose the AI provider and model, decide whether to review suggestions first, and add files or folders using existing data-sharing rules.
+For supported connections, limit how often learning can call a model with no per-request charge, or set aside a dollar amount per request, run, and day for a model that charges per use.
+Guided changes are staged on top of the JSON draft, so they are not reflected in the JSON editor before saving.
+Preview to review the target files, the proposed effective values, and learning eligibility without reading JSON, then explicitly confirm Save.
+An external edit requires reloading the draft.
+An inherited base is read-only unless `yca.configuration.json` explicitly selects `<bestie-home>/base-configuration.json`; the overlay is `<bestie-home>/configuration.json`.
+Leave redaction placeholders at their original locations to preserve their values; edit redacted credentials locally rather than sending them to the browser.
+Provider credentials, headers and helpers, endpoints, token caps, and concurrency are not changed when choosing a provider or editing Bestie's spending policy.
+Ignoring the Bestie cost budget is not a declaration that the provider is free and does not change routing or authorization.
+Use the advanced file editor or local configuration for custom connections, new data-sharing rules, and independently qualified token-and-price policies.
+Save does not restart Bestie or grant learning consent; restart manually for settings that are read at startup.
+Exact listener Host and Origin validation applies before endpoint dispatch, including unauthenticated and unmatched routes.
+Only Bestie pairing, management, explicit foreground and UI endpoints are installed; ordinary YCA RPC, sessions and SSE are not exposed by this listener.
+The paired Conversation page dispatches only an explicit human send through the same foreground authority as `bestie cli`.
+Opening the page, reading a receipt or inspecting management never constructs a conversation runtime or calls a model.
+Each web send durably claims its request ID before dispatch, binds all submitted arguments, and preserves uncertain results without replay after restart or a lost response.
+Retry the identical ID and arguments; changing input under an existing request ID is rejected.
+The request cannot supply new tool, child, route or interactive-approval authority; any supported foreground capability must come from the shared trusted admission ceiling.
+The admitted provider/model is saved in the existing session preset and can be omitted when resuming; every restored route is checked against current owner configuration and source disclosure policy.
+Changing provider cannot accidentally inherit the previous provider's model, and unsupported stored preset fields fail explicitly rather than being silently discarded.
+The current composition supports explicit revision-bound owner configuration changes, coordinator controls and inbox acknowledgments using their shared durable authorities.
+Knowledge inspection is bounded and canonical and includes qualification, protected/stale/forgotten and expiry metadata.
+Its explicit `remember` action requires the authenticated owner, current consent, stable request identity, matching journal revisions and literal `text`, `scope`, configured `dataPolicy` name and exact `$provider/model` reference.
+The configured policy and actual destination identity are resolved locally; caller-supplied policy objects and unknown routes are rejected without constructing a model client.
+Configured secrets are rejected before durable intent and checked again before publication; current secret-bearing bodies are withheld from detail views.
+Identical retries consult durable intent/publication receipts rather than replaying a write, including concurrent requests and recovery after a lost response.
+Explicit protected knowledge remains usable with inferred learning Off and does not inherit routine history expiry; current disclosure restrictions and forget fences still apply.
+This action makes no inference call and grants no inferred-learning, review, import or forget authority.
+The separately consented `forget` action is now connected to the shared canonical management service in both management frontends.
+It binds owner identity, the exact item, both journal revisions and the complete request identity; payload additions and changed-argument replays are rejected.
+The management boundary joins canonical journal exclusions, registered dependent copies and report projection recovery before acknowledging supported cleanup.
+Creation-proven, positively closed owned foreground/task/child transcripts can use the controlled JSONL/gzip/backup redaction backend under the shared writer exclusion.
+Live, unknown, imported-aliased or unsupported copies keep the request pending, with an `incomplete` management result and no qualified completion receipt; imported YCA transcripts remain read-only.
+This does not establish provider-log deletion, erasure of externally saved exports, unregistered-copy cleanup or confirmed worker termination.
+Canonical publications retain non-content origin witnesses so deletion cannot make a stale document identity look unrelated on a later write.
+Pins, evidence-backed catalog items, source exposure registrations and learner response/assessment copies use journal dependency links for actual supplied context, including uncited inputs and no-change assessments.
+Independent billing and safety receipts are not content-deletion targets, and this lineage does not qualify unregistered projections or product-wide erasure.
+The shared service also provides explicit import, review and permanent source-revocation APIs; their complete frontend setup and product-wide invalidation remain integration work.
+Report and diagnostic observations use the shared services; an unconnected authenticated report viewer remains unavailable rather than being represented as operational.
+An explicitly started standalone viewer publishes only disposable private registration metadata; the owner page requires a fresh authenticated transport proof before exposing its exact report URL, as described in xref:viewer-location.adoc[viewer discovery].
+`bestie reports serve --management-origin http://127.0.0.1:6061` explicitly starts the separate report listener only when `yca.bestie.reports.http.enabled` is true.
+Supply the actual management origin, including its port and without a path; the viewer refuses to share that origin.
+Report serving uses the same canonical report store but separate, read-only `reports.read` capabilities; a management bearer does not authenticate the viewer.
+The viewer prints its own five-minute, single-use pairing credential to the local control terminal, never in a report URL.
+Pairing attempts are bounded, closing the listener revokes its in-memory capabilities, and stored HTTP enablement alone never binds a listener.
+Real HTTP tests verify shared publications, origin/authentication separation, response media types and access-time expiry.
+The focused headless Linux Firefox qualification passes production pairing, absent ordinary endpoints, opaque report rendering, the separate raw sandbox challenge, expiry/purge removal and volatile-authorization reload checks.
+Its controlled clocks and web-storage observations do not qualify other browsers/platforms, forensic disk erasure, externally saved copies or full worker report-output integration.
+The visible viewer polls availability metadata serially every two seconds without redownloading HTML and discards its controlled copy on deletion, authorization loss or a five-second unavailable poll.
+These component tests do not establish browser-wide deletion of copies already saved outside the application.
+SIGTERM closes the listener without activating a controller, learner or worker.
+
+The packaged UI and viewer use their own `META-INF/bestie/ui` classpath prefix.
+The frontend build writes only `target/bestie-ui`, which Maven includes before shading; `-Dskip.frontend=true` skips frontend generation, not inclusion of already generated files.
+Model-free fat-JAR and Linux native smoke coverage verifies packaged UI serving, pairing, authenticated shared task/inbox/Activity inspection and the absence of ordinary YCA RPC.
+This is not actual-browser isolation or full foreground chat qualification.
+
+== Daily task ceilings and storage observations
+
+Paid task admission requires an explicit `bestie.execution.dailyLimits` object containing `timezone`, `maxRequests`, `maxInputTokens` and `maxOutputTokens`.
+The home-wide task policy is pinned before worker authority is resolved and shares the coordinator's journal-backed logical-run ledger.
+Reservations enforce both ceilings atomically before dispatch; uncertain usage remains charged across restarts and day rollover, and clock rollback cannot reopen an earlier allowance.
+The pinned policy is immutable through this API; changing its timezone or ceilings is rejected rather than silently resetting accounting.
+These are request/token ceilings, not a qualified monetary spending limit or a per-external-effect cap.
+Learning retains its separate spending authority and accounting.
+
+Management Activity now samples fixed home-owned `state`, `sessions`, `artifacts`, `reports` and `workspaces` paths without following symlinks.
+The read is bounded by entry count, depth and elapsed time and distinguishes measured, partial and unavailable observations.
+Shared journal blobs are counted once under physical state, not attributed repeatedly to every logical reference.
+Scratch outside the home, reclaimable bytes and protected bytes remain unknown unless supplied by their owning accounting service.
+No scan proves process termination, starts cleanup or deletes reusable workspaces.
+
+The explicitly owned controller runs model-free run-content, report and controlled-backup retention before dispatching new work, at most once per successful minute in that controller process.
+Newly separated run summaries/checkpoints can be physically reclaimed under committed terminal-age metadata and revision-bound holds; historical mixed snapshots remain protected, as described in xref:run-retention.adoc[run-content retention].
+Restart may repeat this idempotent sweep; a failed sweep is not acknowledged or hidden as successful learning and prevents that iteration from dispatching new work.
+Report bytes expire independently of pins or unresolved effects; independent safety/accounting receipts remain untouched.
+Report access and publication re-read the trusted retention ceiling, so lowering the current ceiling can shorten existing reports and an observed expiry cannot be reversed by clock rollback or raising the ceiling.
+Diagnostic publication and inspection also use the current trusted diagnostics retention ceiling, capped by the original admitted expiry.
+An observed diagnostic expiry records only a durable event-identity fence, so clock rollback, service recreation or a later policy increase cannot expose it again.
+Routine diagnostic deletion still requires the owner's pin/unresolved-safety predicate; held bytes remain protected but unavailable through ordinary diagnostic listing, and explicit privacy purge remains separate.
+Run-to-inbox delivery checks current inbox retention before unchanged replay as well as changed publication, durably fencing observed shortened-policy expiry without changing coordinator state or acknowledgments.
+An excluded run-content identity or committed run-content redaction also suppresses first delivery; surviving safety-only run metadata does not authorize a new inbox copy after purge.
+Backup cleanup uses storage-owned committed timestamps and current owner policy, deleting at most 128 selected blobs per iteration.
+Other journal content is conservatively protected until its owner supplies trusted eligibility and pin/safety metadata; this does not yet implement complete session, run, inbox or diagnostic retention.
+
+== Packaging
+
+The POM attaches `coding-agent-bestie-<version>-fatjar.jar` using the existing Fusion `CliLauncher`, service merging and the same Fusion documentation/schema/OpenRPC transformers as YCA.
+It includes shared TUI/web dependencies and frontend resources; dependency commands remain filtered, while Bestie commands use explicit product runtime wiring.
+The optional `native` profile uses the same Arthur-managed toolchain approach as YCA and writes `target/bestie`.
+A missing `native-image` on `PATH` is not evidence that this build path is unavailable.
+Linux native image generation and model-free management startup have been exercised with Arthur.
+This does not qualify native paid-worker execution, actual-browser behavior, other platforms or power-loss durability.
+Worker launch prerequisites are resolved only at explicit launch; JVM execution requires its qualified Java/classpath inputs and native launch requires verified current-executable identity.
+Neither path chooses a host-execution fallback when evidence is missing, and launcher availability does not authorize provider transmission.
+There is no additional main class and no automatic image build, download or service activation.
+The packaged distribution manifest states the unavailable capabilities explicitly.
+No installable service unit is shipped without an implemented coordinator command.
+
+== Scratch
+
+The Fusion startup listener creates `yca.bestie.execution.tempRoot` (default `/tmp/yca-work-bestie`) if absent, with POSIX mode `0700`.
+Existing directories must already have the current user's ownership, mode `0700`, and a canonical non-symlink path.
+Missing custom parent directories are created privately as well.
+Unsafe paths, aliases of `/tmp/yca-work`, unsupported filesystems, and provisioning errors fail startup without repairing permissions or choosing a fallback root.
+The setting comes from trusted bootstrap configuration, including the Bestie overlay; project-controlled settings are not admitted.
+
+`BestieScratch.createSandbox(...)` creates a fresh scope before constructing `SessionSandbox`, so `${tempdir}` expands to that scope, not the shared root.
+Each attempt or child that needs independent scratch must use a separate call; the existing borrowed subagent sandbox view is not a task isolation boundary.
+Explicit trusted filesystem grants can still widen access; this helper does not replace the planned task-policy intersection or narrow an explicit root grant.
+Do not grant the scratch root or its parent to workers.
+Neither scratch provisioning nor sandbox close automatically deletes attempt data; task termination and retention handling remain separate responsibilities.
+
+The existing CLI/TUI/web runtime factory is not redirected by this module.
+Bestie launch/runtime integration, full task isolation and JVM/native platform qualification remain to be completed; packaging configuration alone does not establish these capabilities.
+POSIX directory checks do not provide confinement against a hostile process running as the same OS user or remove filesystem check-to-use races.
+
+Surefire overrides `yca.bestie.execution.tempRoot` to `${project.build.directory}/bestie-work-dir-test`.
+The startup regression test exercises that actual property, while filesystem cases use JUnit-owned temporary directories.
+Default-binding tests do not start the scratch listener or create the production scratch tree.
+
+== Implemented domain components
+
+`BestieJournal` stores bounded checksummed frames with monotonic revisions, opaque transaction identities and content hashes.
+Immutable content is installed and synchronized before a referencing commit is flushed.
+Cross-process OS writer locks, strict revision checks and exact idempotency coordinate committed changes.
+Purge records durable exclusions before deletion and records completion after namespace synchronization; interrupted purge resumes before reads validate references.
+Journal entries contain no retained content, and purged content cannot be read or restored by replaying an old transaction.
+Explicit journal checkpointing atomically replaces the active generation with a checksummed, bounded, lossless metadata checkpoint while preserving revisions, transaction receipts and purge exclusions.
+Appending resumes after the checkpoint, and corrupt or truncated committed checkpoints fail closed rather than being discarded as incomplete appends.
+Namespace-sync failure leaves the operation unacknowledged and recovery revalidates the selected generation before further use.
+Checkpointing does not erase safety receipts or make their recovery envelope unlimited; capacity exhaustion still stops affected writes.
+Controlled backups now have explicit private-owner CLI creation, listing and repair, with revision checks and current retention/exclusion enforcement.
+Repair restores only missing committed blob references under the current journal; it never rolls back safety receipts, restores excluded content or overwrites unexplained corruption.
+Automatic retention-driven generation maintenance and product-wide dependent purge orchestration still require production integration.
+Tests cover separate JVM writers, incomplete frames, corruption, stale revisions, unsafe paths and selected namespace failures, not a complete power-loss model or filesystem qualification.
+
+`RunBudgetLedger` uses that journal for cumulative invocation, request, token-envelope and tool-call reservations.
+Unknown requests retain their reservation across restart, midnight and continuation.
+Only complete trusted usage receipts settle reservations; this is accounting, not worker execution authority.
+The worker composition joins transport-boundary request reservations, leases, cancellation, generation fencing and conservative uncertain-usage settlement for its qualified route.
+Production worker admission pins home-wide daily request/input/output ceilings through the same ledger, using an immutable timezone and retaining unsettled reservations across day rollover.
+Changing that pinned policy is rejected rather than resetting prior consumption; these ceilings do not establish provider framing, billing or price qualification.
+
+`BestieController.tick()` explicitly joins one coordinator iteration to a bounded, fair batch of durable inbox delivery attempts.
+Delivery observes committed run state and has a separate result from execution; failure or a lost response does not rerun a worker, release claims, change acknowledgments or reset usage.
+Separate child-JVM regression coverage exercises completion, delivery failure and controller restart without contacting a provider.
+The controller remains caller-owned and does not start a scheduler or model activity during construction.
+
+The shared `ChatClient.forTask` prerequisite accepts explicit non-streaming completions routes with text and function-tool histories, bounded serialized payloads and no application retries, fallback, repair, catalog requests, redirects, dynamic headers or provider-specific payload overrides.
+Local HTTP regression tests cover reservation ordering, request limits, immutable transmitted payloads, function-call/result pairing, cancellation, error responses and conservative usage settlement.
+Streaming, structured-output and other provider routes remain deliberately rejected rather than treated as qualified worker execution.
+`WorkerDispatchBudget` retains the actual output ceiling per reservation, rejects ambiguous usage, and serializes settlement so duplicate receipts cannot settle twice.
+The worker-only factory accepts an explicit `BestieKnowledgeAdapter.BoundAccess` before constructing the prompt or runtime.
+The admitted run must name that immutable pin under `bestie.worker-knowledge.v1`, and its workspace and provider-configuration/model destination must match.
+Use `BestieWorkerSessionFactory.knowledgeDestination(providerId, providerDigest, model)` when resolving the trusted disclosure destination; a mutable provider alias alone is insufficient.
+The factory derives a fresh worker identity without protected-remember authority and supplies the same `CanonicalKnowledgeAccess.Selection` to the prompt and tool runtime.
+Pinned memory and skill bodies are included as canonical context, never loaded from ordinary project/user discovery.
+Revoked or purged snapshots stop further prompt construction and runtime-authorized provider/tool dispatch; settlement of already incurred usage remains permitted.
+Shared core also revalidates canonical authority before reusing cached memory/skill prompt content, launching tools, and starting subsequent model rounds.
+Canonical backends that cannot revalidate their retained snapshot fail closed at those boundaries.
+Model-free regression coverage runs a real worker `AgentLoop` with synthetic transport/accounting, without enabling structural indexing or contacting a provider.
+This is dispatch-boundary fencing, not retroactive erasure of transmitted content or proof that external effects stopped.
+Construction without bound knowledge fails preflight rather than selecting legacy memory.
+Production bootstrap now supplies the worker factory, fixed-pin admission authority and budget adapter, with explicit owner project/execution/data-policy bindings.
+The qualified tool subset is `read`, `glob` and `grep`; unsupported writes, shell activity and integrations remain rejected.
+The JVM route requires explicit retry-disable startup flags, and actual provider token/framing/pricing behavior still requires separately authorized qualification before paid task activation.
+
+The read-only management composition has bounded Activity observations of committed journal references, owner-specific unread inbox counts, and configured retention revisions.
+It accepts storage-accounting snapshots with explicit observation time and measured/partial/stale/unknown status, but does not invent physical byte counts from blob references.
+Missing or failed work/storage observations remain unknown or unavailable, not idle or zero capacity.
+Reading this management snapshot does not run the legacy filesystem scanner, acknowledge inbox items, prune expired reports, or activate a controller.
+
+Task/action/outcome records, bounded structural/reference validators, required/optional knowledge normalization, literal input validation and a pure schedule calculator are present.
+The calculator supports once, anchored interval, daily/weekday and strict five-field cron with timezone/DST identities and bounded catch-up evaluation.
+Calculating a due occurrence does not admit or execute it.
+The journal-backed coordinator/worker protocol, admission authority and qualified AgentLoop adapter are connected through production Fusion services and have model-free separate-process coverage.
+
+Knowledge components provide destination-bound conjunctive disclosure policies, dependency-manifest assessment identities, evidence-independence bookkeeping and a small journal-backed internal catalog.
+Low-risk source guidance can retain an honest unverified qualification; source counts are not a universal verification gate and model echoes do not become independent support.
+A stored assessment receipt does not itself restore stale knowledge.
+The bounded learner, expiring owner grant, real-session eligibility/exposure, fixed canonical pin and automatic/review/off publication components have shared production composition.
+Configuration and source eligibility alone are not spending consent; an eligible exact route also requires a current explicitly reviewed finite price envelope and grant.
+All real learner dispatch currently fails closed before client lookup or reservation because route-specific billable token and framing bounds are not qualified.
+Price qualification, consent and JVM retry-disable flags do not remove that independent blocker; scripted offline learning tests do not qualify real-provider transmission.
+Controller-driven idle assessment is conservative about active or unconfirmed foreground/worker ownership and never creates a second scheduler.
+Full child-session ingestion, management mutation coverage, dependent privacy purge and real-route learned utility remain incomplete.
+
+`RetentionRules` implements the default seven-day routine-history ceiling, shorter resource ages, protected live knowledge/setup/workspaces/imports/safety state, and the prohibition on extending report bytes through an evidence hold.
+It is a pure eligibility service, not an automatic file pruner or the full privacy-purge dependency traversal.
+
+== Full-scope integration remaining
+
+The implementation specification remains the complete release scope; the table does not defer or remove its requirements.
+No executable background task, paid learning run, or external publication is enabled by these foundations.
+
+[cols="1,4",options="header"]
+|===
+|Area |Remaining production integration
+|Runtime/configuration |Complete bounded BUILD and child/BTW execution, remaining schema consumers and journal-backed configuration mutation recovery; existing TUI/web conversation and persona-preset paths are integrated.
+|Knowledge/learning |Full child-session ingestion, explicit remember/import/slash and review UI actions, dependent privacy purge and real-route utility qualification.
+|Coordinator |Complete executable task capabilities and joined effect reconciliation/retention closure beyond the qualified paths; daily aggregate limits already use the home-wide ledger.
+|Execution |Broader admitted Git/write/shell/integration execution and its concrete credential/effect/termination qualification; existing narrowing and revocation components must not be mistaken for that full integration.
+|Reports |Complete joined native/report and product-wide purge qualification; worker report transport, expiring viewer content and the focused Linux Firefox isolation checks are implemented.
+|Both UIs |Complete task/configuration/knowledge/diagnostic/inbox/report views and actions, plus the live Activity/storage view driven by actual controller projections; shared hooks alone are not those views.
+|Distribution/service |Complete independently qualified native transport and joined full-scope browser/systemd gates; launcher construction, foreground composition and service lifecycle components are not substitutes for those gates.
+|===
+
+== Checks
+
+The focused Bestie suite can be run with:
+
+[source,shell]
+----
+mvn -pl coding-agent/extensions/bestie -am test -Dmaven.compiler.fork=true '-Dtest=**/bestie/**/*Test' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
+----
+
+Use the module's normal `package` lifecycle for the fat JAR.
+The current namespaced `bestie` subcommands have Fusion-launcher process coverage, including the independently packaged management entry.
+Task discovery/preview and inbox inspection/acknowledgment also have real Fusion-container and separate CLI-process coverage.
+Native image generation and management smoke have a separate explicit gate; full A-F end-to-end acceptance is not established by those checks.
+
+The joined JVM build, including upstream tests, compiler warnings-as-errors, formatting checks and fat-JAR packaging, can be run with:
+
+[source,shell]
+----
+mvn -o -pl coding-agent/extensions/bestie -am package -Dmaven.compiler.fork=true -Dskip.frontend=true
+----
+
+`skip.frontend` does not qualify the browser application; frontend/browser and native/systemd qualification remain separate checks.

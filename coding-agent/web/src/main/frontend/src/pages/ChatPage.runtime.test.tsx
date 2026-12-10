@@ -4,8 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebEvent } from '../api/useSessionStream';
+import { SubagentActivityBuffer, type ActivityAgent } from '../api/subagentActivity';
 
-const state = vi.hoisted(() => ({ events: [] as WebEvent[], busy: false, bootstrapped: true, queued: [] as string[], todos: [] as { content: string; status: string }[], metadata: {} as { permissionMode?: string; sandboxEnabled?: boolean } }));
+const state = vi.hoisted(() => ({ activityAgents: undefined as ActivityAgent[] | undefined, events: [] as WebEvent[], busy: false, bootstrapped: true, queued: [] as string[], todos: [] as { content: string; status: string }[], metadata: {} as { permissionMode?: string; sandboxEnabled?: boolean } }));
 const rpc = vi.hoisted(() => vi.fn(async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
   if (method === 'session.input') { return { disposition: 'accepted' }; }
   if (method === 'session.todos') { return state.todos; }
@@ -18,7 +19,7 @@ const rpc = vi.hoisted(() => vi.fn(async (method: string, params: Record<string,
 vi.mock('../api/rpc', () => ({ call: rpc, onServerRequest: () => () => {} }));
 vi.mock('../api/useSessionStream', async (importOriginal) => {
   const original = await importOriginal<typeof import('../api/useSessionStream')>();
-  return { ...original, useSessionStream: () => ({ events: state.events, connected: true,
+  return { ...original, useSessionStream: () => ({ events: state.events, activityAgents: state.activityAgents, connected: true,
     bootstrapped: state.bootstrapped, reconnecting: false, status: { ...original.foldStatus(state.events), busy: state.busy }, moreReplayExists: false, loadEarlier: () => {} }) };
 });
 import { ChatPage } from './ChatPage';
@@ -26,8 +27,8 @@ import { ChatPage } from './ChatPage';
 let host: HTMLDivElement;
 let root: Root;
 const event = (type: string, message: string, data?: Record<string, unknown>): WebEvent => ({ type, message, data, sessionId: 'test' });
-function render() {
-  act(() => root.render(<MemoryRouter><ChatPage activeSession="test" openSession={() => {}} windowBlocks={2} /></MemoryRouter>));
+function render(onTitleChange?: (id: string, title: string) => void) {
+  act(() => root.render(<MemoryRouter><ChatPage activeSession="test" openSession={() => {}} windowBlocks={2} onTitleChange={onTitleChange} /></MemoryRouter>));
 }
 function button(label: string) {
   const element = [...host.querySelectorAll('button')].find((entry) => entry.textContent?.trim() === label);
@@ -48,13 +49,168 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ width: 1024 } as DOMRect);
   Element.prototype.scrollIntoView = vi.fn();
-  rpc.mockClear(); state.events = []; state.busy = false; state.bootstrapped = true; state.queued = []; state.todos = [];
+  rpc.mockClear(); state.activityAgents = undefined; state.events = []; state.busy = false; state.bootstrapped = true; state.queued = []; state.todos = [];
   state.metadata = {};
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('mounted external-store chat integration', () => {
+  it('renders executing tools with ordinal first and distinct subagent sources only in the modal', async () => {
+    render(); await settle(); type('/executing-tools');
+    await act(async () => button('Send').click());
+    state.events = [event('transcript', '**Executing tools**\n\n'
+      + '| ordinal | source | tool | command |\n|---|---|---|---|\n'
+      + '| #7 | main | grep | grep |\n'
+      + '| #7 | subagent: tests [child-1] | bash | sleep 23 |\n'
+      + '| #7 | subagent: tests [child-2] | bash | sleep 24 |\n')];
+    render(); await settle();
+    const modal = host.querySelector('[role="dialog"][aria-label="Executing tools"]')!;
+    expect(modal).not.toBeNull();
+    expect([...modal.querySelectorAll('th')].map(cell => cell.textContent)).toEqual(['ordinal', 'source', 'tool', 'command']);
+    expect(modal.textContent).toContain('subagent: tests [child-1]');
+    expect(modal.textContent).toContain('subagent: tests [child-2]');
+    expect(modal.textContent).toContain('sleep 23');
+    await act(async () => modal.querySelector<HTMLButtonElement>('button[title="Close"]')!.click());
+    expect(host.textContent).not.toContain('sleep 23');
+  });
+
+  it('uses the latest session title without transcript noise or first-message fallback overwrites', async () => {
+    const onTitleChange = vi.fn();
+    state.events = [event('user', 'Opening request')];
+    render(onTitleChange); await settle();
+    expect(onTitleChange).toHaveBeenLastCalledWith('test', 'Opening request');
+
+    state.events = [...state.events, event('title-changed', 'Generated title')];
+    render(onTitleChange); await settle();
+    expect(onTitleChange).toHaveBeenLastCalledWith('test', 'Generated title');
+    expect(host.querySelector('.yca-chat-scroll')?.textContent ?? host.textContent).not.toContain('Generated title');
+
+    state.events = [...state.events, event('text-delta', 'Assistant response'),
+      { ...event('title-changed', 'Wrong session title'), sessionId: 'other' }];
+    render(onTitleChange); await settle();
+    expect(onTitleChange).toHaveBeenLastCalledWith('test', 'Generated title');
+
+    state.events = [...state.events, event('title-changed', 'Updated title')];
+    render(onTitleChange); await settle();
+    expect(onTitleChange).toHaveBeenLastCalledWith('test', 'Updated title');
+
+    // The title event may leave the bounded live window while the conversation continues.
+    state.events = [event('user', 'Opening request'), event('text-delta', 'Later response')];
+    render(onTitleChange); await settle();
+    expect(onTitleChange).toHaveBeenLastCalledWith('test', 'Updated title');
+  });
+
+  it.each(['fallback', 'live'])('applies thinking hide/show to recent subagent output without losing buffered text (%s)', async source => {
+    const buffer = new SubagentActivityBuffer();
+    const childEvents = [
+      { ...event('subagent-started', 'task'), subagentId: 'child' },
+      { ...event('text-delta', 'normal child output'), subagentId: 'child' },
+      { ...event('thinking-delta', 'private child reasoning'), subagentId: 'child' },
+    ];
+    childEvents.forEach(entry => buffer.accept(entry));
+    state.events = childEvents;
+    if (source === 'live') { state.activityAgents = buffer.snapshot(); state.events = []; }
+    const output = () => host.querySelector('section[aria-label="Active subagent recent output"] pre')?.textContent;
+    render(); await settle();
+    expect(output()).toBe('normal child output\nprivate child reasoning');
+    state.events = [...state.events, event('settings', '', { showThinking: false })];
+    render(); await settle();
+    expect(output()).toBe('normal child output');
+    expect(host.textContent).not.toContain('private child reasoning');
+    state.events = [...state.events, event('settings', '', { showThinking: true })];
+    render(); await settle();
+    expect(output()).toBe('normal child output\nprivate child reasoning');
+  });
+  it('uses the web slash switch without changing normal reports and applies authoritative session settings', async () => {
+    state.events = [
+      { ...event('subagent-started', 'task', { subagentName: 'Worker' }), subagentId: 'child' },
+      { ...event('text-delta', 'raw child feed'), subagentId: 'child' },
+    ];
+    render(); await settle();
+    expect(host.querySelector('section[aria-label="Active subagent recent output"] pre')?.textContent).toBe('raw child feed');
+    const selector = host.querySelector('select[aria-label="Subagent output"]') as HTMLSelectElement;
+    act(() => { selector.value = 'separate'; selector.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(rpc).toHaveBeenLastCalledWith('session.slash', { id: 'test', text: '/subagent-output separate' });
+    state.events = [...state.events, event('settings', '', { subagentOutputMode: 'separate', subagentActivityVisibleAgents: 10 })];
+    render(); await settle();
+    expect(host.querySelector('section[aria-label="Active subagent recent output"]')).toBeNull();
+    expect(host.textContent).toContain('raw child feed');
+    expect(selector.value).toBe('separate');
+    state.events = [...state.events,
+      { ...event('subagent-completed', '## Preserved report\n\n[Report link](https://example.test/report)', { success: true }), subagentId: 'child' },
+      event('settings', '', { subagentOutputMode: 'rolling', subagentActivityVisibleAgents: 0 }),
+    ];
+    render(); await settle();
+    expect(host.querySelector('section[aria-label="Active subagent recent output"]')).toBeNull();
+    expect(host.textContent).not.toContain('raw child feed');
+    expect(host.textContent).toContain('Preserved report');
+    expect(host.querySelector('a[href="https://example.test/report"]')).not.toBeNull();
+  });
+  it('renders the configured child header once alongside explicit name/state and Markdown summary', async () => {
+    state.events = [{ ...event('subagent-invocation-changed', '## Child report\n\n**Verified** result', {
+      state: 'budget_exhausted', invocation: 2, resumable: true, subagentName: 'Worker',
+      startedAt: 123, speakerLabel: 'Configured child header', model: 'child-model',
+    }), subagentId: 'child' }];
+    render(); await settle();
+    const labels = [...host.querySelectorAll('.yca-speaker-label')]
+      .filter((element) => element.textContent === 'Configured child header');
+    expect(labels).toHaveLength(1);
+    expect(host.textContent).toContain('Worker');
+    expect(host.textContent).toContain('budget exhausted');
+    expect(host.textContent).toContain('invocation 2, resumable');
+    expect(host.querySelector('h2')?.textContent).toBe('Child report');
+    expect(host.querySelector('strong')?.textContent).toBe('Verified');
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('reserves an opendiff tab before RPC and fills it from SSE without an app modal', async () => {
+    const child = { document: document.implementation.createHTMLDocument(), opener: window, closed: false, close: vi.fn() };
+    const open = vi.spyOn(window, 'open').mockImplementation(() => {
+      expect(rpc.mock.calls.filter(([method]) => method === 'session.input')).toHaveLength(0);
+      return child as unknown as Window;
+    });
+    await act(async () => render());
+    type('/opendiff');
+    await act(async () => button('Send').click());
+    expect(open).toHaveBeenCalledOnce();
+    expect(child.opener).toBeNull();
+    // RPC has settled but the same session must remain locked until its HTML arrives.
+    type('/opendiff');
+    await act(async () => button('Send').click());
+    expect(rpc.mock.calls.filter(([method]) => method === 'session.input')).toHaveLength(1);
+    state.events = [event('web-command', '', { command: 'opendiff', html: '<script>highlight()</script>', path: '/session/diff.html' })];
+    await act(async () => render());
+    expect(child.document.querySelector('iframe')?.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(child.document.querySelector('iframe')?.srcdoc).toContain('highlight()');
+    expect(host.querySelector('iframe, [role="dialog"]')).toBeNull();
+  });
+
+  it('offers an explicit Open diff button when the popup was blocked', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    await act(async () => render());
+    type('/opendiff');
+    await act(async () => button('Send').click());
+    state.events = [event('web-command', '', { command: 'opendiff', html: '<p>private diff</p>', path: '/session/diff.html' })];
+    await act(async () => render());
+    expect(host.textContent).toContain('Allow popups');
+    expect(host.textContent).not.toContain('private diff');
+    const child = { document: document.implementation.createHTMLDocument(), opener: window, closed: false, close: vi.fn() };
+    open.mockReturnValue(child as unknown as Window);
+    await act(async () => button('Open diff').click());
+    expect(child.document.querySelector('iframe')?.srcdoc).toBe('<p>private diff</p>');
+    expect(host.textContent).not.toContain('Allow popups');
+  });
+
+  it('does not reserve a tab for opendiff browser=false', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    await act(async () => render());
+    type('/opendiff browser=false');
+    await act(async () => button('Send').click());
+    expect(rpc).toHaveBeenCalledWith('session.input', { id: 'test', text: '/opendiff browser=false' });
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it('keeps applied diff layout independent of tool visibility without inferring changes from arguments', async () => {
     state.events = [
       event('tool-started', 'edit_file', { ordinal: 9, args: '{"path":"Demo.java","oldString":"requested","newString":"intent"}' }),

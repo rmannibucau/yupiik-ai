@@ -17,12 +17,13 @@ package io.yupiik.ia.agent.web;
 
 import io.yupiik.fusion.http.server.api.Request;
 import io.yupiik.fusion.http.server.api.Response;
+import java.net.URI;
 import java.util.Locale;
 
 /**
  * Shared Host/Origin validation for every web endpoint (JSON-RPC, SSE, static assets).
  *
- * <p>The server is a local agent control panel, so both checks are loopback-only:
+ * <p>The default policy accepts loopback and the explicitly configured bind host:
  * <ul>
  *   <li>{@link #isValidHost(String, String)} - the {@code Host} header must be a loopback form
  *       ({@code localhost}, {@code 127.0.0.1} or any {@code 127.x.x.x}, {@code ::1}, optionally
@@ -31,7 +32,8 @@ import java.util.Locale;
  *   <li>{@link #isValidOrigin(String)} - a present {@code Origin} header must be {@code null}
  *       (string, sent by some browsers on sandboxed origins), missing (curl, non-browser), or a
  *       loopback {@code http(s)://localhost|127.0.0.1|[::1][:port]}. A foreign origin would allow
- *       a hostile website to drive the local agent (CSRF), so it is rejected with 403.</li>
+ *       a hostile website to drive the local agent (CSRF), so it is rejected with 403.
+ *       An origin using the explicitly bound host is also accepted.</li>
  * </ul>
  */
 final class HttpOriginGuard {
@@ -44,7 +46,7 @@ final class HttpOriginGuard {
 
     /**
      * Rejects a request whose {@code Host} header is not loopback (or the explicitly bound host)
-     * and whose {@code Origin} header, when present, is not a loopback origin.
+     * or whose {@code Origin} header, when present, is neither allowed form nor literal null.
      *
      * @param request      the incoming request
      * @param boundHost    the host the server was told to bind to ({@code --host}), may be null/blank
@@ -56,7 +58,7 @@ final class HttpOriginGuard {
             return Response.of().status(403).body(FORBIDDEN_BODY).build();
         }
         final var origin = request.header("origin");
-        if (origin != null && !origin.isBlank() && !isValidOrigin(origin)) {
+        if (origin != null && !isValidOrigin(origin) && !isBoundOrigin(origin, boundHost)) {
             return Response.of().status(403).body(FORBIDDEN_BODY).build();
         }
         return null;
@@ -71,7 +73,22 @@ final class HttpOriginGuard {
         if (hostValue == null || hostValue.isBlank()) {
             return false;
         }
-        final var host = hostWithoutPort(hostValue.trim());
+        final String host;
+        try {
+            final var uri = URI.create("http://" + hostValue);
+            if (uri.getHost() == null
+                    || uri.getUserInfo() != null
+                    || uri.getRawQuery() != null
+                    || uri.getRawFragment() != null
+                    || !uri.getRawPath().isEmpty()
+                    || hostValue.endsWith(":")
+                    || uri.getPort() > 65535) {
+                return false;
+            }
+            host = hostWithoutPort(hostValue);
+        } catch (final IllegalArgumentException error) {
+            return false;
+        }
         if (isLoopbackHostLiteral(host)) {
             return true;
         }
@@ -92,17 +109,21 @@ final class HttpOriginGuard {
         if (value.equalsIgnoreCase("null")) {
             return true;
         }
-        final int schemeEnd;
-        if (value.regionMatches(true, 0, "http://", 0, 7)) {
-            schemeEnd = 7;
-        } else if (value.regionMatches(true, 0, "https://", 0, 8)) {
-            schemeEnd = 8;
-        } else {
+        return isBoundOrigin(value, null);
+    }
+
+    private static boolean isBoundOrigin(final String value, final String boundHost) {
+        try {
+            final var uri = URI.create(value);
+            return ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+                    && uri.getRawAuthority() != null
+                    && uri.getRawPath().isEmpty()
+                    && uri.getRawQuery() == null
+                    && uri.getRawFragment() == null
+                    && isValidHost(uri.getRawAuthority(), boundHost);
+        } catch (final IllegalArgumentException error) {
             return false;
         }
-        final var hostPort = value.substring(schemeEnd);
-        final var host = hostWithoutPort(hostPort);
-        return !host.isEmpty() && isLoopbackHostLiteral(host);
     }
 
     /** Strips an optional {@code :port} suffix (IPv6 brackets are preserved by the caller). */
@@ -113,6 +134,9 @@ final class HttpOriginGuard {
             return close < 0 ? trimmed : trimmed.substring(1, close); // bracketed IPv6: [::1]:6060 -> ::1
         }
         final var colon = trimmed.indexOf(':');
+        if (!trimmed.startsWith("[") && colon >= 0 && trimmed.indexOf(':', colon + 1) >= 0) {
+            return trimmed; // an unbracketed IPv6 bind address, not a host:port header
+        }
         if (colon == trimmed.length() - 1) {
             return trimmed; // trailing ':' = empty port, not a valid host:port form
         }
@@ -121,7 +145,7 @@ final class HttpOriginGuard {
 
     /** Whether {@code host} is localhost, 127.0.0.1, any 127.x.x.x, or ::1 (case-insensitive). */
     private static boolean isLoopbackHostLiteral(final String host) {
-        if (host == null || host.isEmpty() || host.indexOf('/') >= 0) {
+        if (host == null || host.isEmpty() || host.contains("/")) {
             return false;
         }
         final var lower = host.toLowerCase(Locale.ROOT);
@@ -150,6 +174,9 @@ final class HttpOriginGuard {
                 if (!Character.isDigit(part.charAt(i))) {
                     return false;
                 }
+            }
+            if (Integer.parseInt(part) > 255) {
+                return false;
             }
         }
         return true;

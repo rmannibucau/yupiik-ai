@@ -28,7 +28,6 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiPredicate;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.ParameterContext;
@@ -36,7 +35,7 @@ import org.junit.jupiter.api.extension.ParameterResolver;
 
 /**
  * JUnit extension providing a {@link JsonMapper} covering the web module's generated codecs (incl.
- * {@link WebEventDto} and {@link WebReplay}'s inputs). Boots once per JVM a lightweight container
+ * {@link WebEventDto} and {@link WebReplay}'s inputs). Boots once per test plan a lightweight container
  * keeping only the JSON beans and filtering all listeners out, mirroring {@code core}'s
  * {@code TestJsonMapper} (which lives in the core test tree and is not on the web test classpath).
  */
@@ -48,17 +47,14 @@ public class TestWebJsonMapper implements ParameterResolver {
 
     @Override
     public Object resolveParameter(final ParameterContext parameterContext, final ExtensionContext extensionContext) {
-        return Holder.MAPPER.mapper();
+        return extensionContext
+                .getRoot()
+                .getStore(ExtensionContext.Namespace.create(TestWebJsonMapper.class))
+                .computeIfAbsent("mapper", key -> Holder.boot(), Holder.class)
+                .mapper();
     }
 
-    private record Holder(Instance<JsonMapper> mapperInstance, RuntimeContainer container) {
-        private static final Holder MAPPER = boot();
-
-        private static final AtomicBoolean CLOSED = new AtomicBoolean();
-
-        static {
-            Runtime.getRuntime().addShutdownHook(new Thread(Holder::closeOnce, "yca-web-test-json-mapper-close"));
-        }
+    private record Holder(Instance<JsonMapper> mapperInstance, RuntimeContainer container) implements AutoCloseable {
 
         private JsonMapper mapper() {
             return mapperInstance.instance();
@@ -77,15 +73,24 @@ public class TestWebJsonMapper implements ParameterResolver {
 
                         @Override
                         public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
-                            return (runtimeContainer, listener) -> false; // no listener -> nothing initializes
+                            return (runtimeContainer, listener) -> false; // no application lifecycle callbacks
                         }
                     })
                     .start();
             try {
-                return new Holder(container.lookup(JsonMapper.class), container);
-            } catch (final RuntimeException e) {
-                container.close();
-                throw e;
+                final var lookup = container.lookup(JsonMapper.class);
+                try {
+                    lookup.instance();
+                    return new Holder(lookup, container);
+                } catch (final RuntimeException | Error e) {
+                    try (lookup) {
+                        throw e;
+                    }
+                }
+            } catch (final RuntimeException | Error e) {
+                try (container) {
+                    throw e;
+                }
             }
         }
 
@@ -96,10 +101,11 @@ public class TestWebJsonMapper implements ParameterResolver {
             return expected.isAssignableFrom(clazz);
         }
 
-        private static void closeOnce() {
-            if (CLOSED.compareAndSet(false, true)) {
-                MAPPER.mapperInstance.close();
-                MAPPER.container.close();
+        @Override
+        public void close() {
+            try (container;
+                    mapperInstance) {
+                // Close the lookup before the container, even when destruction fails.
             }
         }
     }

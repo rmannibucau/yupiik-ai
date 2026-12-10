@@ -1,0 +1,908 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.bestie.configuration;
+
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parseBase;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationFiles.LOCAL;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationFiles.identity;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationMerger.SCHEMA_HINT;
+
+import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
+import io.yupiik.ia.agent.bestie.learning.BestieLearningSettings;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.core.configuration.MemoryConfiguration;
+import io.yupiik.ia.agent.core.configuration.MemoryMode;
+import io.yupiik.ia.agent.core.configuration.SkillsConfiguration;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+/** Model-free file service. Reads always revalidate; there is no stale-success fallback. */
+@ApplicationScoped
+public class BestieConfigurationService {
+    private static final String PLACEHOLDER = "<redacted>";
+    private static final Set<String> EDITOR_MODES = Set.of("PLAN", "BUILD");
+    private final BestieProductProfile profile;
+    private final JsonMapper mapper;
+    private final BestieRuntimeConfiguration runtime;
+    private final BestieConfigurationFiles files;
+    private final BestieConfigurationMerger merger = new BestieConfigurationMerger();
+
+    public BestieConfigurationService(
+            final BestieProductProfile profile, final JsonMapper mapper, final BestieRuntimeConfiguration runtime) {
+        this.profile = profile;
+        this.mapper = mapper;
+        this.runtime = runtime;
+        this.files = profile == null ? null : new BestieConfigurationFiles(profile);
+    }
+
+    /** Trusted bootstrap/runtime data, never an API response. Snapshot below is the redacted projection. */
+    public record Resolved(
+            Map<String, Object> effective,
+            Map<String, Object> overlay,
+            Snapshot snapshot,
+            BestieRuntimeConfiguration runtimeConfiguration,
+            BestieConfiguration settings) {
+        public Resolved {
+            effective = object(freeze(effective));
+            overlay = object(freeze(overlay));
+        }
+
+        /** Factory encoding is separate from the compatible natural JSON export view. */
+        public BestieConfigurationSource configurationSource(final JsonMapper mapper) {
+            return new BestieConfigurationSource(effective, mapper);
+        }
+    }
+
+    public record Snapshot(
+            String baseHash,
+            String overlayHash,
+            String revision,
+            Map<String, Object> effective,
+            Map<String, String> origins,
+            Map<String, String> constraints) {
+        public Snapshot {
+            effective = object(freeze(effective));
+            origins = Map.copyOf(origins);
+            constraints = Map.copyOf(constraints);
+        }
+    }
+
+    public Resolved resolve() {
+        return resolve(null);
+    }
+
+    /** Only explicitly admitted foreground fields are accepted. Background callers use resolve(). */
+    public Resolved resolve(final Path foregroundProjectFile) {
+        final var pair = files.readPair();
+        final var base = parseBaseOrEmpty(pair.base());
+        final var overlay = parseOrEmpty(pair.overlay());
+        final var origins = new LinkedHashMap<String, String>();
+        origins(base, "", profile.baseConfiguration().toString(), origins);
+        var inherited = base;
+        String projectHash = "absent";
+        if (foregroundProjectFile != null) {
+            final var text = read(foregroundProjectFile);
+            if (text != null) {
+                final var project = parse(mapper, text);
+                inherited = merger.admitForeground(base, project);
+                origins(
+                        project,
+                        "",
+                        foregroundProjectFile.toAbsolutePath().normalize().toString(),
+                        origins);
+                projectHash = hash(text);
+            }
+        }
+        final var projection = projectRuntime(merger.merge(inherited, overlay));
+        final var merged = projection.document();
+        origins(overlay, "", profile.overlay().toString(), origins);
+        origins.put("storageHome", "BESTIE constraint");
+        for (final var key : List.of(
+                "memory.automaticExtractionEnabled",
+                "memory.enabled",
+                "memory.compactEnabled",
+                "memory.projectMemoryRoot",
+                "skills.exclusiveRoots",
+                "skills.roots")) {
+            origins.put(key, "BESTIE constraint");
+        }
+        final var baseHash = identity(pair.base());
+        final var overlayHash = identity(pair.overlay());
+        final var revision = revision(pair, projectHash);
+        final var immutable = object(freeze(merged));
+        return new Resolved(
+                immutable,
+                overlay,
+                new Snapshot(
+                        baseHash,
+                        overlayHash,
+                        revision,
+                        object(redact(immutable)),
+                        Map.copyOf(origins),
+                        Map.of(
+                                "product",
+                                "BESTIE",
+                                "storageHome",
+                                profile.home().toString(),
+                                "activation",
+                                "No learning, jobs or integrations are activated by this service",
+                                "reload",
+                                "New runtime/session; existing services are not mutated")),
+                projection.configuration(),
+                projection.settings());
+    }
+
+    /** Trusted source text for bootstrap, not a browser/API projection. Null denotes an absent file. */
+    public record Documents(String base, String overlay) {
+        @Override
+        public String toString() {
+            return "Bestie configuration source documents";
+        }
+    }
+
+    /** Bootstrap must see a coherent pair, including on the first read after a process interruption. */
+    public static Documents readDocuments(final BestieProductProfile profile) {
+        return new BestieConfigurationFiles(profile).readPair();
+    }
+
+    private String revision(final Documents pair, final String projectHash) {
+        return hash("bestie-v1\n" + profile + '\n' + identity(pair.base()) + '\n' + projectHash + '\n'
+                + identity(pair.overlay()));
+    }
+
+    /** Complete source documents for the editor; keep placeholders in place to retain stored values. */
+    public Map<String, Object> configurationDraft() {
+        final var current = files.readPair();
+        return editorView(current, revision(current, "absent"));
+    }
+
+    /** Validate without publishing the edits. The redacted preview is not a replacement for the submitted objects. */
+    public Map<String, Object> previewConfiguration(
+            final String revision, final Map<String, Object> base, final Map<String, Object> overlay) {
+        return previewConfiguration(revision, base, overlay, List.of());
+    }
+
+    public Map<String, Object> previewConfiguration(
+            final String revision,
+            final Map<String, Object> base,
+            final Map<String, Object> overlay,
+            final List<Map<String, Object>> edits) {
+        final var current = files.readPair();
+        return editorView(prepareEditor(revision, current, base, overlay, edits), revision);
+    }
+
+    /** Validate a single guided edit without publishing it. */
+    public Map<String, Object> previewGuidedConfiguration(
+            final String revision,
+            final Map<String, Object> base,
+            final Map<String, Object> overlay,
+            final Map<String, Object> operation) {
+        return previewConfiguration(revision, base, overlay, List.of(operation));
+    }
+
+    /** Publish the validated pair for future readers; does not reload running services or sessions. */
+    public Map<String, Object> saveConfiguration(
+            final String revision, final Map<String, Object> base, final Map<String, Object> overlay) {
+        return saveConfiguration(revision, base, overlay, List.of());
+    }
+
+    public Map<String, Object> saveConfiguration(
+            final String revision,
+            final Map<String, Object> base,
+            final Map<String, Object> overlay,
+            final List<Map<String, Object>> edits) {
+        return withWriter(journal -> {
+            final var current = files.unlocked();
+            final var prepared = prepareEditor(revision, current, base, overlay, edits);
+            final var response = editorView(prepared, revision(prepared, "absent"));
+            files.publish(current, prepared);
+            return response;
+        });
+    }
+
+    private Documents prepareEditor(
+            final String revision,
+            final Documents current,
+            final Map<String, Object> base,
+            final Map<String, Object> overlay,
+            final List<Map<String, Object>> edits) {
+        requireRevision(revision, current);
+        if (edits.size() > 128) {
+            throw new IllegalArgumentException("Too many guided configuration edits");
+        }
+        final var raw = base == null && overlay == null ? current : prepare(revision, current, base, overlay);
+        if (edits.isEmpty()) {
+            return raw;
+        }
+        try {
+            final var originalBase = parseOrEmpty(raw.base());
+            final var originalOverlay = parseOrEmpty(raw.overlay());
+            final var hasSetup = edits.stream().anyMatch(it -> isGuidedSetup(it.get("op")));
+            var effectiveBase = parseBaseOrEmpty(raw.base());
+            var merged = merger.merge(effectiveBase, originalOverlay);
+            var fields = BestieGuidedConfiguration.fields(originalBase, originalOverlay, merged);
+            var editedBase = originalBase;
+            var editedOverlay = originalOverlay;
+            BestieGuidedConfiguration.Edit policyEdit = null;
+            for (final var operation : edits) {
+                final var edit = isGuidedSetup(operation.get("op"))
+                        ? BestieGuidedConfiguration.parseSetup(operation, merged, fields)
+                        : BestieGuidedConfiguration.parseEdit(operation, fields);
+                if (edit.base()) {
+                    if (!files.ownsBase()) {
+                        throw new IllegalArgumentException("Inherited base configuration is read-only");
+                    }
+                    editedBase = edit.apply(editedBase);
+                    if (hasSetup) {
+                        effectiveBase = edit.apply(effectiveBase);
+                    }
+                } else {
+                    editedOverlay = edit.apply(editedOverlay);
+                }
+                if (hasSetup) {
+                    final var previous = merged;
+                    merged = merger.merge(effectiveBase, editedOverlay);
+                    if (edit.create()) {
+                        edit.requireEffective(merged);
+                        edit.preserveDefault(previous, merged);
+                    }
+                    fields = BestieGuidedConfiguration.fields(editedBase, editedOverlay, merged);
+                }
+                if (edit.configuresRequestPolicy()) {
+                    if (policyEdit != null) {
+                        throw new IllegalArgumentException("Only one guided request policy edit is allowed");
+                    }
+                    policyEdit = edit;
+                    // Set up missing request-mode limits without relaxing any explicit owner limit.
+                    for (final var limit : Map.of(
+                                    "maxInputTokens",
+                                    Long.MAX_VALUE,
+                                    "maxDailyInputTokens",
+                                    Long.MAX_VALUE,
+                                    "maxDailyOutputTokens",
+                                    Long.MAX_VALUE,
+                                    "maxDailyAttempts",
+                                    16L,
+                                    "maxOutputTokens",
+                                    1024L)
+                            .entrySet()) {
+                        final var learning = object(object(merged.get("bestie")).get("learning"));
+                        if (!object(learning.getOrDefault("limits", Map.of())).containsKey(limit.getKey())) {
+                            final var defaultEdit = new BestieGuidedConfiguration.Edit(
+                                    edit.base(),
+                                    List.of("bestie", "learning", "limits", limit.getKey()),
+                                    limit.getValue(),
+                                    false);
+                            if (edit.base()) {
+                                editedBase = defaultEdit.apply(editedBase);
+                                effectiveBase = defaultEdit.apply(effectiveBase);
+                            } else {
+                                editedOverlay = defaultEdit.apply(editedOverlay);
+                            }
+                        }
+                    }
+                    merged = merger.merge(effectiveBase, editedOverlay);
+                    fields = BestieGuidedConfiguration.fields(editedBase, editedOverlay, merged);
+                }
+            }
+            if (policyEdit != null) {
+                policyEdit.requireEffective(merged);
+                validateGuidedRequestPolicy(merged);
+            }
+            return new Documents(
+                    guidedText(raw.base(), originalBase, editedBase),
+                    guidedText(raw.overlay(), originalOverlay, editedOverlay));
+        } catch (final RuntimeException invalid) {
+            throw new IllegalArgumentException("Invalid guided configuration edits");
+        }
+    }
+
+    private static boolean isGuidedSetup(final Object op) {
+        return "create".equals(op) || "configure".equals(op);
+    }
+
+    private void validateGuidedRequestPolicy(final Map<String, Object> merged) {
+        final var settings = mapper.fromString(BestieConfiguration.class, mapper.toString(merged.get("bestie")));
+        final var learning = settings.learning();
+        final var policy = learning.requestPolicy();
+        final var providers = BestieCandidateProviders.bind(new BestieConfigurationSource(merged, mapper));
+        final var provider = providers.providers().stream()
+                .filter(it -> policy.providerId().equals(it.id()))
+                .findFirst()
+                .orElseThrow();
+        final var limits = learning.limits();
+        if (!("$" + policy.providerId() + "/" + policy.model()).equals(learning.modelRef())
+                || !BestieGuidedConfiguration.supportedDialect(provider.api(), provider.baseUrl())
+                || limits == null
+                || limits.maxDailyMicros() == null
+                || limits.maxDailyMicros() < policy.requestReservationMicros()
+                || (policy.mode() == BestieLearningRequestPolicy.Mode.PAID_REQUEST_BUDGET
+                        && !settings.enforcesCostBudget(provider.id()))) {
+            throw new IllegalArgumentException("Invalid guided request policy");
+        }
+        policy.checkRoute(provider, policy.model());
+        policy.checkTime(Clock.systemUTC().instant());
+    }
+
+    private String guidedText(
+            final String previous, final Map<String, Object> original, final Map<String, Object> edited) {
+        if (original.equals(edited)) {
+            return previous;
+        }
+        final var text = mapper.toString(edited) + '\n';
+        checkSize(text);
+        return text;
+    }
+
+    private Documents prepare(
+            final String expected,
+            final Documents current,
+            final Map<String, Object> base,
+            final Map<String, Object> overlay) {
+        requireRevision(expected, current);
+        try {
+            final var originalBase = parseOrEmpty(current.base());
+            final var originalOverlay = parseOrEmpty(current.overlay());
+            final var submittedBase = object(freeze(base));
+            final String baseText;
+            if (files.ownsBase()) {
+                baseText = editorText(current.base(), originalBase, submittedBase);
+            } else {
+                if (!editorRedact(originalBase).equals(submittedBase)) {
+                    throw new IllegalArgumentException("Inherited base configuration is read-only");
+                }
+                baseText = current.base();
+            }
+            return new Documents(baseText, editorText(current.overlay(), originalOverlay, object(freeze(overlay))));
+        } catch (final RuntimeException invalid) {
+            // JSON/typed binding exceptions can carry raw candidate values. Do not retain them as causes.
+            throw new IllegalArgumentException(
+                    "Invalid Bestie configuration draft or modification to a read-only base");
+        }
+    }
+
+    private String editorText(
+            final String originalText, final Map<String, Object> original, final Map<String, Object> candidate) {
+        final var restored = restore(candidate, original, editorRedact(original));
+        final var text = mapper.toString(restored) + '\n';
+        checkSize(text);
+        return parse(mapper, text).equals(original) ? originalText : text;
+    }
+
+    private static void checkSize(final String text) {
+        if (text.getBytes(StandardCharsets.UTF_8).length > BestieConfigurationDocument.MAX_BYTES) {
+            throw new IllegalArgumentException("Configuration exceeds size limit");
+        }
+    }
+
+    private Map<String, Object> editorView(final Documents pair, final String revision) {
+        try {
+            final var base = parseOrEmpty(pair.base());
+            final var overlay = parseOrEmpty(pair.overlay());
+            final var merged = merger.merge(parseBaseOrEmpty(pair.base()), overlay);
+            final var projection = projectRuntime(merged);
+            // Validate that the merged settings can also be represented by the real bootstrap source.
+            final var source = new BestieConfigurationSource(merged, mapper);
+            source.validateEncodings();
+            return Map.of(
+                    "revision", revision,
+                    "baseEditable", files.ownsBase(),
+                    "baseWritable", files.ownsBase(),
+                    "basePath", profile.baseConfiguration().toString(),
+                    "overlayPath", profile.overlay().toString(),
+                    "restartNotice", "Restart Bestie manually to apply settings read at startup.",
+                    "base", editorRedact(base),
+                    "overlay", editorRedact(overlay),
+                    "effective", editorRedact(projection.document()),
+                    "guided",
+                            Map.of(
+                                    "fields", BestieGuidedConfiguration.fields(base, overlay, projection.document()),
+                                    "creation", BestieGuidedConfiguration.creation(projection.document()),
+                                    "learning", learningDiagnostic(projection.settings(), revision, source)));
+        } catch (final RuntimeException invalid) {
+            throw new IllegalArgumentException("Invalid Bestie configuration documents");
+        }
+    }
+
+    private Map<String, Object> learningDiagnostic(
+            final BestieConfiguration settings, final String revision, final BestieConfigurationSource source) {
+        try {
+            final var review = BestieLearningSettings.review(
+                    settings, revision, () -> BestieCandidateProviders.bind(source), mapper, Clock.systemUTC());
+            // Neither the authorization nor route/fingerprint belongs in the editor response.
+            return Map.of("reason", review.reason(), "eligible", review.authorization() != null);
+        } catch (final RuntimeException invalid) {
+            // Unbindable provider settings may contain credentials. Do not copy exception messages or causes.
+            return Map.of(
+                    "reason", "unsupported-capability: invalid candidate provider configuration", "eligible", false);
+        }
+    }
+
+    private void requireRevision(final String expected, final Documents pair) {
+        if (!revision(pair, "absent").equals(expected)) {
+            throw new IllegalStateException("Stale Bestie configuration revision");
+        }
+    }
+
+    private record RuntimeProjection(
+            BestieRuntimeConfiguration configuration, BestieConfiguration settings, Map<String, Object> document) {}
+
+    private RuntimeProjection projectRuntime(final Map<String, Object> document) {
+        // Apply isolation to immutable typed values, never to the live Configuration.
+        final var input = mapper.fromString(BestieRuntimeOverrides.class, mapper.toString(document));
+        final var constrained = applyRuntimeOverrides(input);
+        final var settings = mapper.fromString(
+                BestieConfiguration.class, mapper.toString(document.getOrDefault("bestie", Map.of())));
+        new BestieSettingsValidation().validate(settings);
+        final var serialized = object(mapper.fromString(Object.class, mapper.toString(constrained)));
+        return new RuntimeProjection(constrained, settings, merger.projectRuntime(document, serialized));
+    }
+
+    private BestieRuntimeConfiguration applyRuntimeOverrides(final BestieRuntimeOverrides input) {
+        final var values = input.memory();
+        final var memory = runtime.memory();
+        final var skills = input.skills();
+        return new BestieRuntimeConfiguration(
+                        profile.home().toString(),
+                        values == null
+                                ? memory
+                                : new MemoryConfiguration(
+                                        false,
+                                        values.mode() == null ? memory.mode() : MemoryMode.valueOf(values.mode()),
+                                        fallback(values.maxChars(), memory.maxChars()),
+                                        fallback(values.maxRatio(), memory.maxRatio()),
+                                        false,
+                                        fallback(values.extractMinChars(), memory.extractMinChars()),
+                                        fallback(values.maxLines(), memory.maxLines()),
+                                        fallback(values.maxKeepLines(), memory.maxKeepLines()),
+                                        fallback(values.defaultPriority(), memory.defaultPriority()),
+                                        fallback(values.extractEveryTurns(), memory.extractEveryTurns()),
+                                        fallback(values.extractOnTodosDone(), memory.extractOnTodosDone()),
+                                        false,
+                                        profile.home()
+                                                .resolve("memory/projects")
+                                                .toString()),
+                        new SkillsConfiguration(
+                                skills == null
+                                        ? runtime.skills().enabled()
+                                        : fallback(
+                                                skills.enabled(),
+                                                runtime.skills().enabled()),
+                                true,
+                                List.of(profile.home().resolve("skills").toString())))
+                .constrain(profile.home());
+    }
+
+    private <T> T fallback(final T value, final T inherited) {
+        return value == null ? inherited : value;
+    }
+
+    /** Revision-checked import of a complete partial overlay; never writes the inherited base. */
+    /** Read-only validation before presenting an overlay for owner approval. Import rechecks under its write lock. */
+    public void validateOverlay(final String expectedRevision, final String candidate) {
+        final var pair = files.readPair();
+        requireRevision(expectedRevision, pair);
+        projectRuntime(merger.merge(parseBaseOrEmpty(pair.base()), parse(mapper, candidate)));
+    }
+
+    public Snapshot importOverlay(final String expectedRevision, final String candidate) {
+        return importOverlay(UUID.randomUUID().toString(), expectedRevision, candidate);
+    }
+
+    /**
+     * Idempotent trusted mutation. Recovery inspects actual file identities and never replays a rename.
+     * Publication and foreground final admission share the home gate: publication fences later
+     * admissions, but does not cancel or wait for already-admitted synchronous invocations.
+     * External editors that ignore this gate do not participate in that ordering.
+     */
+    public Snapshot importOverlay(final String requestId, final String expectedRevision, final String candidate) {
+        if (requestId == null || requestId.isBlank() || requestId.length() > 256) {
+            throw new IllegalArgumentException("A bounded mutation request identity is required");
+        }
+        final var parsed = parse(mapper, candidate);
+        final var encoded = mapper.toString(parsed) + '\n';
+        checkSize(encoded);
+        final var identity = hash(requestId).substring(0, 56);
+        return withWriter(journal -> {
+            final var previous = mutation(journal, "config-intent", identity);
+            if (previous != null) {
+                if (!Objects.equals(expectedRevision, previous.get("expectedRevision"))
+                        || !hash(encoded).equals(previous.get("afterOverlay"))) {
+                    throw new IllegalArgumentException("Configuration request identity was reused with different data");
+                }
+                final var receipt = mutation(journal, "config-result", identity);
+                if (receipt != null && "applied".equals(receipt.get("status"))) {
+                    // Return a fresh view, never restore the old payload over a subsequent edit.
+                    return resolve().snapshot();
+                }
+                throw new IllegalStateException("Configuration mutation was not applied; use a new request identity");
+            }
+            final var current = files.unlocked();
+            requireRevision(expectedRevision, current);
+            projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), parsed));
+            commitMutation(
+                    journal,
+                    "ci-" + identity,
+                    "config-intent",
+                    identity,
+                    Map.of(
+                            "expectedRevision", expectedRevision,
+                            "beforeBase", identity(current.base()),
+                            "beforeOverlay", identity(current.overlay()),
+                            "afterOverlay", hash(encoded)));
+            files.publish(current, new Documents(current.base(), encoded));
+            commitMutation(journal, "cr-" + identity, "config-result", identity, Map.of("status", "applied"));
+            return resolve().snapshot();
+        });
+    }
+
+    @FunctionalInterface
+    private interface Write<T> {
+        T execute(BestieJournal journal) throws IOException;
+    }
+
+    private <T> T withWriter(final Write<T> write) {
+        final var journal = new BestieJournal(profile.home().resolve("state/journal"));
+        // Gate first: foreground admission and cooperating configuration publication have one order,
+        // including when another process owns the runtime. Never acquire LOCAL before this gate.
+        try (final var admission = new ServiceAdmissionGate(profile.home(), journal, mapper).exclusive()) {
+            admission.verify();
+            LOCAL.lock();
+            try {
+                privateDirectory(profile.home());
+                final var lockPath = profile.home().resolve("configuration.lock");
+                rejectSymlink(lockPath);
+                try (final var channel = FileChannel.open(
+                                lockPath,
+                                StandardOpenOption.CREATE,
+                                StandardOpenOption.WRITE,
+                                LinkOption.NOFOLLOW_LINKS);
+                        final var lock = channel.lock()) {
+                    files.recover();
+                    reconcileMutations(journal);
+                    return write.execute(journal);
+                }
+            } finally {
+                LOCAL.unlock();
+            }
+        } catch (final IOException e) {
+            throw new UncheckedIOException("Cannot save Bestie configuration", e);
+        }
+    }
+
+    private void reconcileMutations(final BestieJournal journal) {
+        final var state = journal.snapshot();
+        for (final var entry : state.entries()) {
+            if (!"config-intent".equals(entry.kind()) || mutation(journal, "config-result", entry.entityId()) != null) {
+                continue;
+            }
+            final var intent =
+                    parse(mapper, new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
+            final var actualBase = read(profile.baseConfiguration());
+            final var actualOverlay = read(profile.overlay());
+            final var baseHash = actualBase == null ? "absent" : hash(actualBase);
+            final var overlayHash = actualOverlay == null ? "absent" : hash(actualOverlay);
+            final String outcome;
+            if (overlayHash.equals(intent.get("afterOverlay"))) {
+                outcome = "applied";
+            } else if (baseHash.equals(intent.get("beforeBase")) && overlayHash.equals(intent.get("beforeOverlay"))) {
+                outcome = "not-applied";
+            } else {
+                // An unrelated edit is not permission to replay the proposed replacement.
+                outcome = "external-conflict";
+            }
+            commitMutation(
+                    journal, "cr-" + entry.entityId(), "config-result", entry.entityId(), Map.of("status", outcome));
+        }
+    }
+
+    private Map<String, Object> mutation(final BestieJournal journal, final String kind, final String identity) {
+        final var entry = journal.snapshot().entries().stream()
+                .filter(candidate ->
+                        candidate.kind().equals(kind) && candidate.entityId().equals(identity))
+                .reduce((first, second) -> second)
+                .orElse(null);
+        return entry == null
+                ? null
+                : parse(mapper, new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
+    }
+
+    private void commitMutation(
+            final BestieJournal journal,
+            final String transaction,
+            final String kind,
+            final String identity,
+            final Map<String, Object> content) {
+        for (var attempt = 0; attempt < 32; attempt++) {
+            try {
+                journal.commit(
+                        transaction,
+                        journal.snapshot().revision(),
+                        kind,
+                        identity,
+                        mapper.toString(content).getBytes(StandardCharsets.UTF_8));
+                return;
+            } catch (final BestieJournal.JournalException conflict) {
+                if (!"stale-revision".equals(conflict.code())) {
+                    throw conflict;
+                }
+            }
+        }
+        throw new IllegalStateException("Configuration commit contention; no file replacement authorized");
+    }
+
+    /** Changes one overlay property while preserving unrelated keys. Empty value means reset to inherited. */
+    public Snapshot edit(final String expectedRevision, final List<String> path, final Optional<Object> value) {
+        if (path.isEmpty() || path.stream().anyMatch(String::isBlank)) {
+            throw new IllegalArgumentException("A non-empty property path is required");
+        }
+        final var current = resolve();
+        if (!current.snapshot().revision().equals(expectedRevision)) {
+            throw new IllegalStateException("Stale Bestie configuration revision");
+        }
+        final var overlay = new LinkedHashMap<>(current.overlay());
+        edit(overlay, path, 0, value);
+        if (value.isEmpty()) {
+            clearRemovalMarker(overlay, path);
+        }
+        return importOverlay(expectedRevision, mapper.toString(overlay));
+    }
+
+    private static void clearRemovalMarker(final Map<String, Object> overlay, final List<String> path) {
+        final var collection = String.join(".", path.subList(0, path.size() - 1));
+        final var marker =
+                switch (collection) {
+                    case "bestie.projects" -> "removeProjectIds";
+                    case "bestie.executionPolicies" -> "removeExecutionPolicyIds";
+                    case "bestie.tasks" -> "removeTaskIds";
+                    case "bestie.automations" -> "removeAutomationIds";
+                    case "bestie.dataPolicies" -> "removeDataPolicyIds";
+                    case "bestie.learning.sources" -> "removeLearningSourceIds";
+                    default -> null;
+                };
+        if (marker == null) {
+            return;
+        }
+        final var bestie = object(overlay.getOrDefault("bestie", Map.of()));
+        final var inheritance = object(bestie.getOrDefault("inheritance", Map.of()));
+        if (inheritance.get(marker) instanceof List<?> ids) {
+            final var remaining =
+                    ids.stream().filter(id -> !id.equals(path.getLast())).toList();
+            edit(
+                    overlay,
+                    List.of("bestie", "inheritance", marker),
+                    0,
+                    remaining.isEmpty() ? Optional.empty() : Optional.of(remaining));
+        }
+    }
+
+    public Path resolvePath(final Resolved resolved, final String property, final String value) {
+        final var path = Path.of(value);
+        if (path.isAbsolute()) {
+            return path.normalize();
+        }
+        final var origin = resolved.snapshot().origins().get(property);
+        if (origin == null || origin.equals("BESTIE constraint")) {
+            throw new IllegalArgumentException("Relative path has no defining configuration file");
+        }
+        return Path.of(origin).getParent().resolve(path).normalize();
+    }
+
+    private static void edit(
+            final Map<String, Object> target, final List<String> path, final int index, final Optional<Object> value) {
+        final var key = path.get(index);
+        if (index == path.size() - 1) {
+            if (value.isPresent()) {
+                target.put(key, freeze(value.get()));
+            } else {
+                target.remove(key);
+            }
+        } else {
+            final var child = new LinkedHashMap<>(object(target.getOrDefault(key, Map.of())));
+            edit(child, path, index + 1, value);
+            if (child.isEmpty()) {
+                target.remove(key);
+            } else {
+                target.put(key, child);
+            }
+        }
+    }
+
+    private Map<String, Object> parseBaseOrEmpty(final String text) {
+        return text == null ? Map.of() : parseBase(mapper, text);
+    }
+
+    private Map<String, Object> parseOrEmpty(final String text) {
+        return text == null ? Map.of() : parse(mapper, text);
+    }
+
+    static String read(final Path file) {
+        rejectSymlink(file);
+        if (Files.exists(file, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Configuration must be a regular file");
+        }
+        try (final var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            final var bytes = input.readNBytes(BestieConfigurationDocument.MAX_BYTES + 1);
+            if (bytes.length > BestieConfigurationDocument.MAX_BYTES) {
+                throw new IllegalArgumentException("Configuration exceeds size limit");
+            }
+            return StandardCharsets.UTF_8
+                    .newDecoder()
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (final NoSuchFileException e) {
+            return null;
+        } catch (final IOException e) {
+            throw new UncheckedIOException("Cannot read configuration: " + file, e);
+        }
+    }
+
+    static void rejectSymlink(final Path path) {
+        for (Path current = path.toAbsolutePath(); current != null; current = current.getParent()) {
+            if (Files.isSymbolicLink(current)) {
+                throw new IllegalArgumentException("Configuration paths must not contain symlinks");
+            }
+        }
+    }
+
+    private static void privateDirectory(final Path path) throws IOException {
+        rejectSymlink(path);
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            if (path.getParent() != null && !Files.exists(path.getParent(), LinkOption.NOFOLLOW_LINKS)) {
+                privateDirectory(path.getParent());
+            }
+            try {
+                Files.createDirectory(
+                        path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            } catch (final FileAlreadyExistsException concurrentCreation) {
+                // Another cooperating process can provision it before acquiring the file lock.
+            }
+        }
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Bestie home must be a directory");
+        }
+    }
+
+    static String hash(final String value) {
+        try {
+            return HexFormat.of()
+                    .formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (final NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void origins(
+            final Object value, final String prefix, final String origin, final Map<String, String> origins) {
+        if (value instanceof Map<?, ?> map && !map.isEmpty()) {
+            map.forEach((key, child) -> {
+                if (!prefix.isEmpty() || !SCHEMA_HINT.equals(key)) {
+                    origins(child, prefix.isEmpty() ? key.toString() : prefix + '.' + key, origin, origins);
+                }
+            });
+        } else if (!prefix.isEmpty()) {
+            origins.put(prefix, origin);
+        }
+    }
+
+    private static Object redact(final Object value) {
+        if (value instanceof Map<?, ?> map) {
+            final var result = new LinkedHashMap<String, Object>();
+            map.forEach((key, child) -> {
+                // Conservative projection: opaque strings can contain URL credentials, commands and secrets.
+                // Preserve only structure, numbers and booleans until schema-specific redaction is integrated.
+                result.put(key.toString(), sensitiveKey(key.toString()) ? PLACEHOLDER : redact(child));
+            });
+            return freeze(result);
+        }
+        if (value instanceof List<?> list) {
+            final var result = new ArrayList<Object>();
+            list.forEach(child -> result.add(redact(child)));
+            return freeze(result);
+        }
+        return value instanceof String ? PLACEHOLDER : value;
+    }
+
+    private static boolean sensitiveKey(final String key) {
+        final var name = key.toLowerCase(Locale.ROOT);
+        return name.contains("key")
+                || name.contains("secret")
+                || name.contains("token")
+                || name.contains("header")
+                || name.contains("password")
+                || name.contains("credential")
+                || name.contains("authorization")
+                || name.contains("cookie");
+    }
+
+    private static Object editorRedact(final Object value) {
+        return editorRedact(value, true);
+    }
+
+    private static Object editorRedact(final Object value, final boolean root) {
+        if (value instanceof Map<?, ?> map) {
+            final var result = new LinkedHashMap<String, Object>();
+            map.forEach((key, child) -> {
+                final var projected =
+                        root && "mode".equals(key) && child instanceof String mode && EDITOR_MODES.contains(mode)
+                                ? child
+                                : sensitiveKey(key.toString()) ? PLACEHOLDER : editorRedact(child, false);
+                result.put(key.toString(), projected);
+            });
+            return freeze(result);
+        }
+        if (value instanceof List<?> list) {
+            // Lists with hidden entries are opaque: index-based restoration could attach a secret to a reordered item.
+            return list.stream()
+                            .map(child -> editorRedact(child, false))
+                            .toList()
+                            .equals(list)
+                    ? value
+                    : PLACEHOLDER;
+        }
+        if (value instanceof Number number) {
+            final var decimal = new BigDecimal(number.toString());
+            if (decimal.abs().compareTo(BigDecimal.valueOf(9_007_199_254_740_991L)) > 0
+                    || !Double.isFinite(number.doubleValue())
+                    || decimal.compareTo(BigDecimal.valueOf(number.doubleValue())) != 0) {
+                return PLACEHOLDER;
+            }
+        }
+        return value instanceof String ? PLACEHOLDER : value;
+    }
+
+    private static Object restore(final Object candidate, final Object original, final Object redacted) {
+        if (PLACEHOLDER.equals(candidate)) {
+            if (!PLACEHOLDER.equals(redacted) || original == null) {
+                throw new IllegalArgumentException("Redaction placeholder has no source value");
+            }
+            return original;
+        }
+        if (candidate instanceof Map<?, ?> map) {
+            final var result = new LinkedHashMap<String, Object>();
+            final var originals = original instanceof Map<?, ?> previous ? previous : Map.of();
+            final var redactions = redacted instanceof Map<?, ?> previous ? previous : Map.of();
+            map.forEach((key, child) ->
+                    result.put(key.toString(), restore(child, originals.get(key), redactions.get(key))));
+            return result;
+        }
+        if (candidate instanceof List<?> list) {
+            return list.stream().map(child -> restore(child, null, null)).toList();
+        }
+        return candidate;
+    }
+}

@@ -895,6 +895,30 @@ class SyntaxHighlighterTest {
         assertColor(refreshed, "public", CodeTheme.ONE_DARK.keyword());
     }
 
+    @Test
+    void consecutiveAndTrailingEmptyRowsStayPlainAcrossThemeChangesAndCacheClears() {
+        final var source = "\n\npublic class A\n\n\n";
+        for (final var theme : List.of(CodeTheme.ONE_DARK, CodeTheme.ONE_LIGHT)) {
+            highlighter.theme(theme);
+            for (var pass = 0; pass < 3; pass++) {
+                final var lines = highlighter.highlightLines("java", source);
+                assertEquals(
+                        List.of("", "", "public class A", "", "", ""),
+                        lines.stream().map(Line::rawContent).toList());
+                assertColor(lines.get(2), "public", theme.keyword());
+                for (final var index : List.of(0, 1, 3, 4, 5)) {
+                    final var line = lines.get(index);
+                    assertEquals(1, line.spans().size());
+                    assertEquals(Span.raw(""), line.spans().getFirst());
+                    assertTrue(line.alignment().isEmpty());
+                }
+                if (pass == 1) {
+                    highlighter.clearCaches();
+                }
+            }
+        }
+    }
+
     private String lineText(final Line line) {
         return line.spans().stream().map(Span::content).collect(Collectors.joining());
     }

@@ -1,0 +1,135 @@
+= Bestie coordinator integration contract
+
+== Construction and public operations
+
+The runtime is explicitly constructed; this package does not activate a service or a model.
+The embedding product owns authentication, bootstrap discovery, the foreground/UI wiring, and the cadence of `tick()`.
+Use the same private `BestieJournal` instance/location for the coordinator, cumulative ledger, reports, and learning adapters.
+
+[source,java]
+----
+new BestieCoordinator(
+    journal, jsonMapper, clock,
+    new ConfigurationCatalog(configurationService, jsonMapper),
+    admissionAuthority,
+    new WorkerLauncher(privateControlDirectory, jsonMapper, workerCommand),
+    new ResultSanitizer(persistentContentSecrets),
+    maxWorkers, maxRetainedRuns);
+----
+
+`ConfigurationCatalog(BestieConfigurationService, JsonMapper)` resolves the real effective configuration on every call, hashes normalized task/automation content, and never returns a cached executable definition after an invalid edit.
+The coordinator durably anchors the first observed enabled automation revision when the catalog does not supply an activation instant.
+External adapters may supply `Supplier<CoordinatorModels.Catalog>` directly when they already have trusted revision and activation receipts.
+
+[cols="1,3",options="header"]
+|===
+| API | Contract
+| `snapshot()` / `list()` | Model-free redacted run/schedule projections; no socket, child, service, integration, or provider probe is started.
+| `task(runId)` | One redacted run projection, not the task definition or raw immutable specification.
+| `outcome(runId)` | Validated, irreversibly sanitized observed outcome; run status separately establishes whether termination was confirmed.
+| `runNow(caller, requestId, taskId, expectedTaskRevision, inputs)` | Explicit manual admission with caller-scoped durable idempotency; no synthetic automation and no immediate worker execution.
+| `runAutomationNow(caller, requestId, automationId, expectedAutomationRevision)` | Same durable admission, without consuming or moving the scheduled occurrence.
+| `cancel(caller, requestId, runId, expectedGeneration)` | Immediate cancellation only when no active/uncertain worker can exist; otherwise retains claims and uncertainty and requests process cancellation.
+| `resume(caller, requestId, runId, expectedGeneration)` | Waiting/blocked only; original pins, lifetime, cumulative ledger and current narrowing checks remain authoritative.
+| `tick()` | Explicitly acquires one service-owner OS lock and starts one private Unix listener, recovers attempts, evaluates schedules, wakes continuations and dispatches bounded workers.
+| `close()` | Stops admission and grants, durably fences owned active work, requests termination and preserves unresolved ownership.
+|===
+
+Request identities must come from authenticated caller operations, never from model-generated authorization claims.
+Idempotency receipts are retained for the lifetime of the retained runtime state, including terminal runs.
+Capacity is finite: this implementation blocks admission rather than evicting safety receipts or silently forgetting request identities.
+
+== Trusted admission adapter
+
+`AdmissionAuthority.authorize(Catalog, taskId, TaskDefinition, inputs)` returns `Pin(bindings, content, claims)`.
+It must resolve actual model/destination identity, agent/profile, skills/instructions/catalog selections, project/workspace, effective immutable policy and sandbox/backend qualification before returning.
+`content` contains the transitive immutable pins consumed by the worker's qualified session adapter; it is private journal-blob content, never a management response.
+`claims` must include canonical physical workspace and integration conflict identities, not merely task names or user-supplied path spelling.
+The coordinator additionally retains a same-task conflict claim.
+
+`AdmissionAuthority.revalidate(RunSpec)` checks current narrowing/revocation, disclosure, prerequisites and credentials without substituting a newer/wider specification.
+It is called before dispatch/resume and at each mediated worker request.
+The adapter is trusted product wiring, not a caller-selectable policy implementation.
+There is deliberately no default allow-all authority.
+
+`ResultSanitizer(PersistentContentSecrets)` delegates secret detection and irreversible replacement to the shared core policy and registry before committing outcomes, evidence qualifications and checkpoint content.
+The registry must retain credentials exposed by earlier invocations as well as current ones.
+Shared matcher contributions and custom patterns are reused; reversible provider placeholders, session passthrough and outbound exclusions do not authorize durable credential retention.
+This cannot discover arbitrary unknown or encoded secrets.
+
+== Worker wiring
+
+`WorkerLauncher(Path, JsonMapper, List<String>)` takes an explicit executable argument vector, without a shell.
+For a JVM artifact use the existing Fusion CLI Launcher, the same artifact/classpath, and the generated internal `bestie worker` command.
+The bootstrap owner must allow `WorkerCommand` through the product command filter and must not run unrelated startup listeners in worker mode.
+No bootstrap filters are modified by this slice.
+
+`WorkerCommand(Conf, JsonMapper, RuntimeContainer)` reads its only launch packet from stdin, closes stdin, authenticates, waits for committed execution permission, and only then looks up `WorkerRuntime`.
+The launch credential is random 256-bit, single-use for registration, never placed in the environment/arguments, and bound to boot/run/attempt/generation and actual child PID/start identity.
+Messages are versioned bounded length-prefixed JSON with strictly increasing sequence and echoed expected revision.
+The service accepts at most 128 simultaneous control connections and bounds incomplete frame reads.
+Workers heartbeat every two seconds under a ten-second lease; independent watchdog cancellation prevents new grants after lease loss.
+
+Register a `WorkerRuntime` bean backed by `new AgentWorkerRuntime(qualifiedSessionFactory, jsonMapper)` using normal public container APIs.
+`AgentWorkerRuntime` invokes the existing `SessionRuntime.loop().run(...)` exactly once for each invocation; there is no Bestie-specific agent loop or paid repair loop.
+`AgentWorkerRuntime.QualifiedSessionFactory.open(RunSpec, WorkerControl)` must construct a fresh constrained session and return a `Scope` implementing:
+
+* `runtime()` and `sessionId()`;
+* `prompt(previousCheckpoints)` using only the pinned task/input/context data;
+* `cancel()`;
+* `close()` with qualified descendant reconciliation;
+* `checkpoints()` containing bounded sanitized continuation data;
+* `terminationQualified()` and `effectsResolved()` from trusted lifecycle/effect evidence, not model assertions.
+
+Before exposing the runtime, the factory must install exact route/tool/sandbox/credential ceilings, disable interactive facilities and unbudgeted auxiliary work, and attach dispatch mediation to every actual provider attempt and tool launch, including retries/fallbacks/subagents.
+The core sandbox factory now exposes `SessionRuntimeFactory.createTask(sessionKey, sessionId, taskTools, rootSandboxConfiguration, taskSandboxPolicy)` for constructing the fresh task-constrained runtime through its public API.
+That API is not itself provider-attempt budget mediation or proof of external-effect/descendant closure.
+Do not implement `QualifiedSessionFactory` by forwarding to it without first supplying those missing guarantees and resolving the immutable route/content pins.
+Call `WorkerControl.reserveRequest(inputUpperBound, outputUpperBound)` before each actual provider transmission and retain its returned operation ID.
+Only a complete trusted usage receipt may call `settleRequest(operationId, actualInput, actualOutput)`.
+Call `reserveTool()` before policy evaluation/launch so denied attempts are charged too.
+The existing route must enforce the reserved output bound; a logical round callback is not sufficient to cover transport retries.
+
+There is intentionally no fallback from an unavailable/unqualified factory to the ordinary unconstrained session factory.
+`WorkerLauncher.onExit()` is useful for an explicit drain but proves only direct-child exit, not descendant/effect termination.
+A waiting/terminal transition requires a trusted qualified runtime/effect closure receipt plus observed successful worker exit.
+Restart, PID death, timeout, EOF and cancellation alone retain claims and reservations and never trigger automatic paid replay.
+
+== Implemented boundary and remaining integration gaps
+
+The durable admission/queue, named and inline agent-task scheduling, reminders, continuation wake-up, cumulative request/tool mediation, subprocess control, cancellation fencing and conservative restart recovery are implemented here.
+Real model-free subprocess fixtures exercise this path through Fusion Launcher.
+They do not qualify a real provider route or OS sandbox.
+
+The full production contract is not complete solely from these files:
+
+* Product bootstrap must construct the service and bind the trusted admission and qualified-session adapters described above.
+No concrete provider/sandbox-qualified session factory is supplied in this package, so paid agent execution must remain unavailable until one is installed and qualified.
+* The `learn` action is explicitly rejected with `unsupported-capability` until the learning owner supplies its admission/execution integration.
+No second learner, implicit activation, or paid idle polling is introduced.
+* Only inline checkpoint blobs are currently resolved by outcome ownership validation.
+Nonempty artifact/report references need the report/artifact owner's trusted metadata and publication integration; they are not accepted merely because the worker names them.
+Report publication and separately mediated external-effect operations are not yet control-protocol operations.
+* Unknown termination/effects remain reconciliation-required and retain claims indefinitely.
+There is no operator evidence-verification/reconciliation API or automatic uncertain-attempt retry in this slice.
+* Explicit model-free inbox delivery is available through `BestieRunDelivery.deliver(runId)` using the inbox journal commit as its receipt; see xref:artifacts.adoc[the delivery contract].
+Neither coordinator inspection nor `tick()` invokes delivery; the parent must wire an authorized explicit controller/command boundary.
+Per-run event-file rotation, artifact-byte reservations, journal checkpoint/compaction, protected-state reclamation and purge dependency indexing remain separate integration work.
+The journal's existing hard storage/frame limits fail closed instead of pruning safety state.
+* Completion data must fit one 1 MiB control frame, including its JSON envelope/escaping; large result/checkpoint chunk transfer is not implemented.
+Pinned launch specifications are rejected before admission above 900 KiB.
+Every inline checkpoint, including content not referenced by the outcome, must have a valid bounded blob identity and contain between one and 65,536 UTF-8 bytes.
+Malformed checkpoint completions currently fail closed and retain reconciliation claims rather than claiming verified completion or retrying.
+* Native packaging, real-provider retry/output-cap qualification, Linux/macOS descendant enforcement and power-loss qualification are not established by subprocess unit/integration tests.
+
+The bounded coordinator authority envelope is journal-backed, not an independently authoritative JSON index.
+New publications separate disposable summaries/checkpoint bodies from that envelope; qualified physical reclamation and historical mixed-blob limits are described in xref:run-retention.adoc[run-content retention].
+
+== Coordinator/worker audit verification
+
+The isolated coordinator/worker suite contains 17 model-free tests, including real child JVMs launched through Fusion Launcher.
+It verifies durable caller-scoped admission receipts, stale revision rejection, concurrent admission, concurrent duplicate resume receipts, original pins across continuation, cumulative invocation/request/tool accounting, uncertain usage after crashes, cancellation/restart claim retention, forged launch rejection, model-free reminders and full-queue one-shot expiry.
+Additional regression checks cover malformed unreferenced checkpoint identities/byte ceilings and cancellation both before and during session construction.
+The runtime adapter checks revocation before constructing a scope, installs cancellation before accessing its runtime, and closes a scope revoked during construction without starting the AgentLoop.
+These coordinator/worker tests do not qualify a production provider/sandbox adapter, automatic reconciliation, report publication, inbox delivery, retention, or power-loss behavior.
+The separate `BestieRunDeliveryTest` suite qualifies the explicit model-free inbox handoff described in the delivery contract, not parent activation or broader purge dependency indexing.

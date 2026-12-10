@@ -28,6 +28,21 @@ class ModelConfigurationTest {
     }
 
     @Test
+    void titleIsIndependentOfExistingBackgroundPaths() {
+        final var compact = variant("compact-model");
+        final var title = variant("title-model");
+        final var legacy = new ModelConfiguration(compact, null, null);
+        assertNull(legacy.title());
+        final var withTitle = new ModelConfiguration(compact, null, null, title);
+        assertEquals(title, withTitle.title());
+        assertEquals(legacy.resolvedPrune(), withTitle.resolvedPrune());
+        assertEquals(legacy.resolvedMemory(), withTitle.resolvedMemory());
+        assertEquals(legacy.compactTuning(), withTitle.compactTuning());
+        assertEquals(legacy.pruneTuning(), withTitle.pruneTuning());
+        assertEquals(legacy.memoryTuning(), withTitle.memoryTuning());
+    }
+
+    @Test
     void resolvedPruneFallsBackToCompactWhenBlank() {
         assertEquals("compact-model", new ModelConfiguration(variant("compact-model"), null, null).resolvedPrune());
         assertEquals(

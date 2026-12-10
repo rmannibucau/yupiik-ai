@@ -24,5 +24,6 @@ public record GenericProcessorOutputConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Enable the generic fallback processor. When false it behaves as identity (passthrough).")
+                        "Apply the general output filter when no specialized filter matches. On by default; turn off to skip this "
+                                + "fallback.")
         boolean enabled) {}

@@ -22,12 +22,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent.ToolTimingEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
 import io.yupiik.ia.agent.core.configuration.OptimizeConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
@@ -47,11 +49,18 @@ import io.yupiik.ia.agent.core.security.ToolExecutionPrepare;
 import io.yupiik.ia.agent.core.tools.builtin.EditFileTool;
 import io.yupiik.ia.agent.core.tools.builtin.ListSubagentOptionsTool;
 import io.yupiik.ia.agent.core.tools.builtin.SkillTool;
+import io.yupiik.ia.agent.core.tools.custom.CustomExecutableTool;
+import io.yupiik.ia.agent.core.tools.custom.CustomToolDescriptor;
+import io.yupiik.ia.agent.core.tools.custom.CustomToolExecutor;
+import io.yupiik.maven.knowledge.process.ProcessService;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -103,6 +112,151 @@ class ToolExecutionServiceTest {
                     }
                 },
                 List.of(new GenericOutputProcessor(configuration)));
+    }
+
+    @Nested
+    @FusionSupport(modules = Module.class)
+    class CustomToolsScenario {
+        @Test
+        void executableFailureRemainsOrdinarySafeToolError(@Fusion final JsonMapper mapper) {
+            Assumptions.assumeTrue(Files.isExecutable(Path.of("/bin/sh")));
+            final var privateValue = "PRIVATE_custom_tool_data";
+            final var configuration = new CustomToolConfiguration(
+                    "mail_lookup",
+                    "Lookup",
+                    "{\"type\":\"object\"}",
+                    "/bin/sh",
+                    List.of(
+                            "-c",
+                            "printf '%s' \"$CUSTOM_TOOL_INPUT\"; printf '%s' \"$1\" >&2; exit 7",
+                            "probe",
+                            privateValue),
+                    testWorkdir.toString(),
+                    null,
+                    true,
+                    true,
+                    10,
+                    4096,
+                    4096);
+            final var processes = new ProcessService();
+            final var tool = new CustomExecutableTool(
+                    configuration,
+                    new CustomToolDescriptor("mail_lookup", "Lookup", Map.of("type", "object"), true, "revision"),
+                    new CustomToolExecutor(mapper, processes));
+            final var result = service().execute(tool, Map.of("private", privateValue), context(new ArrayList<>()));
+            assertEquals(ToolResult.Status.ERROR, result.status());
+            assertTrue(result.output().contains("EXIT_NONZERO"));
+            assertTrue(result.output().contains("status 7"));
+            assertFalse(result.output().contains(privateValue));
+            assertFalse(result.output().contains(testWorkdir.toString()));
+            assertEquals(0, processes.trackedCount());
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = Module.class)
+    class FinalAdmissionScenario {
+        @Test
+        void preflightDoesNotAdmitAndEachDispatchIsAdmittedAfterPreparation() {
+            final var order = new ArrayList<String>();
+            final var service = new ToolExecutionService(
+                            baseline,
+                            new Emitter() {
+                                @Override
+                                public <T> void emit(final T event) {
+                                    if (event instanceof ToolExecutionPrepare) {
+                                        order.add("prepare");
+                                    }
+                                }
+                            },
+                            List.of())
+                    .withTaskReservation(() -> order.add("preflight"), null, () -> order.add("admit"));
+            service.beforeAttempt();
+            assertEquals(List.of("preflight"), order);
+            assertTrue(service.execute(tool("read", "first"), Map.of(), context(new ArrayList<>()))
+                    .success());
+            assertTrue(service.execute(tool("read", "second"), Map.of(), context(new ArrayList<>()))
+                    .success());
+            assertEquals(List.of("preflight", "prepare", "admit", "prepare", "admit"), order);
+        }
+
+        @Test
+        void preparationCanRevokeBeforeFinalAdmission() {
+            final var active = new AtomicBoolean(true);
+            final var evidence = new TaskToolEvidence();
+            final var service = new ToolExecutionService(
+                            baseline,
+                            new Emitter() {
+                                @Override
+                                public <T> void emit(final T event) {
+                                    if (event instanceof ToolExecutionPrepare) {
+                                        active.set(false);
+                                    }
+                                }
+                            },
+                            List.of())
+                    .withTaskReservation(() -> assertTrue(active.get()), evidence, () -> {
+                        if (!active.get()) {
+                            throw new IllegalStateException("revoked");
+                        }
+                    });
+            service.beforeAttempt();
+            final var result = service.execute(tool("read", "must not execute"), Map.of(), context(new ArrayList<>()));
+            assertFalse(result.success());
+            assertFalse(result.output().contains("must not execute"));
+            assertEquals(0, evidence.snapshot().entered(), "Denied admission is not an entered invocation");
+            evidence.close();
+            assertTrue(evidence.snapshot().drained());
+        }
+
+        @Test
+        void admittedInvocationCanFinishAfterRevocationButNextInvocationCannotEnter() {
+            final var active = new AtomicBoolean(true);
+            final var evidence = new TaskToolEvidence();
+            final var service = service().withTaskReservation(() -> {}, evidence, () -> {
+                if (!active.get()) {
+                    throw new IllegalStateException("revoked");
+                }
+            });
+            final var admitted = new EmbeddedTool() {
+                @Override
+                public String name() {
+                    return "read";
+                }
+
+                @Override
+                public String description(final Path workdir) {
+                    return "in-flight fixture";
+                }
+
+                @Override
+                public ToolCategory category() {
+                    return ToolCategory.READ;
+                }
+
+                @Override
+                public Map<String, Object> schema() {
+                    return Map.of();
+                }
+
+                @Override
+                public ToolResult execute(final Map<String, Object> args, final ToolContext context) {
+                    assertEquals(1, evidence.snapshot().active());
+                    active.set(false);
+                    return ToolResult.ok("admitted result");
+                }
+            };
+            assertTrue(service.execute(admitted, Map.of(), context(new ArrayList<>()))
+                    .success());
+            assertEquals(1, evidence.snapshot().returned());
+            assertEquals(0, evidence.snapshot().active());
+            assertFalse(service.execute(admitted, Map.of(), context(new ArrayList<>()))
+                    .success());
+            assertEquals(1, evidence.snapshot().entered(), "Revocation fences only later invocations");
+            evidence.close();
+            assertTrue(evidence.snapshot().executionStopped());
+            assertFalse(evidence.snapshot().drained(), "An extension return is not local effect completion proof");
+        }
     }
 
     @Nested

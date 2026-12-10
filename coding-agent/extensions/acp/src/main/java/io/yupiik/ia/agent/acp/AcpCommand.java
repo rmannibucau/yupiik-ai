@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatRoutes;
@@ -59,6 +60,7 @@ public class AcpCommand implements Runnable {
     private final ChatClient chat;
     private final CodexLoginService login;
     private final ExecutorService executor;
+    private final Stderr stderr;
 
     public AcpCommand(
             final Conf conf,
@@ -67,7 +69,9 @@ public class AcpCommand implements Runnable {
             final ProviderManager providers,
             final ChatClient chat,
             final CodexLoginService login,
-            final ExecutorService executor) {
+            final ExecutorService executor,
+            final Stderr stderr) {
+        this.stderr = stderr;
         this.conf = conf;
         this.providers = providers;
         this.stdio = stdio;
@@ -135,8 +139,8 @@ public class AcpCommand implements Runnable {
 
                     private void instruction(final String text) {
                         if (live.get()) {
-                            System.err.println(text);
-                            if (System.err.checkError()) {
+                            stderr.stream().println(text);
+                            if (stderr.stream().checkError()) {
                                 throw new IllegalStateException("Authentication instruction delivery failed");
                             }
                         }

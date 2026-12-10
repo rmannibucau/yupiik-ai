@@ -41,6 +41,7 @@ import java.util.regex.Pattern;
 public class SlashRegistry {
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private final Map<String, SlashCommand> commands;
+    private final boolean generatedHelp;
 
     public SlashRegistry(final List<SlashCommandSet> sets) {
         this.commands = new LinkedHashMap<>();
@@ -49,6 +50,7 @@ public class SlashRegistry {
                 commands.putIfAbsent(command.spec().command(), command);
             }
         }
+        generatedHelp = !commands.containsKey("help");
         commands.putIfAbsent(
                 "help",
                 SlashCommand.of(
@@ -59,6 +61,7 @@ public class SlashRegistry {
     /** Degenerate registry without any contributed command, for subclasses/tests. */
     protected SlashRegistry() {
         this.commands = new LinkedHashMap<>();
+        this.generatedHelp = false;
     }
 
     /** All catalog entries, in registration order. */
@@ -73,6 +76,16 @@ public class SlashRegistry {
 
     public Optional<SlashCommand> find(final String name) {
         return Optional.ofNullable(commands.get(name.toLowerCase(Locale.ROOT)));
+    }
+
+    /** Creates a frontend-local catalog; unsupported shells never register these commands. */
+    public SlashRegistry with(final SlashCommandSet set) {
+        return new SlashRegistry(List.of(
+                set,
+                () -> commands.values().stream()
+                        .filter(command ->
+                                !generatedHelp || !"help".equals(command.spec().command()))
+                        .toList()));
     }
 
     /** The argument completion kind of a command (bare name, no slash). */

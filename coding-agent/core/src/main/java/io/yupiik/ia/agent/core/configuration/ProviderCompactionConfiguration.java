@@ -29,71 +29,70 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record ProviderCompactionConfiguration(
         @Property(
                 defaultValue = "-1",
-                documentation = "Per-provider maximum retry attempts for 429/5xx and network errors on the compaction "
-                        + "summarizer path. Zero or negative (the default) falls back to the global "
-                        + "yca.llm.retriesMaxAttempts.")
+                documentation =
+                        "Maximum attempts to summarize history when a retryable error occurs. The default (-1), like 0, uses the"
+                                + " global attempt limit. The automatic compaction coordinator checks yca.compaction.retriesMaxAttempts"
+                                + " first, then yca.llm.retriesMaxAttempts.")
         int retriesMaxAttempts,
 
         @Property(
                 defaultValue = "-1",
-                documentation = "Per-provider base delay in milliseconds of the exponential backoff (with jitter) for "
-                        + "compaction summarizer retries. Zero or negative (the default) falls back to the "
-                        + "global yca.llm.retriesBaseDelayMs.")
+                documentation =
+                        "Starting delay in milliseconds between summarizer attempts. Retries increase the delay and add a small"
+                                + " random variation. Use 0 or a negative value (default -1) to inherit yca.llm.retriesBaseDelayMs.")
         int retriesBaseDelayMs,
 
         @Property(
                 defaultValue = "-1",
-                documentation = "Per-provider client side requests per minute throttle for the compaction summarizer. "
-                        + "Zero or negative (the default) falls back to the global "
-                        + "yca.llm.rateLimitRequestsPerMinute.")
+                documentation =
+                        "Requests per minute allowed by YCA for the summarizer. Use 0 or a negative value (default -1) to inherit"
+                                + " yca.llm.rateLimitRequestsPerMinute.")
         int rateLimitRequestsPerMinute,
 
         @Property(
                 defaultValue = "null",
                 documentation =
-                        "Whether a compaction summarizer that exhausts all its retries on a transient 5xx/network "
-                                + "failure falls back to the provider's main (conversation) model for one last "
-                                + "attempt. Null (the default) inherits the global yca.compaction.fallbackToMainModel; "
-                                + "true/false override it.")
+                        "Whether to try the provider's main model once after a dedicated summarizer runs out of retries on a"
+                                + " temporary failure. Does not apply to context-size errors. If unset, uses"
+                                + " yca.compaction.fallbackToMainModel.")
         Boolean fallbackToMainModel,
 
         @Property(
-                documentation = "Per-provider buffer-mode trigger override. Null fields inherit the global "
-                        + "yca.compaction.buffer.* values. See {@link ProviderBufferConfiguration}.")
+                documentation =
+                        "When to shorten history in buffer mode. Fields left unset use yca.compaction.buffer settings.")
         ProviderBufferConfiguration buffer,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.CompactionLlmMode.AUTO",
-                documentation = "Per-provider compaction LLM mode: \"auto\" (the default) inherits the global "
-                        + "yca.compaction.mode; \"llm\" forces the LLM-backed compaction for this provider "
-                        + "even when the global mode is \"no_llm\"; \"no_llm\" forces the LLM-free compaction "
-                        + "even when the global mode is \"llm\". The tri-state keeps the explicit opt-out of "
-                        + "a global \"no_llm\" expressible (a nullable Boolean cannot: the framework "
-                        + "materializes a default-filled per-provider block, binding an absent Boolean to "
-                        + "false).")
+                documentation =
+                        "How YCA shortens history for this provider: auto (default) uses yca.compaction.mode, llm uses a model,"
+                                + " and no_llm shortens history without a model.")
         CompactionLlmMode mode,
 
         @Property(
-                documentation = "Per-provider compaction-gate budget override. Null fields inherit the global "
-                        + "yca.compaction.gate.* values. See {@link ProviderGateConfiguration}.")
+                documentation =
+                        "Attempt and time limits for automatic compaction. Fields left unset use yca.compaction.gate settings.")
         ProviderGateConfiguration gate,
 
         @Property(
-                documentation = "Per-provider verbatim recent-tail override. Null fields inherit the global "
-                        + "yca.compaction.tail.* values. See {@link ProviderTailConfiguration}.")
+                documentation =
+                        "How much recent history compaction keeps as written, and when long entries are shortened. Fields left"
+                                + " unset use yca.compaction.tail settings.")
         ProviderTailConfiguration tail,
 
         @Property(
-                documentation = "Per-provider summarizer input-cap override. Null fields inherit the global "
-                        + "yca.compaction.summarizer.* values. See {@link ProviderSummarizerConfiguration}.")
+                documentation = "Limits on the text sent to the model that summarizes history. Fields left unset use"
+                        + " yca.compaction.summarizer settings.")
         ProviderSummarizerConfiguration summarizer,
 
         @Property(
-                documentation = "Per-provider speculative-compaction override. Null fields inherit the global "
-                        + "yca.compaction.speculative.* values. See {@link ProviderSpeculativeConfiguration}.")
+                documentation =
+                        "Whether and when to prepare a summary in the background before automatic compaction is due. Fields left"
+                                + " unset use yca.compaction.speculative settings.")
         ProviderSpeculativeConfiguration speculative,
 
         @Property(
-                documentation = "Per-provider working-context guidance limit override. Null fields inherit the global "
-                        + "yca.compress.contextLimit.* values. See {@link ProviderContextLimit}.")
+                documentation =
+                        "Context sizes at which YCA prompts the model to compress history. Fields left unset use"
+                                + " yca.compress.contextLimit settings.")
         ProviderContextLimit contextLimit) {}

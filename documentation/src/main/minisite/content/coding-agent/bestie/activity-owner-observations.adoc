@@ -1,0 +1,81 @@
+= Bounded Activity owner observations
+
+== Scope
+
+`BestieActivityOwners` is the shared home-scoped, model-free observation cache.
+The foreground producer binds its existing `BestieForegroundResources.activitySnapshot()` and child registry when those resources are actually created.
+Reading Activity does not resolve a foreground owner, create a runtime, probe a process, call a provider, start a scheduler, or publish journal entries.
+The implementation uses only existing YCA runtime/sandbox facts; it does not require a new kernel or whole-worker witness.
+
+Foreground rows expose the exact retained provider/model, configured context/output token ceilings, mode/tool ceiling, execution and owned transport counts, resource generation, observation and last-change times, and closure state.
+Provider cancellation is observed through the existing cancellation probe without an extra probe invocation.
+A clean runtime retirement is a closure request, not an invented cancellation request.
+Null cancellation means that the provider probe has supplied no positive cancellation observation, not that cancellation was impossible.
+Foreground turn and allowlisted tool metadata come from existing lifecycle events; arguments, results, prompts, paths, names, exception details and streamed content are not retained.
+
+Child discovery uses existing invocation events, confirmed against the exact registry identity and a known foreground or descendant parent.
+Activity never calls `SubagentRegistry.listAll()` or reads a transcript.
+At most 256 known identities are considered, using exact registry lookups for current invocation/cancellation, route, turn/tool limits and status.
+Registry eviction leaves only the labelled last-recorded event; it is not proof of child resource drainage.
+Ordinary YCA child sessions outside the known ancestry are not projected.
+
+Worker stages and worker-session turn/provider/closure metadata use existing owner events and authenticated `WorkerObservations.Received` events.
+A session CLOSED observation remains a resource-scope fact, not whole-workload termination or service readiness.
+Committed run rows retain their separate revision and `last-recorded` quality, with null unrecorded timestamps, heartbeat, route and limits.
+Their `ownerCorrelation` is the same SHA-256 identity used by the existing worker events.
+
+All event observations retain their original receive/as-of timestamp and become `stale` after 30 seconds, including on clock rollback.
+This freshness window does not schedule anything, alter a deadline, establish a heartbeat, or authorize cancellation/reconciliation.
+Heartbeat freshness is assessed independently of newer stage events.
+The bounded cache exposes its revision, ceiling and eviction count; a refresh does not increment the revision or renew an event timestamp.
+Absent/disconnected remote owners remain unknown.
+Installation, enabled state, active state and coordinator readiness are independent fields, never inferred from aggregate work counts.
+
+== Production composition
+
+The shared management composition connects `BestieActivityOwners` without resolving foreground resources or activating work.
+Its supplier combines `owners.snapshot()` with the independently sampled `storageRetention` metadata.
+The learner wrapper, explicit service inspection observation and authenticated worker event listener are connected at their existing owner boundaries.
+The following APIs describe those connections; absent owners still remain explicitly unknown.
+
+* `BestieDomainProducer.management` injects the existing `BestieActivityOwners` application bean and supplies the combined owner/storage observation callback to `BestieActivityObservations`.
+This supplies observations only and does not look up or activate the foreground owner.
+* Wrap the existing learner provider lambda with `owners.learner(existingProvider)` at its existing construction site.
+The wrapper forwards the same request and dispatch admission callback exactly once, observes preparing/provider-admitted/response-returned/failed-or-uncertain stages, and retains only destination identity and the output ceiling.
+A returned provider response does not claim schema validation, publication, settlement or learning completion.
+No provider is resolved or called by constructing or reading the wrapper.
+* After an existing explicit lifecycle inspection/control result, call `owners.observedService(inspection)` with its `ServiceLifecycle.Inspection`.
+Never call `ServiceLifecycle.status()` from Activity; that API invokes the service manager and a health probe.
+Unprobed/degraded negative readiness remains unknown, and the original result becomes stale without a refresh probe.
+* For worker route/limits/heartbeat fields not present in the existing safe events, invoke `owners.workerOwner(new BestieActivityOwners.WorkerOwner(runId, workerId, generation, invocation, observedAt, heartbeatAt, stage, cancelRequested, provider, model, contextTokenLimit, outputTokenLimit, maxTurns, tool))` from the existing owner transition or authenticated heartbeat callback.
+Use the raw run/worker identity: the projection hashes it consistently with existing event correlations.
+Use only the retained admitted plan and actual heartbeat receipt, never transcript/model/worker-controlled prose.
+Missing fields are null; a missed heartbeat is uncertainty, not termination.
+Old generations/invocations cannot replace a newer observation; pinned route/limit and heartbeat as-of values survive same-generation stage-only events without being re-timestamped.
+Do not hold a shared-home lifecycle gate while doing IO for these connections; the observation handoffs themselves perform only bounded in-memory work.
+
+== Verification boundary
+
+The focused verification workspace is `/tmp/bestie-ui-parity.WS9AUv/owner-observations`.
+It retains the prior isolated non-owned source/dependency checkpoint and overlays only this change's source/tests.
+It is not a latest-whole-worktree or root-reactor rebuild.
+Tests cover the actual foreground runtime lifecycle with a held synthetic provider, exact child registry transitions and ancestry, bounded worker events and stale heartbeats, learner dispatch wrapping, closure versus readiness, unavailable owners, generated product discovery, model-free reads and mutation rejection.
+Existing test deadlines and default-eight/max-sixteen class concurrency remain unchanged.
+No external provider/network, dependency installation, VPN, service-manager action, publication or commit is part of this verification.
+The earlier focused run did not qualify these connections; later joined verification must be identified separately from that historical checkpoint.
+
+== Recorded learning progress and schedule forecasts
+
+Activity projects the latest exact `learner-observation/last-tick` record produced during real preparation, staging and execution boundaries.
+The sample contains bounded counts, phase, capacity reason, source revision, authorization revision and original sample/expiry times, never evidence text or a new source scan.
+Unchanged assessed work does not write another sample or refresh its timestamp, including after learner recreation.
+Receipt totals remain a separate `assessmentReceipts` projection, rather than being presented as selection or backlog evidence.
+The selection and progress display is last-recorded, not a current authorization or proof of global backlog and available capacity.
+Uninspected chunks have unknown assessment state; global backlog and `capacityBlocked` remain unknown without complete evidence.
+Missing, excluded, malformed or unreadable latest samples do not revive older samples.
+
+Task and learning forecasts use the configured typed trigger and the exact committed definition revision, activation and evaluation high-water state.
+The existing `ScheduleCalculator` returns one occurrence strictly after the later of the sample time and committed high-water time.
+Pending and coalesced occurrences remain separate from that forecast, and forecast times do not grant dispatch permission.
+Absent, disabled, mismatched, inconsistent or bounded-out definitions remain unknown with explicit reasons.
+Both web and TUI consume the shared model-free projection; status refresh performs no provider resolution, runtime discovery, source enumeration or journal recovery/write.

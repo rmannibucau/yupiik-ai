@@ -23,7 +23,7 @@ public final class GithubExecutionPolicy {
     public static final ExecutionPolicy POLICY = new ExecutionPolicy(
             "io.yupiik.yca.github-bot",
             new ExecutionPolicy.Gateway(
-                    RestrictedServicesGateway.class.getName(),
+                    "restricted",
                     Set.of(
                             "YCA_CONTEXT_TOKEN",
                             "YCA_CONTEXT_GIT_TOKEN",

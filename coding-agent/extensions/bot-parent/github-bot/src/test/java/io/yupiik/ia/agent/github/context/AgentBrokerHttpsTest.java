@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import io.yupiik.ia.agent.github.context.agent.AgentBrokerSource;
+import io.yupiik.ia.agent.github.support.OwnedTestProcess;
 import io.yupiik.ia.agent.github.support.TestJava;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -34,6 +35,7 @@ import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -47,6 +49,8 @@ import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Real TLS and Git boundary test; no fake Git, permissive trust manager or TLS-verification bypass. */
@@ -89,11 +93,20 @@ class AgentBrokerHttpsTest {
         }
     }
 
-    @TempDir
+    // Failed operation/cleanup logs must also survive JUnit's directory cleanup.
+    @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     Path temporary;
 
+    private int diagnosticHelper;
+    private long diagnosticMethodStart;
+
+    // Aggregate integration budget: 12 sequential helpers * 30 seconds + 60 seconds for fixture/cleanup.
+    // Not a production latency claim; each helper retains --timeout 20 and its 30-second parent wait.
     @Test
+    @Timeout(value = 7, unit = TimeUnit.MINUTES)
     void independentHelperPreservesAgentWorkAcrossVerifiedHttpsSourceOperations() throws Exception {
+        diagnosticMethodStart = System.nanoTime();
+        System.out.println("HTTPS_METHOD_BEGIN wall=" + Instant.now() + " nano=" + diagnosticMethodStart);
         final var store = material.store();
         final var certificate = material.certificate();
         final var keys = KeyStore.getInstance("PKCS12");
@@ -309,9 +322,14 @@ class AgentBrokerHttpsTest {
                         assertFalse(expanded.output().contains(secret));
                     }
                 }
+            } finally {
+                // Stop accepting exchanges before closing the forwarding client and handler executor.
+                proxy.stop(0);
             }
         } finally {
             proxy.stop(0);
+            System.out.println("HTTPS_METHOD_END wall=" + Instant.now() + " elapsedNanos="
+                    + (System.nanoTime() - diagnosticMethodStart));
         }
     }
 
@@ -388,18 +406,62 @@ class AgentBrokerHttpsTest {
                         "GIT_TERMINAL_PROMPT",
                         "0"));
         builder.environment().putAll(environment);
+        final var helper = command.contains(AgentBrokerSource.class.getName());
+        final var label = helper
+                ? List.of(
+                                "untrusted-init",
+                                "trusted-init",
+                                "deepen",
+                                "tags",
+                                "base",
+                                "policy-denied-expand",
+                                "collision-denied-expand",
+                                "accepted-expand",
+                                "accepted-credential",
+                                "denied-protocol",
+                                "denied-host",
+                                "denied-path")
+                        .get(diagnosticHelper++)
+                : "local-fixture";
+        final var started = System.nanoTime();
         final var process = builder.start();
-        try {
+        if (helper) {
+            diagnosticProcess(process, label, "start", started);
+        }
+        try (final var owned = new OwnedTestProcess(process, log)) {
             try (final var stdin = process.getOutputStream()) {
                 stdin.write(input.getBytes(StandardCharsets.UTF_8));
             }
-            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Child exceeded test deadline");
-            return new Result(process.exitValue(), Files.readString(log));
-        } finally {
-            process.descendants().forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
-            Files.deleteIfExists(log);
+            if (helper) {
+                diagnosticProcess(process, label, "wait", started);
+            }
+            assertTrue(owned.waitFor(Duration.ofSeconds(30)), "Child exceeded test deadline");
+            if (helper) {
+                diagnosticProcess(process, label, "exit-observed", started);
+            }
+            final var result = new Result(process.exitValue(), Files.readString(log));
+            if (helper) {
+                diagnosticProcess(process, label, "before-cleanup", started);
+                // Emit only the two exact, already allowlisted failure classifications, never child output.
+                if (Files.size(log) <= 4096) {
+                    final var output = Files.readString(log);
+                    if (FETCH_FAILURE.matcher(output).matches()) {
+                        System.out.println("HTTPS_FAILURE label=" + label + " stage=git_fetch code=GIT_EXIT");
+                    } else if (VALIDATION_FAILURE.matcher(output).matches()) {
+                        System.out.println("HTTPS_FAILURE label=" + label + " stage=validation code=REJECTED");
+                    }
+                }
+            }
+            return result;
         }
+    }
+
+    private void diagnosticProcess(final Process process, final String label, final String phase, final long started) {
+        System.out.println("HTTPS_HELPER label=" + label + " phase=" + phase + " pid=" + process.pid()
+                + " start=" + process.info().startInstant().orElse(null) + " wall=" + Instant.now()
+                + " nano=" + System.nanoTime() + " elapsedNanos=" + (System.nanoTime() - started)
+                + " methodElapsedNanos=" + (System.nanoTime() - diagnosticMethodStart)
+                + " exit=" + (process.isAlive() ? "unobserved" : process.exitValue()));
     }
 
     private record Result(int exit, String output) {}

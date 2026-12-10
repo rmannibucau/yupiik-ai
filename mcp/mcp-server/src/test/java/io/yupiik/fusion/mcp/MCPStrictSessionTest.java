@@ -18,48 +18,48 @@ package io.yupiik.fusion.mcp;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.framework.api.configuration.ConfigurationSource;
+import io.yupiik.fusion.framework.api.container.FusionBean;
+import io.yupiik.fusion.framework.api.container.FusionModule;
+import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
+import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.mcp.client.MCPClient;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import java.net.URI;
 import java.net.http.HttpClient;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Isolated;
 
 /**
  * {@code fusion.mcp.requireSession=true}: the stricter reading of the specification, where a client ignoring the
  * session header is refused instead of being served statelessly.
  * <p>
- * The flag is read when the container starts, so it is set as a system property before {@code @FusionSupport} boots
- * it and cleared afterwards.
+ * The flag is supplied only to this class's container, without changing JVM configuration.
  */
-@FusionSupport
-@Isolated("Mutates a JVM system property read during container startup")
+@FusionSupport(modules = MCPStrictSessionTest.RequireSessions.class)
 class MCPStrictSessionTest {
-    private static final String PROPERTY = "fusion.mcp.requireSession";
-
-    @BeforeAll
-    static void requireSessions() {
-        System.setProperty(PROPERTY, "true");
-    }
-
-    @AfterAll
-    static void reset() {
-        System.clearProperty(PROPERTY);
+    public static class RequireSessions implements FusionModule {
+        @Override
+        public Stream<FusionBean<?>> beans() {
+            return Stream.of(new ProvidedInstanceBean<>(
+                    DefaultScoped.class,
+                    ConfigurationSource.class,
+                    () -> key -> "fusion.mcp.requireSession".equals(key) ? "true" : null));
+        }
     }
 
     @Test
     void initializeIsStillAllowedWithoutASession(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
         try (final var client = new MCPClient(mcpEndpoint, http)) {
             final var res = client.post("""
-                    {
-                      "jsonrpc": "2.0",
-                      "id": 1,
-                      "method": "initialize",
-                      "params": {"protocolVersion": "2025-06-18", "capabilities": {}}
-                    }""").toCompletableFuture().join();
+                {
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "capabilities": {}}
+                }\
+                """).toCompletableFuture().join();
 
             assertEquals(200, res.statusCode());
             assertTrue(res.headers().firstValue("mcp-session-id").isPresent(), "a session must be created");

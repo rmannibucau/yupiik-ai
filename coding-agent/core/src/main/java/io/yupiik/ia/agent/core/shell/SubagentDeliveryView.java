@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 public record SubagentDeliveryView(String subagentId, String name, String state, String summary) {
     // Match only complete generated envelopes, not quoted/inline examples or partial messages.
     private static final Pattern ENVELOPE = Pattern.compile(
-            "\\A<subagent sessionID=\"([^\"\\r\\n]+)\" state=\"(completed|failed|cancelled)\" description=\"([^\"\\r\\n]*)\">\\n(.*)\\n</subagent>\\z",
+            "\\A<subagent sessionID=\"([^\"\\r\\n]+)\"(?: invocation=\"[1-9][0-9]*\")? state=\"(completed|failed|cancelled|budget_exhausted)\"(?: resumable=\"(?:true|false)\")? description=\"([^\"\\r\\n]*)\">\\n(.*)\\n</subagent>\\z",
             Pattern.DOTALL);
 
     /** Returns the display metadata, or {@code null} when the text is not a complete delivery envelope. */

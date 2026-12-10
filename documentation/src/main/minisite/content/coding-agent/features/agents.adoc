@@ -122,6 +122,7 @@ Discovery is not authorization.
           }
         ],
         "subagents": {
+          "maxConcurrent": 6,
           "defaultModel": "$codex/gpt-6.1-sol",
           "allowModelOverride": true,
           "includes": [
@@ -143,6 +144,7 @@ Discovery is not authorization.
 ----
 
 Replace the authentication placeholders with your own credentials; model availability depends on the account.
+The provider's `subagents.maxConcurrent: 6` replaces the global sub-agent cap for root sessions on that provider; it does not change the provider's LLM request concurrency limit.
 The configured catalog does not authorize every listed model: the excluded models remain unavailable for discovery and spawning.
 For example, a parent running `$codex/gpt-6-sol` cannot spawn a child on that blacklisted route, even by inheritance.
 It can still spawn on the non-blacklisted, authorized default `$codex/gpt-6.1-sol`.
@@ -194,6 +196,48 @@ Existing `yca.tools.spawnSubagent` allowlists remain additional administrative c
 A profile's model also applies to a normal run using that profile.
 The selection is temporary to the run and does not replace the session's contextual model.
 When a model reference was requested, `/subagents` shows the resolved model in list rows and detail transcripts for running or recently completed children.
+
+== Watching concurrent sub-agents
+
+The web and TUI frontends show a rolling activity panel containing only active children.
+Each window shows up to four lines of recent activity in chronological order: assistant messages and compact tool calls, including the command for `bash`.
+Successful tool output stays in the detail view; failed tools add a short error excerpt within the same four-line budget.
+The reasoning visibility setting also applies to these previews.
+Windows use only the lines available, without blank padding; a child with no activity yet shows only its identity.
+Finished, failed and cancelled children leave the panel immediately; their normal completion reports and `/subagents <id|name>` detail views remain available.
+The activity panel is hidden when no children are active.
+
+The global maximum visible window count lives under `yca.subagents.activity.visibleAgents` and defaults to `4`.
+Set it to `0` to disable the activity panel, or to any positive count such as `1`, `2` or `10`.
+This is a presentation setting, not a concurrency limit; small screens can display fewer windows to preserve usable transcript and input space.
+Negative counts are rejected.
+
+.Example configuration.json fragment
+[source,json]
+----
+{
+  "subagents": {
+    "activity": {
+      "visibleAgents": 4
+    }
+  }
+}
+----
+
+When more children are active than fit on screen, pages rotate approximately every ten seconds in stable spawn order.
+Ordinary output updates do not reshuffle windows, and a finished child's slot can be filled from the hidden active children.
+The panel provides previous/next and pause/resume controls; interacting with it or opening a TUI modal pauses automatic rotation.
+The header distinguishes the total number of active children from the number currently shown, and rotation pauses distinguish manual controls from interaction.
+Only preview rotation pauses: children continue executing, and their displayed activity keeps updating.
+In the TUI, `/subagent-output previous|next|pause|resume` controls preview rotation.
+Use `/subagent-output separate` to hide the rolling panel for the current session, or `/subagent-output rolling` to restore it within the configured maximum.
+These session controls do not change the stored transcript, sub-agent execution or completion delivery.
+
+CLI and `run` never use rolling/redrawn terminal regions.
+They have independent command-specific `--subagent-output=separate|grouped` options instead of using the global visible-window count.
+`separate` keeps the existing output behavior; `grouped` emits attributed child feedback blocks without interleaving child token fragments.
+In `run`, child diagnostics stay on stderr and stdout remains the raw product output.
+The `/subagent-output` slash command is available only in the web and TUI frontends.
 
 == Discovering profiles and models
 
@@ -251,7 +295,8 @@ Restrictions filter discovery results and are checked again on spawn.
 
 == Sub-agent run limits and tools
 
-`spawn_subagent` accepts an optional `agent` profile, `tools` allowlist and `max_turns`.
+`spawn_subagent` accepts an optional `agent` profile and `tools` allowlist.
+The optional `max_turns` argument is exposed only when the caller's effective `subagents.maxTurns` is positive.
 When both a requested tool list and profile list exist, their intersection is enforced in the child schema and again before execution.
 An explicitly empty requested `tools` list allows no tools.
 Unknown profiles or unavailable requested tools fail the child run.
@@ -267,15 +312,87 @@ Profiles, requested tools, approvals and defaults cannot widen the parent's effe
 Explicit model requests can still ask the inherited user approval gate for routes requiring consent, but user consent cannot bypass inherited hard exclusions or the provider boundary.
 Completion results return to the immediate spawning agent, and cancellation propagates through the tree.
 
-`max_turns` counts model round-trips.
-A positive value sets a per-spawn ceiling; a nonpositive or omitted value leaves that override disabled.
-The effective limit is the lowest applicable positive limit from the spawn, `yca.subagents.maxIterations`, and provider/model iteration cap.
+=== Initial allowance and hard caps
+
+Global `yca.subagents.maxTurns` and provider `yca.provider.providers[].subagents.maxTurns` both default to `-1`.
+A positive value on the *calling* provider wins; otherwise the global value applies, regardless of the child's destination provider/model.
+When that effective value is nonpositive, `max_turns` is absent from the tool schema and description, and any supplied argument is ignored at execution.
+When it is positive, omitting `max_turns` uses that configured default, an explicit positive value sets the initial allowance, and an explicit nonpositive value leaves only the hard caps in force.
+
+The allowance counts main model request attempts, including text-only responses.
+Internal retries are grouped under the same attempt; queued-input housekeeping does not consume an attempt.
+The initial invocation uses the lowest applicable positive limit from that allowance, `yca.subagents.maxIterations`, and the effective provider/model iteration cap.
+Disabling the argument does not disable these hard caps, and a positive child hard cap still applies when its model has an unbounded iteration window.
+
+.Example configuration.json fragment
+[source,json]
+----
+{
+  "subagents": {
+    "maxTurns": -1,
+    "maxIterations": 250,
+    "maxContinues": 2
+  },
+  "provider": {
+    "providers": [
+      {
+        "id": "local",
+        "subagents": {
+          "maxTurns": 20
+        }
+      }
+    ]
+  }
+}
+----
+
+In this fragment, callers on `local` expose `max_turns` with a default initial allowance of 20; other callers leave the argument disabled.
+The provider entry is a fragment to merge with the provider's connection and model settings.
+
+=== Budget exhaustion, continuation and parent takeover
+
+An exhausted child returns `status=budget_exhausted` with `completed=false`, its `invocation`, `resumable`, a partial summary and any available artifacts.
+This is unfinished work, not a failed task or a claim that the artifacts have been verified.
+Progress remains available for continuation or parent takeover; collecting the partial outcome does not resume the child or discard its continuation handle.
+
+Global `yca.subagents.maxContinues` defaults to `2` and bounds same-child continuations after exhaustion; a nonpositive value disables them.
+A continuation retains the same child id, task, conversation and approved execution context, but increments `invocation`.
+Each resumed invocation restores the configured child hard cap, still bounded by the effective provider/model cap, rather than reusing the initial `max_turns` allowance.
+Continuation must pass admission again and does not widen routing, tool or permission limits.
+
+Use `check_subagents action=poll` to inspect status, invocation and resumability, or `action=collect subagent_id=<id>` to wait for and retrieve an outcome.
+Use `check_subagents action=resume subagent_id=<id> expected_invocation=<n>` for an explicit continuation of an owned exhausted child.
+The invocation fence rejects stale resume requests, so an older partial result cannot restart a newer invocation.
+Omitting `expected_invocation` uses the child's current invocation.
+
+The parent also handles exhausted outcomes automatically at loop boundaries, even when no todos exist.
+Before accepting final text, it drains child outcomes and waits for active children in bounded intervals of up to 30 seconds, checking cancellation throughout.
+New outcomes cause another parent model request in the *same* iteration window, not another user prompt or a fresh parent budget.
+If continuation is unavailable, refused or at its limit, the parent receives the partial summary and artifacts with an instruction to take over and verify the remaining work, and a `taken_over` lifecycle event marks that handoff.
+The parent cannot manufacture more requests after its own cap has been exhausted; cancellation also ends the wait.
+
+These delivery and recovery rules live in shared core and apply to CLI, TUI, web and protocol frontends, rather than depending on a frontend-specific polling or prompt mechanism.
+Outcomes are deduplicated by child id and invocation, including delayed pushes after a drain; a later invocation can still deliver a new outcome to its immediate parent.
+
+=== Admission limits
 
 Two independent admission limits apply:
 
-* `yca.subagents.maxConcurrent` limits all descendants in flight for one root session, sharing one budget across the tree.
-* Provider `maxConcurrent`, or global `yca.llm.maxConcurrent`, reserves one slot for foreground work.
+* `yca.subagents.maxConcurrent` (default `4`) limits all descendants in flight for one root session, sharing one budget across the tree.
+The root-session provider's `yca.provider.providers[].subagents.maxConcurrent` overrides this cap: omitted/null or negative inherits the global value, `0` disables sub-agents, and a positive value replaces the global cap rather than taking the minimum.
+This provider scope belongs to the root session, not the child's destination provider; nested or cross-provider children share the same root-session budget.
+* The destination provider's `maxConcurrent`, falling back to global `yca.llm.maxConcurrent`, independently reserves one slot for foreground work.
 A bound of `1` permits no subagents on that provider; a bound of `N > 1` permits at most `N-1` concurrent children process-wide.
+For example, with global `yca.subagents.maxConcurrent=4` and root-provider `subagents.maxConcurrent=6`, the root session can have up to six descendants in flight.
+If the destination provider has LLM `maxConcurrent=3`, its independent `N-1` limit still permits only two concurrent children on that provider.
+Setting the root-provider override to `0` disables sub-agents even if the destination has capacity; setting it to `-1` or omitting it restores the global cap of four.
+
+Global `yca.subagents.enabled=false` always disables new spawns and continuations, regardless of provider overrides.
+A positive provider override can enable admission when the global concurrency cap is nonpositive, provided global sub-agents are enabled.
+
+Changing the root session's active provider updates its effective cap without replacing the shared budget or resetting running-child reservations.
+Lowering the cap lets existing children drain and refuses new admissions until the in-flight count is below the new cap; raising it makes additional slots available immediately.
+A cap of `0` does not cancel running children or prevent polling, collecting or cancelling them, but it does refuse new spawns and continuations.
 
 The shared xref:reliability.adoc[concurrency gates] also enforce that reservation with account-wide file leases when enabled.
 A refused spawn identifies whether the session cap or target provider cap was reached.

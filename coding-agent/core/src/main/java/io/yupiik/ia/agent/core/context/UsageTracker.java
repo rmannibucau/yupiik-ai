@@ -176,17 +176,34 @@ public class UsageTracker {
         if (usage == null) {
             return;
         }
-        promptTokens.addAndGet(usage.promptTokens());
-        contextInputTokens.addAndGet(usage.contextInputTokens());
-        completionTokens.addAndGet(usage.completionTokens());
-        reasoningTokens.addAndGet(usage.reasoningTokens());
-        cacheReadTokens.addAndGet(usage.cacheReadTokens());
-        requests.incrementAndGet();
-        auxiliaryPromptTokens.addAndGet(usage.promptTokens());
-        auxiliaryContextInputTokens.addAndGet(usage.contextInputTokens());
-        auxiliaryCompletionTokens.addAndGet(usage.completionTokens());
-        auxiliaryCacheReadTokens.addAndGet(usage.cacheReadTokens());
-        auxiliaryRequests.incrementAndGet();
+        mergeAuxiliaryCounters(
+                usage.promptTokens(),
+                usage.contextInputTokens(),
+                usage.completionTokens(),
+                usage.reasoningTokens(),
+                usage.cacheReadTokens(),
+                1);
+    }
+
+    /** Folds completed background usage into totals without narrowing tokens or recounting requests. */
+    protected void mergeAuxiliaryCounters(
+            final long prompt,
+            final long contextInput,
+            final long completion,
+            final long reasoning,
+            final long cacheRead,
+            final long requestCount) {
+        promptTokens.addAndGet(prompt);
+        contextInputTokens.addAndGet(contextInput);
+        completionTokens.addAndGet(completion);
+        reasoningTokens.addAndGet(reasoning);
+        cacheReadTokens.addAndGet(cacheRead);
+        requests.addAndGet(requestCount);
+        auxiliaryPromptTokens.addAndGet(prompt);
+        auxiliaryContextInputTokens.addAndGet(contextInput);
+        auxiliaryCompletionTokens.addAndGet(completion);
+        auxiliaryCacheReadTokens.addAndGet(cacheRead);
+        auxiliaryRequests.addAndGet(requestCount);
     }
 
     /**

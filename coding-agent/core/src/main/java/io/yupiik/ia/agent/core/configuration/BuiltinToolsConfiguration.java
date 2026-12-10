@@ -24,19 +24,21 @@ public record BuiltinToolsConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Register the embedded local tool server (bash, read, write_file, edit_file, glob, grep, write_todo, ask_user, memory_write, webfetch, websearch, apply_patch, skill, ...). Set to false to expose tools only through configured MCP servers.")
+                        "Make YCA's built-in tools available, such as `read`, `bash`, `edit_file`, and `skill`. On by default. Turn off "
+                                + "to omit the local tool server while retaining configured MCP servers.")
         boolean enabled,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Allow-list of built-in tool names exposed to the model (exact names, eg. read, edit_file, glob, grep, bash, write_file, apply_patch). Empty keeps every enabled tool. A lean set shrinks the wire tool schemas that ride every request - the main per-call token lever after the system prompt (see features/provider-tuning).")
+                        "Exact built-in tool names to expose to the model. An empty list (default) includes all enabled built-ins. "
+                                + "Listing only the tools you need reduces the tool definitions sent with each model request.")
         List<String> enabledTools,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Deny-list of built-in tool names hidden from the model (exact names). Takes precedence over enabledTools; empty keeps all enabled tools.")
+                        "Exact built-in tool names to hide, even if they appear in `enabledTools`. Defaults to no exclusions.")
         List<String> disabledTools) {
 
     public boolean keeps(final String name) {

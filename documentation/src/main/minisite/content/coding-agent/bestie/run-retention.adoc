@@ -1,0 +1,98 @@
+= Bestie run-content retention
+
+The controller owns a `BestieRunRetention` instance through `BestieControllerProducer`.
+Before coordinator dispatch, `BestieRoutineMaintenance` invokes bounded run-content maintenance alongside the existing report and backup sweeps.
+Successful maintenance is throttled to once per minute; a failed sweep is not acknowledged and prevents that controller iteration from dispatching new work.
+Construction and read-only inspection do not start maintenance, workers, or provider calls.
+
+== Authoritative age and holds
+
+The coordinator writes the first terminal transition's generation and UTC timestamp in the same journal commit as the terminal run state.
+Worker completion alone is not a terminal transition: existing runtime-closure, effects-resolution, actual process-exit, cancellation, and claim rules still apply.
+A reminder can terminate without launching a worker.
+Retries, subsequent control receipts, checkpointing, and controller restarts preserve the committed identity rather than restarting its age.
+Already-terminal legacy runs without this metadata remain held; admission time, observation time, filesystem modification time, and lease expiry are never substituted.
+
+Maintenance imports these identities into the independent retention manifest and computes current holds against a specific journal revision.
+A conflicting journal revision rejects selection rather than rebasing old holds.
+The production hold calculation preserves unresolved execution and claims, unsettled accounting reservations, missing terminal inbox delivery receipts, artifact/evidence/checkpoint references without a qualified release, cross-run pins, and run-addressed pin/hold/effect records.
+Excluded or unreadable delivery versions are not evidence of successful terminal delivery.
+Admitted policy and content pins, idempotency receipts, schedules, typed outcome dispositions, references, and independent accounting/safety receipts are not disposable content.
+Worker-authored outcome reasons and evidence annotations are content, not independent safety receipts.
+
+The default global ordinary run-content ceiling is seven days from the committed terminal transition.
+Trusted owner configuration may select a different global ceiling; a resource-specific age can only inherit or shorten that ceiling, and a persisted expiry is never extended by a later ceiling increase.
+Each selection considers at most 128 expired candidates, including held candidates, within at most 1000 retention identities.
+An advisory rotating cursor prevents old held candidates from permanently starving later candidates; restarting merely repeats safe checks.
+Admission stops at the protected 1000-run envelope rather than evicting safety receipts or dropping terminal identities.
+
+== Separated content and physical reclamation
+
+For an eligible, unheld terminal run, maintenance durably fences summaries, checkpoint bytes, worker-authored reasons and evidence annotations through `CoordinatorRecords`.
+Cooperating coordinator, delivery, and inspection readers preserve this exclusion after restart and clock rollback.
+Raw historical journal blobs are not a supported content-reading interface.
+
+Version 2 coordinator publications put summary and checkpoint bodies, worker-authored outcome reasons and evidence annotations in separate immutable `run-content` blobs before committing the coordinator authority envelope that references them.
+The envelope retains independent run state, admitted specifications, schedules, receipts, terminal identities and content references.
+Evidence reference identity and ordering survive annotation removal, including repeated references with different annotations.
+Controller-owned run dispositions remain independent of removed worker prose.
+A run is eligible for direct separated-content reclamation only if it was introduced through version 2; rewriting a legacy run does not establish that qualification.
+Earlier separated snapshots without a content version can still contain inline worker prose, so their isolation markers do not authorize physical deletion.
+Unknown content versions fail closed rather than being rewritten into the current format.
+
+Revision-bound maintenance passes eligible content versions, including selected-run orphan preparations, to the journal's bounded retention operation.
+Alias, dependency, pin, accounting, delivery and unresolved-safety holds remain authoritative.
+Unversioned predicate-based compatibility calls can fence reads but cannot authorize physical deletion.
+A batch selects at most 128 expired runs, examines at most 10000 content metadata entries and deletes at most 256 blobs; remaining protected or unprocessed content is reported as held or pending.
+
+Purge exclusions become durable before deletion, deletion namespace changes become durable before completion, and recovery applies exclusions before validating live references.
+`reclaimedBytes` counts actual uniquely deleted blob sizes only after successful durability barriers, not an estimate of redacted content.
+Recovery can complete an interrupted deletion before a retry, in which case that retry does not claim the bytes again.
+If the clock reverses after fencing but before purge intent, the content stays unreadable while physical cleanup waits for expiry again; a durable pending purge resumes independently of that clock check.
+
+== Qualified historical inline migration
+
+Bounded maintenance also supports a conservative subset of historical inline coordinator snapshots: the original `State`/`Commit` shape and earlier unversioned separated envelopes with no external content references.
+Every content-bearing run in the source must belong to the selected expired, currently unheld set; the run-map identity, admitted specification, source and intent must match current authority, and the historical generation cannot exceed the current generation.
+Unselected survivors are allowed only when their historical data is safety-only and preserved unchanged.
+All source fields, including nested fields, must survive a structural typed round trip before transformation is permitted.
+Opaque `legacyState`, unknown fields (even null-valued fields), unknown versions, mixed or ambiguous ownership and earlier envelopes with nonempty content-reference maps remain held.
+The latest required coordinator state is never a migration deletion target, even if its codec is known and its content is expired.
+
+For a qualifying historical source, the codec removes only summary bodies, checkpoint bodies, worker-authored reasons and ordered evidence annotations.
+It preserves independent run state, historical generations, claims, process and termination metadata, admitted specifications and pins, schedules, receipt bindings, terminal identities, artifact and evidence references, checkpoint references and controller dispositions.
+The journal first installs and namespace-synchronizes this independently protected replacement, then commits it as a normal `coordinator-retention-safety` PUT whose entity identity is the original source digest.
+This is an inspectable historical safety archive, not a replacement coordinator commit point or a new current runtime state.
+Original transaction IDs, original content digests and journal receipts remain unchanged; retrying the original bytes is revoked after exclusion, while reusing the transaction ID with different bytes remains invalid.
+`readBlob(originalDigest)` never aliases the replacement bytes.
+
+Only after the protected archive PUT is durable does the journal durably exclude the original source and its controlled leaf backups, unlink their files, synchronize the blob namespace and acknowledge purge completion.
+Unknown aliases and non-backup dependents block migration before archive publication.
+An interrupted archive installation does not exclude the original; an interrupted purge resumes from its durable intent using normal recovery.
+Checkpoints retain the original receipts and deliberate exclusions without copying the removed bytes; controlled backup restoration cannot resurrect an excluded source.
+Source checks and holds are revision-bound under the journal writer lock, with fresh holds after maintenance's own writes, rather than reusing a pre-mutation check.
+Each maintenance invocation migrates at most one historical source, shares the 128-run selection and 256-blob deletion budget with separated-content retention, and holds when coordinator/content metadata exceeds 10000 records.
+Remaining sources require later bounded invocations and fresh qualification.
+
+IMPORTANT: This is a safe qualified legacy subset, not complete legacy erasure.
+Mixed sources with surviving disposable content remain held as `legacy-surviving-content-transfer-required`; the archive transaction does not supply independent per-owner content-transfer lineage.
+Latest inline authority, unknown formats or ownership, mixed snapshots that cannot be fully qualified in the current batch, nonempty earlier separated references and their legacy run-content blobs can still retain selected prose.
+The safety archive deliberately retains independent specifications and receipts beyond ordinary content TTL.
+Admitted specifications, independent safety/accounting receipts and retained references are not erased by run-content maintenance.
+This is qualified disposable-content reclamation and historical inline migration, not whole-run erasure, product-wide privacy purge or complete legacy migration.
+
+Holds without a typed release remain conservative, including ambiguous references and historical run-addressed pin/hold/effect records.
+Delivery debt can therefore retain content past seven days, and a full protected metadata envelope requires explicit reconciliation rather than automatic eviction.
+
+== Focused verification
+
+The isolated forked-compiler retention/coordinator/storage run executed 130 tests with no failures, errors or skips.
+It includes actual controller maintenance deleting selected content files, restart preservation of accounting and retry receipts, protected aliases and legacy holds, clock rollback, interrupted deletion durability and a separate-JVM stale-hold check.
+Additional regressions cover reason and annotation round trips, annotation removal without reference loss, earlier separated-format isolation markers and rejection of unknown versions.
+The subsequent isolated historical-migration run executed 156 tests with no failures, errors or skips.
+It additionally covers structural rejection of unknown or mixed envelopes, preservation of historical safety archives before exclusion, bounded migration, original receipt identity, interrupted deletion and restore exclusion.
+This qualifies only the historical inline subset described above; it does not establish full legacy erasure or product-wide purge completion.
+The earlier 124-test joined worker/report/child-session snapshot also passed with unchanged test deadlines and class parallelism.
+These are model-free integration results, not real-provider, filesystem power-loss, native, cross-platform or complete A-F qualification.
+The later known-mixed extension executed 95 scoped tests, including nine migration cases, with unchanged safety-only survivors, original-tree and normalized-tree preservation checks, backup invalidation, interrupted cleanup and separate-JVM holds.
+Its exact scope, hashes and remaining held cases are recorded in `/tmp/yca-work/known-mixed-migration/checkpoint.md`; this is not a rerun of all earlier checkpoints as one current-source suite.

@@ -24,28 +24,32 @@ public record AgentConfiguration(
         @Property(
                 required = true,
                 documentation =
-                        "Unique name used to select this agent (/agent <name>, --agent <name>, or a @<name> prompt prefix).")
+                        "Unique name used with `/agent <name>`, `--agent <name>`, or an `@<name>` prefix on a prompt.")
         String name,
 
         @Property(
                 required = true,
                 documentation =
-                        "Agent instructions: inline text, or a file path whose content is loaded (eg. ~/.yupiik/coding-agent/agents/reviewer.md). A value is treated as a file path when it expands to an existing regular file, otherwise it is used as inline text.")
+                        "Instructions for this agent. If the value resolves to an existing regular file, YCA reads the instructions "
+                                + "from that file; otherwise it uses the value as inline text.")
         String prompt,
 
         @Property(
                 documentation =
-                        "Short purpose and delegation hint used to help the parent select this agent. Keep this concise; the full role instructions belong in prompt.")
+                        "Short description that helps the parent agent decide when to delegate to this agent. Put detailed instructions "
+                                + "in `prompt`.")
         String description,
 
         @Property(
                 documentation =
-                        "Optional model and tuning for this agent. The name is a model reference (bare model id or $provider/model); when unset, the contextual model is inherited.")
+                        "Optional model and request settings for this agent. Use a model ID or `$provider/model` as the name. If "
+                                + "omitted, the agent uses the model it would otherwise run with.")
         ModelVariantConfiguration model,
 
         @Property(
                 documentation =
-                        "Optional tool-name allowlist for this agent. When omitted all otherwise available tools are eligible; configured and session permission rules still apply.")
+                        "Names of tools this agent may use. Omit to keep all otherwise available tools. Tool permissions and sandbox "
+                                + "rules still apply.")
         List<String> tools) {
     public AgentConfiguration(final String name, final String prompt, final List<String> tools) {
         this(name, prompt, null, null, tools);

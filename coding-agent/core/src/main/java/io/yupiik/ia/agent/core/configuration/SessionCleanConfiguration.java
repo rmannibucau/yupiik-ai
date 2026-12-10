@@ -23,11 +23,16 @@ public record SessionCleanConfiguration(
         @Property(
                 defaultValue = "15",
                 documentation =
-                        "Remove sessions inactive strictly longer than this many days; nonpositive values disable the age criterion. Automatic housekeeping uses this age alone; explicit maintenance combines enabled age and size criteria with AND.")
+                        "Delete sessions inactive for more than this many days. Defaults to 15 days. Set to `0` or less to disable the "
+                                + "age criterion. Startup cleanup uses age alone; explicit maintenance requires both age and size to match when "
+                                + "both are set.")
         int retentionDays,
 
         @Property(
                 defaultValue = "null",
                 documentation =
-                        "Optional session size threshold (for example 1M). Total owned regular-file bytes must strictly exceed it, including artifacts and legacy sidecars and counting gzip files at their actual compressed size, without following symbolic links. No enabled criteria means no cleanup; the resolved session and sessions written within the last 24 hours are protected.")
+                        "Optional minimum session size for explicit cleanup, such as `1M`. A session must exceed this size. YCA counts "
+                                + "owned regular files, including artifacts and sidecars, uses the actual size of compressed files, and does not "
+                                + "follow symbolic links. Without any criteria, nothing is deleted. The selected session and sessions written "
+                                + "within the last 24 hours are protected.")
         String biggerThan) {}

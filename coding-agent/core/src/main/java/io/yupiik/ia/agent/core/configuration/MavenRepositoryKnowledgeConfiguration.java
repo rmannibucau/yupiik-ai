@@ -27,113 +27,113 @@ public record MavenRepositoryKnowledgeConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Enable the embedded maven-repository-knowledge tool, slash command and session-start skill loading.")
+                        "Enable Maven dependency knowledge tools and commands, and allow loading dependency skills at session start "
+                                + "when configured. On by default.")
         boolean enabled,
 
-        @Property(defaultValue = "\"~/.m2/repository\"", documentation = "Local Maven repository root to index.")
+        @Property(
+                defaultValue = "\"~/.m2/repository\"",
+                documentation = "Local repository to index. Defaults to `~/.m2/repository`.")
         String localRepository,
 
-        @Property(defaultValue = "4", documentation = "Maximum artifacts processed concurrently.")
+        @Property(
+                defaultValue = "4",
+                documentation = "Maximum Maven artifacts to process at the same time. Defaults to 4.")
         int concurrency,
 
         @Property(
                 defaultValue = "256",
                 documentation =
-                        "Hard maximum GAVs per single LLM call. This is the primary bulk-size lever: raising it "
-                                + "collapses many serial entry-points calls into few, giving the largest speedup. It also "
-                                + "bounds the JSON output size per call.")
+                        "Maximum Maven artifacts (group ID, artifact ID, version) per model request. Defaults to 256. Larger batches "
+                                + "can reduce the number of requests but increase the size of each reply.")
         int batchSize,
 
         @Property(
                 defaultValue = "-1",
-                documentation = "Entry-points batch sizing: -1 (default) suits each batch greedily to the model's "
-                        + "known context window and output budget (from provider config or /v1/models), with a "
-                        + "conservative margin so batches under-fill rather than overflow; any positive value is a "
-                        + "hard maximum of input content characters per batch. Ignored in favour of the token budget "
-                        + "only when a strict character cap is wanted. The token budget is resolved automatically from "
-                        + "the model yca is configured with, so -1 needs no tuning.")
+                documentation =
+                        "Input character limit per batch for identifying dependency entry points. `-1` (default) sizes batches from the "
+                                + "model's context and output budgets, leaving room for overhead. Use a positive number for a fixed character "
+                                + "limit.")
         int maxBatchChars,
 
         @Property(
                 defaultValue = "1048576",
-                documentation = "Maximum size (in characters) of the content kept per artifact when extracting "
-                        + "sources or Javadoc. Larger sources/javadoc content is truncated to this budget. A value "
-                        + "<= 0 disables the per-artifact cap.")
+                documentation =
+                        "Maximum characters of extracted source or Javadoc content to keep per artifact. Despite the property name, "
+                                + "this limit is measured in characters. Defaults to 1,048,576; `0` or less removes the cap.")
         int maxContentBytes,
 
         @Property(
                 defaultValue = "0",
-                documentation = "Maximum cumulative content characters acquired across a whole indexing run; when "
-                        + "reached the pipeline stops acquiring and reports the remainder as skipped. 0 (default) "
-                        + "keeps the run unlimited.")
+                documentation =
+                        "Maximum total characters acquired in one indexing run. When reached, the remaining artifacts are reported as "
+                                + "skipped. `0` (default) means unlimited.")
         int runContentBudget,
 
-        @Property(defaultValue = "true", documentation = "Write the remote -skills.md manifest per artifact.")
+        @Property(
+                defaultValue = "true",
+                documentation = "Write a `-skills.md` manifest for remote use for each artifact. On by default.")
         boolean remoteManifest,
 
-        @Property(defaultValue = "false", documentation = "Always regenerate, bypassing the immutable-skip rule.")
+        @Property(
+                defaultValue = "false",
+                documentation =
+                        "Regenerate existing dependency knowledge even for artifact versions YCA would normally skip. Off by default.")
         boolean force,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Load per-artifact skills at session start by dereferencing the -skills.md manifests of the session's main entry-point artifacts. Off by default so no Maven/LLM work happens before the first prompt; when enabled the warm-up runs (asynchronously unless synchronous is set).")
+                        "Load dependency skills listed in `-skills.md` manifests for the project's main artifacts at session start. Off "
+                                + "by default. When on, loading runs in the background unless `synchronous` is enabled.")
         boolean skillsAtSessionStart,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "When true and an LLM is available, enrich per-artifact knowledge with an LLM-written skill "
-                                + "file (validated and discarded when not a plausible SKILL.md). Off by default so most "
-                                + "changes keep working without the LLM; enable it on instances where you want prose.")
+                        "Ask a model to write a `SKILL.md` file for each artifact when a model is available. Off by default. YCA checks "
+                                + "the result and discards invalid skill files.")
         boolean useLlm,
 
-        @Property(
-                defaultValue = "500",
-                documentation = "Maximum source files scanned per artifact when building the sources content part.")
+        @Property(defaultValue = "500", documentation = "Maximum source files scanned per artifact. Defaults to 500.")
         int maxSourceFiles,
 
         @Property(
                 defaultValue = "65536",
                 documentation =
-                        "Maximum characters kept per source file when building the sources content part; larger files "
-                                + "are truncated.")
+                        "Maximum characters retained per source file. Defaults to 65,536. Longer files are truncated.")
         int maxSourceFileChars,
 
         @Property(
                 defaultValue = "500",
-                documentation = "Maximum javadoc class pages rendered per artifact when building the javadoc parts.")
+                documentation = "Maximum Javadoc class pages rendered per artifact. Defaults to 500.")
         int maxJavadocPages,
 
         @Property(
                 defaultValue = "32768",
                 documentation =
-                        "Maximum characters kept per knowledge-index file when loading the per-artifact knowledge "
-                                + "index into the session prompt at startup. Larger indexes are truncated with a marker so "
-                                + "the referenced files can still be loaded on demand. 0 or negative disables the cap.")
+                        "Maximum characters included in the session prompt per dependency knowledge index file. Defaults to 32,768. "
+                                + "Larger indexes are shortened with a marker; referenced files can still be opened on demand. `0` or less "
+                                + "removes the cap.")
         int maxSessionSkillChars,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Run session-start skill loading synchronously on the caller thread and block until the "
-                                + "knowledge index for the project's artifacts is fully provisioned, instead of returning "
-                                + "immediately from the async executor. Intended for tests/benchmarks that must ensure the "
-                                + "index is completely built (and mounted into the session prompt) before the prompt starts.")
+                        "Wait for dependency skill loading to finish before accepting the first prompt. Off by default, so startup "
+                                + "loading, if enabled, happens in the background. Useful when a test or benchmark needs all skills ready first.")
         boolean synchronous,
 
         @Property(
                 defaultValue = "true",
-                documentation = "Serve dependency symbol lookups from the compact binary per-jar code graph sidecars "
-                        + "(-codegraph.bin) that the indexer writes next to the -knowledge-*.md files, memory-mapped "
-                        + "and bounded by codegraphIndexCacheBytes. When disabled, knowledge matching falls back to "
-                        + "scanning the -knowledge-index.md text.")
+                documentation =
+                        "Use binary indexes (`-codegraph.bin`) beside the dependency knowledge files for symbol lookups. On by default. "
+                                + "Turn off to search `-knowledge-index.md` instead.")
         boolean codegraphIndexEnabled,
 
         @Property(
                 defaultValue = "134217728L",
                 documentation =
-                        "Upper bound, in bytes, of the resident memory-mapped dependency code graph cache. The cache "
-                                + "evicts least-recently-used jars once the total mapped size exceeds this limit. 0 or a "
-                                + "negative value keeps the cache unbounded.")
+                        "Maximum mapped bytes held in the dependency symbol index cache. Defaults to 134,217,728 (128 MiB). The least "
+                                + "recently used indexes are removed first; `0` or less removes the cap.")
         long codegraphIndexCacheBytes) {}

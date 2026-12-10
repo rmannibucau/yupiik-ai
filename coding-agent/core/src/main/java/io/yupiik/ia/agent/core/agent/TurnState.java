@@ -35,6 +35,7 @@ final class TurnState {
     int unfinishedTodoContinues;
     boolean lastRequestProducedReasoning;
     boolean iterationLimitReached;
+    boolean toolOutputRepairClaimed;
 
     void reset() {
         llmCalls = 0;
@@ -55,5 +56,6 @@ final class TurnState {
         unfinishedTodoContinues = 0;
         lastRequestProducedReasoning = false;
         iterationLimitReached = false;
+        toolOutputRepairClaimed = false;
     }
 }

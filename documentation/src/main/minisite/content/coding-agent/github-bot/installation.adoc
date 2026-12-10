@@ -254,6 +254,22 @@ With the default module build directory, aggregate outputs use separate names so
 These paths are relative to `coding-agent/extensions/bot-parent/github-bot`; archive files are produced when using `buildTar`.
 The individual profiles retain their legacy `target/jib-image.tar`, `target/jib-image.digest` and `target/jib-image.id` output names.
 
+Restricted-services deployments additionally require the dedicated `bot-gateway-launcher` image, not the GitHub egress or dispatcher image.
+After normal reactor dependency installation, build it separately:
+
+[source,bash]
+----
+mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pimage-services validate compile jib:dockerBuild \
+  -Dbot-gateway.services.base-image=YOUR_REGISTRY/vetted-java-runtime@sha256:YOUR_BASE_DIGEST \
+  -Dbot-gateway.services.image=YOUR_REGISTRY/yca-services:local -Djib.arch=amd64
+----
+
+Configure `github.executor.docker.services.image` with that immutable image identity and keep dependency-egress configured with its separate egress image.
+Services use Fusion `Launcher restricted --config file` and `Launcher restricted --check file` on the isolated classpath; never put the isolated launcher artifact on the dispatcher classpath.
+The GitHub/Nono source helper still uses the GitHub helper fat JAR, not this service application.
+The isolated native profile builds `yca-bot-gateway` with the same mode/operation/file arguments, but native compilation and runtime acceptance remain unverified and the deployment builders require the JVM Jib layout.
+See xref:docker.adoc[matched-release qualification] for the updated four-image boundary.
+
 === Entrypoints and platforms
 
 The Kubernetes dispatcher uses the same dispatcher image: Fusion's embedded client needs no external Kubernetes CLI.

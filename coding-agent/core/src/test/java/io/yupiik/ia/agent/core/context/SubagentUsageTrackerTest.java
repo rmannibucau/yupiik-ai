@@ -20,12 +20,127 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.core.llm.Usage;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class SubagentUsageTrackerTest {
+    @Test
+    void mergePreservesEveryRequestAndTokenOnce() {
+        final var parent = new UsageTracker(null, null, null, Clock.systemUTC());
+        final var child = new SubagentUsageTracker(parent, "child");
+        final var usage = new Usage(10, 5, 15, 60, 30, 2, 0, 100);
+        parent.record(usage);
+        parent.recordAuxiliary(usage);
+        for (int i = 0; i < 3; i++) {
+            child.record(usage);
+        }
+        child.recordAuxiliary(usage);
+        child.recordAuxiliary(usage);
+        child.recordOptimization(100, 10, -5);
+        parent.recordOptimization(100, 10, 10);
+
+        child.mergeToParent();
+        child.mergeToParent();
+
+        assertEquals(7, parent.requests(), "two parent calls plus five child calls");
+        assertEquals(6, parent.auxiliaryRequests());
+        assertEquals(70, parent.promptTokens());
+        assertEquals(700, parent.contextInputTokens());
+        assertEquals(35, parent.completionTokens());
+        assertEquals(14, parent.reasoningTokens());
+        assertEquals(420, parent.cacheReadTokens());
+        assertEquals(60, parent.auxiliaryPromptTokens());
+        assertEquals(600, parent.auxiliaryContextInputTokens());
+        assertEquals(30, parent.auxiliaryCompletionTokens());
+        assertEquals(360, parent.auxiliaryCacheReadTokens());
+        assertEquals(2, parent.optimizedOutputs());
+        assertEquals(200, parent.optimizedCharsBefore());
+        assertEquals(20, parent.optimizedCharsAfter());
+        assertEquals(5, parent.optimizedTokensSaved());
+        assertEquals(5, child.requests(), "merge retains the child's local usage");
+    }
+
+    @Test
+    void emptyMergeDoesNotInventARequestAndResetStartsANewMerge() {
+        final var parent = new UsageTracker(null, null, null, Clock.systemUTC());
+        final var child = new SubagentUsageTracker(parent, "child");
+        child.mergeToParent();
+        child.mergeToParent();
+        assertEquals(0, parent.requests());
+        assertEquals(0, parent.auxiliaryRequests());
+
+        child.reset();
+        child.record(new Usage(0, 0, 0, 0, 0));
+        child.mergeToParent();
+        child.mergeToParent();
+        assertEquals(1, parent.requests(), "a real zero-token response still counts");
+        assertEquals(1, parent.auxiliaryRequests());
+    }
+
+    @Test
+    void nestedMergePreservesLongTokenTotalsAndRequestCounts() {
+        final var parent = new UsageTracker(null, null, null, Clock.systemUTC());
+        final var child = new SubagentUsageTracker(parent, "child");
+        final var grandchild = new SubagentUsageTracker(child, "grandchild");
+        final var usage = new Usage(
+                Integer.MAX_VALUE, Integer.MAX_VALUE, 0, Integer.MAX_VALUE, 0, Integer.MAX_VALUE, 0, Integer.MAX_VALUE);
+        child.record(usage);
+        grandchild.record(usage);
+        grandchild.recordAuxiliary(usage);
+        grandchild.mergeToParent();
+        grandchild.mergeToParent();
+        assertEquals(3, child.requests());
+        assertEquals(0, parent.requests());
+        child.mergeToParent();
+        child.mergeToParent();
+
+        final var expected = 3L * Integer.MAX_VALUE;
+        assertEquals(3, parent.requests());
+        assertEquals(3, parent.auxiliaryRequests());
+        assertEquals(expected, parent.promptTokens());
+        assertEquals(expected, parent.contextInputTokens());
+        assertEquals(expected, parent.completionTokens());
+        assertEquals(expected, parent.reasoningTokens());
+        assertEquals(expected, parent.cacheReadTokens());
+        assertEquals(expected, parent.auxiliaryPromptTokens());
+        assertEquals(expected, parent.auxiliaryContextInputTokens());
+        assertEquals(expected, parent.auxiliaryCompletionTokens());
+        assertEquals(expected, parent.auxiliaryCacheReadTokens());
+    }
+
+    @Test
+    void concurrentDuplicateMergesCountUsageAndOptimizationsOnce() throws Exception {
+        final var parent = new UsageTracker(null, null, null, Clock.systemUTC());
+        final var child = new SubagentUsageTracker(parent, "child");
+        child.record(new Usage(10, 5, 15, 0, 0));
+        child.recordOptimization(100, 10, 20);
+        try (final var executor = Executors.newFixedThreadPool(8)) {
+            final var start = new CountDownLatch(1);
+            final var tasks = new ArrayList<Future<?>>();
+            for (int i = 0; i < 8; i++) {
+                tasks.add(executor.submit(() -> {
+                    start.await();
+                    child.mergeToParent();
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (final var task : tasks) {
+                task.get(10, TimeUnit.SECONDS);
+            }
+        }
+        assertEquals(1, parent.requests());
+        assertEquals(1, parent.auxiliaryRequests());
+        assertEquals(10, parent.promptTokens());
+        assertEquals(5, parent.completionTokens());
+        assertEquals(1, parent.optimizedOutputs());
+        assertEquals(20, parent.optimizedTokensSaved());
+    }
+
     @Test
     void fullInputFromNormalAndAuxiliaryCallsSurvivesMergeAndReset() {
         final var parent = new UsageTracker(null, null, null, Clock.systemUTC());

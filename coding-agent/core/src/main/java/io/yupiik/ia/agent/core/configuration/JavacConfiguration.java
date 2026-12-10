@@ -28,26 +28,23 @@ public record JavacConfiguration(
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Optional explicit {@code java} launcher (or JDK home) used to run the spawned-JVM Java parser in the "
-                                + "native binary. When set, it is authoritative but still validated against the parser bytecode level; "
-                                + "if it cannot load the parser the Java graph is disabled rather than failing per query. Empty falls "
-                                + "back to JDK discovery (JAVA_HOME, PATH, Maven toolchains and common install roots).")
+                        "Java launcher or JDK home used by the native binary to run the Java source parser. Leave blank to search "
+                                + "`JAVA_HOME`, `PATH`, Maven toolchains, and common install directories. An explicit JDK must support the "
+                                + "parser's compiled Java version; if it cannot load the parser, Java indexing is disabled.")
         String jdkHome,
 
         @Property(
                 documentation =
-                        "Optional numeric Java feature level (e.g. 21 or 25) forcing the project source level (V2) used to pick the "
-                                + "JDK for parsing project sources. Overrides {@code .sdkmanrc}/{@code .java-version} and "
-                                + "{@code maven-compiler-plugin} detection. The actual spawned JDK is never below the parser bytecode "
-                                + "level even when this is lower.")
+                        "Override the project's Java source version, for example `21` or `25`, when choosing a parser JDK. Unset uses "
+                                + "project detection from `.sdkmanrc`, `.java-version`, or Maven compiler settings. The selected JDK must also be "
+                                + "new enough to run the parser itself.")
         Integer jdkFeature,
 
         @Property(
                 defaultValue = "java.util.List.of(\"-XX:+UseSerialGC\", \"-XX:TieredStopAtLevel=1\", \"-Xshare:auto\")",
                 documentation =
-                        "JVM options passed to the spawned-JVM Java parser child process. Defaults to lightweight startup flags "
-                                + "(-XX:+UseSerialGC, -XX:TieredStopAtLevel=1, -Xshare:auto) that cut per-spawn JVM "
-                                + "boot cost. A non-empty list replaces the defaults entirely.")
+                        "JVM startup options for the Java parser process. Defaults to `-XX:+UseSerialGC`, `-XX:TieredStopAtLevel=1`, "
+                                + "and `-Xshare:auto`. A nonempty list replaces all defaults.")
         List<String> javacOptions) {
 
     public static final List<String> DEFAULT_JAVAC_OPTIONS =

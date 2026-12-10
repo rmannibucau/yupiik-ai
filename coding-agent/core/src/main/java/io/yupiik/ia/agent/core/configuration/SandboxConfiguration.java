@@ -23,58 +23,51 @@ import java.util.List;
 public record SandboxConfiguration(
         @Property(
                 defaultValue = "true",
-                documentation = "Enable OS sandbox enforcement independently of ordinary tool permissions. full_yolo"
-                        + " explicitly bypasses this boundary and is not recommended. Trusted settings"
-                        + " only; --sandbox true|false works in all modes. See"
-                        + " link:/yupiik-ai/coding-agent/sandboxing/overview.html[Sandboxing] and"
-                        + " link:/yupiik-ai/coding-agent/sandboxing/helper.html[Linux sandbox helper] for"
-                        + " backend requirements, helper packaging and current limitations.")
+                documentation =
+                        "Restrict command access through the operating system, separately from tool approval. On by default. Set only "
+                                + "in trusted configuration; `--sandbox true|false` is available in all modes. `full_yolo` bypasses sandboxing "
+                                + "and is not recommended. See link:/yupiik-ai/coding-agent/sandboxing/overview.html[Sandboxing] and "
+                                + "link:/yupiik-ai/coding-agent/sandboxing/helper.html[Linux sandbox helper].")
         boolean enabled,
 
-        @Property(documentation = "Native sandbox helper configuration.")
+        @Property(documentation = "Executable YCA uses to prepare and run sandboxed commands on supported systems.")
         SandboxHelperConfiguration helper,
 
         @Property(
-                documentation = "Filesystem sandbox policy. Denies take precedence over allows; paths accept ~/ and"
-                        + " ${projectdir}, ${workdir}, ${tempdir} placeholders. Only paths prefixed with"
-                        + " glob: are glob patterns. Linux uses Bubblewrap-only snapshots: each command"
-                        + " expands globs against the current nofollow filesystem and masks existing deny"
-                        + " matches or mounts write-deny matches read-only. Missing literal denies do not"
-                        + " mask an ancestor. Future matching paths and absent targets are not dynamically"
-                        + " protected until the next command snapshot. Existing literal allow directories"
-                        + " generally permit future children; glob allows grant only existing matching"
-                        + " roots, never broad static prefixes. Unsupported canonical/symlink roots fail"
-                        + " closed. Java path checks retain TOCTOU limitations. See"
-                        + " link:/yupiik-ai/coding-agent/features/sandboxes.html[Sandbox limitations].")
+                documentation =
+                        "Paths sandboxed tools may read or write. Denies win. Use `~/`, `${projectdir}`, `${workdir}`, or `${tempdir}` "
+                                + "for common roots and `glob:` for patterns. On Linux, Bubblewrap applies patterns to existing paths at each "
+                                + "command start, not continuously as files appear. Unsafe or unsupported roots are rejected. See "
+                                + "link:/yupiik-ai/coding-agent/features/sandboxes.html[Sandbox limitations] before relying on these rules.")
         SandboxFilesystemConfiguration filesystem,
 
         @Property(
-                documentation = "Network sandbox policy. Destinations not explicitly allowed, and"
-                        + " private/loopback/link-local destinations even when allowlisted, must be"
-                        + " rejected.")
+                documentation =
+                        "Destinations sandboxed commands can reach. Only listed destinations are allowed; private, loopback, and "
+                                + "link-local addresses are rejected even if listed.")
         SandboxNetworkConfiguration network,
 
         @Property(
                 defaultValue = "java.util.List.of()",
-                documentation = "Additional trusted integration exceptions while sandboxed. Each list entry is a"
-                        + " complete literal integration ID, for example acp:fs.readTextFile,"
-                        + " acp:terminal, or java:com.example.MyTool; the colon is part of the literal ID,"
-                        + " not property syntax. Configured and client-supplied MCP servers are trusted by"
-                        + " default and need no entry. Exact matching only, no wildcards. Trusted"
-                        + " global/CLI/environment/system configuration only, never project configuration."
-                        + " Trust is NOT filesystem, process or network confinement; normal tool"
-                        + " permissions still apply. Review server configuration and name reuse.")
+                documentation =
+                        "Extra trusted integrations allowed while sandboxed. Defaults to none; configured and client-supplied MCP "
+                                + "servers are already trusted. Use full exact IDs such as `acp:fs.readTextFile`, with no wildcards, in trusted "
+                                + "settings only. Trust does not confine what the integration can access, and tool permissions still apply.")
         List<String> trustedIntegrations,
 
-        @Property(documentation = "macOS sandbox configuration.")
+        @Property(documentation = "Settings for launching sandboxed commands on macOS.")
         SandboxMacOsConfiguration macOs,
 
         @Property(
                 documentation =
-                        "Trusted command-only environment policy. No ambient variables are inherited by" + " default.")
+                        "Variables available to sandboxed command processes. No variables are inherited from the launcher environment "
+                                + "by default.")
         SandboxEnvironmentConfiguration environment,
 
-        @Property(documentation = "Trusted Linux Unix socket capabilities, outside filesystem/network confinement.")
+        @Property(
+                documentation =
+                        "Explicit access to trusted Unix socket peers on Linux. These peers are outside the sandbox's filesystem and "
+                                + "network restrictions.")
         SandboxUnixConfiguration unix) {
     /** Applies a launch-time override without changing the trusted sandbox policy. */
     public SandboxConfiguration withEnabled(final Boolean override) {

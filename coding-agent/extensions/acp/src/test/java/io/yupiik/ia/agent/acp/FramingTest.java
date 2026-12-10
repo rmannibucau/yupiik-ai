@@ -21,10 +21,12 @@ import io.yupiik.ai.acp.protocol.*;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -90,7 +92,8 @@ class FramingTest {
                             support.configuration,
                             null,
                             null,
-                            support.commandOptions)
+                            support.commandOptions,
+                            new Stderr(new PrintStream(OutputStream.nullOutputStream())))
                     .run(input, stream, ChatSettings.EMPTY);
             return output.toString(StandardCharsets.UTF_8);
         }

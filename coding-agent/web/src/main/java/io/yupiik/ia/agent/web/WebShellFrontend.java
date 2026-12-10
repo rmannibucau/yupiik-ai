@@ -20,8 +20,12 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.shell.ShellFrontend;
+import io.yupiik.ia.agent.core.shell.SpeakerLabels;
+import io.yupiik.ia.agent.core.shell.SubagentLifecycle;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -36,21 +40,56 @@ public class WebShellFrontend implements ShellFrontend {
     private final SseBroker broker;
     private final ConversationTranscript transcript;
     private final JsonMapper mapper;
+    private final SpeakerLabels speakerLabels;
+    private final SubagentLifecycle subagentLifecycle = new SubagentLifecycle();
+    private volatile String subagentOutputMode = "rolling";
+
+    public String subagentOutputMode() {
+        return subagentOutputMode;
+    }
+
+    public void subagentOutputMode(final String mode) {
+        subagentOutputMode = mode;
+    }
 
     public WebShellFrontend(
             final String sessionId,
             final SseBroker broker,
             final ConversationTranscript transcript,
             final JsonMapper mapper) {
+        this(sessionId, broker, transcript, mapper, null);
+    }
+
+    public WebShellFrontend(
+            final String sessionId,
+            final SseBroker broker,
+            final ConversationTranscript transcript,
+            final JsonMapper mapper,
+            final SpeakerLabels speakerLabels) {
         this.sessionId = sessionId;
         this.broker = broker;
         this.transcript = transcript;
         this.mapper = mapper;
+        this.speakerLabels = speakerLabels;
+    }
+
+    /** Seeds ordering at attachment only, before live routing. Client replay must never call this. */
+    public void restoreSubagentInvocations(final List<AgentEvent.SubagentInvocationChanged> events) {
+        for (final var event : events) {
+            if (sessionId.equals(event.sessionId())) {
+                subagentLifecycle.accept(event);
+            }
+        }
     }
 
     @Override
     public void onEvent(final AgentEvent event) {
-        if (event instanceof AgentEvent.ToolDiagnostic || event instanceof AgentEvent.ToolFilesChanged) {
+        if (!subagentLifecycle.accept(event)) {
+            return;
+        }
+        if (event instanceof AgentEvent.TitleChanged
+                || event instanceof AgentEvent.ToolDiagnostic
+                || event instanceof AgentEvent.ToolFilesChanged) {
             // Live display only: never fold private diagnostics or file content into a transcript.
             broker.pushAgentEvent(sessionId, event);
             return;
@@ -71,6 +110,26 @@ public class WebShellFrontend implements ShellFrontend {
                                     started.kind(),
                                     data))
                             + AGENT_END);
+        } else if (event instanceof AgentEvent.UserIntegrated integrated) {
+            final var data =
+                    new LinkedHashMap<String, Object>(WebEventDto.of(event).data());
+            data.put("speakerLabel", transcript.feedbackLabel(integrated.identity(), true, integrated.occurredAt()));
+            broker.broadcast(
+                    sessionId,
+                    AGENT_EVENT
+                            + json(new WebEventDto(
+                                    "user-integrated",
+                                    sessionId,
+                                    event.subagentId(),
+                                    event.subagentName(),
+                                    integrated.text(),
+                                    data))
+                            + AGENT_END);
+        } else if (event instanceof AgentEvent.SubagentInvocationChanged
+                || event instanceof AgentEvent.SubagentCompleted
+                || event instanceof AgentEvent.SubagentStarted) {
+            broker.broadcast(
+                    sessionId, AGENT_EVENT + json(WebEventDto.withSpeakerLabels(event, speakerLabels)) + AGENT_END);
         } else {
             broker.pushAgentEvent(sessionId, event);
         }
@@ -202,6 +261,16 @@ public class WebShellFrontend implements ShellFrontend {
         broker.broadcast(
                 sessionId,
                 AGENT_EVENT + json(new WebEventDto("settings", sessionId, null, null, null, values)) + AGENT_END);
+    }
+
+    @Override
+    public boolean supportsHtmlPreview() {
+        return true;
+    }
+
+    @Override
+    public void renderHtmlPreview(final Path file, final String html) {
+        command("opendiff", Map.of("html", html, "path", file.toString()));
     }
 
     public void command(final String name, final Map<String, Object> values) {

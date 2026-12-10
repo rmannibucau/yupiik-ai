@@ -40,16 +40,25 @@ import io.yupiik.ia.agent.core.llm.ProviderConcurrencyGates;
 import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
 import io.yupiik.ia.agent.core.sandbox.Sandbox;
+import io.yupiik.ia.agent.core.session.SessionEntry;
+import io.yupiik.ia.agent.core.session.SessionEvidence;
 import io.yupiik.ia.agent.core.session.SessionStore;
+import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
+import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
+import io.yupiik.ia.agent.core.tools.TurnToolResources;
+import io.yupiik.ia.agent.core.tools.builtin.GlobTool;
+import io.yupiik.ia.agent.core.tools.builtin.GrepTool;
+import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -67,6 +76,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -195,6 +205,308 @@ public class BtwAnswerer {
     public record BtwAnswer(String text, boolean retryable) {
         static BtwAnswer of(final String text) {
             return new BtwAnswer(text, false);
+        }
+    }
+
+    /**
+     * Explicit canonical side turn. The caller owns the qualified client and its transport proof.
+     * This path never selects a dedicated/default model, repairs evidence history, recalls unrelated
+     * questions, retries an empty/rejected generation, or offers mutable/delegating tools.
+     * It requires its own idle foreground turn so protocol evidence cannot interleave with a main loop.
+     */
+    public CompletionStage<BtwAnswer> askPinned(
+            final String question,
+            final SessionRuntime runtime,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ChatClient borrowedClient,
+            final TaskToolEvidence evidence,
+            final Runnable admission,
+            final BooleanSupplier cancelled) {
+        Objects.requireNonNull(borrowedClient, "qualified client");
+        Objects.requireNonNull(evidence, "tool evidence");
+        Objects.requireNonNull(admission, "operation admission");
+        Objects.requireNonNull(turn, "explicit side turn").check(runtime.knowledgeSelection(), turn.session());
+        if (!turn.selection().canonicalRequired()
+                || !(turn.selection().access() instanceof SessionEvidence authority)
+                || runtime.loop().hasActiveExecution()) {
+            throw new IllegalArgumentException("Canonical side question requires its own idle evidence turn");
+        }
+        final var resources = authority.toolResources();
+        final var lease = resources.beginExecution();
+        final var future = new CompletableFuture<BtwAnswer>();
+        try {
+            executor.execute(() -> {
+                try {
+                    final BtwAnswer answer;
+                    // Release the execution lease and close its resources before publishing
+                    // either an answer or a failure to the foreground turn owner.
+                    try (resources;
+                            lease) {
+                        answer = answerPinned(question, runtime, turn, borrowedClient, evidence, admission, cancelled);
+                    }
+                    future.complete(answer);
+                } catch (final Throwable failure) {
+                    if (failure instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    future.completeExceptionally(failure);
+                }
+            });
+        } catch (final RuntimeException | Error failure) {
+            lease.close();
+            resources.close();
+            throw failure;
+        }
+        return future;
+    }
+
+    private BtwAnswer answerPinned(
+            final String question,
+            final SessionRuntime runtime,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ChatClient client,
+            final TaskToolEvidence evidence,
+            final Runnable admission,
+            final BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
+        return answerPinned(
+                question,
+                runtime,
+                turn.selection(),
+                turn.session(),
+                () -> turn.check(runtime.knowledgeSelection(), turn.session()),
+                ((SessionEvidence) turn.selection().access()).evidenceAppender(turn.session()),
+                sessionStore.load(turn.session()),
+                turn,
+                client,
+                evidence,
+                admission,
+                cancelled);
+    }
+
+    /** Product-owned auxiliary authority and evidence, independent of a running main loop.
+     * No authority is inferred from history, identifiers or the ordinary backend configuration.
+     * The caller registers resources before submission and closes its evidence descriptor on drain.
+     */
+    public CompletionStage<BtwAnswer> askPinnedSide(
+            final String question,
+            final SessionRuntime runtime,
+            final CanonicalKnowledgeAccess.Selection selection,
+            final String session,
+            final List<Message> history,
+            final Consumer<SessionEntry> append,
+            final TurnToolResources resources,
+            final ChatClient borrowedClient,
+            final TaskToolEvidence evidence,
+            final Runnable admission,
+            final BooleanSupplier cancelled) {
+        if (!runtime.knowledgeSelection().canonicalRequired()
+                || !selection.canonicalRequired()
+                || selection == runtime.knowledgeSelection()
+                || selection.access() == runtime.knowledgeSelection().access()) {
+            throw new IllegalArgumentException("Side question requires independent canonical child authority");
+        }
+        Objects.requireNonNull(borrowedClient, "qualified client");
+        Objects.requireNonNull(append, "evidence appender");
+        Objects.requireNonNull(evidence, "tool evidence");
+        Objects.requireNonNull(admission, "final admission");
+        final var snapshot = List.copyOf(history);
+        SessionEvidence.requirePairedHistory(snapshot);
+        selection.checkActive();
+        final var lease = resources.beginExecution();
+        final var result = new CompletableFuture<BtwAnswer>();
+        try {
+            executor.execute(() -> {
+                BtwAnswer answer = null;
+                Throwable problem = null;
+                var interrupted = false;
+                try (lease) {
+                    if (cancelled.getAsBoolean()) {
+                        throw new InterruptedException("Side question cancelled before execution");
+                    }
+                    admission.run();
+                    answer = answerPinned(
+                            question,
+                            runtime,
+                            selection,
+                            session,
+                            selection::checkActive,
+                            append,
+                            snapshot,
+                            null,
+                            borrowedClient,
+                            evidence,
+                            admission,
+                            cancelled);
+                } catch (final Throwable failure) {
+                    problem = failure;
+                } finally {
+                    // Do not poison descriptor/journal drainage with an executor thread's interrupt.
+                    // Restore it only after the owner has received its physical completion receipt.
+                    interrupted = Thread.interrupted() || problem instanceof InterruptedException;
+                    resources.close();
+                }
+                if (problem == null && resources.drained()) {
+                    result.complete(answer);
+                } else {
+                    result.completeExceptionally(
+                            problem == null
+                                    ? new IllegalStateException("Side question resources remain unconfirmed")
+                                    : problem);
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+        } catch (final RuntimeException | Error failure) {
+            lease.close();
+            resources.close();
+            throw failure;
+        }
+        return result.minimalCompletionStage();
+    }
+
+    private BtwAnswer answerPinned(
+            final String question,
+            final SessionRuntime runtime,
+            final CanonicalKnowledgeAccess.Selection selection,
+            final String session,
+            final Runnable check,
+            final Consumer<SessionEntry> append,
+            final List<Message> history,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final ChatClient client,
+            final TaskToolEvidence evidence,
+            final Runnable admission,
+            final BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
+        final var settings = Objects.requireNonNull(runtime.chatSettings(), "exact route");
+        final var messages = new ArrayList<>(history);
+        SessionEvidence.requirePairedHistory(messages);
+        messages.addFirst(Message.system(runtime.systemPromptBuilder().build(null, null)));
+        final var tools = configuration().tools()
+                ? runtime.loop().effectiveToolRegistry().tools().stream()
+                        .filter(tool -> runtime.loop().availableToolNames().contains(tool.name()))
+                        .filter(tool -> tool.getClass() == ReadFileTool.class
+                                || tool.getClass() == GlobTool.class
+                                || tool.getClass() == GrepTool.class)
+                        .toList()
+                : List.<EmbeddedTool>of();
+        final var registry = ToolRegistry.isolated(tools);
+        final var names = tools.stream().map(EmbeddedTool::name).collect(Collectors.toUnmodifiableSet());
+        final var executions = toolExecutionService.withTaskReservation(selection::checkActive, evidence, admission);
+        final var permissions = new PermissionService(configuration, emitter, null, runtime.workdir());
+        permissions.setMode(AgentMode.PLAN);
+        permissions.setPermissionMode(PermissionMode.ASK);
+        final var sandbox = runtime.sandbox().approvalView(permissions);
+        final var direction = tools.isEmpty() ? USER_DIRECTION : TOOLED_SYSTEM_PROMPT;
+        final var input = direction + "\n\nSide question: " + question;
+        append.accept(SessionEntry.of(clock.millis(), "user", input, null, null, null, null));
+        messages.add(Message.user(input));
+        try {
+            for (var round = 0; round < (tools.isEmpty() ? 1 : MAX_TOOL_ROUNDS); round++) {
+                check.run();
+                selection.access().checkRoute(settings);
+                if (cancelled.getAsBoolean()) {
+                    throw new InterruptedException("cancelled");
+                }
+                admission.run();
+                final var result = client.chat(
+                        new ChatCompletionRequest(
+                                        settings.model(),
+                                        messages,
+                                        null,
+                                        null,
+                                        false,
+                                        registry.toWireTools(runtime.workdir(), tool -> true),
+                                        tools.isEmpty() ? null : "auto",
+                                        configuration().maxTokens() > 0
+                                                ? configuration().maxTokens()
+                                                : null,
+                                        null,
+                                        null)
+                                .withSessionId(session)
+                                .withSettings(settings),
+                        cancelled);
+                runtime.usage().recordAuxiliary(result.usage());
+                selection.checkActive();
+                if (cancelled.getAsBoolean()) {
+                    throw new InterruptedException("Side question cancelled before disclosure");
+                }
+                final var response = result.message();
+                final var text = response == null || response.content() == null
+                        ? ""
+                        : response.content().toString();
+                final var calls =
+                        response == null || response.toolCalls() == null ? List.<ToolCall>of() : response.toolCalls();
+                append.accept(SessionEntry.of(
+                        clock.millis(), "assistant", text, calls.isEmpty() ? null : calls, null, null, null));
+                messages.add(Message.assistant(text, calls));
+                if (calls.isEmpty()) {
+                    return new BtwAnswer(text, text.isBlank());
+                }
+                for (final var call : calls) {
+                    final var name =
+                            call.function() == null ? "" : call.function().name();
+                    final var tool = registry.tool(name);
+                    final String output;
+                    final boolean success;
+                    if (tool == null || !names.contains(name)) {
+                        output = "Permission denied: tool not available in canonical /btw";
+                        success = false;
+                    } else {
+                        final var parsed =
+                                mapper.fromString(Object.class, call.function().arguments());
+                        final var args = parsed instanceof Map<?, ?> map ? castArgs(map) : Map.<String, Object>of();
+                        final var decision = permissions.check(name, tool.category(), args, tool.readonly());
+                        if (!decision.allowed()) {
+                            output = "Permission denied: " + decision.reason();
+                            success = false;
+                        } else {
+                            final var context = new ToolContext(
+                                            session,
+                                            null,
+                                            null,
+                                            permissions,
+                                            null,
+                                            null,
+                                            null,
+                                            runtime.usage(),
+                                            null,
+                                            cancelled,
+                                            settings,
+                                            null,
+                                            runtime.workdir(),
+                                            sandbox,
+                                            -1,
+                                            names,
+                                            null,
+                                            registry,
+                                            null,
+                                            selection,
+                                            turn)
+                                    .withTaskToolEvidence(evidence);
+                            final var toolResult = executions.execute(tool, args, context);
+                            output = capIngestionOutput(Objects.requireNonNullElse(toolResult.output(), "(no output)"));
+                            success = toolResult.success();
+                        }
+                    }
+                    append.accept(SessionEntry.of(
+                            clock.millis(),
+                            "tool",
+                            output,
+                            null,
+                            call.id(),
+                            name,
+                            success ? null : Map.of("is_error", true)));
+                    messages.add(Message.tool(call.id(), output, !success));
+                }
+            }
+            return new BtwAnswer("The side question reached its explicit model-round ceiling.", true);
+        } finally {
+            if (sandbox != runtime.sandbox() && sandbox.taskPolicy() != null) {
+                sandbox.close();
+            }
         }
     }
 
@@ -368,6 +680,10 @@ public class BtwAnswerer {
             final Sandbox sandbox)
             throws IOException, InterruptedException {
         final var conf = configuration();
+        if ((systemPrompt != null && systemPrompt.knowledgeSelection().canonicalRequired())
+                || CanonicalKnowledgeAccess.installed(configuration)) {
+            throw new IllegalArgumentException("Canonical /btw requires explicit pinned execution");
+        }
         // Snapshot once: neither later marker changes nor tool/model arguments may change this side request's root.
         Objects.requireNonNull(root, "workdir");
         Objects.requireNonNull(sandbox, "sandbox");
@@ -483,104 +799,114 @@ public class BtwAnswerer {
         permissions.setPermissionMode(PermissionMode.ASK);
         permissions.setGate(sessionGate);
         final var approvalSandbox = sandbox.approvalView(permissions);
-        final var tools = effectiveToolRegistry == null
-                ? List.<Tool>of()
-                : effectiveToolRegistry.toWireTools(
-                        root,
-                        tool -> allowedTool(tool) && (allowedTools == null || allowedTools.contains(tool.name())));
-        final var offeredTools =
-                tools.stream().map(tool -> tool.function().name()).collect(Collectors.toUnmodifiableSet());
-        var retried = false;
-        var pairRetried = false;
-        String raw = "";
-        final var attemptedTools = new LinkedHashSet<String>();
-        for (var round = 0; round < MAX_TOOL_ROUNDS; round++) {
-            if (cancelled.getAsBoolean()) {
-                throw new InterruptedException("cancelled");
-            }
-            var requestSettings = target.settings();
-            if (sessionSettings != null) {
-                requestSettings =
-                        requestSettings == null ? sessionSettings : requestSettings.inheritFrom(sessionSettings);
-            }
-            final ChatResult res;
-            try {
-                res = target.client()
-                        .chat(
-                                new ChatCompletionRequest(
-                                                model,
-                                                messages,
-                                                null,
-                                                null,
-                                                false,
-                                                tools,
-                                                "auto",
-                                                conf.maxTokens() > 0 ? conf.maxTokens() : null,
-                                                null,
-                                                null)
-                                        .withSessionId(sessionId)
-                                        .withSettings(requestSettings),
-                                cancelled);
-            } catch (final IOException e) {
-                // same pairing rejection as the tool-less path: the tooled loop appends assistant
-                // tool_calls + results, but a broken pairing can also arrive from the inherited slice
-                // (orphan tool result at head). Repair and retry exactly once.
-                if (!pairRetried && ToolCallPairingRepair.isPairingRejection(e)) {
-                    pairRetried = true;
-                    final var repaired = pairingRepair.repair(messages);
-                    messages.clear();
-                    messages.addAll(repaired.messages());
-                    continue;
+        try {
+            final var tools = effectiveToolRegistry == null
+                    ? List.<Tool>of()
+                    : effectiveToolRegistry.toWireTools(
+                            root,
+                            tool -> allowedTool(tool) && (allowedTools == null || allowedTools.contains(tool.name())));
+            final var offeredTools =
+                    tools.stream().map(tool -> tool.function().name()).collect(Collectors.toUnmodifiableSet());
+            var retried = false;
+            var pairRetried = false;
+            String raw = "";
+            final var attemptedTools = new LinkedHashSet<String>();
+            for (var round = 0; round < MAX_TOOL_ROUNDS; round++) {
+                if (cancelled.getAsBoolean()) {
+                    throw new InterruptedException("cancelled");
                 }
-                throw e;
-            }
-            if (usage != null) {
-                usage.recordAuxiliary(res.usage());
-            }
-            final var content = res.message() == null ? null : res.message().content();
-            raw = content == null ? "" : String.valueOf(content);
-            final var nativeCalls = res.message() == null ? null : res.message().toolCalls();
-            final var calls =
-                    nativeCalls != null && !nativeCalls.isEmpty() ? nativeCalls : inBandToolCallExtractor.parse(raw);
-            if (calls.isEmpty()) {
-                final var answer = inBandToolCallExtractor.strip(raw);
-                if (!answer.isBlank()) {
-                    remember(conf, new BtwExchange(question, answer));
-                    return BtwAnswer.of(answer);
+                var requestSettings = target.settings();
+                if (sessionSettings != null) {
+                    requestSettings =
+                            requestSettings == null ? sessionSettings : requestSettings.inheritFrom(sessionSettings);
                 }
-                // truncated-while-thinking signature: tokens were spent but nothing came out.
-                // Retry once, then fall back to a note instead of an exception.
-                if (!retried && res.usage() != null && res.usage().completionTokens() > 0) {
-                    retried = true;
-                    continue;
+                final ChatResult res;
+                try {
+                    res = target.client()
+                            .chat(
+                                    new ChatCompletionRequest(
+                                                    model,
+                                                    messages,
+                                                    null,
+                                                    null,
+                                                    false,
+                                                    tools,
+                                                    "auto",
+                                                    conf.maxTokens() > 0 ? conf.maxTokens() : null,
+                                                    null,
+                                                    null)
+                                            .withSessionId(sessionId)
+                                            .withSettings(requestSettings),
+                                    cancelled);
+                } catch (final IOException e) {
+                    // same pairing rejection as the tool-less path: the tooled loop appends assistant
+                    // tool_calls + results, but a broken pairing can also arrive from the inherited slice
+                    // (orphan tool result at head). Repair and retry exactly once.
+                    if (!pairRetried && ToolCallPairingRepair.isPairingRejection(e)) {
+                        pairRetried = true;
+                        final var repaired = pairingRepair.repair(messages);
+                        messages.clear();
+                        messages.addAll(repaired.messages());
+                        continue;
+                    }
+                    throw e;
                 }
-                return new BtwAnswer(
-                        "The model returned an empty answer. Check the output budget or retry the side question.",
-                        true);
+                if (usage != null) {
+                    usage.recordAuxiliary(res.usage());
+                }
+                final var content = res.message() == null ? null : res.message().content();
+                raw = content == null ? "" : String.valueOf(content);
+                final var nativeCalls =
+                        res.message() == null ? null : res.message().toolCalls();
+                final var calls = nativeCalls != null && !nativeCalls.isEmpty()
+                        ? nativeCalls
+                        : inBandToolCallExtractor.parse(raw);
+                if (calls.isEmpty()) {
+                    final var answer = inBandToolCallExtractor.strip(raw);
+                    if (!answer.isBlank()) {
+                        remember(conf, new BtwExchange(question, answer));
+                        return BtwAnswer.of(answer);
+                    }
+                    // truncated-while-thinking signature: tokens were spent but nothing came out.
+                    // Retry once, then fall back to a note instead of an exception.
+                    if (!retried && res.usage() != null && res.usage().completionTokens() > 0) {
+                        retried = true;
+                        continue;
+                    }
+                    return new BtwAnswer(
+                            "The model returned an empty answer. Check the output budget or retry the side question.",
+                            true);
+                }
+                final var prose = inBandToolCallExtractor.strip(raw);
+                messages.add(Message.assistant(prose.isBlank() ? null : prose, calls));
+                for (final var call : calls) {
+                    if (call != null
+                            && call.function() != null
+                            && call.function().name() != null) {
+                        attemptedTools.add(call.function().name());
+                    }
+                    final var outcome = runTool(
+                            target,
+                            call,
+                            sessionId,
+                            usage,
+                            cancelled,
+                            permissions,
+                            feedback,
+                            root,
+                            effectiveToolRegistry,
+                            offeredTools,
+                            approvalSandbox);
+                    messages.add(Message.tool(call.id(), outcome.output(), !outcome.success()));
+                }
             }
-            final var prose = inBandToolCallExtractor.strip(raw);
-            messages.add(Message.assistant(prose.isBlank() ? null : prose, calls));
-            for (final var call : calls) {
-                if (call != null && call.function() != null && call.function().name() != null) {
-                    attemptedTools.add(call.function().name());
-                }
-                final var outcome = runTool(
-                        target,
-                        call,
-                        sessionId,
-                        usage,
-                        cancelled,
-                        permissions,
-                        feedback,
-                        root,
-                        effectiveToolRegistry,
-                        offeredTools,
-                        approvalSandbox);
-                messages.add(Message.tool(call.id(), outcome.output(), !outcome.success()));
+            // round cap reached while the model kept calling tools: surface the glitch as a retryable note.
+            return new BtwAnswer(glitchNote(raw, attemptedTools), true);
+        } finally {
+            if (approvalSandbox.taskPolicy() != null) {
+                approvalSandbox.close();
             }
         }
-        // round cap reached while the model kept calling tools: surface the glitch as a retryable note.
-        return new BtwAnswer(glitchNote(raw, attemptedTools), true);
     }
 
     /** Executes a single /btw tool call, mirroring the main loop's authorisation and bounding. */
@@ -668,6 +994,7 @@ public class BtwAnswerer {
     private static boolean allowedTool(final EmbeddedTool tool) {
         return tool.category() == ToolCategory.READ
                 || (tool.category() == ToolCategory.MCP && tool.readonly())
+                || (tool.category() == ToolCategory.CUSTOM && tool.readonly())
                 || tool.category() == ToolCategory.BASH
                 || "ask_user".equals(tool.name());
     }
@@ -712,8 +1039,7 @@ public class BtwAnswerer {
         }
         synchronized (this) {
             if (dedicatedClient == null) {
-                final var created = new ChatClient(
-                        configuration, mapper, providerManager, clock, httpClient, null, concurrencyGates);
+                final var created = chatClient.forDedicatedClient(httpClient);
                 final var settings = ChatSettings.EMPTY.withModel(model);
                 dedicatedClient = created;
                 dedicatedSettings = settings;

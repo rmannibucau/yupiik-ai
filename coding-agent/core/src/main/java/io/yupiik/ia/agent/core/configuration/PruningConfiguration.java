@@ -23,117 +23,138 @@ public record PruningConfiguration(
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Legacy automatic pruning (percentage trigger). Disabled by default: model-driven compression (yca.compression) handles steady-state growth and core compaction guards the window. Enable it to restore the historical percentage-based prune.")
+                        "Prune old tool results automatically at `thresholdPercent`. Off by default: model-driven compression manages "
+                                + "ongoing growth, and automatic compaction protects the context limit.")
         boolean enabled,
 
-        @Property(defaultValue = "65", documentation = "Usable context window usage percentage triggering the pruning.")
+        @Property(
+                defaultValue = "65",
+                documentation =
+                        "Percentage of the usable context window that triggers automatic pruning when enabled. Defaults to 65%.")
         int thresholdPercent,
 
         @Property(
                 defaultValue = "6",
                 documentation =
-                        "Minimum number of most recent messages never touched by the pruning (floor: the protected zone extends to whole conversation turns).")
+                        "Minimum number of recent messages to leave untouched. Defaults to 6; protection extends to whole user turns.")
         int keepRecent,
 
         @Property(
                 defaultValue = "2",
                 documentation =
-                        "Most recent conversation turns (from a user prompt to the next one) never touched by the pruning.")
+                        "Number of recent user turns to leave untouched. Defaults to 2. A turn starts with a user prompt and ends "
+                                + "before the next one.")
         int protectTurns,
 
         @Property(
                 defaultValue = "40000",
                 documentation =
-                        "Estimated tokens of the most recent tool outputs protected from pruning, measured backwards from the protected turn boundary.")
+                        "Estimated tokens of recent tool results to protect, counted backward from the protected turn boundary. "
+                                + "Defaults to 40,000.")
         int protectRecentTokens,
 
         @Property(
                 defaultValue = "20000",
                 documentation =
-                        "Minimum estimated tokens of old tool outputs required before pruning rewrites anything (avoids churn on small gains).")
+                        "Minimum estimated tokens in eligible old tool results before pruning changes the history. Defaults to 20,000 "
+                                + "to avoid rewriting history for small savings.")
         int minPruneTokens,
 
         @Property(
                 defaultValue = "2000",
                 documentation =
-                        "Character cap (head and tail) applied to old verbose tool outputs by the first pruning pass, before any full clear; 0 disables the shrink pass.")
+                        "Maximum characters kept from the beginning and end of each old tool result in the first pruning pass. Defaults "
+                                + "to 2,000. Set to `0` to skip this pass.")
         int shrinkOutputChars,
 
         @Property(
                 defaultValue = "80",
                 documentation =
-                        "Character cap (head and tail) used by the local truncation fallback applied to old messages when the compaction summarizer fails.")
+                        "Maximum characters kept from the beginning and end of old tool results when local shortening is used after a "
+                                + "summarizer failure. Defaults to 80.")
         int toolOutputMaxChars,
 
         @Property(
                 defaultValue = "20000",
                 documentation =
-                        "Character cap (head and tail) applied to tool outputs at ingestion time, before they enter the conversation; 0 disables the cap.")
+                        "Maximum characters kept from the beginning and end of a tool result before adding it to the conversation. "
+                                + "Defaults to 20,000. Set to `0` for no cap.")
         int ingestionOutputCapChars,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Remove duplicate tool calls (same tool with the same normalized arguments): only the latest occurrence is kept, earlier ones are replaced by a short marker before the request is sent.")
+                        "Keep only the newest call when the same tool was called with equivalent arguments. Earlier calls are replaced "
+                                + "by a short marker before sending history to the model. On by default.")
         boolean deduplicateToolCalls,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Replace the input of write operations (write_file/edit_file/apply_patch) that were overwritten by a later read of the same file with a short marker, keeping the write confirmation.")
+                        "Replace the arguments of `write_file`, `edit_file`, or `apply_patch` with a short marker when a later read "
+                                + "contains the same file. Keep the write confirmation. Off by default.")
         boolean supersedeOverwrittenWrites,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Remove the (potentially large) input of failed tool calls after the configured number of turns, keeping the error message.")
+                        "Remove arguments from old failed tool calls while keeping their error messages. On by default.")
         boolean purgeFailedToolInputs,
 
         @Property(
                 defaultValue = "4",
-                documentation = "Number of turns after which a failed tool call input is purged (0 = immediately).")
+                documentation =
+                        "Turns to wait before removing the arguments from a failed tool call. Defaults to 4; `0` removes them "
+                                + "immediately.")
         int purgeFailedToolInputsTurns,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Purge the full text of delivered sub-agent <subagent> blocks after purgeDeliveredSubagentsTurns user turns, keeping the sub-agent sessionID/state/description metadata line so the parent keeps 'what just finished' visible without retaining the whole summary.")
+                        "Shorten older delivered subagent results to a line with their session ID, status, and description. On by "
+                                + "default.")
         boolean purgeDeliveredSubagents,
 
         @Property(
                 defaultValue = "10",
                 documentation =
-                        "Number of user turns after which a delivered sub-agent <subagent> block is truncated to its metadata line (0 = immediately; the last two deliveries are always kept verbatim).")
+                        "User turns to wait before shortening a delivered subagent result. Defaults to 10; `0` shortens immediately. "
+                                + "The two latest deliveries are always kept verbatim.")
         int purgeDeliveredSubagentsTurns,
 
         @Property(
                 defaultValue = "55",
                 documentation =
-                        "Soft context-usage threshold (percent of the usable window) above which, once the nudge iteration threshold is met, a short nudge is appended to the session state to invite the model to finish or to compact; 0 disables the nudge.")
+                        "Percentage of the usable context window at which YCA may suggest wrapping up or compacting, once the other "
+                                + "reminder thresholds are met. Defaults to 55%; `0` disables the reminder.")
         int nudgeThresholdPercent,
 
         @Property(
                 defaultValue = "15",
                 documentation =
-                        "Number of iterations since the last user message after which the soft nudge can be appended (ignored when nudgeThresholdPercent is 0).")
+                        "Rounds since the last user message before YCA may show a context usage reminder. Defaults to 15; ignored if "
+                                + "`nudgeThresholdPercent` is `0`.")
         int nudgeIterationThreshold,
 
         @Property(
                 defaultValue = "64000",
                 documentation =
-                        "Absolute context-size floor (estimated tokens) below which the nudge is suppressed even when the usage percentage is above the threshold: a small context makes the percentage noisy and nudging every turn would be noise. The effective floor is the smaller of 90% of the usable window and this value, so small-window providers are only nudged close to the compaction wall while large ones get an absolute cap; 0 disables the floor.")
+                        "Suppress reminders below this estimated token count or 90% of the usable window, whichever is smaller. "
+                                + "Defaults to 64,000 tokens. Set to `0` for no token minimum.")
         int nudgeMinTokens,
 
         @Property(
                 defaultValue =
                         "\"Context is at ~%USAGE%% of the usable window. Prefer wrapping this step up, or compact soon.\"",
                 documentation =
-                        "Template of the soft context-usage nudge (usage below the prune threshold); supported placeholders: %USAGE% (usage percent), %PRUNE% (prune threshold), %COMPACT% (compaction threshold) and %ACTIONS% (manage_context suggestion, or a wrapping-up hint when the tool is disabled).")
+                        "Reminder text below the prune threshold. Placeholders: `%USAGE%` for current usage, `%PRUNE%` for the prune "
+                                + "threshold, `%COMPACT%` for the compaction threshold, and `%ACTIONS%` for a `manage_context` suggestion or a "
+                                + "hint to wrap up.")
         String nudgeTemplate,
 
         @Property(
                 defaultValue =
                         "\"Context is at ~%USAGE%% and above the prune threshold (%PRUNE%%). Do not start new work - %ACTIONS% now to avoid the hard compaction wall.\"",
                 documentation =
-                        "Template of the urgent context-usage nudge, used once usage reaches the prune threshold; same placeholders as nudgeTemplate.")
+                        "Reminder text at or above the prune threshold. Supports the same placeholders as `nudgeTemplate`.")
         String nudgeUrgentTemplate) {}

@@ -29,30 +29,40 @@ import java.util.List;
 public record OpenAICapabilities(
         @Property(
                 documentation =
-                        "Session affinity knobs. When the provider keeps a per-session server-side prompt cache "
-                                + "(ChatGPT/Codex, SGLang session-aware radix cache, caching gateways), yca routes every "
-                                + "request of a session to the same cache by deriving one stable session-scoped UUID from the "
-                                + "local transcript id and emitting it under each enabled key. `prompt_cache_key` is emitted as a "
-                                + "Responses body field; the other keys are emitted as HTTP headers. Defaults (when unset) are "
-                                + "flavor-specific: the codex flavor emits `session-id` + `prompt_cache_key`, the openai-responses "
-                                + "flavor emits `x-session-id` + `prompt_cache_key` (the underscore form `session_id` is rejected by "
-                                + "hardened Envoy/nginx gateways). Set to an empty list to disable session affinity.")
+                        "Choose how YCA sends a stable session ID so compatible providers can reuse cached prompts. When unset,"
+                                + " Codex uses session-id and prompt_cache_key, Responses uses x-session-id and prompt_cache_key, and"
+                                + " OpenCode free uses prompt_cache_key. Other APIs have no default keys. Set enabledKeys to an empty list"
+                                + " to turn this off.")
         SessionIdCapabilities sessionId,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Whether to emit a fresh per-request `x-client-request-id` header (a new UUID per request, not the "
-                                + "stable session value). Mirrors the Codex CLI's per-thread request marker. Internal only (never sent "
-                                + "as a body field).")
+                        "Send a new x-client-request-id HTTP header value on each request. This ID is separate from the stable"
+                                + " session ID. Off by default.")
         boolean xClientRequestIdEnabled,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Replay retained assistant thinking as reasoning_content for Chat Completions only. "
-                                + "Opt in only for compatible reasoning servers; disabled by default and ignored by other API flavors.")
-        boolean replayReasoning) {
+                        "Send retained assistant reasoning back to the server as reasoning_content. Off by default. Enable only"
+                                + " for compatible Chat Completions servers; other APIs ignore this setting.")
+        boolean replayReasoning,
+
+        @Property(
+                defaultValue = "null",
+                documentation =
+                        "Set to false to receive the completed Chat Completions reply all at once rather than stream it. Unset"
+                                + " keeps normal streaming behavior. Does not affect other APIs or requests that already run without"
+                                + " streaming.")
+        Boolean streamingEnabled) {
+
+    public OpenAICapabilities(
+            final SessionIdCapabilities sessionId,
+            final boolean xClientRequestIdEnabled,
+            final boolean replayReasoning) {
+        this(sessionId, xClientRequestIdEnabled, replayReasoning, null);
+    }
 
     public OpenAICapabilities(final SessionIdCapabilities sessionId, final boolean xClientRequestIdEnabled) {
         this(sessionId, xClientRequestIdEnabled, false);
@@ -63,7 +73,8 @@ public record OpenAICapabilities(
     public record SessionIdCapabilities(
             @Property(
                     documentation =
-                            "Ordered list of key names under which the session-scoped UUID is emitted. `prompt_cache_key` names a "
-                                    + "Responses body field; any other key names an HTTP header.")
+                            "Ordered names used to send the same ID for each request in a session. prompt_cache_key is sent in the"
+                                    + " request body on supported APIs; other names are HTTP headers. Omit the list to use the API's defaults,"
+                                    + " or set it to an empty list to send no session keys.")
             List<String> enabledKeys) {}
 }

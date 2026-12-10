@@ -11,14 +11,19 @@
   <name>Yupiik AI :: Coding Agent :: Web</name>
   <description>Web command and browser UI for the coding agent: a Tomcat-free JSON-RPC + SSE server on the JRE HttpServer adapter, and a React frontend served from the classpath.</description>
   <properties>
-    <frontend.node.version>v26.9.0</frontend.node.version>
-    <frontend.npm.version>11.21.0</frontend.npm.version>
-    <frontend.npm.install.arguments>install</frontend.npm.install.arguments>
-    <frontend.working.directory>${project.basedir}/src/main/frontend</frontend.working.directory>
-    <!-- set -Dskip.frontend=true for offline backend-only builds/dev -->
-    <skip.frontend>false</skip.frontend>
+    <!-- Module-relative: also correct for nested Maven -f invocations. -->
+    <frontend.checkout.root>${project.basedir}/../..</frontend.checkout.root>
   </properties>
   <dependencies>
+    <!-- Build ordering only: never part of runtime or shaded artifacts. -->
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
+      <artifactId>node-setup</artifactId>
+      <version>${project.version}</version>
+      <type>pom</type>
+      <scope>provided</scope>
+      <optional>true</optional>
+    </dependency>
     <dependency>
       <groupId>io.yupiik.ai</groupId>
       <artifactId>core</artifactId>
@@ -106,22 +111,7 @@
       <plugin>
         <groupId>com.github.eirslett</groupId>
         <artifactId>frontend-maven-plugin</artifactId>
-        <version>2.0.2</version>
-        <configuration>
-          <nodeVersion>${frontend.node.version}</nodeVersion>
-          <npmVersion>${frontend.npm.version}</npmVersion>
-          <installDirectory>${project.basedir}/.node</installDirectory>
-          <workingDirectory>${frontend.working.directory}</workingDirectory>
-          <skip>${skip.frontend}</skip>
-        </configuration>
         <executions>
-          <execution>
-            <id>install-node-and-npm</id>
-            <goals>
-              <goal>install-node-and-npm</goal>
-            </goals>
-            <phase>generate-resources</phase>
-          </execution>
           <execution>
             <id>npm-install</id>
             <goals>
@@ -158,18 +148,4 @@
       </plugin>
     </plugins>
   </build>
-  <profiles>
-    <profile>
-      <id>frontend-ci</id>
-      <activation>
-        <property>
-          <!-- Presence is intentional: even CI=false must retain strict lockfile checks. -->
-          <name>env.CI</name>
-        </property>
-      </activation>
-      <properties>
-        <frontend.npm.install.arguments>ci</frontend.npm.install.arguments>
-      </properties>
-    </profile>
-  </profiles>
 </project>

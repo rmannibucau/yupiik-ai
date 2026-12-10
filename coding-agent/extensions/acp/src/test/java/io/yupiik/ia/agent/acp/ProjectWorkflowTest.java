@@ -349,6 +349,7 @@ class ProjectWorkflowTest {
         private final List<String> sessions = new ArrayList<>();
         private final List<Envelope> delayedConfigUpdates = new ArrayList<>();
         private int backgroundUpdates;
+        private boolean initialized;
 
         private Client(
                 final JsonMapper mapper,
@@ -397,6 +398,9 @@ class ProjectWorkflowTest {
             } while (message.id() == null);
             assertEquals(id, message.id());
             assertNull(message.error(), messageError(message));
+            if ("initialize".equals(method)) {
+                initialized = true;
+            }
             return message;
         }
 
@@ -491,9 +495,13 @@ class ProjectWorkflowTest {
         }
 
         private Envelope read() throws Exception {
-            final var line = lines.poll(15, TimeUnit.SECONDS);
+            // Cold JVM/container startup is separate from the already-running ACP workflow.
+            final var line = lines.poll(initialized ? 15 : 30, TimeUnit.SECONDS);
             assertNull(providerFailure.get(), () -> "Provider/stdio failure: " + providerFailure.get());
-            assertNotNull(line, "Timed out waiting for ACP output");
+            assertNotNull(
+                    line,
+                    "Timed out waiting for ACP " + (initialized ? "workflow" : "initialization")
+                            + " output; processAlive=" + process.isAlive());
             assertFalse(line.isEmpty(), "Unexpected ACP EOF");
             return mapper.fromString(Envelope.class, line);
         }

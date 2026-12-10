@@ -1,0 +1,119 @@
+= Review local changes (/opendiff)
+:minisite-breadcrumb: Home[../index.html] > Features[../features.html] > Review local changes
+
+Use `/opendiff` in an active `cli`, `tui` or `web` session to review the session project's unstaged Git changes without staging anything.
+This interactive command is not available in headless `run`.
+
+[source,text]
+----
+/opendiff [browser=true|false] [path=<output.html>] [gitpath=<literal project-relative file/dir>]
+----
+
+[cols="1,3",options="header"]
+|===
+|Option |Behavior
+|`browser` |Defaults to `true`: generate HTML and request a browser preview. With `false`, show status and the unstaged diff as text; do not generate HTML unless `path` is supplied.
+|`path` |Optional HTML output file, not a Git filter or raw patch export. Relative paths resolve against the session project directory; in `web`, this is a server-side filesystem path. The file is created with `CREATE_NEW`: existing files are never overwritten, and session-owned directories cannot be used for explicit output.
+|`gitpath` |Optional literal project-relative file or directory filter for status and diff. This is not a glob or Git pathspec expression; paths outside the project are rejected. Omit it to review the whole working tree.
+|===
+
+Quote option values containing spaces:
+
+[source,text]
+----
+/opendiff
+/opendiff browser=false
+/opendiff gitpath="src/main"
+/opendiff browser=false path="review output.html" gitpath="src/main"
+----
+
+== What is captured
+
+The diff is unstaged-only: it compares tracked working-tree contents with the index, not with `HEAD`.
+Status includes staged and untracked metadata, but staged changes and untracked file contents are not included in the diff.
+A file with both staged and unstaged edits shows only its unstaged edits in the diff.
+The command never runs `git add` or modifies the index.
+
+Capture uses `git status --porcelain=v1 -z --untracked-files=all` and `git diff --no-color --no-ext-diff --no-textconv`.
+The default capture limit is 10 MiB (`10485760` bytes), configurable with `yca.slashcommands.opendiff.maxDiffBytes`.
+Each captured Git command's standard output is bounded, and the renderer also checks the UTF-8 diff size.
+Oversized output is rejected rather than silently truncated.
+
+== Preview files and cleanup
+
+Without an explicit `path`, HTML is written to `<storageHome>/sessions/<id>/preview.html`.
+The next `/opendiff` that writes a managed preview replaces this file.
+It is deleted when the next real user prompt is accepted, including a queued prompt, or when the session is deleted.
+An explicit `path` is caller-owned: it is never overwritten or automatically cleaned up.
+Use a new filename for each export you want to retain.
+
+`browser=false` without `path` produces text only and writes no HTML file.
+With both `browser=false` and `path`, the command prints text and saves HTML without opening it.
+
+== Frontend behavior
+
+In CLI and TUI, the preview is opened using its local file URI through `OpenBrowser` on a best-effort basis.
+If browser launching fails, the HTML file remains available to open manually.
+
+The web frontend opens a new browser tab containing an isolated iframe with `sandbox="allow-scripts"` and without `allow-same-origin`.
+Preview scripts therefore do not share the application's origin.
+If the tab cannot be opened, a fallback action in the UI lets you retry opening the preview.
+The output file still lives on the web server, not on the browser's filesystem.
+
+== Rendering and trusted customization
+
+A dedicated server-side renderer parses the diff and uses a tokenizer for syntax highlighting, falling back to escaped plain text for unsupported languages or highlighting failures.
+The default document offers single-column and side-by-side layouts and works offline.
+The template, CSS, layout-toggle script and optional top/bottom HTML all have inline defaults; no prebuilt assets are required.
+Rendering is independent of the side-question UI.
+
+Configure the following keys under `slashcommands.opendiff` in the global `configuration.json` (or use their `yca.slashcommands.opendiff.*` names):
+
+* `template`: the Handlebars document template.
+* `css`: inline stylesheet.
+* `script`: inline JavaScript.
+* `topHtml` and `bottomHtml`: HTML inserted above and below the diff; empty by default.
+* `maxDiffBytes`: maximum captured diff size in bytes; defaults to `10485760`.
+
+For example, retain the default template and layout controls while adding a heading:
+
+[source,json]
+----
+{
+  "slashcommands": {
+    "opendiff": {
+      "topHtml": "<p>Local unstaged changes for review</p>",
+      "maxDiffBytes": 10485760
+    }
+  }
+}
+----
+
+WARNING: Templates, CSS, scripts and HTML settings are trusted operator-owned code, not untrusted diff data.
+Only use customization from trusted sources; the web iframe is not a reason to trust arbitrary templates, especially when exports are opened directly in a browser.
+
+=== Handlebars context
+
+[cols="1,3",options="header"]
+|===
+|Name |Value
+|`diff` |Structured object with a `files` list.
+|`diffJson` |Script-safe JSON encoding of `diff`, suitable for a `script` element with `type="application/json"`.
+|`raw`, `files`, `stat` |Raw unified diff text, the file list and counts (`files`, `additions`, `deletions`). Use escaped double braces for raw text.
+|`singleHtml`, `splitHtml` |Server-rendered, escaped and syntax-highlighted diff fragments for the two layouts.
+|`branch`, `status`, `untracked` |Branch text, human-readable status text and a list of untracked filenames.
+|`sessionId`, `sessionTitle` |Session metadata.
+|`css`, `script`, `topHtml`, `bottomHtml` |Configured trusted presentation values.
+|===
+
+Each `diff.files` entry exposes `path`, `oldPath`, `newPath`, `lines` and `splitRows`.
+Each line exposes `kind`, `oldNumber`, `newNumber`, `text` and `noNewline`.
+Each split row has `left` and `right` line objects; a missing side is an empty object.
+
+Use double braces for untrusted text, for example `{{branch}}` or `{{text}}`.
+The default template uses triple braces for trusted presentation values, the renderer-produced `singleHtml` and `splitHtml`, and the script-safe `diffJson`.
+Never treat raw paths, status, session metadata or line text as template source or insert them as unescaped HTML.
+
+=== Generated settings reference
+
+include::content/coding-agent/_partials/generated/configuration-opendiff.adoc[]

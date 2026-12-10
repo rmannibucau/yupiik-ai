@@ -57,6 +57,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -487,7 +488,8 @@ class BotCommandTest {
                             final String model,
                             final String provider,
                             final boolean success,
-                            final String body) {
+                            final String body,
+                            final BooleanSupplier closed) {
                         assertEquals(failed, session);
                         assertFalse(success);
                         assertFalse(body.contains("token"));

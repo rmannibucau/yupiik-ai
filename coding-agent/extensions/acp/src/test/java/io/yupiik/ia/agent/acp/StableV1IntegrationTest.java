@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.ModelsResponse;
@@ -49,6 +50,8 @@ import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import java.io.*;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -359,7 +362,8 @@ class StableV1IntegrationTest {
                     support.configuration,
                     null,
                     null,
-                    commandOptions);
+                    commandOptions,
+                    new Stderr(new PrintStream(OutputStream.nullOutputStream())));
             final var output = new PrintStream(OutputStream.nullOutputStream()) {
                 @Override
                 public void println(final String line) {

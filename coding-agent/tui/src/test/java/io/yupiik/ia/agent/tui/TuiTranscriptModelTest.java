@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.tui;
 
+import static java.util.stream.Collectors.joining;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -25,9 +26,12 @@ import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.context.ContextMeasurement.Snapshot;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.Usage;
+import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,6 +40,215 @@ class TuiTranscriptModelTest {
     private static Path eventWorkdir;
 
     private final TuiTranscriptModel model = new TuiTranscriptModel(new ThinkTagSplitter());
+
+    @Test
+    void hiddenReasoningProjectsOneExactAnswerDuringStreamingFinalizationAndReplay() {
+        final var text = "Continuing the host lifecycle wiring (mid-flight). Add the HopServer import:";
+        for (final var finalContent : List.of(text, text.substring(38))) {
+            model.reset();
+            timedLabels();
+            model.startUserTurn("hi");
+            feedback("text", 1000);
+            delta(text.substring(0, 6));
+            feedback("thinking", 2000);
+            model.onEvent(new AgentEvent.ThinkingDelta("synthetic one", "s", eventWorkdir));
+            assertAnswer("Contin", model.markdown("", ""));
+            feedback("text", 3000);
+            delta(text.substring(6, 38));
+            assertAnswer(text.substring(0, 38), model.markdown("", ""));
+            feedback("thinking", 4000);
+            model.onEvent(new AgentEvent.ThinkingDelta("synthetic two", "s", eventWorkdir));
+            feedback("text", 5000);
+            delta(text.substring(38));
+            assertAnswer(text, model.markdown("", ""));
+            model.onEvent(new AgentEvent.TurnDone(finalContent, "s", eventWorkdir));
+            assertAnswer(text, model.markdown("", ""));
+            assertChronology(model.markdown("", ""));
+        }
+        model.reset();
+        model.replay(List.of(new Message(
+                "assistant",
+                text,
+                null,
+                null,
+                null,
+                Map.of(
+                        "thinking",
+                        "synthetic onesynthetic two",
+                        Message.IDENTITY_KEY,
+                        Map.of(
+                                "feedback",
+                                List.of(
+                                        block("text", 1000, 0),
+                                        block("thinking", 2000, 0),
+                                        block("text", 3000, 6),
+                                        block("thinking", 4000, 13),
+                                        block("text", 5000, 38)))))));
+        assertAnswer(text, model.markdown("", ""));
+        assertChronology(model.markdown("", ""));
+    }
+
+    @Test
+    void continuationPreservesSpacesNewlinesAndWhitespaceOnlyDeltas() {
+        timedLabels();
+        model.startUserTurn("hi");
+        feedback("text", 1000);
+        delta("alpha ");
+        feedback("thinking", 2000);
+        model.onEvent(new AgentEvent.ThinkingDelta("synthetic", "s", eventWorkdir));
+        feedback("text", 3000);
+        delta(" \n\t");
+        feedback("thinking", 4000);
+        model.onEvent(new AgentEvent.ThinkingDelta("synthetic", "s", eventWorkdir));
+        feedback("text", 5000);
+        delta(" beta");
+        assertAnswer("alpha  \n\t beta", model.markdown("", ""));
+        model.onEvent(new AgentEvent.TurnDone("alpha  \n\t beta", "s", eventWorkdir));
+        assertAnswer("alpha  \n\t beta", model.markdown("", ""));
+        model.reset();
+        model.replay(List.of(new Message(
+                "assistant",
+                "alpha  \n\t beta",
+                null,
+                null,
+                null,
+                Map.of(
+                        "thinking",
+                        "onetwo",
+                        Message.IDENTITY_KEY,
+                        Map.of(
+                                "feedback",
+                                List.of(
+                                        block("text", 1000, 0),
+                                        block("thinking", 2000, 0),
+                                        block("text", 3000, 6),
+                                        block("thinking", 4000, 3),
+                                        block("text", 5000, 9)))))));
+        assertAnswer("alpha  \n\t beta", model.markdown("", ""));
+    }
+
+    @Test
+    void invisibleReasoningDoesNotSplitTheAnswerEvenWhenThinkingIsShown() {
+        timedLabels();
+        model.startUserTurn("hi");
+        feedback("text", 1000);
+        delta("hello ");
+        feedback("thinking", 2000);
+        model.onEvent(new AgentEvent.ThinkingDelta(" \n\t", "s", eventWorkdir));
+        feedback("text", 3000);
+        delta("world");
+        assertAnswer("hello world", model.markdown("", ""));
+        assertTrue(displayed(model.markdown("", ""), true).contains("**[1000] Assistant**\n\nhello world"));
+        model.onEvent(new AgentEvent.TurnDone("hello world", "s", eventWorkdir));
+        assertAnswer("hello world", model.markdown("", ""));
+        final var shown = displayed(model.markdown("", ""), true);
+        assertTrue(shown.contains("**[1000] Assistant**\n\nhello world"), shown);
+        assertFalse(shown.contains("[3000]"), shown);
+    }
+
+    @Test
+    void actualBoundariesNeverBecomeReasoningContinuationsEvenWithEqualLabels() {
+        final List<Consumer<TuiTranscriptModel>> boundaries = List.of(
+                m -> m.onEvent(new AgentEvent.ToolStarted("read", "{}", "s", eventWorkdir)),
+                m -> m.onEvent(new AgentEvent.PromptIntegrated("queued", "s", eventWorkdir)),
+                m -> m.onEvent(new AgentEvent.Error("retry", "s", eventWorkdir)),
+                m -> m.onEvent(AgentEvent.Notice.error("retry", "s", eventWorkdir)),
+                m -> m.onEvent(new AgentEvent.TextReset("s", eventWorkdir)),
+                m -> m.onEvent(new AgentEvent.TurnCancelled("s", eventWorkdir)),
+                m -> m.onEvent(new AgentEvent.SubagentCompleted(
+                        "child report", true, false, "s", "child", "Worker", "child-model", eventWorkdir)));
+        for (final var boundary : boundaries) {
+            model.reset();
+            model.setFeedbackLabelResolver((identity, user, at) -> user ? "You" : "Assistant");
+            model.startUserTurn("hi");
+            feedback("text", 1000);
+            delta("before");
+            // Freeze the text even for reset, which intentionally discards its pending tail.
+            model.flushPending();
+            feedback("thinking", 2000);
+            model.onEvent(new AgentEvent.ThinkingDelta("synthetic", "s", eventWorkdir));
+            boundary.accept(model);
+            feedback("thinking", 3000);
+            model.onEvent(new AgentEvent.ThinkingDelta("after boundary", "s", eventWorkdir));
+            feedback("text", 4000);
+            delta("after");
+            model.onEvent(new AgentEvent.TurnDone("after", "s", eventWorkdir));
+            final var md = displayed(model.markdown("", ""), false);
+            assertTrue(md.contains("**Assistant**\n\nbefore"), md);
+            assertTrue(md.contains("**Assistant**\n\nafter"), md);
+            assertFalse(md.contains("beforeafter"), md);
+        }
+    }
+
+    @Test
+    void parentIgnoresChildReasoningAndSeparateReplayMessagesNeverMerge() {
+        timedLabels();
+        model.startUserTurn("hi");
+        feedback("text", 1000);
+        delta("parent");
+        model.onEvent(new AgentEvent.FeedbackStarted("thinking", 2000, "s", "child", "Worker", eventWorkdir));
+        model.onEvent(new AgentEvent.ThinkingDelta("child secret", "s", "child", "Worker", eventWorkdir));
+        delta(" answer");
+        assertAnswer("parent answer", model.markdown("", ""));
+        assertFalse(displayed(model.markdown("", ""), true).contains("child secret"));
+
+        model.reset();
+        model.replay(List.of(Message.assistant("first", null), Message.assistant("second", null)));
+        final var turns = TuiTranscriptModel.splitTurns(displayed(model.markdown("", ""), false));
+        assertEquals(
+                2,
+                turns.stream().filter(TuiTranscriptModel.TurnSegment::labelled).count());
+    }
+
+    private void timedLabels() {
+        model.setFeedbackLabelResolver(
+                (identity, user, at) -> (at == null ? "" : "[" + at + "] ") + (user ? "You" : "Assistant"));
+    }
+
+    private void feedback(final String kind, final long at) {
+        model.onEvent(new AgentEvent.FeedbackStarted(kind, at, "s", null, null, eventWorkdir));
+    }
+
+    private void delta(final String text) {
+        model.onEvent(new AgentEvent.TextDelta(text, "s", eventWorkdir));
+    }
+
+    private static Map<String, Object> block(final String kind, final long at, final int offset) {
+        return Map.of("kind", kind, "at", at, "offset", offset);
+    }
+
+    private static String displayed(final String md, final boolean thinking) {
+        return TuiTranscriptModel.displayRegions(md, thinking).stream()
+                .map(ConversationTranscript.Region::text)
+                .collect(joining());
+    }
+
+    private void assertAnswer(final String answer, final String md) {
+        final var hidden = displayed(md, false);
+        assertTrue(hidden.contains("**[1000] Assistant**\n\n" + answer), hidden);
+        final var turns = TuiTranscriptModel.splitTurns(hidden, "**You**", "**Assistant**");
+        final var answers =
+                turns.stream().filter(turn -> !turn.user() && turn.labelled()).toList();
+        assertEquals(1, answers.size(), hidden);
+        assertEquals(
+                answer,
+                answers.getFirst()
+                        .text()
+                        .substring("**[1000] Assistant**\n\n".length())
+                        .stripTrailing(),
+                hidden);
+        assertFalse(hidden.contains("synthetic"), hidden);
+        assertFalse(hidden.contains("yca:continuation"), hidden);
+    }
+
+    private void assertChronology(final String md) {
+        final var shown = displayed(md, true);
+        assertTrue(shown.indexOf("Contin") < shown.indexOf("synthetic one"), shown);
+        assertTrue(shown.indexOf("synthetic one") < shown.indexOf("[3000] Assistant"), shown);
+        assertTrue(shown.indexOf("wiring (") < shown.indexOf("synthetic two"), shown);
+        assertTrue(shown.indexOf("synthetic two") < shown.indexOf("[5000] Assistant"), shown);
+        assertFalse(shown.contains("yca:continuation"), shown);
+    }
 
     @Test
     void freshModelFallsBackToWelcomeMarkdown() {
@@ -266,6 +479,21 @@ class TuiTranscriptModelTest {
         assertTrue(turns.get(1).labelled());
         assertEquals("[10:11:38] freeinference::deepseek-v4-flash", turns.get(1).label());
         assertTrue(turns.get(1).text().contains("answer"));
+    }
+
+    @Test
+    void childReportBoundaryDoesNotDependOnParentOrTimestampTemplate() {
+        final var text = "**You**\n\nquestion\n\n---\n\n"
+                + ConversationTranscript.ASSISTANT_REPORT_BEGIN
+                + "\n**kid at 10:11:12 other/model**\n\n> subagent `Worker` succeeded\n\nanswer";
+        final var turns = TuiTranscriptModel.splitTurns(text);
+        assertEquals(2, turns.size());
+        assertTrue(turns.getFirst().user());
+        assertFalse(turns.getLast().user());
+        assertTrue(turns.getLast().labelled());
+        assertEquals("kid at 10:11:12 other/model", turns.getLast().label());
+        assertFalse(turns.getFirst().text().contains("<!--"));
+        assertFalse(turns.getLast().text().contains("<!--"));
     }
 
     @Test

@@ -28,7 +28,7 @@ import io.yupiik.ai.mcp.client.HttpMcpClient;
 import io.yupiik.ai.mcp.client.McpFailure;
 import io.yupiik.ai.mcp.client.McpHttpException;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;

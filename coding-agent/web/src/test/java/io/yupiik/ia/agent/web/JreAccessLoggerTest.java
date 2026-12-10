@@ -34,7 +34,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Handler;
-import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -58,20 +57,7 @@ class JreAccessLoggerTest {
     private static HttpClient client;
 
     private final List<String> records = new CopyOnWriteArrayList<>();
-    private final Handler handler = new Handler() {
-        @Override
-        public void publish(final LogRecord record) {
-            if (record.getMessage() != null) {
-                records.add(record.getMessage());
-            }
-        }
-
-        @Override
-        public void flush() {}
-
-        @Override
-        public void close() {}
-    };
+    private Handler handler;
 
     private JreHttpServer server;
     private Logger logger;
@@ -93,26 +79,41 @@ class JreAccessLoggerTest {
 
     @AfterEach
     void stop() {
-        if (server != null) {
-            server.close();
+        try {
+            if (server != null) {
+                server.close();
+            }
+        } finally {
+            if (logger != null && handler != null) {
+                logger.removeHandler(handler);
+            }
+            records.clear();
         }
-        if (logger != null) {
-            logger.setLevel(null);
-            logger.setUseParentHandlers(true);
-            logger.removeHandler(handler);
-        }
-        records.clear();
     }
 
     private void start(final Endpoint... endpoints) {
-        logger = Logger.getLogger(LOGGER_NAME);
-        logger.setLevel(Level.INFO);
-        logger.setUseParentHandlers(false);
-        logger.addHandler(handler);
-        final var instance = new JreHttpServer(
+        server = new JreHttpServer(
                 new JreHttpServerConfiguration(null, 0, true), List.of(new JreAccessLogger(List.of(endpoints))));
-        instance.start();
-        server = instance;
+        server.start();
+        // The production logger is shared with other servers running in parallel. Own only our
+        // handler, not the logger configuration, and capture all requests to this server's authority.
+        final var prefix = "127.0.0.1:" + server.port() + " - - [";
+        handler = new Handler() {
+            @Override
+            public void publish(final LogRecord record) {
+                if (record.getMessage() != null && record.getMessage().startsWith(prefix)) {
+                    records.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        logger = Logger.getLogger(LOGGER_NAME);
+        logger.addHandler(handler);
     }
 
     private static String url(final JreHttpServer s, final String path) {
@@ -164,6 +165,28 @@ class JreAccessLoggerTest {
                         .build());
             }
         };
+    }
+
+    @Test
+    void handlersOnlyCaptureTheirOwnServerAndCanBeRemovedIndependently() throws Exception {
+        start(echo("/hello", "hi"));
+        final var other = new JreAccessLoggerTest();
+        try {
+            other.start(echo("/hello", "hi"));
+            get(url(other.server, "/hello"));
+            get(url(server, "/hello"));
+
+            assertEquals(1, records.size());
+            assertEquals(1, other.records.size());
+            assertTrue(records.getFirst().startsWith("127.0.0.1:" + server.port() + " - - ["));
+            assertTrue(other.records.getFirst().startsWith("127.0.0.1:" + other.server.port() + " - - ["));
+        } finally {
+            other.stop();
+        }
+
+        get(url(server, "/hello"));
+        assertEquals(2, records.size());
+        assertTrue(other.records.isEmpty());
     }
 
     @Test

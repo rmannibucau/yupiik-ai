@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.BiPredicate;
 import java.util.logging.Logger;
 
@@ -59,6 +60,27 @@ import java.util.logging.Logger;
  * Build tool only.
  */
 public class ConfigurationJsonSchemaGenerator implements Runnable {
+    private static final String BESTIE_MODELS = "io.yupiik.ia.agent.bestie.configuration.";
+    private static final String SCHEMA_METADATA = "META-INF/fusion/json/schemas.json";
+    private static final String CONFIGURATION_METADATA = "META-INF/fusion/configuration/documentation.json";
+    // These sections are assembled from separate configuration roots, not from record components.
+    private static final Map<String, String> SECTION_DESCRIPTIONS = Map.ofEntries(
+            Map.entry("bot", "Settings for running and scheduling work for bots."),
+            Map.entry("bot.admission", "Set the limits that decide whether the host can start another bot job."),
+            Map.entry("bot.feedback", "Choose how the bot reports progress and results."),
+            Map.entry("docker", "Settings for running bot work in Docker containers."),
+            Map.entry("interactiveLogin", "Settings for signing in to a model provider from YCA."),
+            Map.entry("native", "Settings for providers that YCA connects to directly using their own APIs."),
+            Map.entry("native.provider", "Configure the built-in connections to individual model providers."),
+            Map.entry("provider", "Choose the AI providers and models that YCA can use."),
+            Map.entry(
+                    "provider.budget",
+                    "Limit how many requests separate processes may send to the same provider at once."),
+            Map.entry("slack", "Connect the bot to Slack and choose how it handles messages."),
+            Map.entry("slack.context", "Choose what Slack conversation history the bot includes when it answers."),
+            Map.entry("slackContext", "Choose what Slack conversation history the bot includes when it answers."),
+            Map.entry("tui", "Customize the appearance and behavior of YCA's terminal interface."));
+
     private final Logger logger = Logger.getLogger(ConfigurationJsonSchemaGenerator.class.getName());
 
     private final Path sourceBase;
@@ -85,25 +107,26 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
                     }
                 })
                 .start()) {
-            final var mapper = container.lookup(JsonMapper.class).instance();
-            try (final var prettyMapper = new PrettyJsonMapper(mapper)) {
+            try (final var mapperInstance = container.lookup(JsonMapper.class)) {
+                final var mapper = mapperInstance.instance();
+                // PrettyJsonMapper borrows the lookup's mapper; its owner closes the delegate.
+                final var prettyMapper = new PrettyJsonMapper(mapper);
                 final var schemas = new LinkedHashMap<String, Object>();
-                resources(mapper, loader, "META-INF/fusion/json/schemas.json").forEach(resource -> {
+                resources(mapper, loader, SCHEMA_METADATA).forEach(resource -> {
                     if (resource.get("schemas") instanceof Map<?, ?> content) {
                         merge(schemas, content);
                     }
                 });
                 final var docs = new LinkedHashMap<String, Object>();
                 final var roots = new LinkedHashSet<String>();
-                resources(mapper, loader, "META-INF/fusion/configuration/documentation.json")
-                        .forEach(resource -> {
-                            if (resource.get("classes") instanceof Map<?, ?> content) {
-                                merge(docs, content);
-                            }
-                            if (resource.get("roots") instanceof List<?> content) {
-                                content.forEach(name -> roots.add(name.toString()));
-                            }
-                        });
+                resources(mapper, loader, CONFIGURATION_METADATA).forEach(resource -> {
+                    if (resource.get("classes") instanceof Map<?, ?> content) {
+                        merge(docs, content);
+                    }
+                    if (resource.get("roots") instanceof List<?> content) {
+                        content.forEach(name -> roots.add(name.toString()));
+                    }
+                });
                 if (schemas.isEmpty() || docs.isEmpty()) {
                     throw new IllegalStateException(
                             "No fusion json schema/documentation found, compile first (mvn process-classes).");
@@ -145,6 +168,8 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
                     }
                 }
 
+                describeSections(properties, "");
+                describeSections(peerProperties, "");
                 final var schema = new LinkedHashMap<String, Object>();
                 schema.put("$schema", "https://json-schema.org/draft/2020-12/schema");
                 schema.put(
@@ -168,12 +193,20 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
                     rootProperties.putAll(properties);
                     final var wrapper = new LinkedHashMap<String, Object>();
                     wrapper.put("type", "object");
+                    wrapper.put(
+                            "description", "Optional group for YCA settings. You can also put them at the top level.");
                     wrapper.put("properties", properties);
                     wrapper.put("additionalProperties", false);
                     insert(rootProperties, List.of(primary.prefix().split("\\.")), wrapper, defs);
                 }
                 rootProperties.putAll(peerProperties);
-                rootProperties.put("$schema", Map.of("type", "string")); // editor hint key, tolerate it
+                rootProperties.put(
+                        "$schema",
+                        Map.of(
+                                "type",
+                                "string",
+                                "description",
+                                "Address of the configuration schema. Your editor can use it to suggest settings and check values."));
                 rootProperties.put(
                         "$inherit",
                         Map.of(
@@ -185,22 +218,120 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
                 schema.put("additionalProperties", false);
                 schema.put("$defs", defs);
 
-                final var pretty = prettyMapper.toString(schema);
-                // download artifact (site root) and copy included by configuration.adoc
+                // Download artifact (site root) and copy included by configuration.adoc.
                 for (final var target : List.of(
                         configuration.getOrDefault("output", "assets/jsonschema/configuration.jsonschema.json"),
                         configuration.getOrDefault(
                                 "partialOutput",
                                 "content/coding-agent/_partials/generated/configuration.jsonschema.json"))) {
-                    final var output = sourceBase.resolve(target);
-                    Files.createDirectories(output.getParent());
-                    Files.writeString(output, pretty);
-                    logger.info(() -> "Generated '" + output + "'");
+                    writeSchema(prettyMapper, target, schema);
+                }
+                if (configuration.containsKey("bestieMetadataDir")) {
+                    writeBestieSchema(mapper, prettyMapper, schemas, docs, schema, primary.prefix());
                 }
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    private void writeSchema(final JsonMapper mapper, final String target, final Map<String, Object> schema)
+            throws IOException {
+        final var output = sourceBase.resolve(target);
+        Files.createDirectories(output.getParent());
+        Files.writeString(output, mapper.toString(orderedJson(schema)));
+        logger.info(() -> "Generated '" + output + "'");
+    }
+
+    private void writeBestieSchema(
+            final JsonMapper mapper,
+            final JsonMapper prettyMapper,
+            final Map<String, Object> schemas,
+            final Map<String, Object> docs,
+            final Map<String, Object> coreSchema,
+            final String corePrefix)
+            throws IOException {
+        // Read only metadata, without loading the companion module (which registers its own CLI).
+        final var metadata = Path.of(configuration.get("bestieMetadataDir"));
+        final var bestieSchemas = new LinkedHashMap<>(schemas);
+        final var bestieDocs = new LinkedHashMap<>(docs);
+        merge(
+                bestieSchemas,
+                map(mapper.fromString(Map.class, Files.readString(metadata.resolve(SCHEMA_METADATA)))
+                        .get("schemas")));
+        merge(
+                bestieDocs,
+                map(mapper.fromString(Map.class, Files.readString(metadata.resolve(CONFIGURATION_METADATA)))
+                        .get("classes")));
+        final var bestieDefs = new LinkedHashMap<>(map(coreSchema.get("$defs")));
+        final var bestie = convert(
+                mapper,
+                bestieSchemas,
+                bestieDocs,
+                BESTIE_MODELS + "BestieConfiguration",
+                bestieDefs,
+                "yca.bestie",
+                SchemaTarget.BESTIE);
+        final var declarations = convert(
+                mapper,
+                bestieSchemas,
+                bestieDocs,
+                BESTIE_MODELS + "BestieConfigurationDeclarations",
+                bestieDefs,
+                null,
+                SchemaTarget.BESTIE);
+        merge(map(bestie.get("properties")), map(declarations.get("properties")));
+        bestie.put("description", "Set up Bestie projects, tasks, schedules, and the limits on what Bestie may do.");
+
+        final var rootProperties = new LinkedHashMap<>(map(coreSchema.get("properties")));
+        rootProperties.put("bestie", bestie);
+        if (!corePrefix.isEmpty() && rootProperties.containsKey(corePrefix)) {
+            // Bestie also reads the trusted YCA base, which accepts a yca wrapper.
+            final var namespace = new LinkedHashMap<>(map(rootProperties.get(corePrefix)));
+            final var properties = new LinkedHashMap<>(map(namespace.get("properties")));
+            properties.put("bestie", bestie);
+            namespace.put("properties", properties);
+            rootProperties.put(corePrefix, namespace);
+        }
+        final var schema = new LinkedHashMap<>(coreSchema);
+        schema.put("$id", "https://yupiik.github.io/yupiik-ai/jsonschema/bestie-configuration.jsonschema.json");
+        schema.put("title", "Bestie configuration");
+        schema.put(
+                "description",
+                "Settings for Bestie and its YCA workers. Bestie also checks that referenced settings exist and that each action is allowed.");
+        schema.put("properties", rootProperties);
+        schema.put("$defs", bestieDefs);
+        writeSchema(prettyMapper, "assets/jsonschema/bestie-configuration.jsonschema.json", schema);
+    }
+
+    private void describeSections(final Map<String, Object> properties, final String prefix) {
+        properties.replaceAll((name, node) -> {
+            final var path = prefix + name;
+            final var property = map(node);
+            if (property.get("properties") instanceof Map<?, ?> children) {
+                describeSections(map(children), path + '.');
+            }
+            final var description = SECTION_DESCRIPTIONS.get(path);
+            if (description == null || property.containsKey("description")) {
+                return property;
+            }
+            // Root references are immutable; copy before attaching help for this occurrence.
+            final var described = new LinkedHashMap<>(property);
+            described.put("description", description);
+            return described;
+        });
+    }
+
+    private Object orderedJson(final Object value) {
+        if (value instanceof Map<?, ?> object) {
+            final var ordered = new TreeMap<String, Object>();
+            object.forEach((key, child) -> ordered.put((String) key, orderedJson(child)));
+            return ordered;
+        }
+        if (value instanceof List<?> array) {
+            return array.stream().map(this::orderedJson).toList();
+        }
+        return value;
     }
 
     private List<Map<String, Object>> resources(
@@ -254,14 +385,26 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
             final String schemaKey,
             final Map<String, Object> defs,
             final String stripPrefix) {
+        return convert(mapper, schemas, docs, schemaKey, defs, stripPrefix, SchemaTarget.YCA);
+    }
+
+    private Map<String, Object> convert(
+            final JsonMapper mapper,
+            final Map<String, Object> schemas,
+            final Map<String, Object> docs,
+            final String schemaKey,
+            final Map<String, Object> defs,
+            final String stripPrefix,
+            final SchemaTarget target) {
         if (!(schemas.get(schemaKey) instanceof Map<?, ?> schema)) {
             throw new IllegalStateException("Missing json schema '" + schemaKey + "', is it a @JsonModel?");
         }
-        if (!(docs.get(schemaKey) instanceof List<?> docProperties)) {
+        final var documentation = docs.getOrDefault(schemaKey, target == SchemaTarget.BESTIE ? List.of() : null);
+        if (!(documentation instanceof List<?> docProperties)) {
             throw new IllegalStateException("Missing configuration documentation '" + schemaKey + "'");
         }
 
-        final var rewritten = rewrite(mapper, schemas, docs, defs, schema);
+        final var rewritten = rewrite(mapper, schemas, docs, defs, schema, target);
         rewritten.put("title", defName(schemaKey));
         final var properties = map(rewritten.get("properties"));
         for (final var raw : docProperties) {
@@ -274,24 +417,43 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
                 }
                 name = name.substring(stripPrefix.length() + 1);
             }
+            if (target == SchemaTarget.BESTIE && name.endsWith(".$index.key")) {
+                continue; // JSON object keys are strings; the value entry describes the map.
+            }
+            final boolean mapValue = target == SchemaTarget.BESTIE && name.endsWith(".$index.value");
+            if (mapValue) {
+                name = name.substring(0, name.length() - ".$index.value".length());
+            }
             if (!(properties.get(name) instanceof Map<?, ?> value)) {
                 throw new IllegalStateException("Property '" + name + "' of '" + schemaKey
                         + "' has no counterpart in the json model, align the json model on the configuration.");
             }
             final var property = map(value);
-            property.put("description", doc.get("documentation"));
-            final var component = componentType(
-                    schemaKey, doc.containsKey("javaName") ? doc.get("javaName").toString() : name);
+            if (doc.get("documentation") instanceof String description
+                    && !description.isBlank()
+                    && (!mapValue || !property.containsKey("description"))) {
+                // Fusion adds this marker to the map value's copy of the field documentation.
+                final var suffix = " (Value).";
+                final var help = mapValue && description.endsWith(suffix)
+                        ? description.substring(0, description.length() - suffix.length())
+                        : description;
+                if (!help.isBlank()) {
+                    property.put("description", help);
+                }
+            }
             // Custom configuration parsers accept aliases/case variants (and sometimes fallback
             // values), unlike the strict JSON enum codec. Keep canonical values as editor examples.
-            if (component.isEnum()) {
-                try {
-                    component.getMethod("fromConfigurationString", String.class);
-                    if (property.containsKey("enum")) {
+            if (target == SchemaTarget.YCA && property.containsKey("enum")) {
+                final var component = componentType(
+                        schemaKey,
+                        doc.containsKey("javaName") ? doc.get("javaName").toString() : name);
+                if (component.isEnum()) {
+                    try {
+                        component.getMethod("fromConfigurationString", String.class);
                         property.put("examples", property.remove("enum"));
+                    } catch (final NoSuchMethodException ignored) {
+                        // Ordinary enums use the strict generated configuration parser.
                     }
-                } catch (final NoSuchMethodException ignored) {
-                    // Ordinary enums use the strict generated configuration parser.
                 }
             }
             defaultValue(mapper, doc.get("defaultValue"), property).ifPresent(v -> property.put("default", v));
@@ -328,17 +490,18 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
             final Map<String, Object> schemas,
             final Map<String, Object> docs,
             final Map<String, Object> defs,
-            final Map<?, ?> node) {
+            final Map<?, ?> node,
+            final SchemaTarget target) {
         final var result = new LinkedHashMap<String, Object>();
         node.forEach((key, value) -> {
             switch (key.toString()) {
                 case "nullable", "$id" -> {}
                 case "$ref" -> {
                     final var fqcn = value.toString().substring("#/schemas/".length());
-                    final var name = defName(fqcn);
+                    final var name = target == SchemaTarget.BESTIE ? fqcn : defName(fqcn);
                     if (!defs.containsKey(name)) {
                         defs.put(name, Map.of()); // reserve before recursing to keep discovery order and break cycles
-                        defs.put(name, convert(mapper, schemas, docs, fqcn, defs, null));
+                        defs.put(name, convert(mapper, schemas, docs, fqcn, defs, null, target));
                     }
                     result.put("$ref", "#/$defs/" + name);
                 }
@@ -346,10 +509,16 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
                     final var properties = new LinkedHashMap<String, Object>();
                     map(value)
                             .forEach((name, property) ->
-                                    properties.put(name, rewrite(mapper, schemas, docs, defs, map(property))));
+                                    properties.put(name, rewrite(mapper, schemas, docs, defs, map(property), target)));
                     result.put("properties", properties);
                 }
-                case "items" -> result.put("items", rewrite(mapper, schemas, docs, defs, map(value)));
+                case "items" -> result.put("items", rewrite(mapper, schemas, docs, defs, map(value), target));
+                case "additionalProperties" ->
+                    result.put(
+                            "additionalProperties",
+                            target == SchemaTarget.BESTIE && value instanceof Map<?, ?> additional
+                                    ? rewrite(mapper, schemas, docs, defs, additional, target)
+                                    : value);
                 default -> result.put(key.toString(), value);
             }
         });
@@ -360,14 +529,16 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
         // fusion binds Map<String, String> configuration entries from a single flat string parsed
         // as java.util.Properties (ConfigurationFactoryGenerator#mapOf), the JSON object form not
         // being consumable, so such properties are plain string in the schema, not objects.
-        if ("object".equals(node.get("type"))
+        if (target == SchemaTarget.YCA
+                && "object".equals(node.get("type"))
                 && node.get("additionalProperties") instanceof Map<?, ?> additional
                 && "string".equals(additional.get("type"))
                 && !additional.containsKey("$ref")) {
             result.remove("additionalProperties");
             result.put("type", "string");
         }
-        if ("object".equals(result.get("type"))) {
+        if ("object".equals(result.get("type"))
+                && (target == SchemaTarget.YCA || !result.containsKey("additionalProperties"))) {
             result.put("additionalProperties", false);
         }
         return result;
@@ -471,7 +642,11 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
             if (holder != null && holder.get("$ref") instanceof String ref && ref.startsWith("#/$defs/")) {
                 // A separately bound root may extend a type already referenced by the primary root.
                 // Expand this occurrence only, preserving its properties without changing the shared definition.
+                final var description = holder.get("description");
                 holder = new LinkedHashMap<>(map(defs.get(ref.substring("#/$defs/".length()))));
+                if (description != null) {
+                    holder.put("description", description);
+                }
                 holder.put("properties", new LinkedHashMap<>(map(holder.get("properties"))));
                 current.put(segment, holder);
             }
@@ -510,4 +685,9 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
     }
 
     private record Root(String fqcn, String prefix) {}
+
+    private enum SchemaTarget {
+        YCA,
+        BESTIE
+    }
 }

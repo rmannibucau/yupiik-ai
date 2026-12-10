@@ -28,11 +28,8 @@ public record YcaConfigSecretConfiguration(
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Explicit paths to the YCA configuration.json files to scan for secrets (apiKey values and "
-                                + "secret HTTP header values). '~' expands to the user home and a relative path is "
-                                + "resolved against the working directory. Empty (the default) automatically scans the "
-                                + "project-local '<workingDir>/.yca/configuration.json' (if present) and the global "
-                                + "'<home>/.yupiik/coding-agent/configuration.json' (or the yca.configuration.json / "
-                                + "storage-home override). Note the global file is harvested even when a project-local "
-                                + "file without '$inherit' would otherwise shadow it in the resolved configuration.")
+                        "Configuration files to scan for API keys and sensitive HTTP headers. `~` expands to the user home; relative "
+                                + "paths resolve from the working directory. The default empty list scans `.yca/configuration.json` and the "
+                                + "user-level `configuration.json` (normally under `~/.yupiik/coding-agent`, or at its overridden location). YCA "
+                                + "scans both even if project configuration replaces the user settings.")
         List<String> locations) {}

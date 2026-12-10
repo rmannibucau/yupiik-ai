@@ -59,14 +59,6 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     private static final Logger LOGGER = Logger.getLogger(OpenAIResponsesDialect.class.getName());
 
     private volatile Consumer<String> onRawLine;
-    // Per-stream mapping of Responses output_index -> coalescing bookkeeping for one tool call: the best
-    // known neutral tool-call id (the Responses `call_id` when present, the item `id`/`item_id` fallback
-    // otherwise) and whether nonempty arguments were already delivered (so the completion events only emit
-    // assembled arguments as a fallback and never double-append). Keyed by output index because each stream
-    // may contain several parallel function calls and the argument-delta events carry only the item_id,
-    // which must not overwrite the canonical call_id. The map is created fresh per stream()/assemble() call
-    // and captured by a per-call mapper, so two concurrent streams on the shared dialect can never observe
-    // each other's bookkeeping (the old instance-level mutable set was a cross-stream data race).
 
     // Set once a backend rejects the encrypted-reasoning include (reasoning.include) and a retry without it
     // succeeded: from then on the dialect stops sending the directive for this provider, so each later request
@@ -382,9 +374,7 @@ public class OpenAIResponsesDialect extends AbstractDialect {
      * @return a mapper function bound to a fresh per-stream state map.
      */
     private Function<SseParser.Event, List<LlmStreamEvent>> mapEventCapture() {
-        final var streamArgState = new LinkedHashMap<Integer, MutableToolCallState>();
-        final var reasoningState = new MutableReasoningState();
-        return event -> mapEvent(event, streamArgState, reasoningState);
+        return new OpenAIResponsesStreamDecoder(mapper)::decode;
     }
 
     /**
@@ -644,9 +634,10 @@ public class OpenAIResponsesDialect extends AbstractDialect {
      * persisted, compressed, transformed or externally supplied history can carry an older unanswered call,
      * and the backend validates the entire request, so one stale dangling call anywhere must be stripped.
      * Any assistant tool call whose id was never answered contiguously is stripped from the wire and
-     * FINE-logged - the request then validates instead of failing wholesale. Standalone {@code tool}
-     * results are intentionally kept verbatim (an orphan result in history is not rejected; only an
-     * unanswered assistant call is).
+     * FINE-logged. Standalone {@code tool} results are intentionally retained: stateful continuation can
+     * supply their calls outside this input. For stateless requests, a missing-call rejection must be
+     * repaired by the request owner against the final serialized input, not by unconditionally dropping
+     * outputs here.
      *
      * <p>Verification is block-local and allocation-light: for each assistant {@code tool_calls} block the
      * pending ids are tracked in a small reusable set and matched against the immediately-following
@@ -839,226 +830,6 @@ public class OpenAIResponsesDialect extends AbstractDialect {
         return new LlmResponse(str(root.get("id")), str(root.get("model")), null, List.of(choice), usage, null);
     }
 
-    private List<LlmStreamEvent> mapEvent(
-            final SseParser.Event event,
-            final Map<Integer, MutableToolCallState> streamArgState,
-            final MutableReasoningState reasoningState) {
-        try {
-            final var type = event.event() == null ? "" : event.event();
-            if (event.data() == null) {
-                return List.of();
-            }
-            final var root = asMap(parse(Map.class, event.data()));
-            final var result = new ArrayList<LlmStreamEvent>();
-            switch (type) {
-                case "response.output_text.delta" -> {
-                    final var text = str(root.get("delta"));
-                    if (text != null && !text.isEmpty()) {
-                        result.add(new LlmStreamEvent.TextDelta(text));
-                    }
-                }
-                case "response.reasoning_summary_part.added" -> reasoningState.observePart(root);
-                case "response.reasoning_text.delta", "response.reasoning_summary_text.delta" -> {
-                    // reasoning models stream either the full reasoning text or (more
-                    // commonly on gateways) only its summary: both are the model thinking
-                    final var text = str(root.get("delta"));
-                    if (text != null && !text.isEmpty()) {
-                        reasoningState.observePart(root);
-                        if (reasoningState.startText()) {
-                            result.add(new LlmStreamEvent.ReasoningDelta("\n\n"));
-                        }
-                        result.add(new LlmStreamEvent.ReasoningDelta(text));
-                    }
-                }
-                case "response.function_call_arguments.delta" -> {
-                    final var text = str(root.get("delta"));
-                    // use the item's real output_index (not a constant) so the coalescing subscriber
-                    // can match this fragment to the output_item that carries the name; index 0 would
-                    // collide across tool calls in a multi-call turn and drop the leading arguments
-                    // (eg. the 'command' of a bash call), leaving command empty.
-                    final var outputIndex = root.get("output_index") instanceof Number n ? n.intValue() : 0;
-                    final var state = streamArgState.computeIfAbsent(outputIndex, i -> new MutableToolCallState());
-                    // the delta event carries only item_id (a provisional id, never the canonical call_id):
-                    // record it as a fallback but never overwrite an authoritative id already known.
-                    state.offerItemId(str(root.get("item_id")));
-                    final var id = state.bestId();
-                    // a delta delivery signals the arguments streamed incrementally, so the assembled
-                    // arguments on a later .done / output_item.done must be suppressed, never double-appended.
-                    if (id != null) {
-                        state.markArgumentsDelivered();
-                    }
-                    result.add(new LlmStreamEvent.ToolCallDelta(outputIndex, id, null, text == null ? "" : text));
-                }
-                case "response.function_call_arguments.done" -> {
-                    final var outputIndex = root.get("output_index") instanceof Number n ? n.intValue() : 0;
-                    final var state = streamArgState.computeIfAbsent(outputIndex, i -> new MutableToolCallState());
-                    state.offerItemId(str(root.get("item_id")));
-                    final var assembled = str(root.get("arguments"));
-                    if (assembled != null
-                            && !assembled.isEmpty()
-                            && !state.argumentsDelivered()
-                            && state.bestId() != null) {
-                        state.markArgumentsDelivered();
-                        result.add(new LlmStreamEvent.ToolCallDelta(outputIndex, state.bestId(), null, assembled));
-                    }
-                }
-                case "response.output_item.added", "response.output_item.done" -> {
-                    if (root.get("item") instanceof Map<?, ?> item) {
-                        final var itemType = str(item.get("type"));
-                        if ("function_call".equals(itemType)) {
-                            // output_item.added carries the name; output_item.done carries the fully
-                            // assembled arguments.
-                            final var outputIndex = root.get("output_index") instanceof Number n ? n.intValue() : 0;
-                            final var state =
-                                    streamArgState.computeIfAbsent(outputIndex, i -> new MutableToolCallState());
-                            // the item carries the authoritative call_id (when present) which upgrades any
-                            // provisional item_id seen on argument-delta events; fall back to item.id for
-                            // gateways that only emit id.
-                            state.offerAuthoritativeCallId(str(item.get("call_id")));
-                            state.offerItemId(str(item.get("id")));
-                            final var id = state.bestId();
-                            result.add(new LlmStreamEvent.ToolCallDelta(outputIndex, id, str(item.get("name")), null));
-                            final var assembled = str(item.get("arguments"));
-                            if ("response.output_item.done".equals(type)
-                                    && assembled != null
-                                    && !assembled.isEmpty()
-                                    && id != null
-                                    && !state.argumentsDelivered()) {
-                                // no incremental delta was seen for this call: emit the assembled
-                                // arguments so the coalesced tool call is complete (prevents an empty
-                                // 'command is required' failure when a provider skips the delta events).
-                                state.markArgumentsDelivered();
-                                result.add(new LlmStreamEvent.ToolCallDelta(outputIndex, id, null, assembled));
-                            }
-                        } else if ("response.output_item.done".equals(type) && "reasoning".equals(itemType)) {
-                            // A completed reasoning item: the displayable summaries already streamed as
-                            // response.reasoning_summary_text.delta, but the item also carries the opaque
-                            // encrypted_content blob that must be replayed verbatim on later turns for the
-                            // same model to recover its reasoning continuity. Surface it so the loop can
-                            // persist and re-emit it (never displayed).
-                            final var enc = str(item.get("encrypted_content"));
-                            if (enc != null && !enc.isEmpty()) {
-                                result.add(new LlmStreamEvent.ReasoningItem(str(item.get("id")), summaryOf(item), enc));
-                            }
-                        }
-                    }
-                }
-                case "response.completed" -> {
-                    streamArgState.clear();
-                    result.add(new LlmStreamEvent.End("stop", terminalUsage(root)));
-                }
-                case "response.incomplete" -> {
-                    // Only a genuine output-token exhaustion is a truncation. A response.incomplete
-                    // with any other reason (content_filter, max_messages, steered, ...) is NOT the
-                    // model being cut off by its output budget: surfacing it as finish_reason=length
-                    // would make the agent loop retry it as a truncation (continueOnTruncation) and
-                    // burn the truncation budget hiding a real problem. Map only max_output_tokens to
-                    // "length"; keep the upstream reason verbatim otherwise so isTruncation() leaves it
-                    // alone and the turn can end/route normally.
-                    final var incompleteReason = incompleteReason(root);
-                    streamArgState.clear();
-                    result.add(new LlmStreamEvent.End(
-                            "max_output_tokens".equals(incompleteReason) ? "length" : incompleteReason,
-                            terminalUsage(root)));
-                }
-                case "response.failed", "response.error", "error" -> {
-                    // An HTTP-layer/backend failure is not output-token exhaustion: map it to "error"
-                    // (a never-truncating reason) so it is not retried through the truncation path.
-                    // Keep optional provider details without changing the bounded empty-completion retry.
-                    streamArgState.clear();
-                    result.add(new LlmStreamEvent.End("error", null, streamErrorMessage(root)));
-                }
-                default -> {
-                    // ignore unknown event types
-                }
-            }
-            return result;
-        } catch (final RuntimeException e) {
-            warnMapEventFailure("responses", event.data() == null ? null : event.data(), e);
-            return List.of();
-        }
-    }
-
-    /** Retains structural boundaries without inserting whitespace between chunks of the same part. */
-    private static final class MutableReasoningState {
-        private Object item;
-        private Integer part;
-        private boolean textSeen;
-        private boolean separatorPending;
-
-        private void observePart(final Map<String, Object> root) {
-            final var nextItem = root.get("item_id") != null ? root.get("item_id") : root.get("output_index");
-            final var index = root.get("summary_index") instanceof Number summary ? summary : root.get("content_index");
-            final var nextPart = index instanceof Number number ? number.intValue() : null;
-            final var itemChanged = nextItem != null && item != null && !nextItem.equals(item);
-            if (textSeen && (itemChanged || (nextPart != null && part != null && !nextPart.equals(part)))) {
-                separatorPending = true;
-            }
-            if (nextItem != null) {
-                item = nextItem;
-            }
-            if (itemChanged || nextPart != null) {
-                part = nextPart;
-            }
-        }
-
-        private boolean startText() {
-            textSeen = true;
-            final var separate = separatorPending;
-            separatorPending = false;
-            return separate;
-        }
-    }
-
-    private static String streamErrorMessage(final Map<String, Object> root) {
-        final var source = root.get("response") instanceof Map<?, ?> response ? response : root;
-        final var error = source.get("error") instanceof Map<?, ?> details ? details : root;
-        final var message = error.get("message") instanceof String text && !text.isBlank() ? text : null;
-        final var code = error.get("code") instanceof String text && !text.isBlank() ? text : null;
-        if (message == null) {
-            return code;
-        }
-        return code == null ? message : code + ": " + message;
-    }
-
-    /**
-     * Per-output-index coalescing state for a streaming Responses tool call, keyed by output index in
-     * the event mapper. Tracks the best known neutral tool-call id (an
-     * authoritative {@code call_id} from a function_call item wins over the provisional {@code item_id}
-     * carried by argument-delta events) and whether nonempty argument content has already been delivered,
-     * so the completion events only emit assembled arguments as a fallback and never double-append.
-     */
-    private static final class MutableToolCallState {
-        private String bestId;
-        private boolean argumentsDelivered;
-
-        /** Registers an authoritative {@code call_id}; upgrades any provisional id, never downgrades. */
-        void offerAuthoritativeCallId(final CharSequence callId) {
-            if (callId != null && !callId.isEmpty()) {
-                bestId = callId.toString();
-            }
-        }
-
-        /** Registers a provisional {@code item_id} only when no authoritative id is known yet. */
-        void offerItemId(final CharSequence itemId) {
-            if (bestId == null && itemId != null && !itemId.isEmpty()) {
-                bestId = itemId.toString();
-            }
-        }
-
-        String bestId() {
-            return bestId;
-        }
-
-        boolean argumentsDelivered() {
-            return argumentsDelivered;
-        }
-
-        void markArgumentsDelivered() {
-            argumentsDelivered = true;
-        }
-    }
-
     /**
      * Replays the opaque reasoning items persisted on an assistant message as {@code type:reasoning}
      * input items, in their original order (before the assistant's own message), so the same model recovers
@@ -1101,66 +872,6 @@ public class OpenAIResponsesDialect extends AbstractDialect {
             }
             input.add(ResponsesInput.reasoning(id, summary, encrypted, Map.of()));
         }
-    }
-
-    /**
-     * Extracts the displayable {@code summary} array of a reasoning item as wire-shaped map parts
-     * ({@code {type:"summary_text",text:"..."}}), for replaying the reasoning item verbatim. Returns an
-     * empty list when the item carries no summary.
-     */
-    private static List<Map<String, Object>> summaryOf(final Map<?, ?> item) {
-        final var raw = item.get("summary");
-        if (!(raw instanceof List<?> list)) {
-            return List.of();
-        }
-        final var out = new ArrayList<Map<String, Object>>();
-        for (final var part : list) {
-            if (part instanceof Map<?, ?> map) {
-                final var asMap = new LinkedHashMap<String, Object>();
-                for (final var e : map.entrySet()) {
-                    asMap.put(String.valueOf(e.getKey()), e.getValue());
-                }
-                out.add(asMap);
-            }
-        }
-        return out;
-    }
-
-    /**
-     * Resolves the usage of a terminal {@code response.completed}/{@code response.incomplete} event.
-     * The official Responses API and the Codex backend nest the usage under {@code response.usage},
-     * while some gateways and older clients emit it at the event root. Prefer the nested shape (the
-     * canonical one) and fall back to the top-level key.
-     *
-     * @param root the decoded event payload.
-     * @return the resolved usage, {@link Usage#EMPTY} when neither shape carries one.
-     */
-    private static Usage terminalUsage(final Map<String, Object> root) {
-        if (root.get("response") instanceof Map<?, ?> response && response.get("usage") instanceof Map<?, ?> nested) {
-            return usage(nested);
-        }
-        return usage(root.get("usage"));
-    }
-
-    /**
-     * Resolves the {@code incomplete_details.reason} of a terminal {@code response.incomplete} event.
-     * The official Responses API and the Codex backend nest it under {@code response.incomplete_details},
-     * while some gateways emit it at the event root. {@code null} when neither shape carries one (the
-     * absence of details is intentionally indistinguishable from an unknown reason: neither is a
-     * truncation).
-     *
-     * @param root the decoded event payload.
-     * @return the reason string, or {@code null} when unknown/absent.
-     */
-    private static String incompleteReason(final Map<String, Object> root) {
-        final Object details = root.get("response") instanceof Map<?, ?> response
-                ? response.get("incomplete_details")
-                : root.get("incomplete_details");
-        if (details instanceof Map<?, ?> map) {
-            final var reason = map.get("reason");
-            return reason == null ? null : str(reason);
-        }
-        return null;
     }
 
     private static Usage usage(final Object value) {

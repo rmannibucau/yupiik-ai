@@ -53,7 +53,7 @@ import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
@@ -229,6 +229,7 @@ class ToolDiagnosticIsolationTest {
                     final var coordinator =
                             new CompactionCoordinator(config, client, usage, providers, emitter, session, null, root);
                     final var loop = new AgentLoop(
+                            new SubagentDeliveryBus(),
                             client,
                             registry,
                             new ToolExecutionService(config, emitter, List.of()) {

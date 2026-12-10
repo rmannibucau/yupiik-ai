@@ -28,34 +28,31 @@ import java.util.List;
  */
 @JsonModel
 public record CloudCredentialsSecretConfiguration(
-        @Property(documentation = "AWS credential-file locations.")
+        @Property(documentation = "Amazon Web Services (AWS) files to scan for credentials to redact.")
         Aws aws,
 
-        @Property(documentation = "Google Cloud (gcloud) credential-file locations.")
+        @Property(documentation = "Google Cloud files to scan for credentials to redact.")
         Gcp gcp,
 
-        @Property(documentation = "Azure credential-file locations.")
+        @Property(documentation = "Microsoft Azure files to scan for credentials to redact.")
         Az az) {
 
     @JsonModel
     public record Aws(
             @Property(
                     defaultValue = "java.util.List.of(\"~/.aws/credentials\", \"~/.aws/config\")",
-                    documentation = "AWS credential files (INI format) scanned for secrets: aws_secret_access_key and "
-                            + "aws_session_token values are redacted. Short-lived SSO/CLI token caches are not "
-                            + "included by default; add them (e.g. a cache dir) here to opt in. '~' expands to the "
-                            + "user home.")
+                    documentation =
+                            "AWS INI files to scan for `aws_secret_access_key` and `aws_session_token`. Defaults to `~/.aws/credentials` "
+                                    + "and `~/.aws/config`. Single sign-on and CLI caches are not scanned by default. `~` expands to the user home.")
             List<String> locations) {}
 
     @JsonModel
     public record Gcp(
             @Property(
                     defaultValue = "java.util.List.of(\"~/.config/gcloud/application_default_credentials.json\")",
-                    documentation =
-                            "Google Cloud credential files scanned for secrets: an ADC JSON file's client_secret and "
-                                    + "refresh_token values are redacted. '~' expands to the user home. The gcloud "
-                                    + "credentials.db / access_tokens.db (SQLite, and short-lived) are not included by "
-                                    + "default.")
+                    documentation = "Google Cloud files to scan for `client_secret` and `refresh_token`. Defaults to "
+                            + "`~/.config/gcloud/application_default_credentials.json`. The `credentials.db` and `access_tokens.db` databases "
+                            + "are not scanned by default. `~` expands to the user home.")
             List<String> locations) {}
 
     @JsonModel
@@ -63,9 +60,7 @@ public record CloudCredentialsSecretConfiguration(
             @Property(
                     defaultValue = "java.util.List.of()",
                     documentation =
-                            "Azure credential files scanned for secrets. Empty by default: Azure CLI/MSAL store mostly "
-                                    + "short-lived access/id tokens (not worth harvesting); add the path to a file that "
-                                    + "holds a long-lived credential (e.g. a service-principal secret) to opt in. '~' "
-                                    + "expands to the user home.")
+                            "Azure files to scan for secrets, such as a file containing a service principal credential. Defaults to no "
+                                    + "files. `~` expands to the user home.")
             List<String> locations) {}
 }

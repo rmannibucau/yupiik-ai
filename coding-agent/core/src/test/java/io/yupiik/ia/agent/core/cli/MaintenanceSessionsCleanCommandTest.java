@@ -32,8 +32,12 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionCleanPolicy;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -263,7 +267,7 @@ class MaintenanceSessionsCleanCommandTest {
             final var expired = session(store, "expired", Duration.ofDays(40), 101);
             final var latest = session(store, "latest", Duration.ofDays(2), 101);
 
-            store.onStart(null);
+            store.onStart(null, null);
             execute(command, Map.of("--older-than", "90d", "--dry-run", "true"));
 
             assertFalse(Files.exists(expired));
@@ -318,6 +322,8 @@ class MaintenanceSessionsCleanCommandTest {
     private static class IsolatedModule implements FusionModule {
         private final Map<String, String> values;
         private final JsonMapper mapper;
+        private final Stdout stdout =
+                new Stdout(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
 
         private IsolatedModule(final Map<String, String> values, final JsonMapper mapper) {
             this.values = Map.copyOf(values);
@@ -327,6 +333,7 @@ class MaintenanceSessionsCleanCommandTest {
         @Override
         public Stream<FusionBean<?>> beans() {
             return Stream.of(
+                    new ProvidedInstanceBean<>(DefaultScoped.class, Stdout.class, () -> stdout),
                     new ProvidedInstanceBean<>(DefaultScoped.class, ConfigurationSource.class, () -> values::get),
                     new ProvidedInstanceBean<>(DefaultScoped.class, JsonMapper.class, () -> mapper),
                     new ProvidedInstanceBean<>(DefaultScoped.class, Clock.class, () -> CLOCK));
@@ -336,7 +343,8 @@ class MaintenanceSessionsCleanCommandTest {
         public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
             return (container, bean) -> bean instanceof ProvidedInstanceBean<?>
                     || !(bean.type() instanceof Class<?> type)
-                    || (!ConfigurationSource.class.isAssignableFrom(type)
+                    || (!Stdout.class.isAssignableFrom(type)
+                            && !ConfigurationSource.class.isAssignableFrom(type)
                             && !Clock.class.isAssignableFrom(type)
                             && !JsonMapper.class.isAssignableFrom(type));
         }

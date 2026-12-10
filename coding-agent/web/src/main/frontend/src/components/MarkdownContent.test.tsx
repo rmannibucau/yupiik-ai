@@ -3,12 +3,40 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { MarkdownContent } from './MarkdownContent';
 import { eventsToBlocks } from '../api/eventLog';
+import { LocalFilePreviewProvider } from './LocalFilePreviewProvider';
 
 function render(content: string): string {
   return renderToStaticMarkup(<MarkdownContent content={content} />);
 }
 
 describe('MarkdownContent', () => {
+  it('renders local parsed links and references as actions only inside a session', () => {
+    const content = '[relative](src/a%20b.ts#L3-L5) [absolute](/tmp/test.txt:4:2) [uri](file:///tmp/test.txt) [reference][local]\n\n[local]: ../README.md#L2';
+    const html = renderToStaticMarkup(<LocalFilePreviewProvider sessionId="session"><MarkdownContent content={content} /></LocalFilePreviewProvider>);
+    expect(html.match(/class="yca-local-file-link"/g)).toHaveLength(4);
+    expect(html).toContain('title="src/a%20b.ts#L3-L5"');
+    expect(html).toContain('title="../README.md#L2"');
+    expect(html).not.toContain('href=');
+    const inert = render(content);
+    expect(inert.match(/class="yca-local-file-inert"/g)).toHaveLength(4);
+    expect(inert).not.toContain('<button');
+    expect(inert).not.toContain('href=');
+  });
+
+  it('leaves fragments, remote URLs, images and literal code outside local link handling', () => {
+    const content = '[web](https://example.com/a.ts) [mail](mailto:a@example.com) [network](//example.com/a) [fragment](#heading) [remote](file://host/a) [bad](javascript:alert%281%29) ![image](./image.png) `src/a.ts`\n\n```text\n[x](src/a.ts)\n```';
+    const html = renderToStaticMarkup(<LocalFilePreviewProvider sessionId="session"><MarkdownContent content={content} /></LocalFilePreviewProvider>);
+    expect(html).not.toContain('yca-local-file-link');
+    expect(html).toContain('href="https://example.com/a.ts"');
+    expect(html).toContain('href="mailto:a@example.com"');
+    expect(html).toContain('href="#heading"');
+    expect(html).not.toContain('href="file:');
+    expect(html).not.toContain('href="javascript:');
+    expect(html).toContain('src="./image.png"');
+    expect(html).toContain('<code>src/a.ts</code>');
+    expect(html).toContain('[x](src/a.ts)');
+  });
+
   it('renders a replayed subagent summary as assistant Markdown rather than envelope text', () => {
     const [block] = eventsToBlocks([{
       type: 'subagent-completed', sessionId: 'parent', subagentId: 'child',

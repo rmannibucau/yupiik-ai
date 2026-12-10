@@ -57,6 +57,26 @@ public class SecretRegistry {
     private volatile List<String> harvestedValues = List.of();
 
     private final Set<String> runtimeValues = new LinkedHashSet<>();
+    private volatile List<String> mandatoryValues = List.of();
+
+    /** Exact explicitly granted credentials; unlike heuristic harvesting this includes short/blank values.
+     * Retained old values protect delayed output after rotation. Never register unlock passwords here.
+     */
+    public synchronized void registerMandatoryValues(final String... values) {
+        final var merged = new LinkedHashSet<>(mandatoryValues);
+        for (final var value : values) {
+            if (value != null && !value.isEmpty()) {
+                merged.add(value);
+            }
+        }
+        mandatoryValues = merged.stream()
+                .sorted(Comparator.comparingInt(String::length).reversed())
+                .toList();
+    }
+
+    public List<String> mandatoryValues() {
+        return mandatoryValues;
+    }
 
     private volatile List<Pattern> customPatterns = List.of();
     private volatile List<Pattern> excludes = List.of();

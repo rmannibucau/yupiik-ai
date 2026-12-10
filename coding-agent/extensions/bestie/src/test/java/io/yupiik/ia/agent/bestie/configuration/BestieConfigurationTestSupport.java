@@ -1,0 +1,92 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.bestie.configuration;
+
+import io.yupiik.fusion.framework.api.ConfiguringContainer;
+import io.yupiik.fusion.framework.api.Instance;
+import io.yupiik.fusion.framework.api.RuntimeContainer;
+import io.yupiik.fusion.framework.api.configuration.Configuration;
+import io.yupiik.fusion.framework.api.container.FusionBean;
+import io.yupiik.fusion.framework.api.container.FusionListener;
+import io.yupiik.fusion.framework.api.container.FusionModule;
+import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
+import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.serialization.JsonCodec;
+import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
+import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import java.lang.reflect.ParameterizedType;
+import java.util.Optional;
+import java.util.function.BiPredicate;
+
+/** Model-free fixture: only generated codecs and the core configuration factory are registered. */
+public final class BestieConfigurationTestSupport implements AutoCloseable {
+    private final RuntimeContainer container;
+    private final Instance<JsonMapper> mapper;
+    private final BestieRuntimeConfiguration runtime;
+
+    public BestieConfigurationTestSupport() {
+        container = ConfiguringContainer.of()
+                .register(new FusionModule() {
+                    @Override
+                    public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
+                        return (runtime, bean) -> bean.type() == CodingAgentConfiguration.class
+                                || (bean.type() instanceof ParameterizedType type
+                                        && type.getRawType() == JsonCodec.class)
+                                || bean.type() == JsonMapper.class
+                                || bean.type() == Configuration.class
+                                || bean.type() == Emitter.class
+                                || bean instanceof ProvidedInstanceBean<?>;
+                    }
+
+                    @Override
+                    public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
+                        return (runtime, listener) -> false;
+                    }
+                })
+                .register(
+                        new ProvidedInstanceBean<>(
+                                DefaultScoped.class, Configuration.class, () -> key -> Optional.empty()) {
+                            @Override
+                            public int priority() {
+                                return 2000;
+                            }
+                        })
+                .start();
+        try {
+            // Use the core factory: cross-module runtime factories do not retain nested defaults.
+            try (final var configuration = container.lookup(CodingAgentConfiguration.class)) {
+                final var core = configuration.instance();
+                runtime = new BestieRuntimeConfiguration(core.storageHome(), core.memory(), core.skills());
+            }
+            mapper = container.lookup(JsonMapper.class);
+        } catch (final RuntimeException | Error failure) {
+            container.close();
+            throw failure;
+        }
+    }
+
+    /** Services borrow this fixture's mapper and must not outlive it; constraints belong to the service. */
+    public BestieConfigurationService service(final BestieProductProfile profile) {
+        return new BestieConfigurationService(profile, mapper.instance(), runtime);
+    }
+
+    /** The mapper is borrowed and remains owned by this fixture. */
+    public JsonMapper mapper() {
+        return mapper.instance();
+    }
+
+    @Override
+    public void close() {
+        try {
+            mapper.close();
+        } finally {
+            container.close();
+        }
+    }
+}

@@ -77,6 +77,21 @@ afterEach(() => {
 });
 
 describe('mounted session history pagination', () => {
+  it('keeps bounded active output when lifecycle events rotate out and clears it on completion or session switch', () => {
+    render('s1');
+    snapshot([{ type: 'subagent-started', sessionId: 's1', subagentId: 'child', message: 'task' }], 1);
+    act(() => {
+      Stream.instances[0].emit('agent', { type: 'text-delta', sessionId: 's1', subagentId: 'child', message: 'actual recent output' });
+      for (const event of page(0, TAIL_LIMIT * 3)) { Stream.instances[0].emit('agent', event); }
+    });
+    flushFrames();
+    expect(current.events.some(event => event.type === 'subagent-started')).toBe(false);
+    expect(current.activityAgents).toEqual([expect.objectContaining({ id: 'child', output: 'actual recent output' })]);
+    act(() => Stream.instances[0].emit('agent', { type: 'subagent-completed', sessionId: 's1', subagentId: 'child', message: 'report' }));
+    flushFrames(); expect(current.activityAgents).toEqual([]);
+    expect(current.events.at(-1)?.message).toBe('report');
+    render('s2'); expect(current.activityAgents).toEqual([]);
+  });
   it('preserves server order across multiple pages and deduplicates snapshot/live overlap', async () => {
     render('s1');
     snapshot(page(6, 8), 8);
@@ -228,6 +243,26 @@ describe('mounted session history pagination', () => {
     expect(current.moreReplayExists).toBe(false);
   });
 
+
+  it('does not duplicate integrated live submissions when a snapshot replays them', () => {
+    render('s1');
+    const stream = Stream.instances[0];
+    const submitted = { type: 'user', sessionId: 's1', message: 'same', data: { pendingIntegration: true } };
+    const integrated = { type: 'user-integrated', sessionId: 's1', message: 'same', data: { startedAt: 1000 } };
+    act(() => {
+      stream.emit('agent', submitted);
+      stream.emit('agent', integrated);
+      stream.emit('agent', submitted);
+      stream.emit('agent', { ...integrated, data: { startedAt: 3000 } });
+      stream.emit('snapshot', { events: [
+        { ...integrated, type: 'user' },
+        { ...integrated, type: 'user', data: { startedAt: 3000 } },
+      ], total: 2 });
+    });
+    flushFrames();
+    expect(current.events.filter((event) => event.type === 'user')).toHaveLength(2);
+    expect(current.events.filter((event) => event.type === 'user-integrated')).toHaveLength(2);
+  });
 
   it('retains bootstrap, reconnect merging, frame batching and session-scoped RPC dispatch', async () => {
     render('s1');

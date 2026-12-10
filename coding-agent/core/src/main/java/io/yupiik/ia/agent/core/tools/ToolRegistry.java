@@ -17,10 +17,12 @@ package io.yupiik.ia.agent.core.tools;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.codegraph.CodeResolveTool;
+import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.mcp.McpManager;
+import io.yupiik.ia.agent.core.tools.builtin.SpawnSubagentTool;
+import io.yupiik.ia.agent.core.tools.custom.CustomToolCatalog;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -29,23 +31,70 @@ import java.util.function.Predicate;
 @ApplicationScoped
 public class ToolRegistry {
     private final McpManager mcpManager;
+    private final CustomToolCatalog customTools;
+
+    public ToolRegistry(final McpManager mcpManager, final CustomToolCatalog customTools) {
+        this.mcpManager = mcpManager;
+        this.customTools = customTools;
+    }
 
     public ToolRegistry(final McpManager mcpManager) {
-        this.mcpManager = mcpManager;
+        this(mcpManager, null);
     }
 
     protected ToolRegistry() {
-        this.mcpManager = null;
+        this(null, null);
+    }
+
+    /** Controller-selected implementations only. Does not discover or initialize MCP/integrations. */
+    public static ToolRegistry isolated(final List<EmbeddedTool> tools) {
+        final var snapshot = List.copyOf(tools);
+        if (snapshot.stream().map(EmbeddedTool::name).distinct().count() != snapshot.size()) {
+            throw new IllegalArgumentException("Duplicate task tool name");
+        }
+        return new ToolRegistry() {
+            @Override
+            public List<EmbeddedTool> tools() {
+                return snapshot;
+            }
+        };
     }
 
     public List<EmbeddedTool> tools() {
-        return mcpManager.tools().stream()
-                .sorted(Comparator.comparing(EmbeddedTool::name))
-                .toList();
+        final var merged = new TreeMap<String, EmbeddedTool>();
+        for (final var tool : mcpManager.tools()) {
+            if (merged.putIfAbsent(tool.name(), tool) != null) {
+                throw new IllegalArgumentException("Duplicate tool name: " + tool.name());
+            }
+        }
+        if (customTools != null) {
+            for (final var tool : customTools.tools()) {
+                if (merged.putIfAbsent(tool.name(), tool) != null) {
+                    throw new IllegalArgumentException("Duplicate tool name: " + tool.name());
+                }
+            }
+        }
+        return List.copyOf(merged.values());
     }
 
     public EmbeddedTool tool(final String name) {
         return tools().stream().filter(t -> t.name().equals(name)).findFirst().orElse(null);
+    }
+
+    /**
+     * Immutable caller-provider projection when a Spawn tool is present; otherwise retains this registry.
+     * Use this same registry for wire tools and dispatch,
+     * and derive a new one from the base registry when the caller switches providers.
+     * The caller is the resolved session provider, never the requested child's destination.
+     */
+    public ToolRegistry forCaller(final ProviderConfiguration caller) {
+        final var all = tools();
+        if (all.stream().noneMatch(SpawnSubagentTool.class::isInstance)) {
+            return this;
+        }
+        return isolated(all.stream()
+                .map(tool -> tool instanceof SpawnSubagentTool spawn ? spawn.forCaller(caller) : tool)
+                .toList());
     }
 
     /** Immutable session overlay. Names must be unique; nothing is installed in the application registry. */

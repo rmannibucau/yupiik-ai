@@ -21,7 +21,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.kubernetes.client.KubernetesClient;
 import io.yupiik.fusion.kubernetes.client.KubernetesClientConfiguration;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.Authenticator;
@@ -655,7 +655,7 @@ class KubernetesExecutionBackendTest {
     }
 
     private JsonMapper json() {
-        return JsonMappers.create(key -> Optional.empty());
+        return TestJsonMappers.create(key -> Optional.empty());
     }
 
     private static Map<?, ?> map(final Object value) {

@@ -48,3 +48,10 @@ coding-agent/web/target/build/
 
 # Section-scoped generated references.
 /documentation/src/main/minisite/content/*/_partials/generated/
+
+# Shared immutable frontend toolchains and setup locks/staging.
+/.frontend/
+
+# Node
+/.node/
+/node_modules/

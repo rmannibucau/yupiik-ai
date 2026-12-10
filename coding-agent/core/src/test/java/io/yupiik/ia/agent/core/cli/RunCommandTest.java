@@ -39,10 +39,14 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
+import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.mcp.McpManager;
@@ -57,12 +61,13 @@ import io.yupiik.ia.agent.core.shell.RunShellFrontend;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
+import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.builtin.AskUserTool;
 import io.yupiik.ia.agent.core.wiring.FeedbackGateProducer;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -98,19 +103,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Runs isolated from all other classes: it swaps the JVM-global {@code System.out}/{@code System.err}
- * and attaches handlers to the shared {@code java.util.logging} hierarchy, which is a JVM-wide contract
- * no {@code @ResourceLock} can guard against classes that merely <em>write</em> to those streams.
+ * Uses instance-local output streams and captures the shared JUL event log.
  */
 @Isolated
 @ExtendWith(TestJsonMapper.class)
-@ResourceLock(Resources.SYSTEM_OUT)
-@ResourceLock(Resources.SYSTEM_ERR)
 @ResourceLock("java.util.logging")
 class RunCommandTest {
     private static final Pattern STREAMED_LINE = Pattern.compile("streamed line");
@@ -123,15 +123,24 @@ class RunCommandTest {
     private static Path testWorkdir;
 
     private JsonMapper mapper;
+    private SpeakerLabels speakerLabels;
+    private ChatClient chatClient;
+    private SubagentRegistry subagents;
 
     @BeforeEach
     void bindMapper(
             final JsonMapper mapper,
             @Fusion final CodingAgentConfiguration configuration,
-            @Fusion final RunCommand.RunConf runConf) {
+            @Fusion final RunCommand.RunConf runConf,
+            @Fusion final SpeakerLabels speakerLabels,
+            @Fusion final ChatClient chatClient,
+            @Fusion final SubagentRegistry subagents) {
         this.mapper = mapper;
         this.configuration = configuration;
         this.runConf = runConf;
+        this.speakerLabels = speakerLabels;
+        this.chatClient = chatClient;
+        this.subagents = subagents;
     }
 
     private CodingAgentConfiguration configuration;
@@ -140,8 +149,6 @@ class RunCommandTest {
     @TempDir
     Path temp;
 
-    private PrintStream originalOut;
-    private PrintStream originalErr;
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
     /** Concurrent: records are published by whichever thread logs, not always the test one. */
@@ -160,10 +167,6 @@ class RunCommandTest {
 
     @BeforeEach
     void capture() {
-        originalOut = System.out;
-        originalErr = System.err;
-        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
-        System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
         logHandler = new Handler() {
             @Override
             public void publish(final LogRecord record) {
@@ -191,8 +194,6 @@ class RunCommandTest {
 
     @AfterEach
     void restore() {
-        System.setOut(originalOut);
-        System.setErr(originalErr);
         capturedLoggers.forEach(logger -> logger.removeHandler(logHandler));
         capturedLoggers.clear();
     }
@@ -332,6 +333,8 @@ class RunCommandTest {
         };
         final var conf = runConf;
         final var configuring = ConfiguringContainer.of()
+                .register(new ProvidedInstanceBean<>(DefaultScoped.class, Stdout.class, () -> stdout))
+                .register(new ProvidedInstanceBean<>(DefaultScoped.class, Stderr.class, () -> stderr))
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, RunCommand.RunConf.class, () -> conf))
                 .register(new ProvidedInstanceBean<>(
                         DefaultScoped.class, ShellRegistry.class, RunCommandTest::testRegistry))
@@ -341,6 +344,9 @@ class RunCommandTest {
                         DefaultScoped.class, AgentProvider.class, () -> new AgentProvider(configuration)))
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, McpManager.class, this::mcpManager))
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, JsonMapper.class, () -> mapper))
+                .register(new ProvidedInstanceBean<>(DefaultScoped.class, SpeakerLabels.class, () -> speakerLabels))
+                .register(new ProvidedInstanceBean<>(DefaultScoped.class, ChatClient.class, () -> chatClient))
+                .register(new ProvidedInstanceBean<>(DefaultScoped.class, SubagentRegistry.class, () -> subagents))
                 .register(new FusionModule() {
                     @Override
                     public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
@@ -532,7 +538,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             command.run();
 
@@ -601,7 +609,8 @@ class RunCommandTest {
                     "neither".equals(invalid) ? "" : supplied.toString());
             final var failure = assertThrows(
                     IllegalArgumentException.class,
-                    () -> new RunCommand(conf, null, null, null, null, mcpManager(), mapper, null).run());
+                    () -> new RunCommand(conf, null, null, null, null, mcpManager(), mapper, null, stdout, stderr)
+                            .run());
             assertFalse(mcpStarted.get());
             assertFalse(failure.toString().contains("canary"));
         }
@@ -657,7 +666,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             assertFalse(mcpStarted.get(), "Constructing a command must not start MCP servers");
             command.run();
@@ -700,7 +711,9 @@ class RunCommandTest {
                             null,
                             mcpManager(),
                             mapper,
-                            new FeedbackGateProducer().feedbackGate())
+                            new FeedbackGateProducer().feedbackGate(),
+                            stdout,
+                            stderr)
                     .run();
             assertEquals(prompt, received.get());
         }
@@ -779,7 +792,9 @@ class RunCommandTest {
                             null,
                             mcpManager(),
                             mapper,
-                            new FeedbackGateProducer().feedbackGate())
+                            new FeedbackGateProducer().feedbackGate(),
+                            stdout,
+                            stderr)
                     .run();
             assertEquals(2, prompts.size());
             assertEquals("{\"summary\":\"corrected using task evidence\"}", Files.readString(result));
@@ -823,7 +838,9 @@ class RunCommandTest {
                             null,
                             mcpManager(),
                             mapper,
-                            new FeedbackGateProducer().feedbackGate())
+                            new FeedbackGateProducer().feedbackGate(),
+                            stdout,
+                            stderr)
                     .run();
             assertEquals(1, calls.get());
         }
@@ -867,7 +884,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
             assertTrue(assertThrows(IllegalStateException.class, command::run)
                     .getMessage()
                     .contains("provider failed"));
@@ -912,7 +931,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             final var error = assertThrows(IllegalStateException.class, command::run);
 
@@ -963,7 +984,9 @@ class RunCommandTest {
                     new AgentProvider(configuration),
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             command.run();
 
@@ -1014,7 +1037,9 @@ class RunCommandTest {
                     new AgentProvider(configuration),
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             command.run();
 
@@ -1061,7 +1086,9 @@ class RunCommandTest {
                     new AgentProvider(configuration),
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             command.run();
 
@@ -1109,7 +1136,9 @@ class RunCommandTest {
                     new AgentProvider(configuration),
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             command.run();
 
@@ -1162,7 +1191,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             command.run();
 
@@ -1212,7 +1243,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             command.run();
 
@@ -1247,7 +1280,9 @@ class RunCommandTest {
                     new AgentProvider(configuration),
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
 
             final var error = assertThrows(IllegalArgumentException.class, command::run);
             assertTrue(error.getMessage().contains("Unknown agent"));
@@ -1317,7 +1352,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
             command.run();
             final var line = Files.readString(metricsFile, StandardCharsets.UTF_8);
             assertTrue(line.contains("llmCalls=1"), "display refresh must not count as a request: " + line);
@@ -1372,7 +1409,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
             command.run();
             final var line = Files.readString(metricsFile, StandardCharsets.UTF_8);
             assertTrue(line.contains("llmCalls=2"), "only the real requests count, refresh excluded: " + line);
@@ -1426,7 +1465,9 @@ class RunCommandTest {
                     null,
                     mcpManager(),
                     mapper,
-                    new FeedbackGateProducer().feedbackGate());
+                    new FeedbackGateProducer().feedbackGate(),
+                    stdout,
+                    stderr);
             assertTrue(assertThrows(IllegalStateException.class, command::run)
                     .getMessage()
                     .contains("invalid after correction"));
@@ -1462,4 +1503,7 @@ class RunCommandTest {
             super(Map.of("run.result-correction-prompt", "custom correction: {{{validationError}}}"));
         }
     }
+
+    private final Stdout stdout = new Stdout(new PrintStream(out, true, StandardCharsets.UTF_8));
+    private final Stderr stderr = new Stderr(new PrintStream(err, true, StandardCharsets.UTF_8));
 }

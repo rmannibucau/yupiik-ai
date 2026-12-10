@@ -31,6 +31,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.MemoryExtractor;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.cli.prompt.LinedPrompt;
 import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
@@ -39,6 +40,8 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.events.PermissionsChangedEvent;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatResult;
@@ -64,15 +67,19 @@ import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.ShellUnregistered;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
+import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.SessionCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.builtin.ReadFileTool;
 import io.yupiik.ia.agent.core.wiring.HackStdIo;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -162,6 +169,48 @@ class CliSessionSwitchTest {
                 List.of(text),
                 f.requests.stream().map(TurnRunner.TurnRequest::prompt).toList());
         f.assertDisposed();
+    }
+
+    @Test
+    void acceptedFreshAndQueuedPromptsRemoveOnlyManagedPreview(final JsonMapper mapper) throws Exception {
+        final var f = new Fixture(home, mapper, configuration);
+        final var preview = SessionPreview.path(configuration, "A");
+        final var exported = home.resolve("explicit.html");
+        Files.writeString(exported, "user export");
+        f.input.add(() -> {
+            try {
+                Files.createDirectories(preview.getParent());
+                Files.writeString(preview, "first preview");
+            } catch (final IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return "first real prompt";
+        });
+        f.input.add(() -> {
+            assertFalse(Files.exists(preview));
+            f.deferred = new CompletableFuture<>();
+            return "start deferred turn";
+        });
+        f.input.add(() -> {
+            f.requests.getLast().env().session().busy(true);
+            try {
+                Files.writeString(preview, "second preview");
+            } catch (final IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return "queued prompt";
+        });
+        f.input.add(() -> {
+            assertFalse(Files.exists(preview));
+            assertTrue(Files.exists(exported));
+            f.requests.getLast().queuedPrompt().get();
+            f.requests.getLast().env().session().busy(false);
+            f.deferred.complete(true);
+            f.deferred = null;
+            return "exit";
+        });
+        f.run();
+        assertEquals("user export", Files.readString(exported));
     }
 
     @Test
@@ -525,6 +574,11 @@ class CliSessionSwitchTest {
     }
 
     private static final class Fixture {
+        private final ByteArrayOutputStream stdioOut = new ByteArrayOutputStream();
+        private final ByteArrayOutputStream stdioErr = new ByteArrayOutputStream();
+        private final Stdout stdout = new Stdout(new PrintStream(stdioOut, true, StandardCharsets.UTF_8));
+        private final Stderr stderr = new Stderr(new PrintStream(stdioErr, true, StandardCharsets.UTF_8));
+
         private final Path invocation;
         private final Path alpha;
         private final Path beta;
@@ -711,6 +765,7 @@ class CliSessionSwitchTest {
                     chat, mcp, agents, store, memory, null, null, null, configuration, null, null);
             final var factory =
                     new SessionRuntimeFactory(
+                            new SubagentDeliveryBus(),
                             chat,
                             null,
                             null,
@@ -961,7 +1016,9 @@ class CliSessionSwitchTest {
                                 new SpeakerLabels(List.of(new FormatDatePromptHelper(clock)), configuration, chat),
                                 new HackStdIo(),
                                 mcp,
-                                null)
+                                null,
+                                stdout,
+                                stderr)
                         .run();
             }
         }

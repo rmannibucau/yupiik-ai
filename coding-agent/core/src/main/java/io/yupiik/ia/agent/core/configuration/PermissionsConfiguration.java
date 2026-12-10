@@ -24,30 +24,30 @@ public record PermissionsConfiguration(
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.PermissionMode.ASK",
                 documentation =
-                        "Permission mode: ask, auto_edit (edits allowed, bash asks), yolo or all (tool approvals bypassed, configured denies and sandbox retained), full_yolo (all tool permissions and sandbox bypassed).")
+                        "Default tool approval policy. `ask` asks for approval; `auto_edit` allows edits but still asks for shell "
+                                + "commands. `yolo` (alias `all`) skips approvals but keeps configured denies and sandbox restrictions. "
+                                + "`full_yolo` also disables those protections and is not recommended.")
         PermissionMode mode,
 
         @Property(
                 defaultValue = "java.util.List.of()",
-                documentation = "Tool name or bash command prefixes always allowed. Comma separated, eg. `read,grep`."
-                        + " For bash commands the patterns are matched against every segment of the command"
-                        + " (both bare, eg. `mvn *`, and `bash:` prefixed forms); every segment must match for"
-                        + " the command to be allowed.")
+                documentation =
+                        "Tool names and shell command patterns to allow without approval, such as `read,grep`. Defaults to no extra "
+                                + "allowances. For shell commands, patterns can use plain or `bash:`-prefixed forms, and every segment must match "
+                                + "for this list to allow a compound command.")
         List<String> allow,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Tool name or bash command prefixes always denied. Comma separated, eg. `bash:rm -rf *`."
-                                + " For bash commands the patterns are matched against every segment of the command"
-                                + " (both bare, eg. `rm *`, and `bash:` prefixed forms).")
+                        "Tool names and shell command patterns to deny. Defaults to no extra denies. For shell commands each segment is "
+                                + "checked against both plain and `bash:`-prefixed forms; a matching deny blocks the command.")
         List<String> deny,
 
         @Property(
                 documentation =
-                        "Bash command rules: recognized command families (eg. `git status`, `sed` with `-i` excluded)"
-                                + " allowed without prompting depending on the rule mode. See"
-                                + " `yca.permissions.bash.rules` for the full syntax.")
+                        "Rules that allow recognized shell commands without approval in specific agent modes. Match command prefixes "
+                                + "and exclude options that change what an otherwise read-only command does.")
         BashPermissionsConfiguration bash) {
 
     public boolean isAllowed(final String name) {

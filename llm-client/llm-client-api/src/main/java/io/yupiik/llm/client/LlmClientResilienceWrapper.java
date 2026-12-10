@@ -30,6 +30,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -378,6 +379,7 @@ public final class LlmClientResilienceWrapper {
                     result.completeExceptionally(new IOException("Cancelled"));
                     return;
                 }
+                LlmRequestObserver.attempt(listener);
                 call = dialect.chat(request, stopped);
             } catch (final RuntimeException e) {
                 release.run();
@@ -428,6 +430,12 @@ public final class LlmClientResilienceWrapper {
      * the configured threshold is treated as non-retryable (see {@link #quotaExhaustedForLongWindow}).
      */
     private boolean retryable(final Throwable error) {
+        final var seen = new HashSet<Throwable>();
+        for (var cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof LlmProtocolException) {
+                return false;
+            }
+        }
         if (error instanceof ConcurrencySlotTimeoutException) {
             return false;
         }
@@ -555,6 +563,7 @@ public final class LlmClientResilienceWrapper {
                     result.completeExceptionally(new IOException("Cancelled"));
                     return;
                 }
+                LlmRequestObserver.attempt(listener);
                 setup = dialect.stream(request, stopped);
             } catch (final RuntimeException e) {
                 release.run();
@@ -637,7 +646,9 @@ public final class LlmClientResilienceWrapper {
                     lastError.getMessage() + " -> wait " + (wait.waitMs() / 1000) + "s (" + wait.reason() + ")",
                     wait.waitMs()));
         }
+        final var waitStarted = System.nanoTime();
         cancellableWait(wait.waitMs(), cancelled).whenComplete((elapsed, waitError) -> {
+            LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.RETRY, waitStarted);
             if (waitError != null) {
                 completeInto(result, null, waitError);
                 return;
@@ -693,7 +704,9 @@ public final class LlmClientResilienceWrapper {
         if (listener != null) {
             listener.accept(new PauseEvent(attempt, reason, wait.waitMs()));
         }
+        final var waitStarted = System.nanoTime();
         cancellableWait(wait.waitMs(), cancelled).whenComplete((elapsed, waitError) -> {
+            LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.RETRY, waitStarted);
             if (waitError != null) {
                 completeInto(result, null, waitError);
                 return;
@@ -979,9 +992,11 @@ public final class LlmClientResilienceWrapper {
         // only a contended admission blocks, and it blocks a virtual thread: the API stays
         // non-blocking for the caller and the upstream call is never started from a gate thread
         final var result = new CompletableFuture<Runnable>();
+        final var waitStarted = System.nanoTime();
         try {
-            ADMISSION_EXECUTOR.execute(() -> admit(result, current, cancelled, timeoutMs));
+            ADMISSION_EXECUTOR.execute(() -> admit(result, current, cancelled, timeoutMs, listener, waitStarted));
         } catch (final RuntimeException e) {
+            LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.ADMISSION, waitStarted);
             result.completeExceptionally(e);
         }
         return result;
@@ -991,18 +1006,23 @@ public final class LlmClientResilienceWrapper {
             final CompletableFuture<Runnable> result,
             final ConcurrencyGate gate,
             final BooleanSupplier cancelled,
-            final long timeoutMs) {
+            final long timeoutMs,
+            final Consumer<PauseEvent> listener,
+            final long waitStarted) {
+        final Runnable release;
         try {
-            final var release = gate.acquire(
+            release = gate.acquire(
                             timeoutMs, () -> result.isCancelled() || (cancelled != null && cancelled.getAsBoolean()))
                     .join();
-            if (!result.complete(release)) {
-                release.run();
-            }
         } catch (final Throwable e) {
-            // a slot-wait timeout or a cancellation is its own outcome: retrying it would multiply
-            // the configured admission deadline by the retry count while the budget is saturated
+            // Admission failure is not retried. Report its actual waiting before completing the stage.
+            LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.ADMISSION, waitStarted);
             result.completeExceptionally(unwrap(e));
+            return;
+        }
+        LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.ADMISSION, waitStarted);
+        if (!result.complete(release)) {
+            release.run();
         }
     }
 
@@ -1032,7 +1052,12 @@ public final class LlmClientResilienceWrapper {
             if (listener != null) {
                 listener.accept(new PauseEvent(0, "throttle", Math.max(1, waitMs)));
             }
-            sleepInterruptibly(Math.max(1, waitMs), cancelled);
+            final var waitStarted = System.nanoTime();
+            try {
+                sleepInterruptibly(Math.max(1, waitMs), cancelled);
+            } finally {
+                LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.THROTTLE, waitStarted);
+            }
         }
     }
 

@@ -69,6 +69,15 @@ public final class ChatRoutes {
         return url.endsWith("/codex") || url.endsWith("/codex/responses");
     }
 
+    /** Resolves a deterministic task dialect without probing or falling back on the wire. */
+    public static ApiFlavor taskFlavor(final ApiFlavor configured, final String endpoint) {
+        if (configured != null && configured != ApiFlavor.AUTO) {
+            return configured;
+        }
+        final var detected = detectFlavor(endpoint);
+        return detected == null ? ApiFlavor.COMPLETIONS : detected;
+    }
+
     /** The chat endpoint to hand to a dialect: the base URL when it carries a route, the flavored route otherwise. */
     public static String chatEndpoint(final String baseUrl, final ApiFlavor flavor) {
         if (baseUrl == null || baseUrl.isBlank()) {

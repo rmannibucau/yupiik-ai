@@ -25,110 +25,111 @@ public record StructuralCodeGraphConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Enable the structural code graph (symbol/call index of the project). Requires a JDK (not a plain JRE) when the Java parser is in use.")
+                        "Index project symbols and links such as method calls for source lookups. On by default. Java indexing requires "
+                                + "a JDK, not just a Java runtime.")
         boolean enabled,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Enrich the structural graph with LLM generated conceptual summaries (concept nodes). Uses the main provider by default, or the provider/model/baseUrl/apiKey overrides below when set.")
+                        "Ask a model to add concept summaries to the source index. Off by default. Uses the main provider unless the "
+                                + "connection or model settings below override it.")
         boolean enrich,
 
         @Property(
                 documentation =
-                        "Provider base URL for the optional concept-node enrichment pass, when it differs from the main provider. Empty falls back to the main provider.")
+                        "Base URL for the provider that generates concept summaries. Unset uses the main provider URL.")
         String baseUrl,
 
         @Property(
                 documentation =
-                        "API key for the optional concept-node enrichment pass, when it differs from the main provider. Empty falls back to the main provider.")
+                        "API key for the provider that generates concept summaries. Unset uses the main provider key.")
         String apiKey,
 
-        @Property(
-                documentation =
-                        "Model for the optional concept-node enrichment pass, when it differs from the main provider. Empty falls back to the main provider.")
+        @Property(documentation = "Model ID used to generate concept summaries. Unset uses the main model.")
         String model,
 
         @Property(
                 defaultValue = "5242880L",
-                documentation = "Maximum file size in bytes parsed into the graph. Larger files are skipped.")
+                documentation =
+                        "Maximum source file size to index, in bytes. Defaults to 5,242,880 (5 MiB). Larger files are skipped.")
         long maxFileBytes,
 
         @Property(
                 defaultValue = "java.util.List.of(\"java\")",
                 documentation =
-                        "File extensions (without dot) parsed into the graph. Only extensions handled by a registered parser are processed.")
+                        "File extensions to index, without the leading dot. Defaults to `java`. A registered parser must support the "
+                                + "extension.")
         List<String> languageExtensions,
 
         @Property(
                 defaultValue = "\".yca/generated/graph\"",
                 documentation =
-                        "Directory, relative to the working directory, where the graph cache is stored. It is regenerable and never committed.")
+                        "Directory for generated index files, relative to the working directory. Defaults to `.yca/generated/graph`. "
+                                + "YCA can rebuild these files; do not commit them.")
         String storeDir,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Persist the structural graph as a compact hand-rolled binary index (index.bin) and serve tool queries "
-                                + "directly off it, instead of materializing a full graph store in memory. The index is built "
-                                + "at indexation time, memory-mapped at runtime and re-synced incrementally only on changed files/deps.")
+                        "Save a binary symbol index (`index.bin`) and query it instead of loading the whole graph into memory. On by "
+                                + "default. YCA updates the index as files or dependencies change.")
         boolean indexEnabled,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Memory-map the binary index file (read-only) when loading, minimising the resident working set for "
-                                + "very large graphs. Unchanged files are detected by a cheap timestamp check before any SHA-256.")
+                        "Read the binary index through a read-only memory map. On by default to reduce memory use for large projects.")
         boolean indexMemoryMap,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Emit a per-source-file markdown doc tree under the graph store, mirroring the project source layout. The docs are deterministic structural extracts (symbols and edges) that agents can grep instead of reading the graph. When 'enrich' is enabled, each doc also gains an async LLM summary.")
+                        "Generate searchable Markdown files with symbols and relationships, mirroring the project source layout. On by "
+                                + "default. If `enrich` is on, YCA also adds background model summaries.")
         boolean docs,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Deep enrichment: additionally ask the LLM for a one-line summary and a crux excerpt per symbol, cached by body content hash so only changed symbols are re-sent. Requires 'enrich'.")
+                        "Generate a summary and key excerpt for each symbol. Off by default and requires `enrich`. YCA reuses the "
+                                + "result for symbols whose bodies have not changed.")
         boolean deep,
 
         @Property(
                 defaultValue = "false",
                 documentation =
-                        "Disable the automatic per-query graph refresh that stats the tree against the last build fingerprint. Equivalent to Graft's GRAFT_NO_REFRESH=1.")
+                        "Skip checking for source changes before answering each index query. Off by default, so YCA checks for changes "
+                                + "on each query. This is equivalent to Graft's `GRAFT_NO_REFRESH=1`.")
         boolean noRefresh,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Watch the project directory for external file changes (IDE saves, git checkout, etc.) and re-index affected files automatically. Uses WatchService; disabled on platforms without support.")
+                        "Monitor the project for external edits, such as IDE saves or branch switches, and re-index affected files. On "
+                                + "by default where filesystem watching is supported.")
         boolean watch,
 
         @Property(
                 defaultValue = "10000L",
                 documentation =
-                        "Milliseconds to coalesce rapid single-file edits into one batched re-index before parsing, for parsers "
-                                + "that pay a high per-parse startup cost (the spawned-JVM parser in native image). A lower value "
-                                + "makes edits visible sooner at the cost of more parses; the JVM in-process javac parser ignores it "
-                                + "and re-indexes each edit immediately.")
+                        "Milliseconds to group rapid edits into one indexing pass for parsers that start a separate Java process. "
+                                + "Defaults to 10,000 (10 seconds). Smaller values show edits sooner at the cost of more parser starts. The "
+                                + "in-process Java parser ignores this setting.")
         long batchRefreshDebounceMillis,
 
         @Property(
                 defaultValue =
                         "java.util.List.of(\".yca/**\", \"target/**\", \"build/**\", \".git/**\", \".idea/**\", \"node_modules/**\", \"dist/**\", \"generated-sources/**\", \"**/*.class\", \"**/*.jar\")",
                 documentation =
-                        "Glob patterns (gitignore-ish, relative to the project root) whose files and directories are excluded from "
-                                + "the structural code graph: indexing, freshness checks and per-file refresh. A directory matching a "
-                                + "pattern causes the whole subtree to be skipped. The defaults skip build outputs and tool metadata "
-                                + "(the pattern list merged with the project root .gitignore).")
+                        "Project-relative patterns for files and directories to skip during indexing and freshness checks. A directory "
+                                + "match excludes everything under it. Defaults skip build output and tool metadata and are combined with the "
+                                + "project root's `.gitignore`.")
         List<String> ignoreGlobs,
 
         @Property(
                 documentation =
-                        "JDK selection and JVM options for the spawned-JVM Java parser (native image only). Groups "
-                                + "{@code jdkHome}, {@code jdkFeature} and {@code javacOptions} under "
-                                + "{@code yca.structuralCodeGraph.javac.*}.")
+                        "JDK selection and startup options for the Java parser process used by the native binary.")
         JavacConfiguration javac) {
 
     public static final List<String> DEFAULT_IGNORE_GLOBS = List.of(

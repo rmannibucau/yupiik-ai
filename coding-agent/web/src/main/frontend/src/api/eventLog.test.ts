@@ -1,12 +1,137 @@
 import { describe, expect, it } from 'vitest';
 import { eventsToBlocks, renderWindow, latestDrainBoundary, lossySupersedes } from './eventLog';
-import type { WebEvent } from './useSessionStream';
+import { eventKey, type WebEvent, type SubagentInvocationState } from './useSessionStream';
 
 function ev(partial: Partial<WebEvent> & { type: string; sessionId: string }): WebEvent {
   return { message: null, data: undefined, ...partial } as WebEvent;
 }
 
 describe('eventsToBlocks', () => {
+  it('keeps fresh and queued submission time unknown until each prompt is integrated', () => {
+    const submit = (message: string) => ev({ type: 'user', sessionId: 's1', message,
+      data: { pendingIntegration: true, speakerLabel: 'User (unknown time)' } });
+    const integrated = (message: string, startedAt: number) => ev({ type: 'user-integrated', sessionId: 's1', message,
+      data: { startedAt, speakerLabel: `User at ${startedAt}` } });
+    const events = [submit('fresh')];
+    const before = eventsToBlocks(events);
+    expect(before[0]).toMatchObject({ kind: 'user', pendingIntegration: true, speakerLabel: 'User (unknown time)' });
+    expect(before[0].startedAt).toBeUndefined();
+    events.push(integrated('fresh', 100), ev({ type: 'text-delta', sessionId: 's1', message: 'working' }), submit('queued'));
+    const queued = eventsToBlocks(events);
+    expect(queued[0]).toMatchObject({ id: before[0].id, startedAt: 100, speakerLabel: 'User at 100' });
+    expect(queued[0]).not.toHaveProperty('pendingIntegration');
+    expect(queued[2].startedAt).toBeUndefined();
+    events.push(integrated('queued', 500), ev({ type: 'prompt-integrated', sessionId: 's1', message: 'queued' }));
+    const after = eventsToBlocks(events);
+    expect(after).toHaveLength(3);
+    expect(after[2]).toMatchObject({ id: queued[2].id, startedAt: 500, speakerLabel: 'User at 500' });
+    expect(after[2]).not.toHaveProperty('pendingIntegration');
+  });
+
+  it('matches identical pending user prompts FIFO without touching replay users or other sessions', () => {
+    const replay = ev({ type: 'user', sessionId: 's1', message: 'same', data: { startedAt: 10, speakerLabel: 'Replay' } });
+    const submit = ev({ type: 'user', sessionId: 's1', message: 'same', data: { pendingIntegration: true, speakerLabel: 'Unknown' } });
+    const first = ev({ type: 'user-integrated', sessionId: 's1', message: 'same', data: { startedAt: 100, speakerLabel: 'First' } });
+    const second = ev({ ...first, data: { startedAt: 200, speakerLabel: 'Second' } });
+    const events = [replay, submit, { ...submit, sessionId: 'other' }, submit, first];
+    const blocks = eventsToBlocks(events);
+    expect(blocks).toHaveLength(4);
+    expect(blocks[0]).toMatchObject({ startedAt: 10, speakerLabel: 'Replay' });
+    expect(blocks[1]).toMatchObject({ startedAt: 100, speakerLabel: 'First' });
+    expect(blocks[2]).toMatchObject({ pendingIntegration: true, speakerLabel: 'Unknown' });
+    expect(blocks[3]).toMatchObject({ pendingIntegration: true, speakerLabel: 'Unknown' });
+    expect(blocks[3].startedAt).toBeUndefined();
+    const completed = eventsToBlocks([...events, second, second]);
+    expect(completed).toHaveLength(4);
+    expect(completed[3]).toMatchObject({ startedAt: 200, speakerLabel: 'Second' });
+    expect(completed[3]).not.toHaveProperty('pendingIntegration');
+    expect(eventsToBlocks([replay, first])).toEqual(eventsToBlocks([replay]));
+    expect(eventsToBlocks([first])).toEqual([]);
+  });
+
+  it('does not borrow assistant feedback timing for a user or invent a legacy user time', () => {
+    const blocks = eventsToBlocks([
+      ev({ type: 'feedback-started', sessionId: 's1', data: { startedAt: 999, speakerLabel: 'Assistant' } }),
+      ev({ type: 'user', sessionId: 's1', message: 'legacy' }),
+      ev({ type: 'user', sessionId: 's1', message: 'pending', data: { pendingIntegration: true } }),
+    ]);
+    expect(blocks).toHaveLength(2);
+    for (const block of blocks) {
+      expect(block.startedAt).toBeUndefined();
+      expect(block.speakerLabel).toBeUndefined();
+    }
+  });
+
+  it('preserves child presentation metadata through invocation transitions and ignores stale headers', () => {
+    const marker = (state: NonNullable<WebEvent['data']>['state'], invocation: number, startedAt: number, speakerLabel: string): WebEvent => ({
+      type: 'subagent-invocation-changed', sessionId: 'parent', subagentId: 'child', message: '## Report',
+      data: { state, invocation, resumable: false, subagentName: 'Worker', model: 'child-model', startedAt, speakerLabel },
+    });
+    const running = marker('running', 1, 100, 'Child at 100');
+    const continuing = marker('continuing', 2, 200, 'Child at 200');
+    const completed = marker('succeeded', 2, 300, 'Child at 300');
+    const blocks = eventsToBlocks([running, continuing, completed, running, continuing]);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({ kind: 'subagent', state: 'succeeded', invocation: 2,
+      startedAt: 300, speakerLabel: 'Child at 300', model: 'child-model', summary: '## Report' });
+    expect(eventsToBlocks([completed])[0]).toMatchObject(blocks[0]);
+  });
+
+  it('copies the started child model and retains completion presentation without inventing legacy times', () => {
+    const started: WebEvent = { type: 'subagent-started', sessionId: 'parent', subagentId: 'child',
+      message: 'task', data: { model: 'child-model' } };
+    expect(eventsToBlocks([started])[0]).toMatchObject({ model: 'child-model' });
+    expect(eventsToBlocks([started])[0].startedAt).toBeUndefined();
+    const completed: WebEvent = { type: 'subagent-completed', sessionId: 'parent', subagentId: 'child',
+      message: '**Done**', data: { success: true, startedAt: 123, speakerLabel: 'Child at 123' } };
+    expect(eventsToBlocks([started, completed])[0]).toMatchObject({ model: 'child-model',
+      startedAt: 123, speakerLabel: 'Child at 123', summary: '**Done**' });
+    expect(eventsToBlocks([completed])[0]).toMatchObject({ startedAt: 123, speakerLabel: 'Child at 123' });
+  });
+
+  const lifecycle = (state: SubagentInvocationState, invocation: number, resumable = false): WebEvent => ({
+    type: 'subagent-invocation-changed', sessionId: 's1', subagentId: 'child',
+    message: `${state} report`, data: { state, invocation, resumable, subagentName: 'Worker' },
+  });
+
+  it('keeps one versioned card across budgets, continuation, stale events and reconnect duplicates', () => {
+    const budget = lifecycle('budget_exhausted', 1, true);
+    expect(eventsToBlocks([budget])[0]).toMatchObject({
+      kind: 'subagent', state: 'budget_exhausted', invocation: 1, resumable: true,
+    });
+    const next = lifecycle('continuing', 2);
+    const events = [budget, next];
+    const current = eventsToBlocks(events);
+    const stale = [
+      next, lifecycle('failed', 1), budget,
+      ev({ type: 'subagent-started', sessionId: 's1', subagentId: 'child', message: 'old start' }),
+      ev({ type: 'subagent-completed', sessionId: 's1', subagentId: 'child', message: 'old failure', data: { success: false } }),
+    ];
+    expect(eventsToBlocks([...events, ...stale])).toEqual(current);
+    const final = lifecycle('succeeded', 2);
+    const completed = eventsToBlocks([...events, final, next, budget, final]);
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({
+      id: current[0].id, state: 'succeeded', invocation: 2, resumable: false, summary: 'succeeded report',
+    });
+  });
+
+  it.each(['running', 'continuing', 'budget_exhausted', 'succeeded', 'failed', 'cancelled', 'taken_over'] as const)(
+    'renders completion-only/reconnect lifecycle state %s', state => {
+      const marker = lifecycle(state, 2, state === 'budget_exhausted');
+      const blocks = eventsToBlocks([marker, marker, lifecycle('failed', 1)]);
+      expect(blocks).toHaveLength(1);
+      expect(blocks[0]).toMatchObject({ kind: 'subagent', state, invocation: 2, resumable: state === 'budget_exhausted' });
+    },
+  );
+
+  it('uses invocation and state in reconnect identity even with identical summaries', () => {
+    const first = { ...lifecycle('running', 1), message: null };
+    expect(eventKey(first)).not.toBe(eventKey({ ...lifecycle('running', 2), message: null }));
+    expect(eventKey(first)).not.toBe(eventKey({ ...lifecycle('budget_exhausted', 1), message: null }));
+    expect(eventKey(first)).toBe(eventKey({ ...first }));
+  });
+
   it('renders private diagnostics separately without contaminating tool results or completion', () => {
     const blocks = eventsToBlocks([
       ev({ type: 'tool-started', sessionId: 's', message: 'mcp_example', data: { ordinal: 42 } }),

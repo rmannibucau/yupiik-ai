@@ -110,22 +110,42 @@ public class SandboxHttpTransport extends HttpClient {
         final var worker = new AtomicReference<Thread>();
         final var exchange = new Exchange();
         exchanges.add(exchange);
+        final AutoCloseable ownership;
+        try {
+            ownership = sandbox.own(() -> {
+                result.completeExceptionally(new IOException("Sandbox scope revoked"));
+                exchange.close();
+            });
+        } catch (final RuntimeException denied) {
+            exchanges.remove(exchange);
+            return CompletableFuture.failedFuture(denied);
+        }
         final var timeout = request.timeout().orElse(Duration.ofSeconds(30));
         final var deadline = System.nanoTime() + timeout.toNanos();
         if (closed.get()) {
             exchanges.remove(exchange);
+            release(ownership);
             return CompletableFuture.failedFuture(new IOException("Sandbox HTTP transport is closed"));
         }
-        final var watchdog = deadlines.scheduleAtFixedRate(
-                () -> {
-                    if (cancelled.getAsBoolean() || System.nanoTime() >= deadline || result.isCancelled()) {
-                        result.completeExceptionally(new IOException("Sandbox HTTP request cancelled or timed out"));
-                        exchange.close();
-                    }
-                },
-                0,
-                50,
-                TimeUnit.MILLISECONDS);
+        final java.util.concurrent.ScheduledFuture<?> watchdog;
+        try {
+            watchdog = deadlines.scheduleAtFixedRate(
+                    () -> {
+                        if (cancelled.getAsBoolean() || System.nanoTime() >= deadline || result.isCancelled()) {
+                            result.completeExceptionally(
+                                    new IOException("Sandbox HTTP request cancelled or timed out"));
+                            exchange.close();
+                        }
+                    },
+                    0,
+                    50,
+                    TimeUnit.MILLISECONDS);
+        } catch (final java.util.concurrent.RejectedExecutionException stopped) {
+            exchange.close();
+            exchanges.remove(exchange);
+            release(ownership);
+            return CompletableFuture.failedFuture(new IOException("Sandbox HTTP transport is closed", stopped));
+        }
         result.whenComplete((value, error) -> {
             if (error != null) {
                 exchange.close();
@@ -135,162 +155,181 @@ public class SandboxHttpTransport extends HttpClient {
                 }
             }
         });
-        workers.execute(() -> {
-            worker.set(Thread.currentThread());
-            HttpResponse.BodySubscriber<T> subscriber = null;
-            try {
-                if (result.isCompletedExceptionally()) {
-                    return;
-                }
-                check(exchange);
-                final var body = request.bodyPublisher().isPresent()
-                        ? requestBody(request.bodyPublisher().orElseThrow())
-                        : new byte[0];
-                var uri = request.uri();
-                var method = request.method();
-                var payload = body;
-                var forwardHeaders = true;
-                for (var redirects = 0; ; redirects++) {
-                    check(exchange);
-                    final var host = SandboxDestinations.host(uri);
-                    final var port = SandboxDestinations.port(uri);
-                    sandbox.requireNetwork(uri);
-                    // requireNetwork owns policy/approvals. This resolution is independently validated
-                    // and is the only answer used by connect, even if policy resolution returned earlier.
-                    final var addresses = resolve(host);
-                    if (addresses.length == 0) {
-                        throw new IOException("No public destination address");
-                    }
-                    for (final var address : addresses) {
-                        if (!SandboxDestinations.isPublic(address)) {
-                            throw new SecurityException("Sandbox rejects non-public destination: " + host);
-                        }
+        try {
+            workers.execute(() -> {
+                worker.set(Thread.currentThread());
+                HttpResponse.BodySubscriber<T> subscriber = null;
+                try {
+                    if (result.isCompletedExceptionally()) {
+                        return;
                     }
                     check(exchange);
-                    final var socket = newSocket();
-                    exchange.install(socket);
-                    socket.connect(new InetSocketAddress(addresses[0], port), timeoutMillis(timeout));
-                    socket.setSoTimeout(timeoutMillis(timeout));
-                    Socket connection = socket;
-                    if ("https".equalsIgnoreCase(uri.getScheme())) {
-                        final var tls = (SSLSocket) ssl.getSocketFactory().createSocket(socket, host, port, true);
-                        exchange.install(tls);
-                        final var parameters = tls.getSSLParameters();
-                        parameters.setEndpointIdentificationAlgorithm("HTTPS");
-                        tls.setSSLParameters(parameters);
-                        tls.startHandshake();
-                        connection = tls;
-                    }
-                    check(exchange);
-                    writeRequest(connection, request, uri, method, payload, forwardHeaders);
-                    final var input = new BufferedInputStream(connection.getInputStream());
-                    var head = readHead(input);
-                    var interim = 0;
-                    while (head.status() >= 100 && head.status() < 200) {
-                        if (head.status() == 101 || ++interim > 8) {
-                            throw new IOException("Unsupported HTTP upgrade or too many interim responses");
+                    final var body = request.bodyPublisher().isPresent()
+                            ? requestBody(request.bodyPublisher().orElseThrow())
+                            : new byte[0];
+                    var uri = request.uri();
+                    var method = request.method();
+                    var payload = body;
+                    var forwardHeaders = true;
+                    for (var redirects = 0; ; redirects++) {
+                        check(exchange);
+                        final var host = SandboxDestinations.host(uri);
+                        final var port = SandboxDestinations.port(uri);
+                        sandbox.requireNetwork(uri);
+                        // requireNetwork owns policy/approvals. This resolution is independently validated
+                        // and is the only answer used by connect, even if policy resolution returned earlier.
+                        final var addresses = resolve(host);
+                        if (addresses.length == 0) {
+                            throw new IOException("No public destination address");
                         }
-                        head = readHead(input);
-                    }
-                    if (Set.of(301, 302, 303, 307, 308).contains(head.status())
-                            && head.headers().firstValue("location").isPresent()) {
-                        if (redirects >= 5) {
-                            throw new IOException("Too many sandbox HTTP redirects");
-                        }
-                        final var next = uri.resolve(
-                                head.headers().firstValue("location").orElseThrow());
-                        SandboxDestinations.host(next);
-                        if ("https".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(next.getScheme())) {
-                            throw new SecurityException("Sandbox rejects HTTPS downgrade redirects");
-                        }
-                        // Never replay credentials, MCP session headers or POST bodies to another origin.
-                        if (!sameOrigin(uri, next)) {
-                            if (payload.length > 0) {
-                                throw new SecurityException("Sandbox rejects cross-origin redirects with request body");
+                        for (final var address : addresses) {
+                            if (!SandboxDestinations.isPublic(address)) {
+                                throw new SecurityException("Sandbox rejects non-public destination: " + host);
                             }
-                            forwardHeaders = false;
                         }
-                        if (head.status() == 303
-                                || ((head.status() == 301 || head.status() == 302) && "POST".equals(method))) {
-                            method = "GET";
-                            payload = new byte[0];
+                        check(exchange);
+                        final var socket = newSocket();
+                        exchange.install(socket);
+                        socket.connect(new InetSocketAddress(addresses[0], port), timeoutMillis(timeout));
+                        socket.setSoTimeout(timeoutMillis(timeout));
+                        Socket connection = socket;
+                        if ("https".equalsIgnoreCase(uri.getScheme())) {
+                            final var tls = (SSLSocket) ssl.getSocketFactory().createSocket(socket, host, port, true);
+                            exchange.install(tls);
+                            final var parameters = tls.getSSLParameters();
+                            parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                            tls.setSSLParameters(parameters);
+                            tls.startHandshake();
+                            connection = tls;
                         }
-                        exchange.disconnect();
-                        uri = next;
-                        continue;
-                    }
-                    final var responseHead = head;
-                    subscriber = handler.apply(new HttpResponse.ResponseInfo() {
-                        @Override
-                        public int statusCode() {
-                            return responseHead.status();
+                        check(exchange);
+                        writeRequest(connection, request, uri, method, payload, forwardHeaders);
+                        final var input = new BufferedInputStream(connection.getInputStream());
+                        var head = readHead(input);
+                        var interim = 0;
+                        while (head.status() >= 100 && head.status() < 200) {
+                            if (head.status() == 101 || ++interim > 8) {
+                                throw new IOException("Unsupported HTTP upgrade or too many interim responses");
+                            }
+                            head = readHead(input);
                         }
+                        if (Set.of(301, 302, 303, 307, 308).contains(head.status())
+                                && head.headers().firstValue("location").isPresent()) {
+                            if (redirects >= 5) {
+                                throw new IOException("Too many sandbox HTTP redirects");
+                            }
+                            final var next = uri.resolve(
+                                    head.headers().firstValue("location").orElseThrow());
+                            SandboxDestinations.host(next);
+                            if ("https".equalsIgnoreCase(uri.getScheme())
+                                    && !"https".equalsIgnoreCase(next.getScheme())) {
+                                throw new SecurityException("Sandbox rejects HTTPS downgrade redirects");
+                            }
+                            // Never replay credentials, MCP session headers or POST bodies to another origin.
+                            if (!sameOrigin(uri, next)) {
+                                if (payload.length > 0) {
+                                    throw new SecurityException(
+                                            "Sandbox rejects cross-origin redirects with request body");
+                                }
+                                forwardHeaders = false;
+                            }
+                            if (head.status() == 303
+                                    || ((head.status() == 301 || head.status() == 302) && "POST".equals(method))) {
+                                method = "GET";
+                                payload = new byte[0];
+                            }
+                            exchange.disconnect();
+                            uri = next;
+                            continue;
+                        }
+                        final var responseHead = head;
+                        subscriber = handler.apply(new HttpResponse.ResponseInfo() {
+                            @Override
+                            public int statusCode() {
+                                return responseHead.status();
+                            }
 
-                        @Override
-                        public HttpHeaders headers() {
-                            return responseHead.headers();
-                        }
+                            @Override
+                            public HttpHeaders headers() {
+                                return responseHead.headers();
+                            }
 
-                        @Override
-                        public Version version() {
-                            return Version.HTTP_1_1;
-                        }
-                    });
-                    final var responseUri = uri;
-                    final var session = connection instanceof SSLSocket tls
-                            ? Optional.of(tls.getSession())
-                            : Optional.<SSLSession>empty();
-                    subscriber.getBody().whenComplete((value, error) -> {
-                        if (error == null) {
-                            result.complete(new Response<>(
-                                    request,
-                                    responseUri,
-                                    responseHead.status(),
-                                    responseHead.headers(),
-                                    value,
-                                    session));
-                        } else {
-                            result.completeExceptionally(error);
-                            exchange.close();
-                        }
-                    });
-                    subscriber.onSubscribe(new Flow.Subscription() {
-                        @Override
-                        public void request(final long n) {
-                            if (n <= 0) {
-                                exchange.close();
+                            @Override
+                            public Version version() {
+                                return Version.HTTP_1_1;
+                            }
+                        });
+                        final var responseUri = uri;
+                        final var session = connection instanceof SSLSocket tls
+                                ? Optional.of(tls.getSession())
+                                : Optional.<SSLSession>empty();
+                        subscriber.getBody().whenComplete((value, error) -> {
+                            if (error == null) {
+                                result.complete(new Response<>(
+                                        request,
+                                        responseUri,
+                                        responseHead.status(),
+                                        responseHead.headers(),
+                                        value,
+                                        session));
                             } else {
-                                exchange.demand.release((int) Math.min(n, 1_000_000));
+                                result.completeExceptionally(error);
+                                exchange.close();
                             }
-                        }
+                        });
+                        subscriber.onSubscribe(new Flow.Subscription() {
+                            @Override
+                            public void request(final long n) {
+                                if (n <= 0) {
+                                    exchange.close();
+                                } else {
+                                    exchange.demand.release((int) Math.min(n, 1_000_000));
+                                }
+                            }
 
-                        @Override
-                        public void cancel() {
-                            exchange.close();
-                        }
-                    });
-                    pump(input, head, method, subscriber, exchange);
-                    exchange.disconnect();
-                    subscriber.onComplete();
-                    break;
+                            @Override
+                            public void cancel() {
+                                exchange.close();
+                            }
+                        });
+                        pump(input, head, method, subscriber, exchange);
+                        exchange.disconnect();
+                        subscriber.onComplete();
+                        break;
+                    }
+                } catch (final Throwable error) {
+                    if (error instanceof SecurityException rejected) {
+                        denial.set(rejected);
+                    }
+                    exchange.close();
+                    if (subscriber != null) {
+                        subscriber.onError(error);
+                    }
+                    result.completeExceptionally(error);
+                } finally {
+                    worker.set(null);
+                    exchange.close();
+                    exchanges.remove(exchange);
+                    release(ownership);
+                    watchdog.cancel(false);
                 }
-            } catch (final Throwable error) {
-                if (error instanceof SecurityException rejected) {
-                    denial.set(rejected);
-                }
-                exchange.close();
-                if (subscriber != null) {
-                    subscriber.onError(error);
-                }
-                result.completeExceptionally(error);
-            } finally {
-                worker.set(null);
-                exchange.close();
-                exchanges.remove(exchange);
-                watchdog.cancel(false);
-            }
-        });
+            });
+        } catch (final java.util.concurrent.RejectedExecutionException stopped) {
+            exchange.close();
+            exchanges.remove(exchange);
+            watchdog.cancel(false);
+            release(ownership);
+            result.completeExceptionally(new IOException("Sandbox HTTP transport is closed", stopped));
+        }
         return result;
+    }
+
+    private static void release(final AutoCloseable ownership) {
+        try {
+            ownership.close();
+        } catch (final Exception ignored) {
+            // Registration removal is best-effort; revocation itself remains idempotent.
+        }
     }
 
     /** Preserves policy diagnostics when an integration deliberately redacts transport exceptions. */

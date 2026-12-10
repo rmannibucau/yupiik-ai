@@ -40,7 +40,7 @@ import io.yupiik.ia.agent.core.skills.SkillLocator;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.todo.TodoStore;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -212,6 +212,90 @@ class SystemPromptBuilderTest {
         }
 
         @Test
+        void oversizedDiscoveredInstructionsPreserveRulesAndEnvironment() throws Exception {
+            final var ancestor = Files.createDirectories(project.resolve("ancestor"));
+            final var workdir = Files.createDirectories(ancestor.resolve("workspace"));
+            final var home = storageHome.resolve("home");
+            final var global = home.resolve(".config/opencode/AGENTS.md");
+            Files.createDirectories(global.getParent());
+            final var cfg = withStorageHomeHomeWorkingDir(
+                    configuration, storageHome.toString(), home.toString(), workdir.toString());
+            for (final var instructions : List.of(ancestor.resolve("AGENTS.md"), global)) {
+                Files.writeString(
+                        instructions, "large-instructions-start\n" + "x".repeat(40_000) + "\nlarge-instructions-end");
+                for (final var mode : List.of(AgentMode.BUILD, AgentMode.PLAN)) {
+                    final var permissions = new PermissionService(cfg, workdir);
+                    permissions.setMode(mode);
+                    final var builder = new SystemPromptBuilder(
+                            cfg,
+                            null,
+                            null,
+                            permissions,
+                            null,
+                            providerManager(cfg),
+                            todoResolver(),
+                            null,
+                            null,
+                            workdir);
+                    final var prompt = builder.build("fix the code");
+                    assertTrue(prompt.startsWith("You are yca, a terminal coding agent."));
+                    assertTrue(prompt.contains("only if its exact name appears in the `tools` field"));
+                    assertTrue(prompt.contains("<todo-guidance>"));
+                    assertTrue(prompt.contains("- Working directory: " + workdir + "\n"));
+                    assertTrue(prompt.contains("- Project directory (<project-dir>): " + workdir + "\n"));
+                    assertTrue(prompt.contains("[...leading workspace context elided...]"));
+                    assertTrue(prompt.contains("large-instructions-end"));
+                    assertFalse(prompt.contains("large-instructions-start"));
+                    assertTrue(prompt.length() <= builder.resolvedSystemPromptCap());
+                    assertEquals(mode == AgentMode.PLAN, prompt.contains("Mode: PLAN."));
+                }
+                // Keep an explicit local file for the global iteration so ancestor discovery cannot
+                // pick up ambient instructions outside this fixture and evict the global tail.
+                Files.writeString(instructions, "");
+            }
+        }
+
+        @Test
+        void oversizedGlobalInstructionsYieldToNearestProjectInstructions() throws Exception {
+            final var ancestor = Files.createDirectories(project.resolve("ancestor"));
+            final var workdir = Files.createDirectories(ancestor.resolve("workspace"));
+            Files.writeString(ancestor.resolve("AGENTS.md"), "nearest-project-instructions");
+            final var home = storageHome.resolve("home");
+            final var global = home.resolve(".config/opencode/AGENTS.md");
+            Files.createDirectories(global.getParent());
+            final var cfg = withStorageHomeHomeWorkingDir(
+                    configuration, storageHome.toString(), home.toString(), workdir.toString());
+            for (final var padding : List.of("", "x".repeat(40_000))) {
+                Files.writeString(global, "global-start\n" + padding + "\nglobal-end");
+                for (final var mode : List.of(AgentMode.BUILD, AgentMode.PLAN)) {
+                    final var permissions = new PermissionService(cfg, workdir);
+                    permissions.setMode(mode);
+                    final var builder = new SystemPromptBuilder(
+                            cfg,
+                            null,
+                            null,
+                            permissions,
+                            null,
+                            providerManager(cfg),
+                            todoResolver(),
+                            null,
+                            null,
+                            workdir);
+                    final var prompt = builder.build("fix the code");
+                    assertTrue(prompt.contains("nearest-project-instructions"));
+                    assertTrue(
+                            prompt.contains("global-end"), "global instructions must not be dropped unconditionally");
+                    assertEquals(padding.isEmpty(), prompt.contains("global-start"));
+                    assertEquals(!padding.isEmpty(), prompt.contains("[...leading workspace context elided...]"));
+                    assertTrue(prompt.startsWith("You are yca, a terminal coding agent."));
+                    assertTrue(prompt.contains("- Working directory: " + workdir + "\n"));
+                    assertEquals(mode == AgentMode.PLAN, prompt.contains("Mode: PLAN."));
+                    assertTrue(prompt.length() <= builder.resolvedSystemPromptCap());
+                }
+            }
+        }
+
+        @Test
         void skillsAndInstructionsAreIsolatedAndCatalogsStayFrozenForEachSession() throws Exception {
             final var first = Files.createDirectories(project.resolve("first"));
             final var second = Files.createDirectories(project.resolve("second"));
@@ -356,7 +440,31 @@ class SystemPromptBuilderTest {
             final var prompt = builder.build();
 
             assertTrue(prompt.contains("- Working directory: " + target + "\n"), prompt);
+            assertTrue(prompt.contains("- Project directory (<project-dir>): " + target + "\n"), prompt);
             assertFalse(prompt.contains("- Working directory: " + working + "\n"), prompt);
+        }
+
+        @Test
+        void temporaryFileGuidanceUsesOnlyRuntimeSuppliedScratch() {
+            final var builder =
+                    new SystemPromptBuilder(configuration, null, null, null, null, null, null, null, null, project);
+            final var withoutScratch = builder.build();
+            assertTrue(withoutScratch.contains("If absent, ask; never invent it."), withoutScratch);
+            assertFalse(withoutScratch.contains("- Session scratch directory (<scratch>):"), withoutScratch);
+            assertFalse(withoutScratch.contains("/tmp/yca-work"), withoutScratch);
+
+            final var scratch = storageHome.resolve("session-scratch");
+            builder.attachScratch(scratch);
+            final var prompt = builder.build();
+            assertTrue(prompt.contains("- Session scratch directory (<scratch>): " + scratch + "\n"), prompt);
+            assertTrue(prompt.contains("short, unique kebab-case task name"), prompt);
+            assertTrue(prompt.contains("Delete only files you created there, after use."), prompt);
+            assertTrue(prompt.contains("<project-dir>/.yca/outputs/<task-name>/<file>"), prompt);
+            assertTrue(prompt.contains("Report full paths."), prompt);
+            assertTrue(prompt.contains("git check-ignore -q .yca/"), prompt);
+            assertTrue(prompt.contains("git rev-parse --git-path info/exclude"), prompt);
+            assertTrue(prompt.contains(".yca/memory/MEMORY.md when explicitly requested (git add -f)"), prompt);
+            assertTrue(prompt.contains("Preserve existing app/test temp-dir handling"), prompt);
         }
 
         @Test

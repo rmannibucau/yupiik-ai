@@ -119,20 +119,57 @@ public final class OpenCodeHttpClient extends DelegatingHttpClient {
     }
 
     @Override
+    public void shutdownNow() {
+        lock.lock();
+        try {
+            closed = true;
+            clients.values().forEach(HttpClient::shutdownNow);
+        } finally {
+            try {
+                delegate.shutdownNow();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    @Override
+    public boolean isTerminated() {
+        return delegate.isTerminated() && clients.values().stream().allMatch(HttpClient::isTerminated);
+    }
+
+    @Override
     public void close() {
         lock.lock();
         try {
-            if (closed) {
-                return;
-            }
             closed = true;
             try {
                 clients.values().forEach(HttpClient::close);
+                awaitProfiles();
             } finally {
                 delegate.close();
             }
         } finally {
             lock.unlock();
+        }
+    }
+
+    private void awaitProfiles() {
+        var interrupted = false;
+        try {
+            for (final var client : clients.values()) {
+                while (!client.isTerminated()) {
+                    try {
+                        client.awaitTermination(Duration.ofSeconds(1));
+                    } catch (final InterruptedException ie) {
+                        interrupted = true;
+                    }
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }

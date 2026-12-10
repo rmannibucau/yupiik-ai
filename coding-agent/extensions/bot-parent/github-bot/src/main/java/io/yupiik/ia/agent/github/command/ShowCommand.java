@@ -20,6 +20,7 @@ import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.github.service.TaskDiagnostics;
 import io.yupiik.ia.agent.github.store.TaskStore;
 import java.io.IOException;
@@ -36,13 +37,19 @@ public class ShowCommand implements Runnable {
     private final JsonMapper json;
     private final TaskStore store;
     private final TaskDiagnostics diagnostics;
+    private final Stdout stdout;
 
     public ShowCommand(
-            final Options options, final JsonMapper json, final TaskStore store, final TaskDiagnostics diagnostics) {
+            final Options options,
+            final JsonMapper json,
+            final TaskStore store,
+            final TaskDiagnostics diagnostics,
+            final Stdout stdout) {
         this.options = options;
         this.json = json;
         this.store = store;
         this.diagnostics = diagnostics;
+        this.stdout = stdout;
     }
 
     @RootConfiguration("-")
@@ -62,7 +69,7 @@ public class ShowCommand implements Runnable {
         if (options.diagnostics()) {
             // Intentional CLI-only output: do not forward private evidence to inherited JUL handlers.
             try {
-                System.out.println(diagnostics.read(options.task()));
+                stdout.stream().println(diagnostics.read(options.task()));
             } catch (final IOException e) {
                 throw new UncheckedIOException("Unable to read private task diagnostics", e);
             }

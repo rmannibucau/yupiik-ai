@@ -21,12 +21,13 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 /** Independent notification switches, all gated by {@code yca.notifications.enabled}. */
 @JsonModel
 public record NotificationsOnConfiguration(
-        @Property(documentation = "Event notifications: main-turn completion and all permission prompts.")
+        @Property(documentation = "Notifications for main-turn completion and permission approval prompts.")
         NotificationsEventConfiguration event,
 
         @Property(
                 documentation =
-                        "Feedback notifications owned by ask_user or /btw; these are independent switches, not event filters.")
+                        "Separate switches for feedback requested by `ask_user` and `/btw`. These do not filter permission or "
+                                + "completion notifications.")
         NotificationsToolsConfiguration tools) {
     public NotificationsOnConfiguration {
         event = event == null ? new NotificationsEventConfiguration(null, null) : event;

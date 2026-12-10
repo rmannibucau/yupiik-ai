@@ -9,19 +9,30 @@ package io.yupiik.ia.agent.core.sandbox;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxEnvironmentConfiguration;
+import io.yupiik.ia.agent.core.configuration.SandboxFilesystemConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxHelperConfiguration;
+import io.yupiik.ia.agent.core.configuration.SandboxNetworkConfiguration;
+import io.yupiik.ia.agent.core.configuration.SandboxUnixConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxUnixSocketBridgeConfiguration;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
+import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
+import io.yupiik.ia.agent.core.tools.ToolContext;
+import io.yupiik.ia.agent.core.tools.ToolResult;
+import io.yupiik.ia.agent.core.tools.builtin.BashTool;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
@@ -41,12 +52,15 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -56,6 +70,8 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @SuppressWarnings("restricted")
 @FusionSupport(modules = ConfigurationTestModule.class)
@@ -140,6 +156,290 @@ class LinuxSandboxAcceptanceTest {
     }
 
     @Test
+    @SuppressWarnings("try") // Explicit closure is the receipt boundary under test.
+    void successfulNamespaceReceiptFollowsObservedDescendantTermination() throws Exception {
+        final var snapshot = new SessionSandbox.Snapshot(
+                List.of(project, scratch), List.of(project, scratch), List.of(), List.of(), List.of());
+        try (final var handle = backend.launch(
+                new ProcessBuilder("/bin/bash", "-c", "sleep 300 >/dev/null 2>&1 & echo ready; read -r release")
+                        .directory(project.toFile())
+                        .redirectErrorStream(true),
+                snapshot,
+                scratch,
+                () -> {},
+                new SandboxEnvironmentConfiguration(List.of(), Map.of()),
+                List.of(),
+                true)) {
+            try (final var reader = new BufferedReader(
+                    new InputStreamReader(handle.process().getInputStream(), StandardCharsets.UTF_8))) {
+                assertEquals("ready", reader.readLine());
+                final var descendants = handle.process().descendants().toList();
+                assertFalse(
+                        descendants.isEmpty(), "observe actual owned processes before allowing the shell to return");
+                assertFalse(LinuxSandbox.completedOfflineEffects(handle));
+                handle.process().getOutputStream().write('\n');
+                handle.process().getOutputStream().flush();
+                assertTrue(handle.process().waitFor(10, TimeUnit.SECONDS));
+                handle.close();
+                assertTrue(LinuxSandbox.completedOfflineEffects(handle));
+                assertTrue(
+                        descendants.stream().noneMatch(ProcessHandle::isAlive),
+                        "PID namespace descendants must be gone");
+            }
+        }
+    }
+
+    @Test
+    void cancellationCannotRetireAnActiveBashBody(@Fusion final CodingAgentConfiguration configured) throws Exception {
+        final var privateRoot = Files.createDirectory(
+                root.resolve("cancel-scratch"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var attempt = Files.createTempDirectory(
+                privateRoot,
+                "attempt-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var policy = new TaskSandboxPolicy(
+                "cancel-effects",
+                AgentMode.BUILD,
+                project,
+                project,
+                attempt,
+                Set.of("bash"),
+                List.of(),
+                List.of(),
+                false);
+        final var rootPolicy = new SandboxConfiguration(
+                false,
+                new SandboxHelperConfiguration(""),
+                new SandboxFilesystemConfiguration(
+                        List.of("${projectdir}", "${tempdir}"),
+                        List.of("${projectdir}", "${tempdir}"),
+                        List.of(),
+                        List.of()),
+                new SandboxNetworkConfiguration(List.of()),
+                List.of(),
+                configured.sandbox().macOs(),
+                new SandboxEnvironmentConfiguration(List.of(), Map.of()),
+                new SandboxUnixConfiguration(List.of()));
+        final var evidence = new TaskToolEvidence();
+        final var entered = new CountDownLatch(1);
+        final var release = new CountDownLatch(1);
+        final Emitter emitter = new Emitter() {
+            @Override
+            public <T> void emit(final T event) {
+                entered.countDown();
+                var interrupted = false;
+                while (true) {
+                    try {
+                        release.await();
+                        break;
+                    } catch (final InterruptedException cancellation) {
+                        interrupted = true;
+                    }
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try (final var sandbox = new SessionSandbox(rootPolicy, new PermissionService(configured, project), policy)) {
+            final var context = ToolContext.empty(project, sandbox).withTaskToolEvidence(evidence);
+            final var future = new FutureTask<ToolResult>(() -> evidence.execute(
+                    new BashTool(emitter, null), Map.of("command", "printf local > cancelled"), context));
+            final var thread = Thread.ofVirtual().start(future);
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertTrue(future.cancel(true));
+                evidence.close();
+                assertEquals(1, evidence.snapshot().active());
+                assertFalse(evidence.snapshot().drained());
+            } finally {
+                release.countDown();
+                thread.join();
+            }
+            assertEquals(0, evidence.snapshot().active());
+            assertEquals(1, evidence.snapshot().unresolvedEffects());
+            assertFalse(evidence.snapshot().drained());
+        }
+    }
+
+    @Test
+    void ownerReceiptIsNotProcessExitOrAnUnconfinedHandle() throws Exception {
+        final var process = new ProcessBuilder("/bin/true").start();
+        process.waitFor();
+        final var handle = new SandboxCommand(process, () -> {});
+        assertFalse(LinuxSandbox.completedOfflineEffects(handle));
+        handle.close();
+        assertFalse(LinuxSandbox.completedOfflineEffects(handle));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"offline", "network", "environment", "socket", "foreground", "nonzero"})
+    @SuppressWarnings("try") // Assert receipt state after closure while retaining failure-path cleanup.
+    void commandOwnerIssuesOnlyNarrowOfflineReceipts(final String variant) throws Exception {
+        try (final var socket = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            if ("socket".equals(variant)) {
+                socket.bind(UnixDomainSocketAddress.of(project.resolve("authority.sock")));
+            }
+            final var snapshot = new SessionSandbox.Snapshot(
+                    List.of(project, scratch),
+                    List.of(project, scratch),
+                    List.of(),
+                    List.of(),
+                    "network".equals(variant) ? List.of("example.invalid") : List.of());
+            final var environment = new SandboxEnvironmentConfiguration(
+                    List.of(), "environment".equals(variant) ? Map.of("TOKEN", "fixture-only") : Map.of());
+            final var released = new AtomicInteger();
+            try (final var handle = backend.launch(
+                    new ProcessBuilder(
+                                    "/bin/bash", "-c", "nonzero".equals(variant) ? "exit 7" : "printf fixture > local")
+                            .directory(project.toFile())
+                            .redirectErrorStream(true),
+                    snapshot,
+                    scratch,
+                    released::incrementAndGet,
+                    environment,
+                    List.of(),
+                    !"foreground".equals(variant))) {
+                assertFalse(LinuxSandbox.completedOfflineEffects(handle));
+                handle.process().getInputStream().readAllBytes();
+                assertTrue(handle.process().waitFor(10, TimeUnit.SECONDS));
+                handle.close();
+                assertEquals(1, released.get());
+                assertEquals("offline".equals(variant), LinuxSandbox.completedOfflineEffects(handle));
+            }
+        }
+    }
+
+    @Test
+    void offlineCommandEvidenceRequiresSuccessfulOwnedNamespaceCleanup(
+            @Fusion final CodingAgentConfiguration configured, @Fusion final BashTool bash) throws Exception {
+        final var privateRoot = Files.createDirectory(
+                root.resolve("private-scratch"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var attempt = Files.createTempDirectory(
+                privateRoot,
+                "attempt-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var policy = new TaskSandboxPolicy(
+                "offline-effects",
+                AgentMode.BUILD,
+                project,
+                project,
+                attempt,
+                Set.of("bash"),
+                List.of(),
+                List.of(),
+                false);
+        final var rootPolicy = new SandboxConfiguration(
+                false,
+                new SandboxHelperConfiguration(""),
+                new SandboxFilesystemConfiguration(
+                        List.of("${projectdir}", "${tempdir}"),
+                        List.of("${projectdir}", "${tempdir}"),
+                        List.of(),
+                        List.of()),
+                new SandboxNetworkConfiguration(List.of()),
+                List.of(),
+                configured.sandbox().macOs(),
+                new SandboxEnvironmentConfiguration(List.of(), Map.of()),
+                new SandboxUnixConfiguration(List.of()));
+        final var evidence = new TaskToolEvidence();
+        final var permissions = new PermissionService(configured, project);
+        try (final var sandbox = new SessionSandbox(rootPolicy, permissions, policy)) {
+            final var context = ToolContext.empty(project, sandbox).withTaskToolEvidence(evidence);
+            assertNotEquals(BashTool.class, bash.getClass(), "exercise the Fusion dispatch path");
+            final var script = "set -eu; printf local > fixture; test -f fixture; "
+                    + "if (printf forbidden > '" + root.resolve("outside") + "') 2>/dev/null; then exit 91; fi; "
+                    + "if (exec 3<>/dev/tcp/192.0.2.1/443) 2>/dev/null; then exit 92; fi; "
+                    + "test \"$(readlink /proc/self/ns/pid)\" != '"
+                    + Files.readSymbolicLink(Path.of("/proc/self/ns/pid")) + "'; "
+                    + "(sleep 300 >/dev/null 2>&1) &";
+            final var result = evidence.execute(bash, Map.of("command", script), context);
+            assertTrue(result.success(), result.output());
+            assertTrue(result.output().contains("Exit code: 0"), result.output());
+            assertEquals("local", Files.readString(project.resolve("fixture")));
+            assertFalse(Files.exists(root.resolve("outside")));
+            assertEquals(0, evidence.snapshot().unresolvedEffects());
+            assertFalse(evidence.snapshot().drained(), "admission is still open");
+            assertTrue(sandbox.resourcesQuiescent(), "namespace and proxy have been cleaned up");
+            assertFalse(sandbox.resourcesDrained(), "per-command receipt is not task termination");
+            // A later successful call must never erase a failed/partial operation.
+            evidence.execute(bash, Map.of("command", "printf partial > partial; exit 7"), context);
+            evidence.execute(bash, Map.of("command", "printf later > later"), context);
+            assertEquals(1, evidence.snapshot().unresolvedEffects());
+            evidence.close();
+            assertFalse(evidence.snapshot().drained());
+        }
+    }
+
+    @Test
+    void taskGitInitCommitCloneAndReadonlyChildUseRealNativeBoundary(@Fusion final CodingAgentConfiguration configured)
+            throws Exception {
+        final var privateRoot = Files.createDirectory(
+                root.resolve("task-scratch"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var attempt = Files.createTempDirectory(
+                privateRoot,
+                "attempt-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var defaults = configured.sandbox();
+        final var policy = new TaskSandboxPolicy(
+                "native-task", AgentMode.BUILD, project, project, attempt, Set.of("bash"), List.of(), List.of(), true);
+        final var rootPolicy = new SandboxConfiguration(
+                false,
+                new SandboxHelperConfiguration(System.getProperty("yca.test.sandbox.helper.executable", "")),
+                new SandboxFilesystemConfiguration(
+                        List.of("${projectdir}", "${tempdir}"), List.of("${projectdir}", "${tempdir}"),
+                        List.of(root.resolve("controller").toString()), List.of()),
+                new SandboxNetworkConfiguration(List.of()),
+                List.of(),
+                defaults.macOs(),
+                new SandboxEnvironmentConfiguration(List.of(), Map.of()),
+                new SandboxUnixConfiguration(List.of()));
+        final var permissions = new PermissionService(configured, project);
+        try (final var sandbox = new SessionSandbox(rootPolicy, permissions, policy)) {
+            assumeTrue(!run(sandbox, "command -v git || true").isBlank(), "git required in sandbox PATH");
+            final var script = "set -eu; git init -q .; echo task > file; git add file; "
+                    + "git -c user.name=Task -c user.email=task@example.invalid commit -qm initial; "
+                    + "git clone -q . clone; test -f clone/file; "
+                    + "if git init -q ../sibling 2>/dev/null; then exit 91; fi; "
+                    + "if git -C .. init -q 2>/dev/null; then exit 92; fi; "
+                    + "if (echo unsafe > '" + root.resolve("controller/unsafe") + "') 2>/dev/null; then exit 93; fi; "
+                    + "echo scratch > \"$TMPDIR/scratch-file\"; echo native-task-ok";
+            assertEquals("native-task-ok\n", run(sandbox, script));
+            assertEquals("task\n", Files.readString(project.resolve("clone/file")));
+            assertEquals("scratch\n", Files.readString(attempt.resolve("scratch-file")));
+            final var childScratch = sandbox.createChildScratch();
+            final var readonly =
+                    new SandboxFilesystemConfiguration(List.of("${projectdir}"), List.of(), List.of(), List.of());
+            try (final var child = sandbox.child(
+                    new TaskSandboxPolicy(
+                            "native-child",
+                            policy.mode(),
+                            project,
+                            project,
+                            childScratch,
+                            Set.of("bash"),
+                            List.of(readonly),
+                            List.of(),
+                            false),
+                    permissions.forkForChild())) {
+                assertEquals(
+                        "readonly-ok\n",
+                        run(
+                                child,
+                                "set -eu; test -f file; if (echo changed > file) 2>/dev/null; then exit 94; fi; if git"
+                                        + " init -q newrepo 2>/dev/null; then exit 95; fi; echo readonly-ok"));
+            }
+            assertFalse(Files.exists(root.resolve("sibling")));
+            assertFalse(Files.exists(root.resolve(".git")));
+            assertFalse(Files.exists(root.resolve("controller/unsafe")));
+            assertEquals("task\n", Files.readString(project.resolve("file")));
+        }
+    }
+
+    @Test
     void unchangedDefaultsBuildJavaAndProtectExistingSecretsAndInstructions(
             @Fusion final CodingAgentConfiguration configuration) throws Exception {
         Files.writeString(project.resolve(".env"), "root-secret");
@@ -150,10 +450,10 @@ class LinuxSandboxAcceptanceTest {
         Files.createDirectory(project.resolve(".git"));
         Files.writeString(project.resolve(".git/config"), "git-config");
         Files.writeString(project.resolve("Main.java"), """
-        public class Main {
-            public static void main(String[] args) { System.out.println("default-policy-build-ok"); }
-        }
-        """);
+            public class Main {
+                public static void main(String[] args) { System.out.println("default-policy-build-ok"); }
+            }
+            """);
         Files.writeString(root.resolve("host-secret"), "outside");
         try (final var sandbox = defaultSandbox(configuration)) {
             final var script = "set -eu; test ! -s .env; test ! -s nested/.env.local; if (echo changed > AGENTS.md)"
@@ -235,21 +535,21 @@ class LinuxSandboxAcceptanceTest {
     @Test
     void explicitCommandEnvironmentIsLiteralAndNeverAHelperStartupEnvironment() throws Exception {
         final var builder = new ProcessBuilder("/bin/bash", "-c", """
-        set -eu
-        test "$INHERITED" = ambient
-        test "$OVERRIDE" = configured
-        test "${MISSING+x}" != x
-        test "${SECRET+x}" != x
-        test "$LITERAL" = '${HOME} $(touch injected)'
-        test "$JAVA_TOOL_OPTIONS" = '--invalid-helper-jvm-option'
-        test "$DYLD_INSERT_LIBRARIES" = final-command-only
-        test "${DOCKER_HOST+x}" != x
-        test "${NO_PROXY+x}" != x
-        test "${no_proxy+x}" != x
-        test ! -w /yca/command.env
-        test ! -e injected
-        echo command-environment-ok
-        """)
+            set -eu
+            test "$INHERITED" = ambient
+            test "$OVERRIDE" = configured
+            test "${MISSING+x}" != x
+            test "${SECRET+x}" != x
+            test "$LITERAL" = '${HOME} $(touch injected)'
+            test "$JAVA_TOOL_OPTIONS" = '--invalid-helper-jvm-option'
+            test "$DYLD_INSERT_LIBRARIES" = final-command-only
+            test "${DOCKER_HOST+x}" != x
+            test "${NO_PROXY+x}" != x
+            test "${no_proxy+x}" != x
+            test ! -w /yca/command.env
+            test ! -e injected
+            echo command-environment-ok
+            """)
                 .directory(project.toFile())
                 .redirectErrorStream(true);
         builder.environment()
@@ -307,19 +607,19 @@ class LinuxSandboxAcceptanceTest {
                 listener.register(selector, SelectionKey.OP_ACCEPT);
             }
             final var builder = new ProcessBuilder("/bin/bash", "-c", """
-          set -eu
-          test "${DOCKER_HOST+x}" != x
-          test "${NO_PROXY+x}" != x
-          test "${no_proxy+x}" != x
-          for port in 12345 23456; do
-              exec 3<>/dev/tcp/127.0.0.1/$port
-              printf _ping >&3
-              read -r response <&3
-              test "$response" = OK
-              exec 3>&-
-          done
-          echo generic-bridges-ok
-          """)
+                set -eu
+                test "${DOCKER_HOST+x}" != x
+                test "${NO_PROXY+x}" != x
+                test "${no_proxy+x}" != x
+                for port in 12345 23456; do
+                    exec 3<>/dev/tcp/127.0.0.1/$port
+                    printf _ping >&3
+                    read -r response <&3
+                    test "$response" = OK
+                    exec 3>&-
+                done
+                echo generic-bridges-ok
+                """)
                     .directory(project.toFile())
                     .redirectErrorStream(true);
             try (final var command = backend.launch(

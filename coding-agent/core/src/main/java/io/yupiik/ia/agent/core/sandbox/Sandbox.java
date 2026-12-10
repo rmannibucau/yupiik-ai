@@ -13,6 +13,26 @@ import java.nio.file.Path;
 
 /** Explicit session resource boundary, independent of tool consent. */
 public interface Sandbox extends AutoCloseable {
+    /** Positive local resource evidence only; never a receipt for filesystem or remote effects.
+     * Unknown implementations deliberately cannot certify drainage.
+     */
+    default boolean resourcesDrained() {
+        return false;
+    }
+
+    /** Null for legacy foreground sessions; immutable for mandatory task scopes. */
+    default TaskSandboxPolicy taskPolicy() {
+        return null;
+    }
+
+    /** Trusted dispatch fence. A revoked mandatory task cannot launch even non-filesystem tools. */
+    default void checkActive() {}
+
+    /** Register before connect/dispatch. Revocation closes resources even during approval/connect races. */
+    default AutoCloseable own(final AutoCloseable resource) {
+        return () -> {};
+    }
+
     /** Borrows the same boundary and lifetime with an explicit approval route. */
     Sandbox approvalView(PermissionService permissions);
 

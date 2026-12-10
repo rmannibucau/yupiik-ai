@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.session;
 
+import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.llm.Message;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -36,6 +37,7 @@ public class InMemorySessionStore implements SessionStore {
     private static final class StoredSession {
         private final List<SessionEntry> entries = new ArrayList<>();
         private SessionMetadata metadata;
+        private String title = "";
         private long modifiedAt;
     }
 
@@ -105,6 +107,7 @@ public class InMemorySessionStore implements SessionStore {
         try {
             final var session = sessions.computeIfAbsent(id, k -> new StoredSession());
             final var marker = session.entries.isEmpty() ? null : session.entries.getFirst();
+            final var invocations = SubagentInvocationHistory.latest(session.entries);
             session.entries.clear();
             if (marker != null
                     && "system".equals(marker.role())
@@ -113,7 +116,23 @@ public class InMemorySessionStore implements SessionStore {
                 session.entries.add(marker);
             }
             session.entries.addAll(entries);
+            invocations.forEach(event -> session.entries.add(SubagentInvocationHistory.entry(now(), event)));
             session.modifiedAt = now();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public List<AgentEvent.SubagentInvocationChanged> subagentInvocations(final String id) {
+        lock.lock();
+        try {
+            final var session = sessions.get(id);
+            return session == null
+                    ? List.of()
+                    : SubagentInvocationHistory.latest(session.entries).stream()
+                            .filter(event -> id.equals(event.sessionId()))
+                            .toList();
         } finally {
             lock.unlock();
         }
@@ -203,13 +222,60 @@ public class InMemorySessionStore implements SessionStore {
     }
 
     @Override
+    public String title(final String id) {
+        lock.lock();
+        try {
+            final var session = sessions.get(id);
+            return session == null ? "" : session.title;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void title(final String id, final String title) {
+        lock.lock();
+        try {
+            final var session = sessions.get(id);
+            if (session != null) {
+                session.title = title == null || title.isBlank() ? "" : title;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean titleIfAbsent(final String id, final String title) {
+        if (title == null || title.isBlank()) {
+            return false;
+        }
+        lock.lock();
+        try {
+            final var session = sessions.get(id);
+            if (session == null || !session.title.isEmpty()) {
+                return false;
+            }
+            session.title = title;
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public String summary(final String id) {
+        final var title = title(id);
+        if (!title.isEmpty()) {
+            return title;
+        }
         return load(id).stream()
                 .filter(m -> "user".equals(m.role())
                         && m.content() instanceof final String text
                         && !text.isBlank()
                         && !text.startsWith("<compacted-context>")
-                        && !text.startsWith("<pruned-context>"))
+                        && !text.startsWith("<pruned-context>")
+                        && !text.startsWith("<subagent "))
                 .map(m -> (String) m.content())
                 .map(AgentSessionService::firstLine)
                 .findFirst()

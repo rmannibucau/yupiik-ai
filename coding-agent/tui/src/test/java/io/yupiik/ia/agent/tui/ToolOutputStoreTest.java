@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.tui;
 
+import static java.util.stream.Collectors.joining;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -22,14 +23,80 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.tools.FileMutation;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class ToolOutputStoreTest {
+    @TempDir
+    Path directory;
+
+    @Test
+    void appliedConversionShowsOneTextEditInBothLayouts() {
+        final var renderer = new DiffRenderer();
+        for (final var endings : List.of("\n", "\r\n")) {
+            final var patch = preview("keep\r\nold\r\ntail\r\n", String.join(endings, "keep", "new", "tail", ""));
+            assertEquals("\n".equals(endings), patch.contains("Line endings: CRLF -> LF"));
+            for (final var mode : List.of(DiffViewMode.SIMPLE, DiffViewMode.SIDE_BY_SIDE)) {
+                final var rendered = renderer.render(patch, 120, PaletteTest.darkPalette(), mode, null, null).stream()
+                        .map(line -> line.spans().stream()
+                                .map(span -> span.content())
+                                .collect(joining()))
+                        .toList();
+                assertEquals(
+                        List.of("@@ -1,3 +1,3 @@ (+1 -1)"),
+                        rendered.stream().filter(line -> line.startsWith("@@")).toList());
+                assertTrue(rendered.stream().anyMatch(line -> line.contains("keep") && !line.contains("- keep")));
+                assertTrue(rendered.stream().anyMatch(line -> line.contains("- old")));
+                assertTrue(rendered.stream().anyMatch(line -> line.contains("+ new")));
+            }
+        }
+        final var conversionOnly = preview("same\r\ntext\r\n", "same\ntext\n");
+        assertTrue(conversionOnly.contains("Line endings: CRLF -> LF\n(no text changes)"));
+        assertFalse(conversionOnly.contains("@@"));
+    }
+
+    @Test
+    void appliedPreviewKeepsMixedEndingsBareCrBomAndEofChangesVisible() {
+        final var patch = preview("\uFEFFfirst\r\nsecond\rpart\nlast", "first\nsecond\\rpart\nlast\n");
+        assertFalse(patch.contains("Line endings:"));
+        assertFalse(patch.contains("\r"));
+        final var rows = DiffPatch.parse(patch).rows();
+        assertEquals(
+                List.of("\\uFEFFfirst\\r", "second\\rpart", "last"),
+                rows.stream()
+                        .filter(row -> row.kind() == DiffPatch.Kind.REMOVE)
+                        .map(DiffPatch.Row::text)
+                        .toList());
+        assertEquals(
+                List.of("first", "second\\\\rpart", "last"),
+                rows.stream()
+                        .filter(row -> row.kind() == DiffPatch.Kind.ADD)
+                        .map(DiffPatch.Row::text)
+                        .toList());
+        assertTrue(rows.stream().anyMatch(row -> row.text().equals("\\ No newline at end of file")));
+    }
+
+    private String preview(final String before, final String after) {
+        final var store = new ToolOutputStore();
+        store.record(1, new ToolOutputStore.Entry("apply_patch", "{}", "", false, -1));
+        store.recordFiles(
+                1,
+                List.of(new FileMutation(
+                        directory.resolve("example.txt"),
+                        FileMutation.Kind.UPDATE,
+                        new FileMutation.Content(before, after))),
+                UnaryOperator.identity());
+        final var file = store.files(1).getFirst();
+        assertNull(file.notice());
+        return file.patch();
+    }
+
     @Test
     void captureDisplayPolicyFailuresNeverExposeContentOrInterruptToolCompletion() {
         final var store = new ToolOutputStore(2, 256, 0);
@@ -42,7 +109,9 @@ class ToolOutputStoreTest {
             throw new IllegalStateException("private error");
         });
         final var captured = store.files(1).getFirst();
-        assertNull(captured.content());
+        assertEquals("", captured.patch());
+        assertEquals(ToolOutputStore.Notice.WITHHELD, captured.notice());
+        assertFalse(captured.requestedFallbackAllowed());
         assertFalse(captured.path().toString().contains("private"));
         store.record(1, new ToolOutputStore.Entry("edit_file", "{}", "done", false, 1));
         assertEquals("done", store.get(1).output());
@@ -50,28 +119,38 @@ class ToolOutputStoreTest {
     }
 
     @Test
-    void capturesAreExactDisplaySafeBoundedAndShareFifoLifetime() {
+    void previewsAreDisplaySafeBoundedAndShareFifoLifetime() {
         final var store = new ToolOutputStore(2, 256, 0);
         final var path = Path.of("/tmp/captured.txt");
         final var file = new FileMutation(path, FileMutation.Kind.UPDATE, new FileMutation.Content("before", "after"));
         store.record(1, new ToolOutputStore.Entry("edit_file", "{}", "", false, -1));
         final var revision = store.revision();
         store.recordFiles(1, List.of(file), UnaryOperator.identity());
-        assertEquals(List.of(file), store.files(1));
+        final var initial = store.files(1);
+        assertTrue(initial.getFirst().patch().contains("-before"));
+        assertTrue(initial.getFirst().patch().contains("+after"));
         store.recordFiles(1, List.of(file), text -> text.equals(path.toString()) ? "masked-path" : text);
-        assertEquals(store.files(1).getFirst().path().toString().length() + "beforeafter".length(), store.totalChars());
+        assertEquals(
+                store.files(1).getFirst().path().toString().length()
+                        + store.files(1).getFirst().patch().length(),
+                store.totalChars());
         store.recordFiles(1, List.of(file), UnaryOperator.identity());
         Assertions.assertTrue(store.revision() > revision);
         store.record(1, new ToolOutputStore.Entry("edit_file", "{}", "done", false, 1));
-        assertEquals(List.of(file), store.files(1));
+        assertEquals(initial, store.files(1));
         store.recordFiles(1, List.of(file), text -> text.equals("before") ? "masked" : text);
-        Assertions.assertNull(store.files(1).getFirst().content());
+        assertEquals(ToolOutputStore.Notice.WITHHELD, store.files(1).getFirst().notice());
+        assertEquals("", store.files(1).getFirst().patch());
         store.recordFiles(
                 1,
                 List.of(new FileMutation(
                         path, FileMutation.Kind.CREATE, new FileMutation.Content(null, "x".repeat(300)))),
                 UnaryOperator.identity());
-        Assertions.assertNull(store.files(1).getFirst().content());
+        assertEquals(
+                ToolOutputStore.Notice.RETENTION_LIMIT,
+                store.files(1).getFirst().notice());
+        assertFalse(store.files(1).getFirst().patch().isEmpty());
+        assertTrue(store.totalChars() <= 260); // 256 preview characters plus completed output.
         store.record(2, new ToolOutputStore.Entry("read", "{}", "", false, 1));
         store.record(3, new ToolOutputStore.Entry("read", "{}", "", false, 1));
         Assertions.assertTrue(store.files(1).isEmpty());
@@ -93,6 +172,93 @@ class ToolOutputStoreTest {
         Assertions.assertNull(store.get(1));
         Assertions.assertTrue(store.files(1).isEmpty());
         assertEquals(0, store.totalChars());
+    }
+
+    @Test
+    void largeSnapshotsRetainOnlyTheLocalChangeAndNotTheWholeFile() {
+        final var store = new ToolOutputStore();
+        final var prefix = "unchanged\n".repeat(15_000);
+        final var suffix = "tail\n".repeat(4_000);
+        store.record(1, new ToolOutputStore.Entry("apply_patch", "{}", "", false, -1));
+        store.recordFiles(
+                1,
+                List.of(new FileMutation(
+                        Path.of("/tmp/large.java"),
+                        FileMutation.Kind.UPDATE,
+                        new FileMutation.Content(prefix + "old\n" + suffix, prefix + "new\n" + suffix))),
+                UnaryOperator.identity());
+        final var preview = store.files(1).getFirst();
+        assertNull(preview.notice());
+        assertTrue(preview.patch().contains("-old\n+new"), preview.patch());
+        assertTrue(preview.patch().contains("@@ -14998,7 +14998,7 @@"), preview.patch());
+        assertTrue(store.totalChars() < 500);
+    }
+
+    @Test
+    void secretsOutsideHunksAndBeyondRetentionAreCheckedBeforeProjection() {
+        final var store = new ToolOutputStore(2, 256);
+        final var prefix = "secret\n" + "unchanged\n".repeat(20_000);
+        store.record(1, new ToolOutputStore.Entry("apply_patch", "{}", "", false, -1));
+        store.recordFiles(
+                1,
+                List.of(new FileMutation(
+                        Path.of("/tmp/large.java"),
+                        FileMutation.Kind.UPDATE,
+                        new FileMutation.Content(prefix + "old\n", prefix + "new\n"))),
+                text -> text.contains("secret") ? "masked" : text);
+        final var preview = store.files(1).getFirst();
+        assertEquals(ToolOutputStore.Notice.WITHHELD, preview.notice());
+        assertEquals("", preview.patch());
+        assertFalse(preview.requestedFallbackAllowed());
+    }
+
+    @Test
+    void missingCaptureReasonIsNotGuessedAndRequestFallbackMustPassPolicy() {
+        final var store = new ToolOutputStore(2, 256);
+        final var file = new FileMutation(Path.of("/tmp/a"), FileMutation.Kind.UPDATE, null);
+        store.record(1, new ToolOutputStore.Entry("apply_patch", "request-secret", "", false, -1));
+        store.recordFiles(1, List.of(file), UnaryOperator.identity());
+        assertEquals(
+                ToolOutputStore.Notice.CAPTURE_UNAVAILABLE,
+                store.files(1).getFirst().notice());
+        assertTrue(store.files(1).getFirst().requestedFallbackAllowed());
+        store.recordFiles(1, List.of(file), text -> text.equals("request-secret") ? "masked" : text);
+        assertFalse(store.files(1).getFirst().requestedFallbackAllowed());
+        store.recordFiles(1, List.of(file), text -> {
+            if (text.equals("request-secret")) {
+                throw new IllegalStateException("private error");
+            }
+            return text;
+        });
+        assertFalse(store.files(1).getFirst().requestedFallbackAllowed());
+        store.recordFiles(1, List.of(file), UnaryOperator.identity());
+        store.record(1, new ToolOutputStore.Entry("apply_patch", "different-request", "", false, -1));
+        assertTrue(store.files(1).isEmpty());
+        assertEquals(0, store.totalChars());
+    }
+
+    @Test
+    void omittedFilesAndPartialDiffsAreExplicitAndReplaceAccounting() {
+        final var store = new ToolOutputStore(1, 200);
+        store.record(1, new ToolOutputStore.Entry("apply_patch", "{}", "", false, -1));
+        final var file = new FileMutation(
+                Path.of("/tmp/a"),
+                FileMutation.Kind.UPDATE,
+                new FileMutation.Content("old\n".repeat(3_000), "new\n".repeat(3_000)));
+        store.recordFiles(1, List.of(file, file), UnaryOperator.identity());
+        assertEquals(
+                ToolOutputStore.Notice.RETENTION_LIMIT,
+                store.files(1).getFirst().notice());
+        assertEquals(
+                ToolOutputStore.Notice.FILES_OMITTED, store.files(1).getLast().notice());
+        assertEquals(200, store.totalChars());
+        final var revision = store.revision();
+        store.recordFiles(1, List.of(new FileMutation(file.path(), file.kind(), null)), UnaryOperator.identity());
+        assertEquals(file.path().toString().length(), store.totalChars());
+        assertTrue(store.revision() > revision);
+        store.clear();
+        assertEquals(0, store.totalChars());
+        assertTrue(store.files(1).isEmpty());
     }
 
     private static final String TRUNCATED = "\n... older output truncated";

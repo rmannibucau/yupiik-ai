@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.llm.client.LlmHttpFailureException;
+import io.yupiik.llm.client.LlmToolCallPairingException;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -137,6 +138,82 @@ public class ToolCallPairingRepair {
     }
 
     /**
+     * Failure-only Responses repair using the final serialized input, not neutral assistant calls
+     * (which the dialect can omit). Outputs must map one-to-one, in order, to the source tool messages.
+     * Stateful continuations and ambiguous/malformed projections are deliberately left untouched.
+     * This never inserts results, persists history, or mutates the supplied messages.
+     */
+    public static List<Message> dropRejectedOrphanOutputs(final List<Message> messages, final Map<?, ?> body) {
+        if (messages == null
+                || messages.isEmpty()
+                || body.containsKey("previous_response_id")
+                || body.containsKey("conversation")
+                || !(body.get("input") instanceof List<?> input)) {
+            return messages;
+        }
+        final var calls = new HashSet<String>();
+        final var outputs = new HashSet<String>();
+        final var outputIds = new ArrayList<String>();
+        final var orphanIndexes = new HashSet<Integer>();
+        for (final var raw : input) {
+            if (!(raw instanceof Map<?, ?> item)) {
+                return messages;
+            }
+            final var type = item.get("type");
+            if (!"function_call".equals(type) && !"function_call_output".equals(type)) {
+                continue;
+            }
+            if (!(item.get("call_id") instanceof String id) || id.isBlank() || !id.equals(id.strip())) {
+                return messages;
+            }
+            if ("function_call".equals(type)) {
+                if (!calls.add(id)) {
+                    return messages;
+                }
+            } else {
+                if (!outputs.add(id)) {
+                    return messages;
+                }
+                if (!calls.contains(id)) {
+                    orphanIndexes.add(outputIds.size());
+                }
+                outputIds.add(id);
+            }
+        }
+        if (orphanIndexes.isEmpty()) {
+            return messages;
+        }
+        // Validate the entire correspondence before removing anything. In particular, never infer
+        // an orphan solely from an id that is absent from the neutral assistant tool-call list.
+        var outputIndex = 0;
+        for (final var message : messages) {
+            if ("tool".equals(message.role())) {
+                if (outputIndex >= outputIds.size()
+                        || !outputIds.get(outputIndex).equals(message.toolCallId())) {
+                    return messages;
+                }
+                outputIndex++;
+            }
+        }
+        if (outputIndex != outputIds.size()) {
+            return messages;
+        }
+        final var repaired = new ArrayList<Message>(messages.size() - orphanIndexes.size());
+        outputIndex = 0;
+        for (final var message : messages) {
+            if ("tool".equals(message.role())) {
+                final var orphan = orphanIndexes.contains(outputIndex);
+                outputIndex++;
+                if (orphan) {
+                    continue;
+                }
+            }
+            repaired.add(message);
+        }
+        return repaired;
+    }
+
+    /**
      * Repair pass + persistence: mutates {@code messages} in place, and appends to the append-only
      * session store ONLY the markers whose id carried NO tool response anywhere in the pre-repair
      * history (so a resumed session never appends a fresh orphan marker at the tail on every resume).
@@ -189,13 +266,13 @@ public class ToolCallPairingRepair {
     }
 
     /**
-     * Tells whether an LLM failure is the strict-validator rejection of an assistant tool-call block that
-     * has no matching {@code tool}-role result. This covers two wire signatures, both meaning "a function
-     * call was made but no tool output was provided":
+     * Tells whether an HTTP failure is a strict-validator rejection of tool-call/result pairing.
+     * This covers missing outputs and the inverse missing-call Responses rejection:
      * <ul>
      *     <li>Azure / litellm: "An assistant message with 'tool_calls' must be followed by tool messages
      *     responding to each 'tool_call_id'...", and</li>
      *     <li>OpenAI Responses backends: "No tool output found for function call &lt;id&gt;".</li>
+     *     <li>OpenAI Responses backends: "No tool call found for function call output ...".</li>
      * </ul>
      * The signature check lives here as the single source of truth, shared by the agent-loop history
      * repair, the /btw side-answerer, and {@link ModelRoundProcessor} (which short-circuits the generic
@@ -219,10 +296,9 @@ public class ToolCallPairingRepair {
     }
 
     /**
-     * Shared text matcher for the two pairing-rejection wire signatures. Only the body/message text is
-     * inspected (lowercased once, {@link Locale#ROOT}); no regex, JSON parsing or call-id extraction.
-     * The {@code tool_calls} branch mirrors the Azure/litellm wording, the second branch the OpenAI
-     * Responses endpoint.
+     * Shared text matcher for pairing-rejection wire signatures. Only the body/message text is
+     * inspected; no regex, JSON parsing or call-id extraction. The inverse Responses signature is
+     * shared with the runtime protocol exception classifier.
      *
      * @param text the provider body or exception message, possibly {@code null}.
      * @return whether the text is a tool-call pairing rejection signature.
@@ -232,7 +308,8 @@ public class ToolCallPairingRepair {
             return false;
         }
         final var lower = text.toLowerCase(Locale.ROOT);
-        if (lower.contains("no tool output found for function call")) {
+        if (lower.contains("no tool output found for function call")
+                || LlmToolCallPairingException.isMissingCall(text)) {
             return true;
         }
         return lower.contains("tool_calls")

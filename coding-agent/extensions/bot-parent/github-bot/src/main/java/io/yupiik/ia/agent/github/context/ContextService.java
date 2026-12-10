@@ -20,10 +20,10 @@ import io.yupiik.ia.agent.github.client.GitHubClient;
 import io.yupiik.ia.agent.github.client.RestResponses;
 import io.yupiik.ia.agent.github.configuration.ContextConfiguration;
 import io.yupiik.ia.agent.github.configuration.WorkerOptions;
-import io.yupiik.ia.agent.github.context.git.GitReadPolicy;
-import io.yupiik.ia.agent.github.context.git.TrustedGitStore;
 import io.yupiik.ia.agent.github.model.TaskDocument;
 import io.yupiik.ia.agent.github.model.TaskKind;
+import io.yupiik.ia.agent.gitproxy.GitReadPolicy;
+import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
@@ -347,8 +347,10 @@ public final class ContextService implements AutoCloseable {
                     prepared.view().depth(),
                     "hint",
                     result.exitCode() == 128
-                            ? "Object/history may be outside this shallow generation. Request bounded deeper history or an approved BASE generation; no two-dot fallback is used."
-                            : "This is not the agent's edited worktree. Use local Git for status, staged changes and builds.");
+                            ? "Object/history may be outside this shallow generation. Request bounded deeper history"
+                                    + " or an approved BASE generation; no two-dot fallback is used."
+                            : "This is not the agent's edited worktree. Use local Git for status, staged changes and"
+                                    + " builds.");
         } catch (final IOException failure) {
             throw new IllegalStateException("GIT_READ_UNAVAILABLE");
         }

@@ -1,0 +1,46 @@
+= Task budget dispatch acceptance
+
+== Model-free joined boundary
+
+`TaskBudgetDispatchAcceptanceTest` uses a real loopback HTTPS completions server and a fresh JVM launched by `WorkerLauncher` with `-XX:TieredStopAtLevel=1` and the existing single-attempt HTTP startup flags.
+The fixture supplies synthetic owner authority and a synthetic price qualification, including the exact provider/account/endpoint configuration fingerprint.
+It uses the real coordinator, authenticated worker control, shared journal, `BestieTaskSpending`, `BestieWorkerSessionFactory`, `SessionRuntimeFactory`, `AgentLoop`, task `ChatClient`, and `WorkerDispatchBudget` callbacks.
+It does not substitute a client that manually calls reserve or settle.
+Agent rounds use the task client's bounded non-streaming completion path; ordinary coding clients continue to use streaming and their existing overrides.
+The original provider usage reaches both accounting settlement and the agent round's usage tracking without synthesizing streaming events.
+Empty tool selections omit tool choice, and local identity, reasoning, volatile-tail and tool-error annotations are removed before encoding; unknown extensions still fail before reservation.
+The wire handler independently recovers the journal and verifies the full unsettled reservation before responding.
+Only the child trusts the checked-in test certificate; no global TLS trust or external provider is changed.
+
+The focused checks cover daily cross-root requests, input, output and money, cumulative same-run input and money, exact plain usage settlement, uncertain usage debt across journal recovery and day changes, and rejection of further wire requests when the applicable envelope is exhausted.
+Missing, partial, negative, inconsistent, cached, reasoning, malformed and failed HTTP responses retain the full conservative debt.
+A retryable HTTP error produces one wire request, not an implicit unreserved retry.
+The separate clock acceptance tests cover independent concurrent duplicate settlements and restart with a same-day clock rollback.
+The fixture shares the coordinator's synthetic control-clock instant with each child, so accounting day changes and concurrent build load cannot accidentally turn a spending check into a wall-clock lease-expiry check.
+Worker control independently bounds every exchange, including registration and partial replies, to ten seconds of elapsed time even when that accounting clock does not advance.
+The dedicated worker-control tests verify that a truncated registration reply closes the channel, revokes authority, and cannot authorize a later dispatch.
+
+== Durable clock fence
+
+Accounting records now store a UTC instant high-water mark in version 3, while continuing to read versions 1 and 2.
+A new request is refused if the current clock precedes a durably observed accounting instant, even when the accounting day is unchanged and capacity remains.
+Settlement of existing debt remains possible during rollback and after qualification expiry, without lowering the high-water mark.
+Existing day high-water accounting and conservative undated historical debt remain in effect.
+Historical records cannot reconstruct an instant they never stored, and this is not a trusted external clock or proof that no rollback occurred between recorded observations.
+A rejected request does not itself persist a new clock observation.
+
+== Deliberate limits
+
+The synthetic rate is test data, not a real billing qualification, price feed, tokenizer, or provider billing guarantee.
+The serialized input-byte ceiling alone is not a qualified token/framing bound.
+Paid-route activation still requires independently reviewed route, tokenizer/framing, price and receipt evidence.
+Native transport and descendant termination are not qualified by this fixture.
+The no-tool test authority supplies no workspace lock claims; the child does not fabricate a successful termination or effect-completion receipt.
+Consequently, coordinator runs may remain reconciliation-required after child exit, and this fixture does not assert successful production continuation admission.
+Cross-root checks therefore use separate task identities rather than bypassing the uncertainty claim of a previous invocation of the same task.
+Continuation/retry lifetime and cumulative debt checks in ledger tests complement, but do not replace, a production continuation test once termination is qualified.
+Existing factory tests exercise unsupported fallback/subagent configuration rejection and the task-only auxiliary-call restrictions; these are not claims of a qualified paid subagent route.
+
+Daily timezone and request/token ceilings remain immutable once pinned.
+Home currency and daily cash ceiling also remain immutable through the existing pinning API.
+No replacement-policy API or new authority to change them is introduced.

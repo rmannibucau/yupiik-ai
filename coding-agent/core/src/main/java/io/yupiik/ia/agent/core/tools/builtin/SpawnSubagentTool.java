@@ -21,11 +21,14 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.agent.AgentModelResolver;
 import io.yupiik.ia.agent.core.agent.AgentRunSpec;
 import io.yupiik.ia.agent.core.agent.EffectiveAgentModel;
+import io.yupiik.ia.agent.core.agent.SubagentBudget;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.agent.SubagentRoutingPolicy;
 import io.yupiik.ia.agent.core.agent.SubagentRunner;
 import io.yupiik.ia.agent.core.agent.SubagentScope;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
+import io.yupiik.ia.agent.core.configuration.SubagentMaxTurns;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
@@ -35,6 +38,7 @@ import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,6 +53,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
     private final CodingAgentConfiguration configuration;
     private final ProviderManager providerManager;
     private final AgentModelResolver agentModelResolver;
+    private final SubagentMaxTurns maxTurnsPolicy;
 
     public SpawnSubagentTool(
             final SubagentRegistry subagentRegistry,
@@ -65,6 +70,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
         this.configuration = configuration;
         this.providerManager = providerManager;
         this.agentModelResolver = agentModelResolver;
+        this.maxTurnsPolicy = null;
     }
 
     public SpawnSubagentTool(
@@ -94,6 +100,33 @@ public class SpawnSubagentTool implements EmbeddedTool {
         this.configuration = null;
         this.providerManager = null;
         this.agentModelResolver = null;
+        this.maxTurnsPolicy = null;
+    }
+
+    private SpawnSubagentTool(final SpawnSubagentTool source, final SubagentMaxTurns policy) {
+        this.subagentRegistry = source.subagentRegistry;
+        this.subagentRunner = source.subagentRunner;
+        this.sessionStore = source.sessionStore;
+        this.snapshotStore = source.snapshotStore;
+        this.configuration = source.configuration;
+        this.providerManager = source.providerManager;
+        this.agentModelResolver = source.agentModelResolver;
+        this.maxTurnsPolicy = policy;
+    }
+
+    /** Pin caller policy for both wire declaration and dispatch; never mutate the application tool. */
+    public SpawnSubagentTool forCaller(final ProviderConfiguration caller) {
+        return new SpawnSubagentTool(
+                this,
+                SubagentMaxTurns.resolve(
+                        configuration == null ? null : configuration.subagents(),
+                        caller == null ? null : caller.subagents()));
+    }
+
+    private SubagentMaxTurns declarationPolicy() {
+        return maxTurnsPolicy != null
+                ? maxTurnsPolicy
+                : SubagentMaxTurns.resolve(configuration == null ? null : configuration.subagents(), null);
     }
 
     @Override
@@ -113,9 +146,14 @@ public class SpawnSubagentTool implements EmbeddedTool {
                 + "Do NOT sleep, poll, or repeatedly check on a sub-agent's progress: you will be notified automatically "
                 + "when it finishes. Avoid working on the same files or topics the sub-agent is using while it runs, and "
                 + "work on non-overlapping tasks or summarize to the user what you launched. "
-                + "max_turns sets a positive upper bound on the child's model round-trips; a non-positive or omitted "
-                + "max_turns disables the per-spawn override so the configured subagent/global/provider limit applies. "
-                + "Configured subagent and provider/model limits may lower a positive value. Returns a subagent_id for tracking.";
+                + (declarationPolicy().enabled()
+                        ? "Optional max_turns defaults to "
+                                + declarationPolicy().defaultValue()
+                                + " model round-trips when omitted. A positive value sets a per-spawn upper bound; "
+                                + "an explicit non-positive value uses only the configured hard caps. "
+                                + "Configured subagent and provider/model iteration limits may lower a positive value. "
+                        : "")
+                + "Returns a subagent_id for tracking.";
     }
 
     @Override
@@ -125,7 +163,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
 
     @Override
     public Map<String, Object> schema() {
-        return Schemas.object(
+        final var base = Schemas.object(
                 Map.of(
                         "task", Schemas.str("The task description for the sub-agent to execute."),
                         "name", Schemas.str("Optional name for the sub-agent (for display/logging)."),
@@ -138,15 +176,25 @@ public class SpawnSubagentTool implements EmbeddedTool {
                                                 + "cross-provider routing requires explicit $provider/model. The effective default or "
                                                 + "enabled exact includes authorize routes; otherwise dedicated user approval is required "
                                                 + "even in YOLO. Discovery/profile selection does not authorize execution; hard excludes cannot be overridden."),
-                        "max_turns",
-                                Schemas.intProp(
-                                        "Maximum model round-trips for the sub-agent; a non-positive or omitted value means no per-spawn override, so the configured subagent/global/provider limit applies."),
                         "tools",
                                 Schemas.arrayOf(
                                         "Optional allowlist of bare tool names (for example, read or bash, not functions.read) "
                                                 + "for the sub-agent; an empty list allows no tools.",
                                         Schemas.str("Tool name"))),
                 "task");
+        if (!declarationPolicy().enabled()) {
+            return base;
+        }
+        @SuppressWarnings("unchecked")
+        final var properties = new HashMap<>((Map<String, Object>) base.get("properties"));
+        properties.put(
+                "max_turns",
+                Map.of(
+                        "type", "integer",
+                        "description",
+                                "Optional maximum model round-trips; omission uses the default. An explicit non-positive value uses only configured hard caps. Child iteration limits can lower a positive value.",
+                        "default", declarationPolicy().defaultValue()));
+        return Schemas.object(Map.copyOf(properties), "task");
     }
 
     /**
@@ -160,7 +208,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
         if (parentTodos == null) {
             return ToolResult.error("spawn_subagent requires an active session todo list.");
         }
-        if (!subagentRegistry.enabled()) {
+        if (!subagentRegistry.enabled(context == null ? null : context.subagentBudget())) {
             return ToolResult.error("Sub-agents are disabled (yca.subagents.enabled=false or concurrency limit is 0).");
         }
         final var task = arg(args, "task");
@@ -189,8 +237,14 @@ public class SpawnSubagentTool implements EmbeddedTool {
         }
         final EffectiveAgentModel effective;
         final SubagentScope scope;
+        final SubagentMaxTurns callerMaxTurns;
         try {
             final var routing = new SubagentRoutingPolicy(configuration, providerManager, agentModelResolver, context);
+            callerMaxTurns = maxTurnsPolicy != null
+                    ? maxTurnsPolicy
+                    : SubagentMaxTurns.resolve(
+                            configuration.subagents(),
+                            routing.parent().resolved().provider().subagents());
             if (context.subagentId() != null
                     && (context.subagentScope() == null
                             || context.subagentScope().depth() >= routing.maxDepth())) {
@@ -216,10 +270,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
         } catch (final IllegalArgumentException invalid) {
             return ToolResult.error(invalid.getMessage());
         }
-        // a non-positive or missing max_turns disables the per-spawn override: the child falls back to the
-        // configured yca.subagents.maxIterations / global / provider default (null = no per-run cap)
-        final var maxTurnsObj = args.get("max_turns");
-        final Integer maxTurns = maxTurnsObj instanceof Number n && n.intValue() > 0 ? n.intValue() : null;
+        final var maxTurns = callerMaxTurns.executionValue(args.get("max_turns"));
         final Set<String> allowedTools = args.get("tools") instanceof List<?> list
                 ? list.stream()
                         .filter(String.class::isInstance)
@@ -246,7 +297,7 @@ public class SpawnSubagentTool implements EmbeddedTool {
                 effective.resolved().provider().id(),
                 context.subagentBudget());
         if (!start.admitted()) {
-            return ToolResult.error(refusalMessage(start.reason(), effective));
+            return ToolResult.error(refusalMessage(start.reason(), effective, context.subagentBudget()));
         }
         final var state = start.state();
 
@@ -263,13 +314,18 @@ public class SpawnSubagentTool implements EmbeddedTool {
      * Actionable hint for the LLM explaining which of the two admission limits refused the spawn,
      * naming the limiting factor (the target provider's N-1 cap or the session's sub-agent cap).
      */
-    private String refusalMessage(final SubagentRegistry.RefusalReason reason, final EffectiveAgentModel effective) {
+    private String refusalMessage(
+            final SubagentRegistry.RefusalReason reason,
+            final EffectiveAgentModel effective,
+            final SubagentBudget budget) {
         final var providerId = effective == null || effective.settings() == null
                 ? null
                 : effective.settings().providerId();
         return switch (reason) {
             case DISABLED -> "Sub-agents are disabled (yca.subagents.enabled=false or concurrency limit is 0).";
             case PARENT_CANCELLED -> "Sub-agent spawn cancelled: the parent is no longer running.";
+            case NOT_RESUMABLE, CONTINUATION_LIMIT, STALE_INVOCATION ->
+                "Cannot start sub-agent: invocation is no longer eligible for admission.";
             case PROVIDER_FORBIDDEN ->
                 "Cannot start sub-agent on provider '" + providerId
                         + "': its maxConcurrent is 1, reserving the only slot for the main session. Route the task"
@@ -280,8 +336,10 @@ public class SpawnSubagentTool implements EmbeddedTool {
                         + "': it already runs its sub-agent cap (maxConcurrent - 1 concurrent children). Wait for one"
                         + " to finish or use another permitted destination.";
             case SESSION_FULL ->
-                "Cannot start sub-agent: this session already reached its"
-                        + " yca.subagents.maxConcurrent sub-agents. Wait for one to complete before spawning another.";
+                "Cannot start sub-agent: this session reached its effective sub-agent concurrency cap ("
+                        + (budget == null ? subagentRegistry.maxConcurrent() : budget.maxConcurrent())
+                        + "). The root session's provider subagents.maxConcurrent overrides yca.subagents.maxConcurrent."
+                        + " Wait for one to complete before spawning another.";
         };
     }
 }

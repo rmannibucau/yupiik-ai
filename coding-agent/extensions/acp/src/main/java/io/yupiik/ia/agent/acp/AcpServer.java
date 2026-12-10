@@ -26,6 +26,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.events.ModelSwitchedEvent;
 import io.yupiik.ia.agent.core.events.TodoUpdatedEvent;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatRoutes;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
@@ -111,6 +112,7 @@ public class AcpServer {
     private final PlanFileService planFiles;
     private final PlanTodoSeeder plans;
     private final AcpCommand.Conf conf;
+    private final Stderr stderr;
 
     public AcpServer(
             final JsonMapper mapper,
@@ -132,7 +134,9 @@ public class AcpServer {
             final CodingAgentConfiguration configuration,
             final PlanFileService planFiles,
             final PlanTodoSeeder plans,
-            final AcpCommand.Conf conf) {
+            final AcpCommand.Conf conf,
+            final Stderr stderr) {
+        this.stderr = stderr;
         this.mapper = mapper;
         this.factory = factory;
         this.lifecycle = lifecycle;
@@ -356,7 +360,7 @@ public class AcpServer {
                     }
                 });
             } catch (final IOException e) {
-                System.err.println("ACP input closed or invalid framing");
+                stderr.stream().println("ACP input closed or invalid framing");
             }
         }
 

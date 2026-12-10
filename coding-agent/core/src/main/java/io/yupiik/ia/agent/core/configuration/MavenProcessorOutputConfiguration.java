@@ -23,11 +23,14 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record MavenProcessorOutputConfiguration(
         @Property(
                 defaultValue = "true",
-                documentation = "Enable the maven processor. When false it behaves as identity (passthrough).")
+                documentation =
+                        "Shorten Maven command output before sending it to the model. On by default; turn off to leave output unchanged "
+                                + "by this filter.")
         boolean enabled,
 
         @Property(
                 defaultValue = "true",
-                documentation = "Enrich test summaries from target/surefire-reports and target/failsafe-reports "
-                        + "when the build ran quietly (-q) and the report files are fresh.")
+                documentation =
+                        "Add details from fresh reports in `target/surefire-reports` and `target/failsafe-reports` to summaries of "
+                                + "quiet (`-q`) Maven runs. On by default.")
         boolean surefireReports) {}

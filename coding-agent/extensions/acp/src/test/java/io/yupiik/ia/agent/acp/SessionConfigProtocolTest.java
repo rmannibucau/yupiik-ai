@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.ModelSwitchedEvent;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.ModelsResponse;
 import io.yupiik.ia.agent.core.mcp.McpManager;
@@ -36,6 +37,8 @@ import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.*;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import java.io.*;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
@@ -445,7 +448,8 @@ class SessionConfigProtocolTest {
                     support.configuration,
                     null,
                     null,
-                    support.commandOptions);
+                    support.commandOptions,
+                    new Stderr(new PrintStream(OutputStream.nullOutputStream())));
             Thread.ofVirtual().start(() -> {
                 try {
                     server.run(input, output, ChatSettings.EMPTY);

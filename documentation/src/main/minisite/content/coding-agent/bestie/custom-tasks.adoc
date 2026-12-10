@@ -1,0 +1,105 @@
+= Custom tasks with Bestie
+
+Bestie's foreground conversation is for interactive work; a saved task is a reusable definition for background work owned by the controller.
+You can create and review tasks in the management UI, or ask the assistant to prepare one and confirm it interactively.
+Saving, admitting a run, executing it and reading its result are separate steps.
+
+Tasks can also use explicitly admitted xref:../features/custom-tools.adoc[custom executable tools] when the owner enables controller-side custom-tool execution.
+
+Workspace enrichment is off by default and is pinned to the task revision.
+In a trusted task definition, set `enrichment.structuralCodeGraph` to `true` and add `code_resolve` to `restrictions.tools` to enable on-demand Java symbol lookup.
+Set `enrichment.mavenRepositoryKnowledge` to `true` and add `maven_knowledge_content` to `restrictions.tools` to read pre-generated sidecars under the workspace's `.m2/repository` for literal direct dependencies in its `pom.xml`.
+The assigned agent and execution policy must also allow the selected tools.
+Neither tool calls a model, writes an index to the project, reads project `.yca` configuration, or changes Bestie's canonical knowledge.
+The Maven tool neither resolves dependencies nor falls back to the operator's home repository.
+Definitions and credentials remain on the controller; policy, agent and task tool ceilings still apply.
+
+WARNING: Product-wide production qualification remains blocked as described in xref:release-matrix.adoc[the release matrix].
+This guide describes the implemented workflow, not permission to activate a service, spend money or publish to a remote repository.
+
+== Create a task in the management UI
+
+. Open Tasks in the paired management browser, or enter `/management tasks` in `bestie tui`.
+. Use SAVE to create a definition with a stable task ID, instructions, a workspace, an execution policy and finite budgets.
+. Review the complete definition and confirm the save.
+. Reload the task before selecting RUN, then review its concrete inputs and confirm that separate action.
+. Inspect Runs for state and progress, Inbox for delivered outcomes, and Reports for available report artifacts.
+
+A SAVE does not start a worker or enable an automation.
+RUN requests admission through the existing coordinator; the controller must be running to execute admitted work.
+An admitted or waiting run is not a successful result.
+The explicit `bestie serve` entry owns the controller loop; `bestie management` starts only the management listener.
+Do not start a second controller for the same home to make a pending run advance.
+
+== Ask the assistant to create a task
+
+An owner can opt the foreground conversation into the `bestie_tasks` tool in its execution settings:
+
+[source,json]
+----
+{
+  "bestie": {
+    "execution": {
+      "foregroundMode": "BUILD",
+      "foregroundTools": ["bestie_tasks"]
+    }
+  }
+}
+----
+
+This is a partial overlay fragment, not a complete installation or provider configuration.
+Lists replace rather than merge: retain any other tools you intend to allow when editing `foregroundTools`.
+The default remains no foreground tools, and a live conversation does not acquire new capabilities merely because settings were edited; reopen it after reviewing the change.
+The task tool is not available in PLAN mode or to child agents.
+
+For example, ask:
+
+[quote]
+Prepare a task that audits the tests in my configured project, writes a summary report, and makes no remote changes.
+Use the existing workspace and execution policy, show me the definition, and ask before saving or running anything.
+
+After configuring a private home, scratch directory and permitted provider route, the single-turn entry is:
+
+[source,shell]
+----
+java -Dyca.bestie.home=/absolute/private/bestie-home \
+     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
+     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar \
+     bestie cli --project OWNER_PROJECT --working-dir /absolute/project \
+     --provider CONFIGURED_PROVIDER --model EXACT_MODEL --send true \
+     --prompt 'Prepare my test-audit task; show its definition and ask before saving. Do not run it yet.'
+----
+
+Replace every placeholder with an already reviewed local setting; sending the prompt is a real foreground model request, not a setup check.
+Use the full-screen `bestie tui` for an ongoing conversation, or resume the displayed session through `bestie cli --resume SESSION_ID` with another explicitly sent prompt and the required project/provider options.
+Interactive input must remain available for confirmation questions.
+
+The assistant can read current task definitions and run, inbox and report projections through `bestie_tasks`.
+It uses the same management adapters as the UI, not a second scheduler or agent engine.
+It can request SAVE, RUN and run cancellation; each requires its own interactive Confirm answer showing the exact target, revisions, request ID and input.
+A model argument, an ordinary tool-permission approval or an earlier confirmation is not that answer.
+Cancel, unavailable interactive feedback, revoked capability and cancelled turns must not dispatch the management mutation.
+The paired browser conversation polls for the active turn's task-confirmation challenge and displays the full prompt with explicit Confirm and Cancel controls.
+Each challenge belongs to the capability that submitted the turn, expires after two minutes, and accepts only one answer.
+Answer acceptance means that the answer was consumed, not that SAVE or RUN completed; wait for the turn's management receipt before assuming success.
+Closing or replacing the turn stops polling, and unavailable or expired challenges must not authorize a mutation.
+General tool-permission approvals remain unavailable through this channel.
+
+Task definitions still require the configured workspace, route, knowledge and budget policies.
+The assistant cannot invent an execution policy, grant itself credentials, increase spending limits or bypass failed admission.
+Saving a definition and running it are two separate confirmations, so you can save a useful task without starting it.
+
+== Follow a run without replaying it
+
+Ask the assistant to inspect the exact run ID, or use Runs and Activity directly.
+Read-only inspection does not construct a worker or call its provider.
+Use the run's returned identity for subsequent inspection rather than treating its task ID as a new run request.
+Review Inbox and Reports after completion; a report is an artifact, not proof that every effect or cleanup succeeded.
+
+On a timeout or unknown command response, inspect the existing request/run receipt before issuing another command.
+Keep the original request ID and arguments; changing them is a new request and can cause duplicate work.
+Waiting and resume retain the logical run's original deadline, attempt ceiling and cumulative budget.
+Cancellation requests do not by themselves prove that a worker or its owned resources have stopped.
+
+For configuration and provider setup, continue with xref:onboarding.adoc[onboarding] and xref:free-provider-policy.adoc[explicit free-provider policies].
+For task execution details, see xref:coordinator.adoc[the coordinator].

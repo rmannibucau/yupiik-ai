@@ -541,7 +541,7 @@ public class AgentSessionService {
     public MemoryContent memory(final Path root) {
         Objects.requireNonNull(root, "workdir");
         final var globalFile = memoryStore.globalFile();
-        final var projectFile = MemoryStore.projectFile(root);
+        final var projectFile = memoryStore.projectMemoryFile(root);
         return new MemoryContent(
                 memoryStore.readGlobal(),
                 memoryStore.readProject(root),

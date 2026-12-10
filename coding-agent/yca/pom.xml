@@ -11,7 +11,6 @@
   <name>Yupiik AI :: Coding Agent :: YCA Distribution</name>
   <description>Aggregates core + tui + web + nono companion into the single runnable fatjar (and the optional native binary) that carries the cli, run, tui, web and nono serve commands plus the bundled web UI.</description>
   <properties>
-    <graalvm.version>25.0.2</graalvm.version>
     <native.exclude.resources>.*\.(dll|dylib)$</native.exclude.resources>
     <image.registry>ossyupiik</image.registry>
     <image.name>${image.registry}/coding-agent-${project.artifactId}:${project.version}</image.name>

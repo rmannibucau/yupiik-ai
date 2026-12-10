@@ -1,0 +1,233 @@
+= Bestie report, inbox, diagnostic and service-generation APIs
+
+These APIs are model-free controller services, not another launcher, coordinator or frontend.
+The parent distribution owns Fusion construction/injection, CLI/tool registration and the shared viewer UI.
+The coordinator owns lifetime home ownership, admission/generation fences, run/effect/usage receipts, shared artifact accounting and dispatch/cancellation semantics.
+No dependency, POM, ordinary-product registration or main method is added by these packages.
+
+== Runtime handoffs
+
+[cols="1,3",options="header"]
+|===
+| API | Controller integration
+| `ReportService` | Construct with the existing `BestieJournal`, injected `JsonMapper` and `Clock`, effective bounded policy, runtime secret scanner, shared `Budget` adapter and private Bestie home.
+| `ReportService.Budget` | `validate` must recheck current invocation/attempt authority, lease, policy, revocation and privacy fences; `reserve` must use the logical run's existing shared artifact/count ledger, including subagents and continuations.
+| `ReportService.Reservation` | Reserve before processing, reconcile the immutable report ID idempotently on `committed`, and retain uncertainty after a failed receipt/acknowledgment; `close` is not permission to refund uncertain consumption or externally completed effects.
+| `ReportOutputService` | The explicitly admitted `artifact_output` builtin forwards bounded content through the authenticated worker channel; `admit` remains trusted controller code, never a model-facing operation.
+| `ReportOutputService.Attempt` | Give each attempt a unique private controller-owned staging root, pass only the opaque staging reference to tools, and close/revoke it on completion/cancellation/purge.
+| `ReportHttpService` | Construct within the existing controller and call `start` only for explicit listener activation; `Configuration.enabled=false` cannot bind.
+| `ReportHttpService.OwnerAccess` | Adapt the same explicit owner pairing, in-memory session and server-side capabilities used for management, with viewer-origin scoped authority; deny by default.
+| `ReportHttpService.Viewer` | Supply the trusted empty shared viewer/auth contribution, never task-generated markup or metadata.
+| `InboxService` | Publish delivery revisions from coordinator facts; authorize owner identities before listing, detail access, explicit acknowledgment or purge.
+| `BestieRunDelivery` | Shared application-scoped model-free coordinator-result delivery; explicitly call `deliver(runId)` at an authorized controller/command boundary, never as a side effect of inspection.
+| `DiagnosticService` | Store only sanitized operational observations, not conversational evidence; persistence failure must block affected dispatch in the coordinator without rewriting actual execution/effect certainty.
+| `ServiceInstaller.generate` | Explicit owner-command rendering API; returns immutable Linux user-unit text, never installs, runs systemctl, enables lingering or activates anything.
+|===
+
+The caller owns the mapper, journal and clock lifetimes.
+`ReportHttpService` and each `ReportOutputService.Attempt` must be explicitly closed by their owning controller scopes.
+Report operations serialize within a home in-process; the coordinator must hold its existing exclusive home/controller ownership across processes.
+Fence affected use before purging content and invoke standalone report removal through `ReportService.remove`.
+Broader journal purges commit their exclusions independently of the report projection lock, then run `ReportService.recover` before acknowledging controlled-copy cleanup.
+Recovery acquires the private cross-process `state/reports.lock` writer fence before reading journal authority, so it waits for an older materializer and then removes copies using current exclusions.
+Never acquire this projection fence while holding a journal lock or use the fence as an alternative commit authority.
+Production knowledge management joins report recovery before its completion receipt; a failed participant leaves the durable request pending for an identical retry rather than reporting successful cleanup.
+For a broader purge, revoke/close dependent attempt output capabilities, purge selected inbox/diagnostic content through their APIs, remove report blobs/projections, invalidate viewer-controlled copies, and only then report controlled-content completion.
+The coordinator must keep process termination and remote-effect uncertainty independent of content deletion.
+
+== Publication and recovery
+
+Publication accepts a bounded owned byte snapshot, not a worker-selected host filename or URL.
+Only a flushed journal commit admits a report; a failed projection or acknowledgment does not authorize task/model/effect replay.
+Retry the same runtime publication transaction key to recover the committed ID and repair projections.
+Titles and summaries are secret-checked plain text and must be escaped by UI/terminal adapters.
+Report content is unverified task output, not execution success, learning evidence or an independent safety receipt.
+
+=== Authenticated worker output
+
+The worker factory constructs the exact `artifact_output` builtin only when the admitted tool selection includes it and reports are enabled.
+Production admission requires that capability in both the configured agent ceiling and the execution-policy ceiling; enabling reports alone grants no tool authority.
+If a report is required but the controller has no report factory, admission fails before source pinning, worker launch or provider dispatch.
+An optional unavailable report channel remains a denied output operation rather than preventing otherwise useful work.
+It does not discover that tool globally, delegate its output capability to children by default, or accept a differently implemented tool with the same name.
+The captured worker control chooses the run, invocation, attempt, publication transaction and staging scope; model arguments cannot choose an owner or a host path.
+The current inline worker protocol narrows HTML to 65,536 UTF-8 bytes, titles to 256 characters, summaries to 2,048 characters and retry keys to 64 characters.
+Optional expiry seconds are converted with checked arithmetic, and the controller's absolute expiry ceiling remains authoritative.
+
+The controller checks the authenticated registration, process identity, generation, sequence, revision, current lease, policy and source restrictions before processing output.
+Admission, heartbeats, output and completion use the same sequenced channel.
+Before authenticated registration, a preparing worker has no execution permission and startup remains bounded by the admitted invocation deadline.
+Registration establishes the running ten-second control lease; slow JVM startup cannot consume a lease the worker has not yet received or can renew.
+Passing the startup deadline still fences the attempt and preserves unresolved ownership rather than authorizing a replacement worker.
+Default retention remains an omitted request value rather than a duration recomputed on each retry.
+A durable request fingerprint binds the original content, metadata, lineage and explicit duration so a lost acknowledgment can recover the same publication without accepting changed arguments.
+
+Committed publication and projection readiness are separate facts.
+A committed publication with a temporarily unavailable projection does not authorize another worker or provider run.
+Transport ambiguity retains output uncertainty, and an unrelated later success cannot discharge it.
+If a task requires a report, completion needs a durable, currently usable publication receipt from that exact invocation and attempt; a worker's success claim alone is insufficient.
+Neither a previous invocation's report nor successful rendering proves current task completion.
+
+The journal stores purgeable report envelopes in its existing immutable blob store.
+`reports/tasks/<task-id>/runs/<run-id>/<report-id>/index.html` is a private disposable immutable-content projection, not a document root.
+`state/reports.json` is a durable replaceable journal-derived read model containing only opaque identities and availability status, with no duplicate titles, summaries or HTML.
+Grouping tombstones with historical task/run delivery is through the coordinator's independent run/publication/inbox references; purged report blobs are never recovered to reconstruct labels.
+`recover` repairs committed projections and removes stale/excluded copies before serving; it never adopts an uncommitted index.
+Namespace/content force operations are used, but these tests do not claim power-loss filesystem qualification.
+Journal recovery reapplies completed purge exclusions to restored blob copies and synchronizes their deletion before exposing recovered state; an existing completion receipt is not permission to retain restored content.
+
+The default policy is 5 MiB per report, five reports per run, seven-day maximum age and 1,000 retained report identities.
+The aggregate report ceiling counts both journal-envelope and HTML-projection copies conservatively, including metadata overhead.
+Journal/state capacity and bounded receipt/tombstone envelopes can block publication rather than discard independent safety receipts.
+The shared runtime ledger remains mandatory: these limits are not an additional run artifact allowance or an OS disk quota.
+Abandoned attempt roots after a crash belong to the coordinator's existing bounded scratch recovery, not a hidden output-service background worker.
+
+== Supported format and qualification limits
+
+No third-party sanitizer dependency is approved or included.
+The implementation uses the JDK `ParserDelegator` only to produce callbacks for a fixed-whitelist renderer; no parser-provided markup is emitted directly.
+Report publication requires controller-owned element/attribute allowlisting and a closed subset of CSS values; removing the unapproved dependency does not authorize raw HTML passthrough.
+Only sanitizer output is framed as a controller-owned document; raw input is never used as a fallback.
+Static tables, fragment-only links and a small inline text/table CSS subset are the supported format target; tolerant parsing is not a claim of complete HTML5 conformance.
+Scripts, handlers, forms, frames, SVG/MathML, remote resources, stylesheet imports and layout/positioning CSS are removed.
+Embedded PNG/JPEG data is size- and dimension-checked before full decoding and re-encoded without original metadata; SVG and other media are not accepted.
+Depth, node count, image count, metadata, raw bytes and serialized UTF-8 bytes are bounded.
+A trusted sandbox CSP is inserted into the controller-owned head, so `srcdoc` does not rely on response headers alone.
+
+WARNING: Sanitizer/raster tests are not browser or native-image isolation qualification; the opaque-origin viewer sandbox remains mandatory.
+Direct worker/shell-written files are intentionally unsupported: `PrivateArtifacts.read` is only for controller-owned files and is not a claimed race-safe snapshot adapter for a task-writable directory.
+Controller-owned private output does not itself grant project-write or shell capability.
+The current builtin is an EDIT tool and remains subject to the admitted permission mode and tool rules; this integration does not establish PLAN-mode output support or upgrade permissions to make publication succeed.
+The runtime supplies the actual logical sandbox output path in `OutputContext`; no host path, guessed port or invented public URL is generated by tools.
+
+A runtime secret scanner is required in addition to bounded built-in secret checks.
+Detected secrets cause publication rejection without storing rejected snippets or parser exceptions in receipts/errors.
+Diagnostics replace unsafe, oversized, credential-bearing or raw-target details with a fixed withholding reason instead of keeping excerpts.
+Scanning cannot prove arbitrary confidential prose absent; all accepted reports and diagnostics remain owner-only.
+
+== HTTP and viewer cache contract
+
+The listener uses the existing Fusion JRE HTTP stack and only explicitly configured literal loopback IPv4/IPv6 addresses.
+A listener conflict fails visibly; no fallback port or wildcard bind is substituted.
+Port zero explicitly requests an ephemeral listener; otherwise the configured port is exact.
+The advertised origin must exactly match the listener and be distinct from management; credentials, queries, fragments, paths, remote origins and DNS bind names are rejected.
+`location(id)` returns an opaque local identity with no URL while disabled/offline and derives the current viewer URL only after readiness.
+
+[cols="1,3",options="header"]
+|===
+| Path | Behavior
+| `GET /reports/<id>` | Trusted empty viewer shell; same response for known, missing, expired and purged IDs; no existence/metadata/content before authentication.
+| `POST /api/pair` | Explicit shared owner pairing adapter; no credential URLs, cookies, CORS bridge or persisted browser storage; forced private no-store response headers.
+| `GET /api/reports` | Authenticated bounded metadata list; access-time expiry applies before physical background cleanup.
+| `GET /api/reports/<id>/content` | Header-authorized HTML with strict sandbox CSP, nosniff, no-referrer, same-origin resource policy, private no-store and `X-Bestie-Report-Expires-At` as UTC epoch milliseconds.
+| `GET /api/reports/<id>/status` | Fresh authenticated availability check for controlled viewer reuse; HTTP 410 for expired/deleted content and 404 for unknown IDs after authorization.
+|===
+
+Every request, including shell, pairing, errors and unknown routes, receives strict effective Host/Origin checking.
+No automatic forwarding of management-origin credentials or access-control-allow-origin is provided.
+Navigation does not authenticate a new viewer-origin tab: show pairing guidance and authenticate header-based fetches explicitly.
+
+The shared viewer MUST render fetched content in an opaque-origin iframe with an empty `sandbox` attribute and no allow-scripts, allow-same-origin, forms, popups, downloads or top-navigation grants.
+Never insert report markup into viewer/management DOM.
+Use the returned expiry to discard iframe/srcdoc/object URLs and in-memory HTML at expiry, on purge notification, logout or authentication loss; do not place report HTML in persistent storage, service-worker caches or reusable previews.
+The viewer retains the earliest observed status/content expiry for the attachment, reschedules its timer immediately when metadata shortens that deadline, and cannot extend it by refreshing the same report.
+On focus, reconnect, visibility restoration and before reuse, recheck `/status` with current viewer authorization and clear controlled copies on denial, 410 or failed availability validation.
+A clock timer alone is insufficient for a suspended tab; clear controlled HTML while hidden and revalidate before redisplay.
+The parent owns these browser behaviors and actual Chromium/Firefox qualification; the Java HTTP tests do not certify them.
+Never embed credentials in links, browser-opening argv, logs, model prompts or inbox entries.
+External saved copies, screenshots, provider records and owner-managed external backups are outside the deletion guarantee.
+
+== Retention, attention and receipts
+
+=== Explicit coordinator-result delivery
+
+`BestieRunDelivery(BestieJournal, JsonMapper, InboxService, Clock)` uses the same journal, inbox and clock as the controller.
+Its `deliver(String runId)` is the complete parent command API; `inboxId(String runId)` returns the stable controller-derived identity for grouping and purge selection.
+The filtered Fusion CLI exposes this explicit reconciliation as `bestie inbox deliver --run-id <run-id>` and prints the separate delivery result as JSON.
+Separate-process tests cover delivery, replay without a new content revision, unread-state preservation and missing runs without session creation.
+Construction, coordinator reads and `tick()` do not call it, and this integration adds no worker/provider/runtime dependency or activation.
+The embedding controller must authorize the owner operation and retain exclusive cross-process home ownership, as with other journal writers.
+
+Delivery reads the latest trusted `CoordinatorRecords` state and admits terminal, waiting, blocked and reconciliation-required runs only.
+The inbox outcome is the coordinator status, never the worker outcome's claimed status; reconciliation-required uses a fixed status summary instead of apparent success prose.
+Oversized or control-bearing summaries also use fixed status text instead of truncating potentially sensitive prose or making delivery depend on multiline formatting.
+Waiting, blocked, reconciliation-required and failed items need attention independently of their read markers.
+Report and diagnostic reference lists remain empty until trusted publication bindings exist; worker outcome artifact strings are never converted into report IDs.
+Inbox publication still performs its own metadata/secret validation and can fail without changing the run.
+
+The journaled inbox commit is the delivery receipt, so there is no second receipt write/crash window and no authoritative sidecar index.
+One run has one inbox identity; materially changed status/summary creates the next content revision, while unchanged retries preserve content revision, expiry and all owner acknowledgment markers.
+A crash before delivery is recovered by an explicit call; a lost committed response is recovered by the same call without another content revision or any execution replay.
+This operation does not resume, dispatch, reconcile effects or assert worker termination.
+
+Each call makes at most one CAS mutation attempt, with no retry loop or background thread.
+`Result` exposes `status`, `inboxId`, `contentRevision` and a sanitized `failureCode` separately from execution state.
+`DELIVERED` and `UNCHANGED` identify committed content; `NOT_FOUND` and `NOT_READY` do not publish; `SUPPRESSED` means an unavailable identity must not be recreated.
+`CONFLICT` requires an explicit reload/retry call and `FAILED` is an independent delivery failure, not task failure or permission for paid replay.
+The parent should surface these failures rather than silently treating them as delivery success; the failure response itself is not a separately durable failure log when storage is unavailable.
+
+An excluded inbox identity is never reused, even when the run later changes status or summary.
+On observing an existing expired item or a clock earlier than its creation, delivery durably purges that identity before returning suppression, so later rollback/restart cannot refresh it.
+Before either unchanged-result replay or changed-result publication, delivery also checks the current trusted inbox retention ceiling through `InboxService.available(id)`.
+A shortened current ceiling durably fences the observed content revision without refreshing its expiry, creating another content revision, acknowledging it or changing coordinator state.
+If that fence cannot commit, delivery fails closed without attempting a content update.
+This is an existing-item fence, not a pre-delivery run-purge API: broader privacy purge must fence the coordinator run/publication sources before deleting content, including runs never delivered to the inbox.
+Direct journal purge and cross-process concurrent controllers remain outside this service's authority.
+
+=== Inbox attention and retention
+
+Every report listing/content/status access checks expiry; first observation of expiry or unsafe pre-publication clock rollback durably excludes the blob so a later restart/rollback cannot resurrect it.
+`retain` is a model-free controller tick with no thread/listener activation.
+Report bytes expire even when a run is pinned or needs reconciliation; those conditions require independent safety receipts, never report-content copies.
+Explicit report purge deletes HTML projections and leaves only bounded opaque tombstones/exclusions.
+Reports are not included in backups by these services.
+
+Inbox content has monotonically increasing revisions and per-owner maximum read-through markers.
+Listing, preloading, SSE delivery and ordinary detail fetch never acknowledge.
+After successful presentation, the adapter explicitly calls `acknowledge` with the revision actually shown and the journal expected revision.
+A delayed N acknowledgment cannot mark N+1 read or regress a later marker.
+Attention and outcome are independent: acknowledging a blocked/uncertain item does not resolve it, dispatch a retry or change effect/learning state.
+Content and acknowledgment blobs include their inbox identity, preventing shared-digest purge of an unrelated item with identical text/markers.
+Routine physical inbox/diagnostic retention respects trusted pins/unresolved-safety holds; explicit privacy purge overrides content holds, leaving coordinator safety receipts untouched.
+Expired diagnostic bodies are not exposed through ordinary listing even while retained for an explicit hold.
+
+== Unit generation
+
+`ServiceInstaller.Request` requires existing absolute normalized launcher, inherited configuration and Bestie home/overlay paths and rejects symlink aliases and control characters.
+`bestie service generate --native-executable <absolute-path>` renders a preview bundle as JSON using the selected Bestie home and inherited configuration.
+For a JVM preview, pass `--java-executable <absolute-path> --fat-jar <absolute-path>` instead.
+No timer is rendered unless `--learning-interval-seconds <seconds>` is explicitly supplied.
+The generated commands are namespaced `bestie serve` and `bestie learn`; rendering a unit does not establish that those runtime commands are qualified or enabled in the selected artifact.
+Choose either an absolute native executable or explicit absolute Java executable plus Fusion fat JAR.
+Java units invoke the JAR's existing Fusion launcher, not a new Bestie main class.
+Generated argv/specifiers use systemd escaping, not shell quoting; path percent signs and ExecStart dollar signs are escaped separately.
+Units contain configuration paths, not resolved provider keys, prompts or secret environment values.
+The optional learning timer is generated only when an explicit bounded interval is supplied; automations remain coordinator scheduled.
+
+Generation writes no unit, manifest or activation state.
+The parent installation command must separately validate owned-unit/manifest identity, refuse unrelated files and unsafe symlinks, back up owned replacements, and support explicit dry-run before any actual installation.
+Requested activation/readiness, graceful draining, uncertain-worker-safe uninstall and persistent user-manager qualification belong to parent/coordinator lifecycle integration and are not implemented by this pure generator.
+No systemd user service, timer, lingering or paid work was activated to test these packages.
+
+== Requirement-to-test handoff
+
+[cols="2,3,2",options="header"]
+|===
+| Contract | Fixture | Qualification
+| Bounded fail-closed static publication and secret handling | `StaticReportSanitizerTest` | 67 dependency-free sanitizer cases passed in the recorded 2026-11-29 focused Maven run, including bounded raster decoding, adversarial markup and secret checks. This is not complete HTML5 preservation or browser/native qualification.
+| Immutable publication, journal authority, idempotency and purge projections | `ReportServiceTest` | Executed, including committed-publication/projection failure and interrupted copy deletion recovery.
+| Completed purge excludes and removes restored journal blobs | `BestieJournalTest` | Executed, including deletion namespace failure and retry; not physical power-loss qualification.
+| Access-time expiry and restart/rollback non-resurrection | `ReportServiceTest`, `ReportHttpServiceTest` | Executed with injected deterministic clocks.
+| Attempt-scoped output, shared reservation boundaries and revocation | `ReportOutputServiceTest` | Executed with deterministic ledger adapters; joined coordinator ledger/mount qualification pending.
+| Private filesystem containment and unsafe-link refusal | `PrivateArtifactsTest` | Executed on local POSIX Linux; direct worker-written files unsupported.
+| Authenticated real loopback HTTP, isolation headers, readiness and conflict handling | `ReportHttpServiceTest` | Executed model-free with actual shared HTTP transport; production pairing adapter integration pending.
+| Revision-specific owner acknowledgment independent of attention/outcome | `InboxServiceTest` | Executed, including identical-content purge isolation.
+| Explicit durable coordinator-result delivery, CAS contention, lost-response restart and non-resurrection | `BestieRunDeliveryTest` | Includes shortened-policy expiry before unchanged/changed replay, rollback and journal restart; no worker/provider replay or implicit tick delivery.
+| Sanitized diagnostic bounds, retention holds and privacy purge | `DiagnosticServiceTest` | Executed with synthetic credentials and no provider calls.
+| Explicit systemd rendering, path/argv safety and no installation | `ServiceInstallerTest` | Executed as pure generation; systemd/native activation qualification pending.
+| Browser iframe isolation and app-controlled cache invalidation | Parent shared viewer tests | Pending; Java header/sanitizer tests are not browser proof.
+| Power-loss ordering, journal generations, receipt compaction and worker termination | Coordinator/journal tests | Coordinator-owned; no claim from artifact process tests.
+|===
+
+The focused suites can run without compiling unrelated concurrently edited packages by compiling these three packages and the existing journal/retention classes with the installed module classpath and Fusion processor, then executing their JUnit packages in an isolated temporary output directory.
+A full module build remains a separate integration check and must not use concurrent clean builds.

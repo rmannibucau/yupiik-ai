@@ -64,6 +64,17 @@ public class DiffRenderer {
         return render(diff, width, palette, DiffViewMode.AUTO, null, null);
     }
 
+    /** Renders replacement content using addition styling, without inventing a patch or previous file. */
+    public List<Line> renderReplacement(
+            final String content,
+            final int width,
+            final Palette palette,
+            final DiffViewMode mode,
+            final SyntaxHighlighter highlighter,
+            final String language) {
+        return render(DiffPatch.replacement(content), width, palette, mode, highlighter, language);
+    }
+
     /**
      * Renders pre-wrapped rows. The supplied highlighter carries the active token theme; null
      * uses palette text only. A mono palette suppresses all colors, including token colors.
@@ -77,11 +88,20 @@ public class DiffRenderer {
             final DiffViewMode mode,
             final SyntaxHighlighter highlighter,
             final String language) {
+        return render(DiffPatch.parse(diff), width, palette, mode, highlighter, language);
+    }
+
+    private List<Line> render(
+            final DiffPatch.Document document,
+            final int width,
+            final Palette palette,
+            final DiffViewMode mode,
+            final SyntaxHighlighter highlighter,
+            final String language) {
         if (width <= 0) {
             return List.of();
         }
         final var available = Math.min(width, MAX_WIDTH);
-        final var document = DiffPatch.parse(diff);
         final var rows = document.rows();
         final var digits = rows.stream()
                 .mapToInt(row -> Math.max(

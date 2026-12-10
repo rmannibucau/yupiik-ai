@@ -17,22 +17,16 @@ package io.yupiik.ia.agent.acp;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.yupiik.ai.acp.protocol.AcpProtocolModule;
-import io.yupiik.ai.mcp.protocol.McpProtocolModule;
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
 import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.container.FusionListener;
-import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.main.CliLauncher;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.fusion.json.internal.JsonMapperImpl;
-import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
-import io.yupiik.ia.agent.core.YcaCoreModule;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent.CompactionPass;
 import io.yupiik.ia.agent.core.agent.AgentEvent.ToolFilesChanged;
@@ -44,6 +38,7 @@ import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.context.CompactionCoordinator;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.CodexLoginService;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -71,9 +66,10 @@ import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.tools.builtin.EditFileTool;
 import io.yupiik.ia.agent.core.tools.builtin.WriteFileTool;
-import io.yupiik.llm.client.codex.CodexModule;
 import io.yupiik.llm.client.codex.model.CodexTokenStore;
 import java.io.*;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.Type;
 import java.net.URI;
 import java.net.http.*;
@@ -85,7 +81,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -123,21 +118,7 @@ class AcpOwnedWorkIntegrationTest {
 
     private final class Fixture implements AutoCloseable {
         // Login uses real durable credential serialization, not just ACP/core protocol codecs.
-        private final JsonMapper mapper = new JsonMapperImpl(
-                Stream.<FusionModule>of(
-                                new McpProtocolModule(),
-                                new AcpProtocolModule(),
-                                new AcpModule(),
-                                new YcaCoreModule(),
-                                new CodexModule())
-                        .flatMap(FusionModule::beans)
-                        .filter(bean -> (bean.type() instanceof Class<?> type && JsonCodec.class.isAssignableFrom(type))
-                                || (bean.type() instanceof java.lang.reflect.ParameterizedType parameterizedType
-                                        && parameterizedType.getRawType() instanceof Class<?> raw
-                                        && JsonCodec.class.isAssignableFrom(raw)))
-                        .<JsonCodec<?>>map(bean -> (JsonCodec<?>) bean.create(null, new ArrayList<>()))
-                        .toList(),
-                key -> Optional.empty());
+        private final JsonMapper mapper = CodecsTest.mapper();
         private final OptionTestSupport support;
         private final InMemorySessionStore store = new InMemorySessionStore(Clock.systemUTC());
         private final AtomicReference<ShellRegistry> eventTarget = new AtomicReference<>();
@@ -199,219 +180,230 @@ class AcpOwnedWorkIntegrationTest {
                 final Map<String, Object> caps,
                 final ChatSettings selection)
                 throws Exception {
-            eventTarget.set(shells);
-            support = new OptionTestSupport(
-                    configuration,
-                    commandOptions,
-                    mapper,
-                    settings -> CompletableFuture.completedFuture(new ModelsResponse(List.of())));
+            try {
+                eventTarget.set(shells);
+                support = new OptionTestSupport(
+                        configuration,
+                        commandOptions,
+                        mapper,
+                        settings -> CompletableFuture.completedFuture(new ModelsResponse(List.of())));
 
-            login = new CodexLoginService(mapper, http, support.configuration) {
-                @Override
-                public LoginAttempt newAttempt(final LoginRequest request, final LoginListener listener) {
-                    final var attempt = super.newAttempt(request, listener);
-                    loginRequests.add(request);
-                    attempts.add(attempt);
-                    beforeAttemptReturn.accept(attempt);
-                    return attempt;
-                }
-
-                @Override
-                public CodexTokenStore load(final String provider) {
-                    return null; // Never read any existing credentials, even in status/autologin tests.
-                }
-            };
-            final var maven = new MavenRepositoryKnowledgeService() {
-                @Override
-                public IndexRun refreshJob(
-                        final Path cwd,
-                        final String gav,
-                        final Consumer<String> progress,
-                        final Consumer<String> onFinished,
-                        final ChatSettings settings) {
-                    assertNull(onFinished, "completion, not success-only callback, owns the prompt");
-                    runtimes.forEach((id, runtime) -> {
-                        if (cwd.equals(runtime.workdir())) {
-                            Fixture.this.progress.putIfAbsent(id, progress);
-                        }
-                    });
-                    if (discovery != null) {
-                        discovery.await();
+                login = new CodexLoginService(mapper, http, support.configuration) {
+                    @Override
+                    public LoginAttempt newAttempt(final LoginRequest request, final LoginListener listener) {
+                        final var attempt = super.newAttempt(request, listener);
+                        loginRequests.add(request);
+                        attempts.add(attempt);
+                        beforeAttemptReturn.accept(attempt);
+                        return attempt;
                     }
-                    final var work = indexWork;
-                    try {
-                        final var ctor = IndexRun.class.getDeclaredConstructor(
-                                Path.class, int.class, ChatSettings.class, List.class);
-                        ctor.setAccessible(true);
-                        final var run = ctor.newInstance(cwd, 1, settings, List.of("index started"));
-                        jobs.add(run);
-                        final var start = IndexRun.class.getDeclaredMethod(
-                                "start", ExecutorService.class, Supplier.class, Consumer.class);
-                        start.setAccessible(true);
-                        final var started = new CountDownLatch(1);
-                        final Supplier<String> actual = () -> {
-                            started.countDown();
-                            return work.get();
-                        };
-                        start.invoke(run, tasks, actual, null);
-                        if (interruptIndexStartup) {
-                            Thread.currentThread().interrupt();
+
+                    @Override
+                    public CodexTokenStore load(final String provider) {
+                        return null; // Never read any existing credentials, even in status/autologin tests.
+                    }
+                };
+                final var maven = new MavenRepositoryKnowledgeService() {
+                    @Override
+                    public IndexRun refreshJob(
+                            final Path cwd,
+                            final String gav,
+                            final Consumer<String> progress,
+                            final Consumer<String> onFinished,
+                            final ChatSettings settings) {
+                        assertNull(onFinished, "completion, not success-only callback, owns the prompt");
+                        runtimes.forEach((id, runtime) -> {
+                            if (cwd.equals(runtime.workdir())) {
+                                Fixture.this.progress.putIfAbsent(id, progress);
+                            }
+                        });
+                        if (discovery != null) {
+                            discovery.await();
                         }
+                        final var work = indexWork;
                         try {
-                            started.await();
-                        } catch (final InterruptedException interrupted) {
-                            // Work already owns a worker: return its handle even if cancellation races
-                            // startup, so the caller can cancel and drain that exact operation.
-                            Thread.currentThread().interrupt();
-                        }
-                        publishedJobs.add(run);
-                        return run;
-                    } catch (final ReflectiveOperationException failure) {
-                        throw new AssertionError(failure);
-                    }
-                }
-
-                @Override
-                public IndexRun currentIndex(final Path cwd) {
-                    throw new AssertionError("must retain exact returned job, never query latest");
-                }
-            };
-            final var mcp = new McpManager(null, mapper, List.of(), null, null) {
-                @Override
-                public void start() {}
-            };
-            final var base = new ToolRegistry(mcp);
-            final var factory = new SessionRuntimeFactory() {
-                @Override
-                public SessionRuntime create(
-                        final String key,
-                        final String id,
-                        final ToolRegistry registry,
-                        final Path cwd,
-                        final Boolean sandboxOverride) {
-                    final var effective = sessionTools.apply(id, registry);
-                    final var loop = new AgentLoop(cwd, new DisabledSandbox(cwd)) {
-                        private ChatSettings settings = ChatSettings.EMPTY;
-
-                        @Override
-                        public ChatSettings chatSettings() {
-                            return settings;
-                        }
-
-                        @Override
-                        public void updateChatSettings(final ChatSettings next) {
-                            if (acceptSettings.test(next)) {
-                                settings = next;
+                            final var ctor = IndexRun.class.getDeclaredConstructor(
+                                    Path.class, int.class, ChatSettings.class, List.class);
+                            ctor.setAccessible(true);
+                            final var run = ctor.newInstance(cwd, 1, settings, List.of("index started"));
+                            jobs.add(run);
+                            final var start = IndexRun.class.getDeclaredMethod(
+                                    "start", ExecutorService.class, Supplier.class, Consumer.class);
+                            start.setAccessible(true);
+                            final var started = new CountDownLatch(1);
+                            final Supplier<String> actual = () -> {
+                                started.countDown();
+                                return work.get();
+                            };
+                            start.invoke(run, tasks, actual, null);
+                            if (interruptIndexStartup) {
+                                Thread.currentThread().interrupt();
                             }
-                        }
-
-                        @Override
-                        public boolean updateChatSettings(final ChatSettings next, final BooleanSupplier cancelled) {
-                            if (acceptSettings.test(next) && !cancelled.getAsBoolean()) {
-                                settings = next;
-                                return true;
+                            try {
+                                started.await();
+                            } catch (final InterruptedException interrupted) {
+                                // Work already owns a worker: return its handle even if cancellation races
+                                // startup, so the caller can cancel and drain that exact operation.
+                                Thread.currentThread().interrupt();
                             }
-                            return false;
+                            publishedJobs.add(run);
+                            return run;
+                        } catch (final ReflectiveOperationException failure) {
+                            throw new AssertionError(failure);
                         }
-
-                        @Override
-                        public ToolRegistry effectiveToolRegistry() {
-                            return effective;
-                        }
-
-                        @Override
-                        public Set<String> availableToolNames() {
-                            return effective.tools().stream()
-                                    .map(tool -> tool.name())
-                                    .collect(Collectors.toSet());
-                        }
-
-                        @Override
-                        public boolean forceExtractNow(final List<Message> messages, final ChatSettings settings) {
-                            return false;
-                        }
-
-                        @Override
-                        public boolean iterationLimitReached() {
-                            return false;
-                        }
-
-                        @Override
-                        public void refreshUsage() {}
-
-                        @Override
-                        public void close() {
-                            beforeDispose.accept(id);
-                            disposals.incrementAndGet();
-                            disposed.add(id);
-                        }
-                    };
-                    final var runtime = new SessionRuntime(
-                            loop,
-                            new PermissionService(support.configuration, cwd),
-                            new UserFeedbackService(),
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            cwd,
-                            new DisabledSandbox(cwd));
-                    runtimes.put(id, runtime);
-                    return runtime;
-                }
-            };
-            final var turns = new TurnRunner(null, null, null) {
-                @Override
-                public CompletionStage<Boolean> submit(final TurnRequest request) {
-                    return turnWork.apply(request);
-                }
-            };
-            // AcpServer intentionally selects core command sets by package, so use a real MaintainCommands set.
-            final var maintain = new MaintainCommands(null, mcp, maven);
-            final var config = new ConfigCommands(null, support.chat, support.providers, null, null, null, null);
-            final var server = new AcpServer(
-                    mapper,
-                    factory,
-                    new SessionLifecycle(store),
-                    shells,
-                    store,
-                    turns,
-                    base,
-                    mcp,
-                    support.options,
-                    null,
-                    new SecretNames(support.configuration),
-                    List.of(config, maintain, new InspectCommands(null, null), new CodexLoginCommands(login)),
-                    null,
-                    login,
-                    maven,
-                    support.providers,
-                    support.configuration,
-                    new PlanFileService(store),
-                    new PlanTodoSeeder(store),
-                    support.commandOptions);
-            writer = new PrintWriter(new PipedOutputStream(input), true);
-            final var stream = new PrintStream(OutputStream.nullOutputStream()) {
-                @Override
-                public void println(final String line) {
-                    if (failOutputWhen != null && line.contains(failOutputWhen)) {
-                        throw new IllegalStateException("provider-password-secret");
                     }
-                    all.add(line);
-                    output.add(object(mapper.fromString(Object.class, line)));
-                }
-            };
-            Thread.ofVirtual().start(() -> {
+
+                    @Override
+                    public IndexRun currentIndex(final Path cwd) {
+                        throw new AssertionError("must retain exact returned job, never query latest");
+                    }
+                };
+                final var mcp = new McpManager(null, mapper, List.of(), null, null) {
+                    @Override
+                    public void start() {}
+                };
+                final var base = new ToolRegistry(mcp);
+                final var factory = new SessionRuntimeFactory() {
+                    @Override
+                    public SessionRuntime create(
+                            final String key,
+                            final String id,
+                            final ToolRegistry registry,
+                            final Path cwd,
+                            final Boolean sandboxOverride) {
+                        final var effective = sessionTools.apply(id, registry);
+                        final var loop = new AgentLoop(cwd, new DisabledSandbox(cwd)) {
+                            private ChatSettings settings = ChatSettings.EMPTY;
+
+                            @Override
+                            public ChatSettings chatSettings() {
+                                return settings;
+                            }
+
+                            @Override
+                            public void updateChatSettings(final ChatSettings next) {
+                                if (acceptSettings.test(next)) {
+                                    settings = next;
+                                }
+                            }
+
+                            @Override
+                            public boolean updateChatSettings(
+                                    final ChatSettings next, final BooleanSupplier cancelled) {
+                                if (acceptSettings.test(next) && !cancelled.getAsBoolean()) {
+                                    settings = next;
+                                    return true;
+                                }
+                                return false;
+                            }
+
+                            @Override
+                            public ToolRegistry effectiveToolRegistry() {
+                                return effective;
+                            }
+
+                            @Override
+                            public Set<String> availableToolNames() {
+                                return effective.tools().stream()
+                                        .map(tool -> tool.name())
+                                        .collect(Collectors.toSet());
+                            }
+
+                            @Override
+                            public boolean forceExtractNow(final List<Message> messages, final ChatSettings settings) {
+                                return false;
+                            }
+
+                            @Override
+                            public boolean iterationLimitReached() {
+                                return false;
+                            }
+
+                            @Override
+                            public void refreshUsage() {}
+
+                            @Override
+                            public void close() {
+                                beforeDispose.accept(id);
+                                disposals.incrementAndGet();
+                                disposed.add(id);
+                            }
+                        };
+                        final var runtime = new SessionRuntime(
+                                loop,
+                                new PermissionService(support.configuration, cwd),
+                                new UserFeedbackService(),
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                cwd,
+                                new DisabledSandbox(cwd));
+                        runtimes.put(id, runtime);
+                        return runtime;
+                    }
+                };
+                final var turns = new TurnRunner(null, null, null) {
+                    @Override
+                    public CompletionStage<Boolean> submit(final TurnRequest request) {
+                        return turnWork.apply(request);
+                    }
+                };
+                // AcpServer intentionally selects core command sets by package, so use a real MaintainCommands set.
+                final var maintain = new MaintainCommands(null, mcp, maven);
+                final var config = new ConfigCommands(null, support.chat, support.providers, null, null, null, null);
+                final var server = new AcpServer(
+                        mapper,
+                        factory,
+                        new SessionLifecycle(store),
+                        shells,
+                        store,
+                        turns,
+                        base,
+                        mcp,
+                        support.options,
+                        null,
+                        new SecretNames(support.configuration),
+                        List.of(config, maintain, new InspectCommands(null, null), new CodexLoginCommands(login)),
+                        null,
+                        login,
+                        maven,
+                        support.providers,
+                        support.configuration,
+                        new PlanFileService(store),
+                        new PlanTodoSeeder(store),
+                        support.commandOptions,
+                        new Stderr(new PrintStream(OutputStream.nullOutputStream())));
+                writer = new PrintWriter(new PipedOutputStream(input), true);
+                final var stream = new PrintStream(OutputStream.nullOutputStream()) {
+                    @Override
+                    public void println(final String line) {
+                        if (failOutputWhen != null && line.contains(failOutputWhen)) {
+                            throw new IllegalStateException("provider-password-secret");
+                        }
+                        all.add(line);
+                        output.add(object(mapper.fromString(Object.class, line)));
+                    }
+                };
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        server.run(input, stream, selection);
+                        done.complete(null);
+                    } catch (final Throwable failure) {
+                        done.completeExceptionally(failure);
+                    }
+                });
+                send("init", "initialize", Map.of("protocolVersion", 1, "clientCapabilities", caps));
+                initialized = object(response("init").get("result"));
+            } catch (final Exception | Error failure) {
                 try {
-                    server.run(input, stream, selection);
-                    done.complete(null);
-                } catch (final Throwable failure) {
-                    done.completeExceptionally(failure);
+                    close();
+                } catch (final Throwable cleanup) {
+                    failure.addSuppressed(cleanup);
                 }
-            });
-            send("init", "initialize", Map.of("protocolVersion", 1, "clientCapabilities", caps));
-            initialized = object(response("init").get("result"));
+                throw failure;
+            }
         }
 
         private String create(final Path root) throws Exception {
@@ -507,16 +499,23 @@ class AcpOwnedWorkIntegrationTest {
 
         @Override
         public void close() throws Exception {
-            writer.close();
-            done.get(5, TimeUnit.SECONDS);
-            tasks.shutdownNow();
-            assertTrue(tasks.awaitTermination(5, TimeUnit.SECONDS));
-            assertEquals(0, http.closes.get());
-            http.close();
-            delegate.close();
-            support.close();
-            bus.close();
-            mapper.close();
+            final AutoCloseable stopTasks = () -> {
+                tasks.shutdownNow();
+                assertTrue(tasks.awaitTermination(5, TimeUnit.SECONDS));
+            };
+            try (mapper;
+                    bus;
+                    support;
+                    delegate;
+                    http;
+                    input;
+                    stopTasks) {
+                if (writer != null) {
+                    writer.close();
+                    done.get(5, TimeUnit.SECONDS);
+                }
+                assertEquals(0, http.closes.get());
+            }
         }
     }
 
@@ -1202,7 +1201,8 @@ class AcpOwnedWorkIntegrationTest {
                             f.support.providers,
                             f.support.chat,
                             f.login,
-                            f.tasks);
+                            f.tasks,
+                            new Stderr(new PrintStream(OutputStream.nullOutputStream())));
                     final var protocolBeforeLogin = f.allOutput();
                     command.run(); // null server and stdio make accidental ACP startup fail this test.
                     assertEquals(

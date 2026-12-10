@@ -17,13 +17,9 @@ package io.yupiik.ia.agent.tui.prompt;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.yupiik.ia.agent.core.wiring.HackStdIo;
-import java.io.PrintStream;
 import org.jline.terminal.Terminal;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
+import org.jline.terminal.TerminalBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -39,40 +35,12 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_OUT)
 @ResourceLock(Resources.SYSTEM_ERR)
 class JLineProducerTest {
-    private PrintStream originalOut;
-    private PrintStream originalErr;
-
-    @BeforeEach
-    void capture() {
-        originalOut = System.out;
-        originalErr = System.err;
-    }
-
-    @AfterEach
-    void restore() {
-        System.setOut(originalOut);
-        System.setErr(originalErr);
-    }
-
-    @Test
-    void hijackedRuntimeStillKeepsTheSystemTerminal() throws Exception {
-        final var stdio = new HackStdIo();
-        try {
-            stdio.install();
-            assertTrue(stdio.installed(), "the runtime must have taken the streams over");
-            try (final var terminal = new JLineProducer().terminal(stdio)) {
-                assertSystemTerminal(terminal);
-            }
-        } finally {
-            stdio.uninstall();
-        }
-    }
-
     @Test
     void untouchedRuntimeKeepsTheSystemTerminal() throws Exception {
-        try (final var terminal = new JLineProducer().terminal(new HackStdIo())) {
+        try (final var terminal = new JLineProducer().terminal()) {
             assertNotNull(terminal, "a terminal must always be produced");
             assertNotNull(terminal.getSize(), "a size must always be exposed");
+            assertSystemTerminal(terminal);
         }
     }
 

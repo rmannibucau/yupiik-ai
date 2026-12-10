@@ -25,7 +25,8 @@ public record SandboxNetworkConfiguration(
                 defaultValue = "java.util.List.of(\"repo.maven.apache.org:443\", \"registry.npmjs.org:443\","
                         + " \"services.gradle.org:443\", \"plugins.gradle.org:443\", \"registry-1.docker.io:443\","
                         + " \"auth.docker.io:443\", \"production.cloudfront.docker.com:443\")",
-                documentation = "Allowed network destinations as exact hostname:port entries. No implicit wildcard or"
-                        + " additional ports. Private, loopback and link-local IP destinations remain forbidden,"
-                        + " including resolved addresses and redirects.")
+                documentation =
+                        "Exact `hostname:port` pairs sandboxed commands can reach. Defaults cover common package repositories. Listing "
+                                + "one port does not allow others, and wildcards are not supported. Private, loopback, and link-local addresses "
+                                + "remain blocked, including after DNS lookup or redirects.")
         List<String> allowedDomains) {}

@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -87,7 +87,7 @@ class NotificationsConfigurationTest {
 
     @Test
     void jsonDefaultsAndRoundTrip() {
-        try (final var json = JsonMappers.create(key -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(key -> Optional.empty())) {
             for (final var source : List.of(
                     "{}",
                     "{\"on\":null}",

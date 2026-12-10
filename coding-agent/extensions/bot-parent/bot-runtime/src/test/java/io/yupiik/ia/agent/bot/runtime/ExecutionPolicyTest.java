@@ -25,8 +25,8 @@ import org.junit.jupiter.api.Test;
 class ExecutionPolicyTest {
     @Test
     void labelsDependOnExplicitAuthorityNotRuntimePrefix() {
-        final var policy = new ExecutionPolicy(
-                "fixture.instance", new ExecutionPolicy.Gateway("fixture.Gateway", Set.of(), Set.of()));
+        final var policy =
+                new ExecutionPolicy("fixture.instance", new ExecutionPolicy.Gateway("provider", Set.of(), Set.of()));
         for (final var name : List.of("yca-example", "yca-slack-example", "unbranded")) {
             assertEquals(
                     List.of(
@@ -44,20 +44,22 @@ class ExecutionPolicyTest {
     @Test
     void gatewayContractIsImmutableValidatedAndDeterministic() {
         final var allowed = new HashSet<>(Set.of("TOKEN_Z", "TOKEN_A"));
-        final var gateway = new ExecutionPolicy.Gateway("fixture.Gateway", allowed, Set.of("TOKEN_A"));
+        final var gateway = new ExecutionPolicy.Gateway("provider", allowed, Set.of("TOKEN_A"));
         allowed.clear();
         assertEquals(Set.of("TOKEN_A", "TOKEN_Z"), gateway.allowedTokens());
         assertThrows(
                 UnsupportedOperationException.class,
                 () -> gateway.allowedTokens().clear());
         assertEquals(
-                new ExecutionPolicy.Gateway("fixture.Gateway", Set.of("TOKEN_A", "TOKEN_Z"), Set.of("TOKEN_A"))
-                        .toString(),
+                new ExecutionPolicy.Gateway("provider", Set.of("TOKEN_A", "TOKEN_Z"), Set.of("TOKEN_A")).toString(),
                 gateway.toString());
         assertThrows(IllegalArgumentException.class, () -> new ExecutionPolicy.Gateway("--main", Set.of(), Set.of()));
+        for (final var mode : List.of("Provider", "provider --check", "fixture.Gateway", "")) {
+            assertThrows(IllegalArgumentException.class, () -> new ExecutionPolicy.Gateway(mode, Set.of(), Set.of()));
+        }
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new ExecutionPolicy.Gateway("fixture.Gateway", Set.of("TOKEN"), Set.of("OTHER")));
+                () -> new ExecutionPolicy.Gateway("provider", Set.of("TOKEN"), Set.of("OTHER")));
         assertThrows(IllegalArgumentException.class, () -> new ExecutionPolicy("invalid|owner", gateway));
     }
 }

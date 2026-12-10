@@ -29,7 +29,9 @@ import io.yupiik.ia.agent.core.permissions.PermissionService;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +48,127 @@ import org.junit.jupiter.api.io.TempDir;
 class SessionSandboxTest {
     @TempDir
     Path root;
+
+    @Test
+    @SuppressWarnings("try") // Explicit early/repeated close verifies the owned lifetime contract.
+    void ordinarySessionsOwnOnlyUniqueLeavesAndBorrowedViewsDoNotCleanThem() throws Exception {
+        final var configuration = ordinaryConfiguration(true);
+        final var base = SessionSandbox.tempDirFor(root);
+        final var project = Files.createDirectory(root.resolve("project"));
+        final var projectFile = Files.writeString(project.resolve("project-file"), "shared");
+        final var outside = Files.createDirectory(root.resolve("outside"));
+        final var outsideFile = Files.writeString(outside.resolve("keep"), "outside");
+        try {
+            try (final var first = SessionSandbox.forSession(
+                            configuration,
+                            root,
+                            project,
+                            permissions(request -> ApprovalGate.Result.DENY),
+                            "../same/id\0");
+                    final var second = SessionSandbox.forSession(
+                            configuration,
+                            root,
+                            project,
+                            permissions(request -> ApprovalGate.Result.DENY),
+                            "../same/id\0")) {
+                assertEquals(base, first.tempDir().getParent());
+                assertEquals(base, second.tempDir().getParent());
+                assertFalse(first.tempDir().equals(second.tempDir()));
+                assertTrue(first.tempDir().getFileName().toString().matches("session-[0-9a-f]{24}-.+"));
+                assertEquals(
+                        PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(first.tempDir()));
+                final var nested = Files.createDirectories(first.tempDir().resolve("nested/deeper"));
+                final var ownedFile = Files.writeString(nested.resolve("file"), "owned");
+                final var siblingFile = Files.writeString(second.tempDir().resolve("keep"), "sibling");
+                Files.createSymbolicLink(nested.resolve("outside"), outside);
+                Files.createSymbolicLink(first.tempDir().resolve("sibling"), second.tempDir());
+                first.requireRead(ownedFile);
+                first.requireWrite(ownedFile);
+                first.requireWrite(projectFile);
+                second.requireWrite(projectFile);
+                assertThrows(SecurityException.class, () -> first.requireRead(siblingFile));
+                assertThrows(SecurityException.class, () -> first.requireWrite(siblingFile));
+                assertThrows(SecurityException.class, () -> first.requireWrite(base.resolve("unowned")));
+                assertThrows(SecurityException.class, () -> first.requireRead(nested.resolve("outside/keep")));
+                final var view = first.approvalView(permissions(request -> ApprovalGate.Result.DENY));
+                assertEquals(first.tempDir(), view.tempDir());
+                view.close();
+                assertTrue(Files.exists(ownedFile));
+                first.checkActive();
+                first.own(() -> assertTrue(Files.exists(ownedFile), "Revoke resources before deleting scratch"));
+                first.close();
+                first.close();
+                assertThrows(IllegalStateException.class, () -> view.requireRead(ownedFile));
+                assertFalse(Files.exists(first.tempDir(), LinkOption.NOFOLLOW_LINKS));
+                assertEquals("sibling", Files.readString(siblingFile));
+                assertEquals("outside", Files.readString(outsideFile));
+                assertEquals("shared", Files.readString(projectFile));
+                assertTrue(Files.isDirectory(base));
+            }
+            try (final var entries = Files.list(base)) {
+                assertEquals(List.of(), entries.toList());
+            }
+        } finally {
+            Files.deleteIfExists(base); // Only this test's now-empty workspace base, never its shared parent.
+        }
+    }
+
+    @Test
+    void ordinaryScratchIsCleanedOnInitializationFailureAndWhenDisabled() throws Exception {
+        final var base = SessionSandbox.tempDirFor(root);
+        try {
+            // A null permission service fails after allocation, before directory initialization.
+            assertThrows(
+                    NullPointerException.class,
+                    () -> SessionSandbox.forSession(ordinaryConfiguration(true), root, root, null, "failed"));
+            try (final var entries = Files.list(base)) {
+                assertEquals(List.of(), entries.toList());
+            }
+            final Path scratch;
+            try (final var sandbox = SessionSandbox.forSession(
+                    ordinaryConfiguration(false),
+                    root,
+                    root,
+                    permissions(request -> ApprovalGate.Result.DENY),
+                    "off")) {
+                scratch = sandbox.tempDir();
+                assertTrue(Files.isDirectory(scratch));
+                Files.writeString(scratch.resolve("file"), "temporary");
+            }
+            assertFalse(Files.exists(scratch));
+        } finally {
+            Files.deleteIfExists(base);
+        }
+    }
+
+    @Test
+    void explicitScratchRemainsExternallyOwned() throws Exception {
+        final var scratch = Files.createDirectory(
+                root.resolve("external-scratch"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var keep = Files.writeString(scratch.resolve("keep"), "external");
+        try (final var sandbox = new SessionSandbox(
+                ordinaryConfiguration(true), root, root, permissions(request -> ApprovalGate.Result.DENY), scratch)) {
+            assertEquals(scratch, sandbox.tempDir());
+        }
+        assertEquals("external", Files.readString(keep));
+    }
+
+    private SandboxConfiguration ordinaryConfiguration(final boolean enabled) {
+        return new SandboxConfiguration(
+                enabled,
+                new SandboxHelperConfiguration(""),
+                new SandboxFilesystemConfiguration(
+                        List.of("${projectdir}", "${tempdir}"),
+                        List.of("${projectdir}", "${tempdir}"),
+                        List.of(),
+                        List.of()),
+                new SandboxNetworkConfiguration(List.of()),
+                List.of(),
+                new SandboxMacOsConfiguration(false),
+                new SandboxEnvironmentConfiguration(List.of(), Map.of()),
+                new SandboxUnixConfiguration(List.of()));
+    }
 
     @Nested
     @FusionSupport(modules = ConfigurationTestModule.class)

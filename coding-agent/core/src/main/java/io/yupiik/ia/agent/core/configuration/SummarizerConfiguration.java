@@ -28,34 +28,32 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record SummarizerConfiguration(
         @Property(
                 defaultValue = "0",
-                documentation = "Character cap of a single summarizer input chunk (0 = auto: first combine the "
-                        + "rendered history into one request if its estimated tokens, instructions, prior digest and "
-                        + "focus fit the compact model's usable window with a 20% safety margin and the request's "
-                        + "completion budget reserved as well; otherwise use quarter-window chunks, floored at "
-                        + "minChunkChars). An explicit character cap is never enlarged. A combined request rejected "
-                        + "as too large falls back to the original chunks; when a chunk fails "
-                        + "because the input is too large, the cap is halved (down to the floor) and "
-                        + "compaction retried.")
+                documentation =
+                        "Maximum characters of history per summary request. `0` (default) tries one request if the history, "
+                                + "instructions, prior summary, and focus fit with space for the reply and a 20% safety margin; otherwise it uses "
+                                + "chunks sized to roughly a quarter of the window. Oversized chunks are halved down to `minChunkChars` as "
+                                + "needed.")
         int chunkChars,
 
         @Property(
                 defaultValue = "12000",
-                documentation = "Floor of the auto-derived summarizer chunk cap and of the halving retries: the legacy "
-                        + "fixed 12k-char chunk, now just a configured lower bound, so even small "
-                        + "summarizer models can never receive a chunk below this.")
+                documentation =
+                        "Minimum character limit for automatically sized chunks and retries with smaller chunks. Defaults to 12,000 "
+                                + "characters.")
         int minChunkChars,
 
         @Property(
                 defaultValue = "0",
-                documentation = "Character cap of the rolling digest accumulated across chunks and injected into merge "
-                        + "calls (0 = auto: half the effective chunk cap, so a merge call carries at "
-                        + "most ~1.5x a chunk).")
+                documentation =
+                        "Maximum characters of the running summary included in the next summary request. `0` (default) uses half the "
+                                + "effective chunk limit.")
         int digestChars,
 
         @Property(
                 defaultValue = "2000",
-                documentation = "Character cap applied to each tool output when the history is serialized into the "
-                        + "summarizer input (0 disables the cap).")
+                documentation =
+                        "Maximum characters included per tool result in the summarizer input. Defaults to 2,000. Set to `0` to keep "
+                                + "full results.")
         int toolOutputChars) {
 
     /** Default chunk cap: 0 means auto-derived from the compact model usable window. */

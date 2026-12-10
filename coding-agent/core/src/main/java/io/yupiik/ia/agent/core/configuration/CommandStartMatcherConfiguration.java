@@ -23,13 +23,13 @@ import java.util.List;
 public record CommandStartMatcherConfiguration(
         @Property(
                 documentation =
-                        "Leading tokens a command segment must start with, eg. `[git,status]` or `[java,-version]`."
-                                + " Matching is token based (like opencode arity), so `git diff` does not match `git difftool`.")
+                        "Exact tokens that must start a command segment, such as `[git,status]` or `[java,-version]`. A prefix of a "
+                                + "token does not count: `git diff` does not match `git difftool`.")
         CommandOptionsConfiguration commandStart,
 
         @Property(
                 defaultValue = "java.util.List.of()",
-                documentation = "Option sets rejected even when `commandStart` matches, eg. `[-i]` rejects `sed -i`."
-                        + " Single token entries are matched as a plain token set (long options also match their `=` forms,"
-                        + " so `--output` rejects `--output=out.txt`), multi token entries must appear consecutively.")
+                documentation =
+                        "Option patterns that reject a match. For example, `[-i]` excludes `sed -i`, and `--output` also matches "
+                                + "`--output=out.txt`. Patterns with multiple tokens must appear consecutively. Defaults to no exclusions.")
         List<CommandOptionsConfiguration> excludeOptions) {}

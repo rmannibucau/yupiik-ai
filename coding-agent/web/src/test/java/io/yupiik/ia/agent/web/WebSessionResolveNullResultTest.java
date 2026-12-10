@@ -25,6 +25,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.jsonrpc.impl.JsonRpcMethod;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
@@ -115,6 +116,7 @@ class WebSessionResolveNullResultTest {
 
         final var sessionStore = new SessionStore() {};
         runtimeFactory = new SessionRuntimeFactory(
+                new SubagentDeliveryBus(),
                 null,
                 null,
                 null,
@@ -143,7 +145,7 @@ class WebSessionResolveNullResultTest {
                 configuration,
                 runtimeFactory,
                 new NoopShellRegistry(),
-                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore),
+                new WebSlashCommands(new SlashRegistry() {}, null, sessionStore, null, mapper),
                 new TurnRunner() {},
                 sessionStore,
                 new SessionLifecycle(sessionStore),

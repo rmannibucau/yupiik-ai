@@ -1,0 +1,74 @@
+= Bestie structured TUI editor
+
+== Definition and settings forms
+
+On Tasks, Automations or Settings, choose `SAVE`, then `Structured fields (model-free)`.
+`Advanced JSON import` remains an optional fallback, not the only authoring path.
+The forms use literal text, integer and boolean inputs, fixed schema choices, named entries and lists.
+Select a field to set/edit it or explicitly remove it for inheritance/default behavior.
+Esc at any depth discards the entire draft, including fields already completed in that draft.
+Line prompts and the final proposed command use the transient management pane, not the conversation pane.
+No shared TUI rendering, conversation history or Activity refresh ownership is changed by the editor.
+
+Tasks are manual definitions: saving one does not run it, and `manual` is not an automation trigger type.
+Task forms include persona/agent, project, prompt, mode, execution policy, workspace, scalar input declarations/defaults, model routes, knowledge references, restrictions, limits, continuation, reports, conflicts and delivery fields from the existing schema.
+Automation actions support reminders, learning definitions and referenced or inline agent tasks with typed literal inputs.
+Inline is an editor grouping only; the submitted action uses the schema's existing flat inline fields.
+Neither labels nor literal text that resembles model/system instructions can select an action or grant execution authority.
+
+== Task environment secret references
+
+Under `restrictions`, edit `environment` to add up to 32 named environment bindings.
+Each value must be one whole `${secrets.NAME}` reference, not a literal secret or an interpolated string.
+The reference picker lazily reads authenticated secret-name metadata only when that field is edited; ordinary task navigation does not request the catalog.
+Suggestions are names only, sorted and deduplicated; they do not unlock the vault or authorize a task to use a secret.
+If the catalog is unavailable, an exact reference can still be entered manually, subject to the same backend admission, policy, model, and revision checks.
+Cancelling the picker discards the entire task draft.
+
+== Trigger-specific fields
+
+[cols="1,3",options="header"]
+|===
+|Trigger |Fields
+|`once` |UTC `instant`, for example `2030-01-01T00:00:00Z`.
+|`interval` |UTC `anchor` and positive ISO-8601 `interval`, for example `PT2H`.
+|`daily` |Local `time`, explicit IANA `timezone`, and optional `weekdays` selected from `MON` through `SUN`.
+|`cron` |Numeric five-field `expression` and explicit IANA `timezone`, for example `0 9 * * 1-5` and `Europe/Paris`.
+|===
+
+Changing trigger type discards incompatible trigger fields.
+Calendar validation and prospective next occurrences use the existing `ScheduleCalculator`, not platform cron or a model.
+The preview is calculated from the current application time, bound to the proposed definition and its observed base revisions; it is not activation or a promise that an occurrence will be admitted.
+A past one-shot has no prospective future occurrence; this editor does not turn it into an implicit run-now request.
+
+== Redaction and replacement semantics
+
+The existing management projection conservatively redacts definition strings and some sensitive-key values.
+An editor cannot recover hidden original values from that projection.
+Existing redacted values must therefore be explicitly re-authored or explicitly removed before the structured draft can reach confirmation; placeholders are never silently copied into a saved definition.
+Non-redacted values remain in the draft until explicitly changed or removed.
+This is replacement editing, not a claim that hidden values can be preserved by a partial patch.
+
+Settings follows the existing service contract: SAVE replaces the complete partial overlay, not the effective configuration.
+The structured Settings form starts with an empty owner-authored overlay and exposes Bestie settings sections rather than seeding from redacted effective values.
+WARNING: Omitted overlay overrides are reset, including provider, task and automation overrides; inherited base configuration is not rewritten.
+The form and preview explicitly warn about complete-overlay replacement; use Tasks/Automations for an individual definition change, or the advanced import when a complete overlay outside the typed Bestie settings sections must be authored.
+Saving settings does not reload an existing runtime, activate learning, start report serving, or authorize paid work.
+
+== Review and confirmation
+
+Before applying, the editor displays the exact page, action, target, configuration/observation revision, target revision and submitted data.
+The automation preview additionally shows prospective occurrences for that exact proposed trigger.
+SAVE, DELETE and RESET use a cancel-first confirmation picker: Enter on the initial choice cancels rather than implicitly accepting.
+Only selecting the explicit confirmation for that target and those revisions creates a mutation request.
+A single request identity is shown before mutation, and the existing service checks current ownership, revision and durable idempotency.
+A stale revision or unknown response never automatically retries or invents a replacement request.
+Paid RUN/RESUME/learning actions retain their separate explicit consent and runtime admission checks; saving a definition is not that consent.
+Deleting or resetting a definition does not prove already-running work stopped.
+
+== Focused verification boundary
+
+The editor regression tests go through `BestieTuiContribution` and the real configuration service/management port in isolated temporary homes.
+They cover all supported trigger types, manual task creation, task/schedule edit/removal/reset, literal typed action inputs, complete settings replacement, preview-before-write, cancel-first confirmation, nested cancellation, stale revisions, receipt replay, redaction, hostile model-looking values and transient prompt/preview isolation.
+Prior full-screen management navigation and polling/conversation-isolation regressions are run alongside these tests.
+This focused editor qualification does not claim complete release-matrix, browser editor, native artifact, provider, billing-route or full A-F qualification.

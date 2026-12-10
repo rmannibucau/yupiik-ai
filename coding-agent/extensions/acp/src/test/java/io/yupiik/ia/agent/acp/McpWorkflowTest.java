@@ -36,6 +36,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -77,7 +78,7 @@ class McpWorkflowTest {
                         assertEquals("low".equals(variant) ? "low" : "high", request.get("reasoning_effort"));
                         @SuppressWarnings("unchecked")
                         final var messages = (List<Map<String, Object>>) request.get("messages");
-                        final var last = messages.getLast();
+                        final var last = lastConversationMessage(messages);
                         final String delta;
                         final String finish;
                         if ("tool".equals(last.get("role"))) {
@@ -462,6 +463,49 @@ class McpWorkflowTest {
                 }
             }
         }
+    }
+
+    @Test
+    void toolResultFollowedBySessionStateRemainsLastConversationMessage() {
+        final Map<String, Object> tool = Map.of("role", "tool", "content", "MCP_OK");
+        final Map<String, Object> state =
+                Map.of("role", "user", "content", "<session-state>\nMode: BUILD\n</session-state>");
+        assertSame(tool, lastConversationMessage(List.of(tool, state)));
+    }
+
+    @Test
+    void genuineLaterUserPromptTakesPrecedenceOverOldToolResult() {
+        final Map<String, Object> tool = Map.of("role", "tool", "content", "MCP_OK");
+        final Map<String, Object> user = Map.of("role", "user", "content", "Use it again");
+        final Map<String, Object> state =
+                Map.of("role", "user", "content", "<session-state>\nMode: BUILD\n</session-state>");
+        assertSame(user, lastConversationMessage(List.of(tool, state, user, state)));
+    }
+
+    @Test
+    void messagesWithoutFrameworkSessionStateAreUnchanged() {
+        final Map<String, Object> tool = Map.of("role", "tool", "content", "MCP_OK");
+        final List<Map<String, Object>> messages = List.of(
+                tool,
+                Map.of("role", "user", "content", "Use it again"),
+                Map.of("role", "assistant", "content", "<session-state>not user metadata</session-state>"),
+                Map.of("role", "tool", "content", "<session-state>not user metadata</session-state>"),
+                Map.of("role", "user", "content", "Explain <session-state>this</session-state>"),
+                Map.of("role", "user", "content", "<session-state>this</session-state> and continue"),
+                Map.of("role", "user", "content", List.of(Map.of("type", "text", "text", "Use it again"))));
+        for (final var message : messages) {
+            assertSame(message, lastConversationMessage(List.of(tool, message)));
+        }
+    }
+
+    private Map<String, Object> lastConversationMessage(final List<Map<String, Object>> messages) {
+        return messages.reversed().stream()
+                .filter(message -> !("user".equals(message.get("role"))
+                        && message.get("content") instanceof String content
+                        && content.startsWith("<session-state>")
+                        && content.endsWith("</session-state>")))
+                .findFirst()
+                .orElseThrow();
     }
 
     private void send(

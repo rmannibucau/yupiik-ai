@@ -16,6 +16,8 @@
 package io.yupiik.ia.agent.core.shell;
 
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import java.nio.file.Path;
+import java.util.function.Consumer;
 
 /**
  * Presentation side of a shell: the only channel commands and actions use to
@@ -25,6 +27,14 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
  * only display what they are given or what shared state exposes.
  */
 public interface ShellFrontend {
+    /** Binds an owner lifetime, not a turn. Retain this sink until unregistration. */
+    default Consumer<AgentEvent> bindSession(final String sessionId) {
+        return this::onEvent;
+    }
+
+    /** Releases display ordering state when its owning shell is unregistered. */
+    default void disposeSession(final String sessionId) {}
+
     /** Transient one-line progress/status update (status bar or inline line). */
     void status(String message);
 
@@ -89,6 +99,16 @@ public interface ShellFrontend {
      * @param url the URL to open.
      */
     default void openExternalUrl(final String url) {}
+
+    /** Whether this frontend can explicitly deliver an isolated HTML preview. */
+    default boolean supportsHtmlPreview() {
+        return false;
+    }
+
+    /** Displays already-written HTML; web frontends transport contents, not a server file URI. */
+    default void renderHtmlPreview(final Path file, final String html) {
+        throw new UnsupportedOperationException("HTML previews are not supported by this frontend");
+    }
 
     /**
      * Renders a streamed agent event. The default routes the generic channels

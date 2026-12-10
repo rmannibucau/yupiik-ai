@@ -35,9 +35,17 @@ final class ParserJars {
     private ParserJars() {}
 
     /** Returns a {@code classResource} seam reading {@code ParserClassSet.CLASSES} from the repo's compiled classes. */
-    static Function<String, InputStream> classResource(final Path coreClasses, final Path cgiClasses) {
+    static Function<String, InputStream> classResource(
+            final Path coreClasses, final Path cgiClasses, final Path ioClasses) {
         return path -> {
-            final Path base = path.startsWith("io/yupiik/codegraph/") ? cgiClasses : coreClasses;
+            final Path base;
+            if (path.startsWith("io/yupiik/codegraph/")) {
+                base = cgiClasses;
+            } else if (path.startsWith("io/yupiik/ia/agent/core/io/")) {
+                base = ioClasses;
+            } else {
+                base = coreClasses;
+            }
             final var file = base.resolve(path);
             if (!Files.isRegularFile(file)) {
                 throw new UncheckedIOException(new IOException("Missing compiled class " + path + " under " + base

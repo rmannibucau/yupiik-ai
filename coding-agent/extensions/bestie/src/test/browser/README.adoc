@@ -1,0 +1,76 @@
+= Bestie browser verification
+
+== Stable entry points
+
+`FirefoxBrowserQualificationTest.realFirefoxPackagedManagementAndViewer` is the opt-in packaged-UI browser test.
+It uses `firefox-qualification.mjs`, rather than a generated copy of the scenario.
+`browser-resource-cleanup.mjs` owns bounded cleanup of the browser harness's WebSocket, direct browser process, local HTTP server, profile and input reader.
+`browser-qualification-result.mjs` publishes one result only after cleanup settles, including concurrent watchdog/finally calls.
+Neither helper starts a browser on import.
+
+The focused `BrowserResourceCleanupTest` and `BrowserQualificationResultTest` JUnit classes exercise these actual modules without Firefox, providers or external network access.
+They require Node on `PATH`, or an explicit `-Dbestie.browser.node=/absolute/path/to/node`.
+For tooling-only changes, run these tests and syntax-check the modules; do not rebuild all application or native artifacts solely to regenerate verification bookkeeping.
+
+[source,shell]
+----
+mvn -o -pl coding-agent/extensions/bestie -Dskip.frontend=true -Dmaven.build.cache.enabled=false -Dtest=BrowserResourceCleanupTest,BrowserQualificationResultTest test
+node --check coding-agent/extensions/bestie/src/test/browser/firefox-qualification.mjs
+----
+
+== Result contract
+
+Each explicit browser attempt writes a fresh private `target/firefox-qualification-*/result.json`; result publication refuses to overwrite an existing file.
+Schema 2 separates `functionality` from `cleanup.status`.
+The existing top-level `status` can be `passed` only when the functional assertions and owned-resource cleanup both pass.
+A functional pass with failed or unknown cleanup remains an overall failure, and a cleanup pass does not turn incomplete functional assertions into success.
+Cleanup failures contain fixed stage labels, not exception messages or credentials.
+Result-writing failure remains failure and is not retried.
+
+IMPORTANT: `containment=not-attested-by-browser-harness` is not a containment pass.
+For qualification requiring containment, an external runner must independently establish the required isolation, original owned identity/wait and namespace-closure evidence.
+Direct browser-process exit and profile removal do not prove global process absence or network/IPC namespace destruction.
+The checked-in harness does not replace or silently weaken those external requirements.
+
+Cleanup has one ten-second absolute budget, including at most five seconds for graceful browser shutdown.
+Forced termination is attempted when needed, but an unconfirmed death or exhausted cleanup budget cannot pass.
+Independent cleanup steps are still attempted after another step fails.
+The existing functional watchdog and Java harness wait remain separate finite bounds.
+
+== Secrets browser journey
+
+The checked-in `secrets-browser-main.mjs` private transport and `secrets-browser-scenario.mjs` scenario retain the reviewed thirteen-check journey.
+`JavaSecretsBrowserJourney` owns fixture acquisition, three ordered private controls, child waiting and bounded cleanup.
+`SecretsBrowserFixture` uses actual management/vault services and a fresh container generation for persistence reopening; it does not dispatch a model or start a task.
+The task-reference scenario edits and cancels a real configuration draft without applying it.
+`SecretsBrowserQualificationTest.secrets13BrowserJourney` is the method-only opt-in JUnit entrypoint for this existing journey; see link:../secrets-browser-qualification.adoc[required inputs and invocation].
+Without the explicit opt-in, its input, command and verdict regressions run without activating the browser.
+
+The Java entry accepts six arguments: private parent, packaged UI JAR, absolute Node executable, absolute `secrets-browser-main.mjs` path, absolute Firefox executable, and the expected lowercase SHA-256 of that JAR.
+The digest is mandatory input from the independently qualified artifact inventory, never learned from the JAR by the fixture.
+The fixture validates the digest before application startup; a new build does not require editing a hard-coded fixture digest.
+Secrets and pairing data travel only through the private child stdin pipe, not these arguments or environment variables.
+Only fixed result labels may leave the transport.
+
+IMPORTANT: Do not run this entry on the host as a substitute for contained browser qualification.
+A separately reviewed external runner must supply isolation, fresh attempt authority, staged artifact checks, actual waits and positive owned closure, and independently verify fixture/profile removal.
+The checked-in entry does not attest those external properties or replace the consumed historical attempts.
+
+`SecretsBrowserInputsTest` tests malformed input, explicit artifact pinning, acquisition cleanup and sanitized rejection without starting an application, Firefox or a network listener.
+Those tests are not thirteen successful browser checks.
+Fresh-container reopen, name completion and navigation cancellation remain unqualified until an admitted real-browser run passes their actual assertions.
+Fullscreen PTY remains a separate gate.
+
+== Content identity and Git observations
+
+Keep the accepted green build checkpoint and its source/artifact identities as historical evidence.
+Record the exact UI artifact/staged-content identity used for each new browser attempt; a harness-only change is not a new application build qualification.
+Record raw Git-index identity separately from source and staged-content identity.
+Do not treat unexplained index changes as source changes, or infer unchanged source contents from an index-only observation.
+If classification establishes only stat-cache changes, record that limited finding and its unknown writer attribution separately.
+This reporting distinction does not waive an existing raw-index admission requirement or retroactively turn a rejected attempt into a pass.
+Any replacement of an unnecessarily strong admission contract must be explicit, reviewed and tested before a future run.
+
+Retain a concise command, actual exit, result and relevant input digests for every attempt.
+Keep failed attempts and consumed guards unchanged; do not reconstruct a new certification framework or repeatedly run full builds for metadata-only changes.
+Browser functionality, complete Secrets workflows, fullscreen PTY, matching native execution, active service drainage, learning utility and remote publication remain distinct gates.

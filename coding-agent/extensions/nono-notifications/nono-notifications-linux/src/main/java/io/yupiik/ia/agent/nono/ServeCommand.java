@@ -23,6 +23,8 @@ import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.httpserver.jre.JreHttpServer;
 import io.yupiik.fusion.httpserver.jre.JreHttpServerConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.nono.ui.ApprovalUi;
 import io.yupiik.ia.agent.nono.ui.NotifySendApprovalUi;
 import io.yupiik.ia.agent.nono.ui.ZenityApprovalUi;
@@ -39,10 +41,14 @@ import java.util.concurrent.Executors;
 public class ServeCommand implements Runnable {
     private final Conf conf;
     private final JsonMapper mapper;
+    private final Stdout stdout;
+    private final Stderr stderr;
 
-    public ServeCommand(final Conf conf, final JsonMapper mapper) {
+    public ServeCommand(final Conf conf, final JsonMapper mapper, final Stdout stdout, final Stderr stderr) {
         this.conf = conf;
         this.mapper = mapper;
+        this.stdout = stdout;
+        this.stderr = stderr;
     }
 
     @Override
@@ -73,8 +79,9 @@ public class ServeCommand implements Runnable {
                             try {
                                 state.close();
                             } catch (final IOException error) {
-                                System.err.println(
-                                        "Private companion cleanup failed; remove the launch files after stopping the sandbox.");
+                                stderr.stream()
+                                        .println("Private companion cleanup failed; remove the launch files after"
+                                                + " stopping the sandbox.");
                             }
                         },
                         "nono-companion-shutdown");
@@ -82,7 +89,7 @@ public class ServeCommand implements Runnable {
                 try {
                     state.publish(conf.host(), server.port(), conf.timeoutSeconds());
                     // Print only the private directory, never the backend URL or credentials.
-                    System.out.println("Nono approval companion ready; private files in " + state.directory());
+                    stdout.stream().println("Nono approval companion ready; private files in " + state.directory());
                     server.await();
                 } finally {
                     coordinator.close();

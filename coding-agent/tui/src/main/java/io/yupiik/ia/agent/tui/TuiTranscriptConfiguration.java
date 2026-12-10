@@ -23,5 +23,7 @@ public record TuiTranscriptConfiguration(
         @Property(
                 defaultValue = "10000000L",
                 documentation =
-                        "Maximum number of characters kept in the in-memory conversation transcript. When exceeded, the oldest content is truncated from the beginning (hidden thinking/tool blocks stay retained and can be shown back).")
+                        "Maximum characters kept in the terminal UI's in-memory transcript. Defaults to 10,000,000; nonpositive"
+                                + " values use the default. The oldest content is trimmed first. This does not set a limit on saved session"
+                                + " history.")
         long maxHistoryCharacters) {}

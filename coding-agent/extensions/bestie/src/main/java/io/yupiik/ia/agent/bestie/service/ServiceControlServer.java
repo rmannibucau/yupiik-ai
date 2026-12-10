@@ -1,0 +1,318 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.bestie.service;
+
+import static java.util.stream.Collectors.joining;
+
+import io.yupiik.ia.agent.bestie.learning.BestieLearningService;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+/** Activated only after explicit serve acquires the existing worker/controller lifetime identity. */
+public final class ServiceControlServer implements AutoCloseable {
+    private final ServiceAdmissionGate gate;
+    private final Runnable drain;
+    private final BooleanSupplier existingWorkersKnownEmpty;
+    private final OwnershipVerifier ownership;
+    private final Semaphore capacity = new Semaphore(8);
+    private final Set<SocketChannel> clients = ConcurrentHashMap.newKeySet();
+    private final Set<Thread> handlers = ConcurrentHashMap.newKeySet();
+    private final Set<String> requests = ConcurrentHashMap.newKeySet();
+    private ExecutorService io;
+    private ServerSocketChannel server;
+    private String generation;
+    private byte[] key;
+    private Object directoryIdentity;
+    private Object keyIdentity;
+    private Object socketIdentity;
+    private Runnable quiesce;
+    private LearningBatch learning;
+    private volatile boolean closed;
+
+    public ServiceControlServer(
+            final ServiceAdmissionGate gate, final Runnable drain, final BooleanSupplier existingWorkersKnownEmpty) {
+        this(gate, drain, existingWorkersKnownEmpty, () -> {});
+    }
+
+    public ServiceControlServer(
+            final ServiceAdmissionGate gate,
+            final Runnable drain,
+            final BooleanSupplier existingWorkersKnownEmpty,
+            final OwnershipVerifier ownership) {
+        this.gate = java.util.Objects.requireNonNull(gate);
+        this.drain = java.util.Objects.requireNonNull(drain);
+        this.existingWorkersKnownEmpty = java.util.Objects.requireNonNull(existingWorkersKnownEmpty);
+        this.ownership = java.util.Objects.requireNonNull(ownership);
+    }
+
+    @FunctionalInterface
+    public interface OwnershipVerifier {
+        void verify() throws IOException;
+    }
+
+    /** Controller-owned synchronous operation, never an assertion of idle supplied by a peer. */
+    @FunctionalInterface
+    public interface LearningBatch {
+        BestieLearningService.Tick run(BooleanSupplier current) throws IOException;
+    }
+
+    public void start(final String controllerIdentity) {
+        start(controllerIdentity, () -> {});
+    }
+
+    /** The controller joins its iteration before resource closure can be attested. */
+    public void start(final String controllerIdentity, final Runnable quiesce) {
+        start(controllerIdentity, quiesce, current -> new BestieLearningService.Tick(0, 0, List.of("not-configured")));
+    }
+
+    public void start(final String controllerIdentity, final Runnable quiesce, final LearningBatch learning) {
+        if (closed || server != null) {
+            throw new IllegalStateException("Service control already started or closed");
+        }
+        try (final var ignored = gate.exclusive()) {
+            ignored.verify();
+            this.quiesce = java.util.Objects.requireNonNull(quiesce);
+            this.learning = java.util.Objects.requireNonNull(learning);
+            ownership.verify();
+            final var previous = gate.state();
+            generation = controllerIdentity;
+            final var directory = gate.home().resolve("state/service");
+            final var credential = directory.resolve("key");
+            // Only the controller lifetime-lock owner is allowed to replace these private names.
+            if (Files.exists(credential, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                ServiceAdmissionGate.privatePath(credential, false);
+                Files.delete(credential);
+            }
+            key = new byte[32];
+            new SecureRandom().nextBytes(key);
+            Files.createFile(
+                    credential, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            Files.write(credential, key, StandardOpenOption.WRITE);
+            final var socket = directory.resolve("s");
+            if (Files.exists(socket, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                ServiceAdmissionGate.privatePath(socket, false);
+                Files.delete(socket);
+            }
+            server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+            server.bind(UnixDomainSocketAddress.of(socket));
+            Files.setPosixFilePermissions(socket, PosixFilePermissions.fromString("rw-------"));
+            directoryIdentity =
+                    ServiceAdmissionGate.privatePath(directory, true).fileKey();
+            keyIdentity = ServiceAdmissionGate.privatePath(credential, false).fileKey();
+            socketIdentity = ServiceAdmissionGate.privatePath(socket, false).fileKey();
+            gate.publish(generation, previous.fenced(), previous.request(), false);
+            io = Executors.newVirtualThreadPerTaskExecutor();
+            io.submit(this::accept);
+        } catch (final IOException | RuntimeException failure) {
+            close();
+            throw new IllegalStateException("Private service control activation failed", failure);
+        }
+    }
+
+    private void accept() {
+        try {
+            while (!closed) {
+                final var channel = server.accept();
+                if (!capacity.tryAcquire()) {
+                    channel.close();
+                    continue;
+                }
+                clients.add(channel);
+                try {
+                    io.submit(() -> serve(channel));
+                } catch (final java.util.concurrent.RejectedExecutionException stopping) {
+                    clients.remove(channel);
+                    capacity.release();
+                    channel.close();
+                }
+            }
+        } catch (final IOException stopped) {
+            // Lost contact is UNKNOWN, never a drain receipt.
+        }
+    }
+
+    private void serve(final SocketChannel channel) {
+        handlers.add(Thread.currentThread());
+        try (channel) {
+            final var wire = new ServiceControlChannel(channel);
+            verifySource();
+            final var before = gate.state();
+            if (!generation.equals(before.generation())) {
+                return;
+            }
+            final var challenge = ServiceControlChannel.nonce();
+            wire.write(key, challenge + ":" + generation + ":" + before.revision());
+            final var request = wire.read(key).split(":", -1);
+            if (request.length != 6
+                    || !challenge.equals(request[0])
+                    || !generation.equals(request[1])
+                    || !Long.toString(before.revision()).equals(request[2])
+                    || !request[3].matches("[a-f0-9]{64}")
+                    || !request[4].matches("[a-f0-9]{64}")
+                    || requests.size() >= 4096
+                    || !requests.add(request[3])) {
+                return;
+            }
+            final ServiceAdmissionGate.State response;
+            BestieLearningService.Tick result = null;
+            final var operation = ServiceControlChannel.Operation.fromWire(request[5]);
+            if (operation == ServiceControlChannel.Operation.DRAIN) {
+                wire.awaitDrain();
+                try (final var ignored = gate.tryExclusive()) {
+                    ignored.verify();
+                    verifySource();
+                    final var current = gate.state();
+                    if (!current.equals(before)) {
+                        return;
+                    }
+                    gate.publish(generation, true, request[3], false);
+                }
+                // Do not hold OS exclusion while waiting on runtime lifecycle locks or cancellation.
+                quiesce.run();
+                drain.run();
+                gate.cancelLocalOwners();
+                try (final var ignored = gate.tryExclusive()) {
+                    ignored.verify();
+                    verifySource();
+                    final var current = gate.state();
+                    if (!generation.equals(current.generation()) || !request[3].equals(current.request())) {
+                        return;
+                    }
+                    final var proven = gate.foregroundClosed()
+                            && existingWorkersKnownEmpty.getAsBoolean()
+                            && gate.workersKnownEmpty();
+                    response = gate.publish(generation, true, request[3], proven);
+                }
+            } else if (operation == ServiceControlChannel.Operation.LEARN) {
+                if (!currentLearningSource(before)) {
+                    return;
+                }
+                wire.awaitLearning();
+                result = learning.run(() -> currentLearningSource(before));
+                if (!currentLearningSource(before)) {
+                    return;
+                }
+                response = gate.state();
+            } else {
+                verifySource();
+                response = gate.state();
+                if (!response.equals(before)) {
+                    return;
+                }
+            }
+            wire.write(
+                    key,
+                    challenge + ":" + generation + ":" + response.revision() + ":" + request[3] + ":"
+                            + request[4] + ":"
+                            + response.fenced() + ":" + response.closed()
+                            + (result == null ? "" : ":" + encodeLearning(result)));
+        } catch (final IOException | RuntimeException unverified) {
+            // No content/credentials or peer-controlled exceptions are logged.
+        } finally {
+            handlers.remove(Thread.currentThread());
+            clients.remove(channel);
+            capacity.release();
+        }
+    }
+
+    private boolean currentLearningSource(final ServiceAdmissionGate.State expected) {
+        try (final var lease = gate.tryExclusive()) {
+            lease.verify();
+            verifySource();
+            return !expected.fenced() && expected.equals(gate.state());
+        } catch (final IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private String encodeLearning(final BestieLearningService.Tick result) {
+        final var encoder = Base64.getUrlEncoder().withoutPadding();
+        final var reasons = result.reasons().stream()
+                .map(reason -> encoder.encodeToString(reason.getBytes(StandardCharsets.UTF_8)))
+                .collect(joining("."));
+        // Keep the existing bounded frame; counts remain exact even for a large source issue list.
+        return result.calls() + ":" + result.reused() + ":"
+                + (reasons.length() <= 1200
+                        ? reasons
+                        : encoder.encodeToString("control-result-reasons-truncated".getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private void verifySource() throws IOException {
+        ownership.verify();
+        final var directory = gate.home().resolve("state/service");
+        if (closed
+                || !directoryIdentity.equals(
+                        ServiceAdmissionGate.privatePath(directory, true).fileKey())
+                || !keyIdentity.equals(ServiceAdmissionGate.privatePath(directory.resolve("key"), false)
+                        .fileKey())
+                || !socketIdentity.equals(ServiceAdmissionGate.privatePath(directory.resolve("s"), false)
+                        .fileKey())
+                || !java.security.MessageDigest.isEqual(key, ServiceControlChannel.key(directory.resolve("key")))) {
+            throw new IOException("Revoked service control source ownership");
+        }
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        IOException failure = null;
+        try {
+            if (server != null) {
+                server.close();
+            }
+        } catch (final IOException unclosed) {
+            failure = unclosed;
+        }
+        for (final var client : clients) {
+            try {
+                client.close();
+            } catch (final IOException unclosed) {
+                if (failure == null) {
+                    failure = unclosed;
+                } else {
+                    failure.addSuppressed(unclosed);
+                }
+            }
+        }
+        if (io != null) {
+            io.shutdownNow();
+            if (handlers.contains(Thread.currentThread())) {
+                throw new IllegalStateException("Service control handler cannot join itself; ownership retained");
+            }
+            try {
+                if (!io.awaitTermination(2, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Service control handlers remain pending; ownership retained");
+                }
+            } catch (final InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Service control join interrupted; ownership retained", interrupted);
+            }
+        }
+        if (failure != null) {
+            throw new UncheckedIOException(failure);
+        }
+        // Names and durable fence/uncertainty survive. A lost listener is not closure evidence.
+    }
+}

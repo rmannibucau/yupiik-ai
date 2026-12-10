@@ -29,11 +29,19 @@ import java.util.List;
  * <p>File mutations are ephemeral, authorized UI data captured at completed mutation boundaries.
  * They are not model-readable output and must not be appended to conversation history. An error
  * can carry mutations when an earlier operation in a multi-file patch completed successfully.</p>
+ *
+ * <p>Synchronous custom completion is separate from application output. It is an owner-trusted per-call
+ * observation, not a generic completion capability: only exact custom adapters can qualify it, and
+ * Bestie additionally requires the controller's durable invocation-bound acceptance.</p>
  */
-public record ToolResult(Status status, String output, List<FileMutation> fileMutations) {
+public record ToolResult(Status status, String output, List<FileMutation> fileMutations, boolean customCompleted) {
 
     public ToolResult {
         fileMutations = List.copyOf(fileMutations);
+    }
+
+    public ToolResult(final Status status, final String output, final List<FileMutation> fileMutations) {
+        this(status, output, fileMutations, false);
     }
 
     public ToolResult(final Status status, final String output) {

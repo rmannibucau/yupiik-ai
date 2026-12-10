@@ -60,7 +60,7 @@ import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -92,6 +92,7 @@ import org.junit.jupiter.api.io.TempDir;
 @ExtendWith(TestJsonMapper.class)
 @Timeout(30)
 class SubagentToolOverlayTest {
+    private final SubagentDeliveryBus deliveryBus = new SubagentDeliveryBus();
     private static final Pattern OVERLAY_REQUEST = Pattern.compile("(?m)^[AB]:[0-2]$");
 
     @TempDir
@@ -247,6 +248,8 @@ class SubagentToolOverlayTest {
                 }
             };
             runner = new SubagentRunner(
+                    deliveryBus,
+                    List.of(),
                     client,
                     shared,
                     execution,
@@ -298,6 +301,7 @@ class SubagentToolOverlayTest {
                     new CompactionCoordinator(
                             configuration, client, usage, providers, emitter, marker, new BackoffSleeper(), root));
             final var loop = new AgentLoop(
+                    deliveryBus,
                     client,
                     overlays.get(marker),
                     execution,

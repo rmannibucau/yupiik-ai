@@ -32,15 +32,17 @@ import java.util.List;
 @JsonModel
 public record LogNoiseConfiguration(
         @Property(
-                documentation = "Never drop lines carrying a warning/error (kept even when an exclude matches).",
+                documentation =
+                        "Line patterns to keep, even when an exclusion matches. The defaults protect warnings and errors.",
                 defaultValue = "java.util.List.of(new LogNoisePatternConfiguration(\n"
                         + "                    \"\\\\b(WARNING|WARN|SEVERE|ERROR|FATAL)\\\\b\",\n"
                         + "                    \"Never drop warnings/errors from the transcript.\"))")
         List<LogNoisePatternConfiguration> includes,
 
         @Property(
-                documentation = "Framework/test-runner log lines to drop (INFO/DEBUG/FINE level lines, "
-                        + "Spring Boot banner, embedded-server startup one-liners, Gradle daemon banner).",
+                documentation =
+                        "Line patterns to omit from supported tool output. Defaults remove routine framework and test-runner noise such "
+                                + "as INFO and DEBUG lines, Spring Boot banners, and Gradle daemon startup messages.",
                 defaultValue = "java.util.List.of(\n"
                         + "                    new LogNoisePatternConfiguration(\n"
                         + "                            \"^\\\\d{4}-\\\\d{2}-\\\\d{2}T\\\\d{2}:\\\\d{2}:\\\\d{2}.*(?:"

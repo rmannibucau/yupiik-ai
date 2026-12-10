@@ -23,7 +23,8 @@ import java.util.List;
 public record OpenCodeCapabilities(
         @Property(
                 documentation =
-                        "Ordered cipher-suite names advertised by the dedicated OpenCode TLS 1.3 transport. Null uses its built-in profile; TLS 1.2 negotiation is rejected.")
+                        "Ordered TLS 1.3 cipher suite names for OpenCode free inference. If unset, uses the transport's built-in"
+                                + " list. TLS 1.2 is not supported.")
         List<String> cipherSuites) {
     public OpenCodeCapabilities {
         cipherSuites = cipherSuites == null ? null : List.copyOf(cipherSuites);

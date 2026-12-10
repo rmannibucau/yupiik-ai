@@ -1,0 +1,77 @@
+= Explicit free-provider worker policy
+
+A trusted owner can configure a reusable named execution policy for a free, self-hosted provider.
+This is not a global switch declaring arbitrary models, tools or task effects safe.
+The policy belongs in trusted Bestie configuration, not project instructions, a persona, tool arguments or model output.
+Tasks select that named policy through `executionPolicy`.
+
+== Accounting modes
+
+The default remains `HARD_QUALIFIED` when `requestPolicy` is absent.
+That mode requires independent exact-wire token, framing, output-enforcement and complete billing qualification.
+An explicit `FREE_REQUEST_COUNT` policy instead enforces finite request, round, tool and execution deadlines without claiming a hard token envelope.
+It requires the owner's explicit free-billing declaration and an exact-route zero-price contract.
+Token usage is recorded as `UNQUALIFIED`, not observed zero usage.
+Request reservations are durably charged before dispatch; settlement does not refund the logical-run request count.
+Daily request allowances retain their admitted timezone, rollover and uncertainty rules.
+The transport still performs a single attempt without redirect or retry replay.
+Disconnect and a local deadline do not prove that remote generation has stopped.
+
+== Reusable owner configuration
+
+The following fragment illustrates the named-policy shape; replace its provider, literal wire model and endpoint with the reviewed route.
+It is not a complete task or spending configuration.
+
+[source,json]
+----
+{
+  "bestie": {
+    "executionPolicies": {
+      "local-free": {
+        "tools": ["artifact_output"],
+        "requestPolicy": {
+          "mode": "FREE_REQUEST_COUNT",
+          "providerId": "local",
+          "model": "local-model",
+          "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+          "billing": "FREE",
+          "allowHttp": true,
+          "maxRequestBytes": 65536
+        }
+      }
+    }
+  }
+}
+----
+
+The provider must use explicit `COMPLETIONS`, concurrency one and a finite request timeout.
+The endpoint, provider ID and literal model must match exactly; changing the provider configuration invalidates its admitted fingerprint.
+HTTP requires the explicit route-specific `allowHttp` opt-in and does not supply TLS confidentiality or server authentication.
+The current worker still rejects unsupported API flavors, custom provider options and dynamic headers; this policy does not establish Codex or Claude worker compatibility.
+The request-body limit is a byte bound, not a byte-to-token conversion.
+
+Configure finite task requests, rounds, tool calls, invocation duration and logical-run duration, plus the shared daily request allowance.
+The current required task and daily token fields use the explicit integer sentinel `9223372036854775807` for both `maxInputTokens` and `maxOutputTokens` in this mode.
+That sentinel means no hard token policy, not a measured token count; finite hard-token fields are rejected rather than silently ignored.
+The reviewed monetary route must have `maximumMicrosPerToken` zero and a current exact provider fingerprint and expiry.
+Do not label a paid route free to bypass its accounting requirements.
+
+== Tool and execution authority remain separate
+
+The named tool ceiling and task restriction do not replace ordinary tool permission rules.
+For a report-only task, explicitly allowing `artifact_output` through `permissions.allow` is sufficient while retaining permission mode `ASK`.
+Do not switch to YOLO merely to avoid an unattended approval request.
+Mandatory sandboxing, exact builtin implementation checks, knowledge disclosure policy, current revocation checks, artifact quotas and authenticated worker submission remain in force.
+The HTTP provider opt-in does not grant network-tool access or authorize workspace data disclosure.
+A trusted provider grant does not admit a task, enable its schedule, authorize a new credential or publish a report by itself.
+
+== Verification boundary
+
+The initial implementation passed 440 runtime/admission/producer tests, including sixteen dedicated free-policy cases, using normal Maven annotation processing and packaging.
+The preceding full-root checkpoint passed 9,239 tests with seventeen skips, before this policy addition.
+The complete post-policy Bestie upstream reactor selection subsequently passed 6,442 tests with seven conditional skips, including 1,670 passing Bestie tests and one Bestie skip.
+One actual JVM CLI/controller/worker task subsequently succeeded with two request reservations and one narrowly preauthorized report-output call.
+Its exact 165-byte script/attribute probe became a verified 497-byte sanitized publication; the task released claims and all recorded processes exited.
+The matching full native executable also completed the actual controller/worker/report journey against the approved route with the same verified sanitized output and positive closure.
+See xref:release-matrix.adoc[the release matrix] for subsequent full-suite and live-artifact evidence; neither result alone establishes full A-F readiness.
+This policy currently applies to task workers; it does not automatically qualify the separate batch learner.

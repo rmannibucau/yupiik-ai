@@ -29,19 +29,16 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record GateConfiguration(
         @Property(
                 defaultValue = "12",
-                documentation = "Maximum compaction-summarizer attempts of the automatic compaction gate before it "
-                        + "declares the context cannot be compacted further and escalates to a pinned "
-                        + "error (see maxDurationMs). 0 disables the gate (the historical "
-                        + "warn-once-and-continue behavior).")
+                documentation =
+                        "Maximum summarizer attempts while a turn is waiting for automatic compaction, subject to `maxDurationMs`. "
+                                + "Defaults to 12. Set to `0` to warn once and continue instead of pausing on compaction failure.")
         int maxAttempts,
 
         @Property(
                 defaultValue = "300000",
                 documentation =
-                        "Wall-clock budget in milliseconds of the automatic compaction gate: once exceeded, even "
-                                + "if more attempts remain, the gate escalates to a pinned error telling the user "
-                                + "to run /compact urgent. Bounds how long a turn can block on a flaky "
-                                + "summarizer. 0 disables the time bound.")
+                        "Milliseconds a turn can wait for automatic compaction even if attempts remain. Defaults to 300,000 (5 "
+                                + "minutes). If the time expires, YCA pauses and suggests `/compact urgent`. Set to `0` for no time limit.")
         int maxDurationMs) {
 
     /** Default maximum summarizer attempts of the gate (12). */

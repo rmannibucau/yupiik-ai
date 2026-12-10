@@ -29,11 +29,13 @@ public record HttpClientCertificateConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Seed the trust store with the JVM global trust store (cacerts, or javax.net.ssl.trustStore when set and loadable) before adding the custom certificates. Set false to trust only the certificates listed in custom.")
+                        "Start with the JVM's trusted certificates (`cacerts` or a loadable `javax.net.ssl.trustStore`) before adding "
+                                + "custom certificates. On by default. Turn off to trust only the certificates in `custom`.")
         boolean importGlobalCertificate,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Additional X.509 certificates (PEM: base64 between the BEGIN CERTIFICATE and END CERTIFICATE markers) trusted by the shared HTTP client, on top of importGlobalCertificate when enabled. Useful for private CAs / self-signed endpoints. A malformed PEM makes the client creation fail loudly.")
+                        "Additional PEM-encoded X.509 certificates trusted by the shared HTTP client, for example a private certificate "
+                                + "authority. Defaults to none. Invalid certificates prevent the client from starting.")
         List<CustomCertificateConfiguration> custom) {}

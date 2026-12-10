@@ -19,6 +19,7 @@ import io.yupiik.ia.agent.core.configuration.ReasoningFormat;
 import io.yupiik.ia.agent.core.wiring.SessionAwareLogRecord;
 import io.yupiik.llm.client.ContextWindowExceededException;
 import io.yupiik.llm.client.DialectNotSupportedException;
+import io.yupiik.llm.client.LlmProtocolException;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
 import io.yupiik.llm.client.model.LlmMessage;
 import io.yupiik.llm.client.model.LlmModels;
@@ -36,6 +37,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -382,6 +384,12 @@ public final class LlmWire {
             @Override
             public void onError(final Throwable throwable) {
                 synchronized (mergeLock) {
+                    final var protocolFailure = protocolFailure(throwable);
+                    if (protocolFailure != null) {
+                        // Invalid protocol data is deterministic, not a recoverable partial stream.
+                        done.completeExceptionally(protocolFailure);
+                        return;
+                    }
                     if (delivered[0]) {
                         // the wrapped exception's message only carries the cause's toString(), which
                         // is uninformative for a bare NullPointerException; log the full throwable
@@ -649,6 +657,10 @@ public final class LlmWire {
      * message (status prefix parsing depends on it).
      */
     private static IOException translate(final Throwable error) {
+        final var protocolFailure = protocolFailure(error);
+        if (protocolFailure != null) {
+            throw protocolFailure;
+        }
         if (error instanceof DialectNotSupportedException || error instanceof ContextWindowExceededException) {
             return (IOException) error;
         }
@@ -656,5 +668,15 @@ public final class LlmWire {
             return io;
         }
         return new IOException(error.getMessage(), error);
+    }
+
+    private static LlmProtocolException protocolFailure(final Throwable error) {
+        final var seen = new HashSet<Throwable>();
+        for (var cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof LlmProtocolException protocol) {
+                return protocol;
+            }
+        }
+        return null;
     }
 }

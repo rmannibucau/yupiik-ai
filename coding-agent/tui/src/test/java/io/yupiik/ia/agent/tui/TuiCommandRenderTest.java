@@ -15,8 +15,10 @@
  */
 package io.yupiik.ia.agent.tui;
 
+import static java.util.stream.Collectors.joining;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -36,6 +38,7 @@ import dev.tamboui.tui.event.KeyEvent;
 import dev.tamboui.tui.event.KeyModifiers;
 import dev.tamboui.tui.event.MouseButton;
 import dev.tamboui.tui.event.MouseEvent;
+import dev.tamboui.tui.event.MouseEventKind;
 import dev.tamboui.tui.event.PasteEvent;
 import dev.tamboui.tui.event.ResizeEvent;
 import dev.tamboui.widget.Widget;
@@ -79,6 +82,7 @@ import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.shell.SessionLifecycle;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
+import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
@@ -97,7 +101,7 @@ import io.yupiik.ia.agent.core.wiring.AutoLogConfigurer;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.core.wiring.SessionAwareLogRecord;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.maven.knowledge.process.ProcessService;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -109,6 +113,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
@@ -127,6 +132,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -174,6 +180,7 @@ class TuiCommandRenderTest {
     private MockLlmServer llm2;
     private Function<String, AgentLoop> sessionAgentLoopFactory;
     private Boolean sandboxEnabled;
+    private Optional<TuiUiContribution> uiContribution = Optional.empty();
     private HeadlessBackend backend;
     private long textPollMillis = 50;
     private CountDownLatch quietTextPoll;
@@ -189,7 +196,12 @@ class TuiCommandRenderTest {
         }
 
         @Override
-        public void onInputRequired(final String session, final String title, final int count, final String source) {
+        public void onInputRequired(
+                final String session,
+                final String title,
+                final int count,
+                final String source,
+                final BooleanSupplier closed) {
             interactionAlerts.add(session + ":input:" + count + ":" + source);
         }
 
@@ -199,7 +211,8 @@ class TuiCommandRenderTest {
                 final String title,
                 final String tool,
                 final String source,
-                final ApprovalGate.Origin origin) {
+                final ApprovalGate.Origin origin,
+                final BooleanSupplier closed) {
             interactionAlerts.add(session + ":approval:" + tool + ":" + source);
         }
     };
@@ -543,7 +556,7 @@ class TuiCommandRenderTest {
             }
         };
         final var tabManager = new TabManager();
-        final var tuiSlashCommands = new TuiSlashCommands(tabManager);
+        final var tuiSlashCommands = new TuiSlashCommands(tabManager, uiContribution);
         final var providerManager = new ProviderManager(configuration, mapper);
         // one shared permission service like in production: the TUI and the slash
         // commands must observe the same mode for the gutter to follow /mode
@@ -1213,6 +1226,58 @@ class TuiCommandRenderTest {
         }
 
         @Test
+        void localFileLinkCtrlClickReportsFailureWithoutBreakingSelectionOrOverlays() throws Exception {
+            final var registry = testRegistry();
+            final var command = command(registry, stubAgentLoop());
+            uiThread = new Thread(command, "tui-local-file-link-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("yca coding agent");
+            final var markdown = "[local-file-label](never-created-link-target.txt#L2-L4)";
+            registry.onEvent(new AgentEvent.TextDelta(markdown, sid(registry), eventWorkdir));
+            registry.onEvent(new AgentEvent.TurnDone(markdown, sid(registry), eventWorkdir));
+            awaitText("local-file-label");
+            final var row = rowOf("local-file-label");
+            final var col = backend.text().split("\n")[row].indexOf("local-file-label");
+            final var managerField = TuiCommand.class.getDeclaredField("tabManager");
+            managerField.setAccessible(true);
+            final var state = ((TabManager) managerField.get(command)).active();
+            assertEquals(
+                    "never-created-link-target.txt",
+                    state.fileLinkHitMap.at(col, row).orElseThrow().path());
+
+            dragBatch(runner -> {
+                runner.dispatch(MouseEvent.press(MouseButton.LEFT, col, row));
+                runner.dispatch(MouseEvent.drag(MouseButton.LEFT, col + 4, row));
+            });
+            assertTrue(state.selection.hasSelection());
+            assertEquals("local", state.selection.copy(state.screenGrid, state.copyBoxes));
+
+            // Opening the shortcuts modal invalidates transcript targets, including outside its box.
+            dragBatch(runner -> runner.dispatch(KeyEvent.ofChar('?', KeyModifiers.ALT)));
+            assertTrue(state.shortcutsOpen);
+            assertTrue(state.fileLinkHitMap.at(col, row).isEmpty());
+            dragBatch(runner -> runner.dispatch(
+                    new MouseEvent(MouseEventKind.PRESS, MouseButton.LEFT, col, row, KeyModifiers.CTRL)));
+            assertFalse(String.valueOf(state.notification).contains("Unable to open file"));
+            dragBatch(runner -> runner.dispatch(KeyEvent.ofKey(KeyCode.ESCAPE)));
+            assertFalse(state.shortcutsOpen);
+
+            // A missing file guarantees that this test can never launch an external application.
+            dragBatch(runner -> runner.dispatch(
+                    new MouseEvent(MouseEventKind.PRESS, MouseButton.LEFT, col, row, KeyModifiers.CTRL)));
+            awaitText("Unable to open file");
+            assertFalse(state.selection.hasSelection());
+            assertTrue(state.lastNotification.contains("not an existing regular file"));
+            assertTrue(state.lastNotification.contains(state.runtime
+                    .workdir()
+                    .resolve("never-created-link-target.txt")
+                    .toString()));
+            quit();
+        }
+
+        @Test
         @SuppressWarnings("unchecked")
         void capturedThoughtHeadingIsIdenticalInLiveAndFlushedLayouts() throws Exception {
             final var command = command(null, null);
@@ -1472,6 +1537,11 @@ class TuiCommandRenderTest {
                         final String sessionId,
                         final List<Message> history,
                         final BooleanSupplier cancelled) {
+                    // The real loop captures these boundaries; the UI must not invent a user timestamp.
+                    shellRegistry.onEvent(
+                            new AgentEvent.UserIntegrated(prompt, 0L, null, sessionId, null, null, eventWorkdir));
+                    shellRegistry.onEvent(
+                            new AgentEvent.FeedbackStarted("text", 0L, sessionId, null, null, eventWorkdir));
                     shellRegistry.onEvent(new AgentEvent.TextDelta("hello from stub", sessionId, eventWorkdir));
                     shellRegistry.onEvent(new AgentEvent.TurnDone("hello from stub", sessionId, eventWorkdir));
                     return "ok";
@@ -1692,7 +1762,8 @@ class TuiCommandRenderTest {
                             null,
                             eventWorkdir),
                     state);
-            assertEquals(files, state.toolOutputs.files(1));
+            final var previews = state.toolOutputs.files(1);
+            assertTrue(previews.getFirst().patch().contains("actual-before"));
             final var one = state.model.markdown("You", "Assistant");
             onEvent.invoke(command, new AgentEvent.ToolStarted("read", "{}", 2, "", null, null, eventWorkdir), state);
             onEvent.invoke(
@@ -1761,11 +1832,11 @@ class TuiCommandRenderTest {
             overlay.setAccessible(true);
             state.showToolActions = ToolOutputVisibility.HIDDEN;
             final var entry = state.toolOutputs.get(1);
-            final var first = (Text) overlay.invoke(command, entry, 120, false, DiffViewMode.SIMPLE, files);
-            Assertions.assertSame(first, overlay.invoke(command, entry, 120, false, DiffViewMode.SIMPLE, files));
+            final var first = (Text) overlay.invoke(command, entry, 120, false, DiffViewMode.SIMPLE, previews);
+            Assertions.assertSame(first, overlay.invoke(command, entry, 120, false, DiffViewMode.SIMPLE, previews));
             Assertions.assertNotSame(
-                    first, overlay.invoke(command, entry, 120, false, DiffViewMode.SIDE_BY_SIDE, files));
-            Assertions.assertNotSame(first, overlay.invoke(command, entry, 60, false, DiffViewMode.SIMPLE, files));
+                    first, overlay.invoke(command, entry, 120, false, DiffViewMode.SIDE_BY_SIDE, previews));
+            Assertions.assertNotSame(first, overlay.invoke(command, entry, 60, false, DiffViewMode.SIMPLE, previews));
             assertTrue(first.lines().stream()
                     .flatMap(line -> line.spans().stream())
                     .anyMatch(span -> span.content().contains("actual-after")));
@@ -1804,7 +1875,9 @@ class TuiCommandRenderTest {
             final var applied = String.join(
                     "\n", renderTurnFrame(command, state, source, 100).rows());
             assertTrue(applied.contains("Exact applied diff unavailable"), applied);
-            assertFalse(applied.contains("requested-only"), applied);
+            assertTrue(applied.contains("before/after capture unavailable"), applied);
+            assertTrue(applied.contains("Requested patch - applied diff unavailable"), applied);
+            assertTrue(applied.contains("requested-only"), applied);
             final var overlay = TuiCommand.class.getDeclaredMethod(
                     "toolOverlayText",
                     ToolOutputStore.Entry.class,
@@ -1822,8 +1895,9 @@ class TuiCommandRenderTest {
                             eventWorkdir.resolve("deleted.txt"),
                             FileMutation.Kind.DELETE,
                             new FileMutation.Content("deleted-content", "")));
-            final var text =
-                    (Text) overlay.invoke(command, state.toolOutputs.get(1), 100, false, DiffViewMode.SIMPLE, files);
+            state.toolOutputs.recordFiles(1, files, UnaryOperator.identity());
+            final var text = (Text) overlay.invoke(
+                    command, state.toolOutputs.get(1), 100, false, DiffViewMode.SIMPLE, state.toolOutputs.files(1));
             final var plain = text.lines().stream()
                     .flatMap(line -> line.spans().stream())
                     .map(span -> span.content())
@@ -1834,6 +1908,161 @@ class TuiCommandRenderTest {
             assertTrue(plain.contains("created-content"), plain);
             assertTrue(plain.contains("deleted-content"), plain);
             assertFalse(plain.contains("requested-only"), plain);
+        }
+
+        @Test
+        void boundedAppliedPreviewsAndPolicyFailuresAgreeInlineAndInOverlay() throws Exception {
+            final var command = command(testRegistry(), stubAgentLoop());
+            final var state = new UiState(new ThinkTagSplitter(), Clock.systemUTC());
+            state.showToolActions = ToolOutputVisibility.COLLAPSED;
+            state.diffViewMode = DiffViewMode.SIMPLE;
+            final var onEvent = TuiCommand.class.getDeclaredMethod("onEvent", AgentEvent.class, UiState.class);
+            onEvent.setAccessible(true);
+            final var args = "{\"path\":\"large.java\",\"oldString\":\"request-old\",\"newString\":\"request-new\"}";
+            onEvent.invoke(
+                    command, new AgentEvent.ToolStarted("edit_file", args, 1, "", null, null, eventWorkdir), state);
+            onEvent.invoke(
+                    command,
+                    new AgentEvent.ToolFinished("edit_file", "done", true, false, 1, "", null, null, eventWorkdir),
+                    state);
+            final var source = state.model.markdown("You", "Assistant");
+            final var overlay = TuiCommand.class.getDeclaredMethod(
+                    "toolOverlayText",
+                    ToolOutputStore.Entry.class,
+                    int.class,
+                    boolean.class,
+                    DiffViewMode.class,
+                    List.class);
+            overlay.setAccessible(true);
+            final var prefix = "unchanged\n".repeat(18_000);
+            Text previous = null;
+            for (final var scenario : List.of("large", "partial", "redacted", "missing")) {
+                final var content =
+                        switch (scenario) {
+                            case "large", "redacted" ->
+                                new FileMutation.Content(prefix + "actual-old\n", prefix + "actual-new\n");
+                            case "partial" ->
+                                new FileMutation.Content("actual-old\n".repeat(3_000), "actual-new\n".repeat(3_000));
+                            default -> null;
+                        };
+                state.toolOutputs.recordFiles(
+                        1,
+                        List.of(new FileMutation(
+                                eventWorkdir.resolve("large.java"), FileMutation.Kind.UPDATE, content)),
+                        text -> scenario.equals("redacted") && text.contains("unchanged") ? "masked" : text);
+                final var inline = String.join(
+                        "\n", renderTurnFrame(command, state, source, 120).rows());
+                final var expanded = (Text) overlay.invoke(
+                        command, state.toolOutputs.get(1), 120, false, DiffViewMode.SIMPLE, state.toolOutputs.files(1));
+                Assertions.assertNotSame(previous, expanded);
+                previous = expanded;
+                final var expandedText = expanded.lines().stream()
+                        .map(line -> line.spans().stream()
+                                .map(span -> span.content())
+                                .collect(joining()))
+                        .collect(joining("\n"));
+                for (final var text : List.of(inline, expandedText)) {
+                    switch (scenario) {
+                        case "large" -> {
+                            assertTrue(text.contains("actual-new"), text);
+                            assertFalse(text.contains("unavailable"), text);
+                            assertFalse(text.contains("request-new"), text);
+                        }
+                        case "partial" -> {
+                            assertTrue(text.contains("Partial applied preview"), text);
+                            assertTrue(text.contains("diff work/output limit"), text);
+                            assertTrue(text.contains("actual-old"), text);
+                        }
+                        case "redacted" -> {
+                            assertTrue(text.contains("withheld by display policy"), text);
+                            assertFalse(text.contains("actual-new"), text);
+                            assertFalse(text.contains("request-new"), text);
+                        }
+                        default -> {
+                            assertTrue(text.contains("before/after capture unavailable"), text);
+                            assertTrue(text.contains("Requested patch - applied diff unavailable"), text);
+                            assertTrue(text.contains("request-new"), text);
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test
+        void writeOverwriteReplacementIsLabelledAndPolicyGatedInlineAndInOverlay() throws Exception {
+            final var command = command(testRegistry(), stubAgentLoop());
+            final var state = new UiState(new ThinkTagSplitter(), Clock.systemUTC());
+            state.showToolActions = ToolOutputVisibility.COLLAPSED;
+            final var onEvent = TuiCommand.class.getDeclaredMethod("onEvent", AgentEvent.class, UiState.class);
+            onEvent.setAccessible(true);
+            final var args = "{\"path\":\"replacement.txt\",\"content\":\"replacement-line\\nsecond-line\\n\"}";
+            onEvent.invoke(
+                    command, new AgentEvent.ToolStarted("write_file", args, 1, "", null, null, eventWorkdir), state);
+            onEvent.invoke(
+                    command,
+                    new AgentEvent.ToolFinished("write_file", "done", true, false, 1, "", null, null, eventWorkdir),
+                    state);
+            final var source = state.model.markdown("You", "Assistant");
+            final var overlay = TuiCommand.class.getDeclaredMethod(
+                    "toolOverlayText",
+                    ToolOutputStore.Entry.class,
+                    int.class,
+                    boolean.class,
+                    DiffViewMode.class,
+                    List.class);
+            overlay.setAccessible(true);
+            for (final var mode : DiffViewMode.values()) {
+                state.diffViewMode = mode;
+                for (final var scenario :
+                        List.of("replacement", "redacted-request", "oversized-request", "withheld", "create")) {
+                    state.toolOutputs.record(
+                            1,
+                            new ToolOutputStore.Entry(
+                                    "write_file",
+                                    scenario.equals("oversized-request") ? args + " ".repeat(256 * 1024) : args,
+                                    "done",
+                                    false,
+                                    1));
+                    state.toolOutputs.recordFiles(
+                            1,
+                            List.of(new FileMutation(
+                                    eventWorkdir.resolve("replacement.txt"),
+                                    scenario.equals("create") ? FileMutation.Kind.CREATE : FileMutation.Kind.UPDATE,
+                                    scenario.equals("withheld")
+                                            ? new FileMutation.Content("private-before", "private-after")
+                                            : null)),
+                            text -> (scenario.equals("redacted-request") && text.contains("replacement-line"))
+                                            || (scenario.equals("withheld") && text.contains("private-"))
+                                    ? "masked"
+                                    : text);
+                    final var inline = String.join(
+                            "\n", renderTurnFrame(command, state, source, 120).rows());
+                    final var expanded = (Text) overlay.invoke(
+                            command, state.toolOutputs.get(1), 120, false, mode, state.toolOutputs.files(1));
+                    final var expandedText = expanded.lines().stream()
+                            .map(line -> line.spans().stream()
+                                    .map(span -> span.content())
+                                    .collect(joining()))
+                            .collect(joining("\n"));
+                    for (final var text : List.of(inline, expandedText)) {
+                        if (scenario.equals("replacement")) {
+                            assertTrue(text.contains("Applied changes"), text);
+                            assertTrue(text.contains("UPDATE"), text);
+                            assertTrue(text.contains("Replacement content - previous content not captured"), text);
+                            assertTrue(text.contains(" + replacement-line"), text);
+                            assertTrue(text.contains(" + second-line"), text);
+                            assertFalse(text.contains("CREATE"), text);
+                        } else {
+                            assertFalse(text.contains("replacement-line"), text);
+                            assertFalse(text.contains("Replacement content -"), text);
+                        }
+                        assertFalse(text.contains("private-before"), text);
+                        assertFalse(text.contains("private-after"), text);
+                        assertFalse(text.contains("/dev/null"), text);
+                        assertFalse(text.contains("Requested patch -"), text);
+                    }
+                }
+            }
         }
 
         @Test
@@ -2647,6 +2876,39 @@ class TuiCommandRenderTest {
         }
 
         @Test
+        void titleChangeUpdatesOnlyOwningSessionWithoutTranscriptNoise() throws Exception {
+            final var command = command(testRegistry(), stubAgentLoop());
+            final var owner = new UiState(new ThinkTagSplitter(), Clock.systemUTC());
+            owner.sessionId = "owner";
+            owner.title = "Initial title";
+            owner.dirty = false;
+            final var visible = new UiState(new ThinkTagSplitter(), Clock.systemUTC());
+            visible.sessionId = "visible";
+            visible.title = "Visible title";
+            visible.dirty = false;
+            final var managerField = TuiCommand.class.getDeclaredField("tabManager");
+            managerField.setAccessible(true);
+            final var manager = (TabManager) managerField.get(command);
+            manager.add(owner);
+            manager.add(visible);
+            owner.model.appendTranscript("Existing conversation");
+            final var before = owner.model.markdown("You", "Assistant");
+            final var onEvent = TuiCommand.class.getDeclaredMethod("onEvent", AgentEvent.class, UiState.class);
+            onEvent.setAccessible(true);
+
+            onEvent.invoke(command, new AgentEvent.TitleChanged("Other title", "other", eventWorkdir), owner);
+            assertEquals("Initial title", owner.title);
+            assertFalse(owner.dirty);
+            assertFalse(visible.dirty);
+            onEvent.invoke(command, new AgentEvent.TitleChanged("Generated title", "owner", eventWorkdir), owner);
+            assertEquals("Generated title", owner.title);
+            assertTrue(owner.dirty);
+            assertTrue(visible.dirty);
+            assertEquals("Visible title", visible.title);
+            assertEquals(before, owner.model.markdown("You", "Assistant"));
+        }
+
+        @Test
         void stableCodeLayoutIsNotRehighlightedOnTailUpdates() throws Exception {
             final var command = command(testRegistry(), stubAgentLoop());
             final var state = new UiState(new ThinkTagSplitter(), Clock.systemUTC());
@@ -2888,6 +3150,27 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitText("model other-model");
 
+            quit();
+        }
+
+        @Test
+        void titleChangeRepaintsThroughFrontendOnUiThread() throws Exception {
+            backend = new HeadlessBackend(120, 40);
+            final var shellRegistry = testRegistry();
+            final var command = command(shellRegistry, stubAgentLoop());
+            uiThread = new Thread(command, "tui-title-refresh-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("yca coding agent");
+            final var sessionId = shellRegistry.sessions().iterator().next();
+            final var shell = shellRegistry.active(sessionId);
+            final var before = shell.transcript().markdown("You", "Assistant");
+
+            shell.frontend().onEvent(new AgentEvent.TitleChanged("Refreshed title", sessionId, eventWorkdir));
+
+            awaitText("Refreshed title");
+            assertEquals(before, shell.transcript().markdown("You", "Assistant"));
             quit();
         }
 
@@ -3437,11 +3720,55 @@ class TuiCommandRenderTest {
             // the modal overlay is open with the running tool's command
             awaitTextWithin("sleep 10", TIMEOUT_MS);
             awaitTextWithin("executing-tools", TIMEOUT_MS);
+            awaitTextWithin("ordinal", TIMEOUT_MS);
+            awaitTextWithin("main", TIMEOUT_MS);
 
             // Esc closes the modal
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
 
             quit();
+        }
+
+        @Test
+        void executingToolsShowsSubagentSourceWhenParentHasNoRunningTool() throws Exception {
+            final var shellRegistry = testRegistry();
+            final var child = new SubagentRegistry.SubagentState("child-tools", "s-render", "run tests", "tests", 1);
+            try (final var children = new SubagentRegistry(null, null) {
+                @Override
+                public List<SubagentState> listActive(final String sessionId) {
+                    return child.parentSessionId().equals(sessionId) ? List.of(child) : List.of();
+                }
+            }) {
+                final var command = command(
+                        shellRegistry,
+                        stubAgentLoop(),
+                        false,
+                        newUsageTracker(),
+                        new TodoStore(tuiConfig, formatMapper),
+                        Clock.systemUTC(),
+                        children);
+                uiThread = new Thread(command, "tui-executing-tools-child-test");
+                uiThread.setDaemon(true);
+                uiThread.start();
+                awaitTui();
+                awaitText("yca coding agent");
+                final var sessionId = sid(shellRegistry);
+                shellRegistry.onEvent(new AgentEvent.ToolStarted(
+                        "bash", "{\"command\":\"sleep 23\"}", 7, sessionId, child.id(), child.name(), eventWorkdir));
+
+                tuiRef.get().dispatch(new PasteEvent("/executing-tools"));
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+                awaitTextWithin("sleep 23", TIMEOUT_MS);
+                awaitTextWithin("subagent: tests", TIMEOUT_MS);
+                awaitTextWithin("[" + child.id() + "]", TIMEOUT_MS);
+                awaitTextWithin("#7", TIMEOUT_MS);
+                final var rendered = backend.text();
+                assertTrue(rendered.indexOf("ordinal") < rendered.indexOf("source"), rendered);
+                assertTrue(rendered.indexOf("source") < rendered.indexOf("command"), rendered);
+
+                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+                quit();
+            }
         }
 
         @Test
@@ -4666,6 +4993,33 @@ class TuiCommandRenderTest {
         }
 
         @Test
+        void managementPaneReplacesObservationsWithoutChangingConversation() throws Exception {
+            final var registry = testRegistry();
+            final var command = command(registry, stubAgentLoop());
+            uiThread = new Thread(command, "tui-management-pane-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("ready");
+            final var sessionId = registry.sessions().iterator().next();
+            final var frontend = assertInstanceOf(
+                    TuiUiContribution.ManagementFrontend.class,
+                    registry.active(sessionId).frontend());
+            frontend.transcript("Conversation remains unchanged");
+            awaitText("Conversation remains unchanged");
+            frontend.management("Activity observation one");
+            awaitText("Activity observation one");
+            awaitTextGone("Conversation remains unchanged");
+            frontend.management("Activity observation two");
+            awaitText("Activity observation two");
+            awaitTextGone("Activity observation one");
+            frontend.management(null);
+            awaitText("Conversation remains unchanged");
+            awaitTextGone("Activity observation two");
+            quit();
+        }
+
+        @Test
         void compactionNoticesPinAndReleaseTheCompactingNotificationSlot() throws Exception {
             // the compaction lifecycle feedback (A): a "Compaction in progress..." INFO notice must pin
             // "ⓘ compacting..." in the notification slot bypassing the 5s TTL, and the "Compacted: ..."
@@ -5132,12 +5486,12 @@ class TuiCommandRenderTest {
             // a fenced java block inside a final assistant ANSWER must be split, boxed and
             // syntax-highlighted like it is inside a thought: indentation kept + keyword colored.
             final var code = """
-          public static native BiPredicate declaredType(Object value);
+                public static native BiPredicate declaredType(Object value);
 
-          public BiPredicate declaredType() {
-              return (BiPredicate) field.get(null);
-          }
-          """;
+                public BiPredicate declaredType() {
+                    return (BiPredicate) field.get(null);
+                }
+                """;
             shellRegistry.onEvent(new AgentEvent.TurnDone(
                     "here is the method:\n```java\n" + code + "```", sid(shellRegistry), eventWorkdir));
 
@@ -5186,6 +5540,51 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(KeyEvent.ofChar('p', KeyModifiers.CTRL));
             awaitText("fix header padding");
 
+            quit();
+        }
+
+        @Test
+        void hiddenThinkingKeepsInterleavedAnswerChunksTogetherOnScreen() throws Exception {
+            final var shellRegistry = testRegistry();
+            final var command = command(shellRegistry, stubAgentLoop(), false, newUsageTracker());
+            uiThread = new Thread(command, "tui-answer-continuity-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("yca coding agent");
+
+            final var sessionId = sid(shellRegistry);
+            final var answer = "Continuing the host lifecycle wiring (mid-flight). Add the HopServer import:";
+            shellRegistry.active(sessionId).transcript().startUserTurn("continue wiring");
+            shellRegistry.onEvent(new AgentEvent.FeedbackStarted("text", 1000, sessionId, null, null, eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.TextDelta(answer.substring(0, 6), sessionId, eventWorkdir));
+            awaitText("Contin");
+            shellRegistry.onEvent(
+                    new AgentEvent.FeedbackStarted("thinking", 2000, sessionId, null, null, eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.ThinkingDelta("synthetic first thought", sessionId, eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.FeedbackStarted("text", 3000, sessionId, null, null, eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.TextDelta(answer.substring(6, 38), sessionId, eventWorkdir));
+            shellRegistry.onEvent(
+                    new AgentEvent.FeedbackStarted("thinking", 4000, sessionId, null, null, eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.ThinkingDelta("synthetic second thought", sessionId, eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.FeedbackStarted("text", 5000, sessionId, null, null, eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.TextDelta(answer.substring(38), sessionId, eventWorkdir));
+            awaitText(answer);
+            assertFalse(backend.text().contains("synthetic first thought"), backend.text());
+            assertFalse(backend.text().contains("synthetic second thought"), backend.text());
+
+            shellRegistry.onEvent(new AgentEvent.TurnDone(answer, sessionId, eventWorkdir));
+            awaitText(answer);
+            assertEquals(1, backend.text().split("Continuing the host", -1).length - 1, backend.text());
+
+            tuiRef.get().dispatch(new PasteEvent("/thinking show"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("synthetic first thought");
+            awaitText("synthetic second thought");
+
+            tuiRef.get().dispatch(new PasteEvent("/thinking hide"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText(answer);
             quit();
         }
 
@@ -5694,11 +6093,11 @@ class TuiCommandRenderTest {
             awaitText("yca coding agent");
 
             final var output = """
-          | name | age |
-          |------|-----|
-          | bob  | 42  |
-          - bob is 42
-          """;
+                | name | age |
+                |------|-----|
+                | bob  | 42  |
+                - bob is 42
+                """;
             shellRegistry.onEvent(new AgentEvent.ToolStarted(
                     "bash", "{\"command\":\"python3 report.py\"}", sid(shellRegistry), eventWorkdir));
             shellRegistry.onEvent(new AgentEvent.ToolStream("bash", output, sid(shellRegistry), eventWorkdir));
@@ -6253,6 +6652,43 @@ class TuiCommandRenderTest {
         }
 
         @Test
+        void managementNavigationAndWelcomeUseTheContributionWithoutModelCalls() throws Exception {
+            uiContribution = Optional.of(new TuiUiContribution() {
+                @Override
+                public String title() {
+                    return "Companion";
+                }
+
+                @Override
+                public String welcome() {
+                    return "# Local companion overview";
+                }
+
+                @Override
+                public List<Page> pages() {
+                    return List.of(new Page(
+                            "activity",
+                            "Activity",
+                            env -> CompletableFuture.completedFuture(
+                                    ShellOutcome.transcript("revision 7: offline; storage unknown"))));
+                }
+            });
+            final var command = command(testRegistry(), stubAgentLoop(), true, newUsageTracker());
+            uiThread = new Thread(command, "tui-contribution-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("Local companion overview");
+            awaitText("Companion /manage");
+            tuiRef.get().dispatch(MouseEvent.press(MouseButton.LEFT, 2, 0));
+            awaitText("Activity");
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("revision 7: offline; storage unknown");
+            assertTrue(llm.requests().isEmpty(), "management must not request a model");
+            quit();
+        }
+
+        @Test
         void tabBarShowsPerTabModeBadge() throws Exception {
             final var shellRegistry = testRegistry();
             final var command = command(shellRegistry, stubAgentLoop(), true, newUsageTracker());
@@ -6701,13 +7137,9 @@ class TuiCommandRenderTest {
                     "full_yolo".equals(mode) ? "sandbox bypassed" : enabled ? "sandbox enabled" : "sandbox disabled";
             awaitText(sandboxText);
             assertEquals(rowOf(text) + 1, rowOf(sandboxText));
-            if ("full_yolo".equals(mode)) {
-                awaitText("not recommended");
-            }
             tuiRef.get().dispatch(new PasteEvent("/permissions ask"));
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitText("permissions ask");
-            awaitTextGone("not recommended");
             awaitText(enabled ? "sandbox enabled" : "sandbox disabled");
             awaitTextGone("sandbox bypassed");
             quit();
@@ -6729,7 +7161,7 @@ class TuiCommandRenderTest {
             awaitText("/permissions full_yolo");
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitText("permissions full_yolo ⚠");
-            awaitText("not recommended");
+            awaitText("sandbox bypassed");
             quit();
         }
 
@@ -6816,6 +7248,30 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
             awaitTextGone("no subagents for this session");
 
+            quit();
+        }
+
+        @Test
+        void invocationMarkersUseSharedTranscriptWithoutStaleOrDuplicateReports() throws Exception {
+            final var shellRegistry = testRegistry();
+            final var command = command(shellRegistry, stubAgentLoop(), true, newUsageTracker());
+            uiThread = new Thread(command, "tui-invocation-lifecycle-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("yca coding agent");
+            final var sessionId = sid(shellRegistry);
+            final var next = new AgentEvent.SubagentInvocationChanged(
+                    "continuing", 2, false, "current invocation report", sessionId, "sub-1", "child", eventWorkdir);
+            shellRegistry.onEvent(next);
+            awaitText("current invocation report");
+            shellRegistry.onEvent(next);
+            shellRegistry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "failed", 1, false, "stale invocation report", sessionId, "sub-1", "child", eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                    "budget_exhausted", 2, true, "budget partial report", sessionId, "sub-1", "child", eventWorkdir));
+            awaitText("budget partial report");
+            awaitTextGone("stale invocation report");
             quit();
         }
 
@@ -7635,19 +8091,63 @@ class TuiCommandRenderTest {
         }
 
         @Test
+        void subagentDetailHomeAndEndJumpToTranscriptBounds() throws Exception {
+            final var shellRegistry = testRegistry();
+            final var registry = new SubagentRegistry(tuiConfig, new ProviderManager(tuiConfig, formatMapper));
+            final var command = command(
+                    shellRegistry,
+                    stubAgentLoop(),
+                    true,
+                    newUsageTracker(),
+                    new TodoStore(tuiConfig, formatMapper),
+                    new MutableClock(90_000),
+                    registry);
+            uiThread = new Thread(command, "tui-subagent-scroll-bounds-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("yca coding agent");
+
+            final var sessionId = sid(shellRegistry);
+            final var sub = registry.start(sessionId, "scroll test", "worker").orElseThrow();
+            registry.transcriptOf(sub.id())
+                    .startUserTurn(
+                            "```text\nTRANSCRIPT_TOP\n" + "middle line\n".repeat(150) + "TRANSCRIPT_BOTTOM\n```");
+            tuiRef.get().dispatch(new PasteEvent("/subagents " + sub.id()));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("TRANSCRIPT_TOP");
+            awaitNoText("TRANSCRIPT_BOTTOM");
+            awaitText("Home/End top/bottom");
+
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.END));
+            awaitText("TRANSCRIPT_BOTTOM");
+            awaitNoText("TRANSCRIPT_TOP");
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.HOME));
+            awaitText("TRANSCRIPT_TOP");
+            awaitNoText("TRANSCRIPT_BOTTOM");
+
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+            awaitNoText("Home/End top/bottom");
+            quit();
+        }
+
+        @Test
         void subagentDetailModalRendersRegionsAndHonorsThinkingToggle() throws Exception {
             final var shellRegistry = testRegistry();
             final var mapper = formatMapper;
             final var configuration = tuiConfig;
-            final var subagentRegistry =
-                    new SubagentRegistry(configuration, new ProviderManager(configuration, mapper));
+            final var clock = new MutableClock(90_000);
+            final var subagentRegistry = new SubagentRegistry(
+                    configuration,
+                    new ProviderManager(configuration, mapper),
+                    new SpeakerLabels(List.of(new FormatDatePromptHelper(clock)), configuration, null));
             final var command = command(
                     shellRegistry,
                     stubAgentLoop(),
                     true,
                     newUsageTracker(),
                     new TodoStore(configuration, mapper),
-                    Clock.systemUTC(),
+                    clock,
                     subagentRegistry);
             uiThread = new Thread(command, "tui-subagents-detail-test");
             uiThread.setDaemon(true);
@@ -7660,8 +8160,26 @@ class TuiCommandRenderTest {
             final var sub = subagentRegistry
                     .start(sessionId, "do the thing", "code reviewer")
                     .orElseThrow();
+            // Capture creation can precede child routing. Labels must resolve the
+            // child's eventual identity at the feedback event, not the parent's.
+            subagentRegistry.transcriptOf(sub.id());
+            subagentRegistry.setTranscriptIdentity(sub.id(), "kid-provider", "kid-model");
+            shellRegistry.onEvent(
+                    new AgentEvent.FeedbackStarted("thinking", 1_000L, sessionId, sub.id(), "child", eventWorkdir));
             shellRegistry.onEvent(
                     new AgentEvent.ThinkingDelta("kid thinks", sessionId, sub.id(), "child", eventWorkdir));
+
+            tuiRef.get().dispatch(new PasteEvent("/subagents code rev"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.TAB));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("kid thinks");
+            awaitText("kid [00:00:01] kid-provider/kid-model");
+
+            // A redraw and a later child identity must not relabel old reasoning.
+            clock.advance(30_000);
+            subagentRegistry.setTranscriptIdentity(sub.id(), "next-provider", "next-model");
+            shellRegistry.onEvent(
+                    new AgentEvent.FeedbackStarted("text", 2_000L, sessionId, sub.id(), "child", eventWorkdir));
             shellRegistry.onEvent(new AgentEvent.TextDelta("kid answer", sessionId, sub.id(), "child", eventWorkdir));
             shellRegistry.onEvent(new AgentEvent.ToolStarted(
                     "grep", "{\"q\":\"x\"}", -1L, sessionId, sub.id(), "child", eventWorkdir));
@@ -7669,11 +8187,11 @@ class TuiCommandRenderTest {
                     "grep", "match line", true, sessionId, sub.id(), "child", eventWorkdir));
 
             // the detail view renders the captured regions - never the raw yca markers
-            tuiRef.get().dispatch(new PasteEvent("/subagents code rev"));
-            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.TAB));
-            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitText("kid thinks");
             awaitText("kid answer");
+            awaitText("kid [00:00:01] kid-provider/kid-model");
+            awaitText("kid [00:00:02] next-provider/next-model");
+            awaitNoText("kid [00:02:00]");
             awaitText("match line");
             awaitNoText("<<<yca:");
 
@@ -7684,7 +8202,9 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(new PasteEvent("/subagents " + sub.id()));
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitNoText("kid thinks");
+            awaitNoText("kid [00:00:01]");
             awaitText("kid answer");
+            awaitText("kid [00:00:02] next-provider/next-model");
 
             // ... and it comes back once thinking is shown again
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
@@ -7692,7 +8212,102 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(new PasteEvent("/subagents " + sub.id()));
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitText("kid thinks");
+            awaitText("kid [00:00:01] kid-provider/kid-model");
 
+            quit();
+        }
+
+        @ParameterizedTest
+        @CsvSource({"success", "failed", "cancelled"})
+        void rollingOutputIsActiveOnlyAndSeparateOverridePreservesDetails(final String terminal) throws Exception {
+            final var shellRegistry = testRegistry();
+            final var clock = new MutableClock(90_000);
+            final var registry = new SubagentRegistry(tuiConfig, new ProviderManager(tuiConfig, formatMapper));
+            final var command = command(
+                    shellRegistry,
+                    stubAgentLoop(),
+                    true,
+                    newUsageTracker(),
+                    new TodoStore(tuiConfig, formatMapper),
+                    clock,
+                    registry);
+            uiThread = new Thread(command, "tui-subagent-activity-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("yca coding agent");
+            final var sessionId = sid(shellRegistry);
+            final var child = registry.start(sessionId, "task is not an output preview", "worker")
+                    .orElseThrow();
+            registry.transcriptOf(child.id()).startUserTurn("task is not an output preview");
+            awaitText("Subagents: 1 active, 1 shown");
+            final var emptyHeaderRow = backend.text()
+                    .substring(0, backend.text().indexOf("Subagents:"))
+                    .lines()
+                    .count();
+            tuiRef.get().dispatch(new PasteEvent("typing"));
+            awaitText("paused (interaction)");
+            tuiRef.get().dispatch(KeyEvent.ofChar('u', KeyModifiers.CTRL));
+            tuiRef.get().dispatch(new PasteEvent("/subagent-output pause"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("paused (manual)");
+            tuiRef.get().dispatch(new PasteEvent("/subagent-output resume"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("preview rotation: not needed");
+            shellRegistry.onEvent(
+                    new AgentEvent.FeedbackStarted("text", 90_000L, sessionId, child.id(), "worker", eventWorkdir));
+            shellRegistry.onEvent(new AgentEvent.TextDelta(
+                    "actual recent child output", sessionId, child.id(), "worker", eventWorkdir));
+            awaitText("Subagents: 1 active, 1 shown");
+            awaitText("actual recent child output");
+            final var outputScreen = backend.text();
+            assertEquals(
+                    emptyHeaderRow - 1,
+                    outputScreen
+                            .substring(0, outputScreen.indexOf("Subagents:"))
+                            .lines()
+                            .count(),
+                    "One output line must add only one row, without reserved padding");
+            awaitNoText("task is not an output preview");
+            awaitNoText("full transcript");
+
+            tuiRef.get().dispatch(new PasteEvent("/subagent-output separate"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitNoText("Subagents:");
+            awaitNoText("actual recent child output");
+            tuiRef.get().dispatch(new PasteEvent("/subagents " + child.id()));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("actual recent child output");
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+            tuiRef.get().dispatch(new PasteEvent("/subagent-output rolling"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("Subagents: 1 active, 1 shown");
+            final var result =
+                    switch (terminal) {
+                        case "success" ->
+                            SubagentRegistry.SubagentResult.success("report body", "full", List.of("a.java"));
+                        case "failed" -> SubagentRegistry.SubagentResult.error("report body", "full");
+                        case "cancelled" -> SubagentRegistry.SubagentResult.cancelled("report body", "full");
+                        default -> throw new IllegalArgumentException(terminal);
+                    };
+            registry.complete(child.id(), result);
+            // No completion event is needed to remove a terminal child from the rolling strip.
+            awaitNoText("Subagents:");
+            awaitNoText("actual recent child output");
+            shellRegistry.onEvent(new AgentEvent.SubagentCompleted(
+                    "report body",
+                    result.success(),
+                    result.cancelled(),
+                    sessionId,
+                    child.id(),
+                    "worker",
+                    "model",
+                    eventWorkdir));
+            awaitText("report body");
+            tuiRef.get().dispatch(new PasteEvent("/subagents " + child.id()));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("full transcript");
+            awaitText("actual recent child output");
             quit();
         }
 
@@ -7701,15 +8316,18 @@ class TuiCommandRenderTest {
             final var shellRegistry = testRegistry();
             final var mapper = formatMapper;
             final var configuration = tuiConfig;
-            final var subagentRegistry =
-                    new SubagentRegistry(configuration, new ProviderManager(configuration, mapper));
+            final var clock = new MutableClock(90_000);
+            final var subagentRegistry = new SubagentRegistry(
+                    configuration,
+                    new ProviderManager(configuration, mapper),
+                    new SpeakerLabels(List.of(new FormatDatePromptHelper(clock)), configuration, null));
             final var command = command(
                     shellRegistry,
                     stubAgentLoop(),
                     true,
                     newUsageTracker(),
                     new TodoStore(configuration, mapper),
-                    Clock.systemUTC(),
+                    clock,
                     subagentRegistry);
             uiThread = new Thread(command, "tui-subagents-completed-test");
             uiThread.setDaemon(true);
@@ -7722,9 +8340,17 @@ class TuiCommandRenderTest {
             final var sub =
                     subagentRegistry.start(sessionId, "do the thing", "child").orElseThrow();
             subagentRegistry.setTranscriptIdentity(sub.id(), "provider-x", "gpt-5.5");
+            shellRegistry.onEvent(
+                    new AgentEvent.FeedbackStarted("text", 3_000L, sessionId, sub.id(), "child", eventWorkdir));
+            shellRegistry.onEvent(
+                    new AgentEvent.TextDelta("captured child answer", sessionId, sub.id(), "child", eventWorkdir));
+            shellRegistry.onEvent(
+                    new AgentEvent.TurnDone("captured child answer", sessionId, sub.id(), "child", eventWorkdir));
             final var summary = "## Findings\n- item one\n\n```java\nvar x = 1;\n```\n";
             subagentRegistry.complete(
                     sub.id(), SubagentRegistry.SubagentResult.success(summary, "full conv", List.of("a.java")));
+            final var completionLabel =
+                    subagentRegistry.transcriptOf(sub.id()).feedbackLabel(null, false, sub.completedAt());
             shellRegistry.onEvent(new AgentEvent.SubagentCompleted(
                     summary, true, false, sessionId, sub.id(), "child", "gpt-5.5", eventWorkdir));
 
@@ -7733,11 +8359,21 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitText("model: gpt-5.5");
             awaitText("status: succeeded");
+            awaitText(completionLabel);
             awaitText("artifacts: a.java");
             awaitText("Findings");
             awaitText("item one");
             awaitText("var x = 1;");
             awaitText("full transcript");
+            awaitText("kid [00:00:03] provider-x/gpt-5.5");
+            awaitText("captured child answer");
+            clock.advance(30_000);
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+            tuiRef.get().dispatch(new PasteEvent("/subagents " + sub.id()));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("kid [00:00:03] provider-x/gpt-5.5");
+            awaitNoText("kid [00:02:00]");
+            awaitText(completionLabel);
 
             quit();
         }
@@ -7756,7 +8392,9 @@ class TuiCommandRenderTest {
                     "yca.provider.providers.0.baseUrl", Subagents.primary.baseUrl(),
                     "yca.llm.maxConcurrent", "4",
                     "yca.subagents.enabled", "true",
-                    "yca.subagents.maxConcurrent", "4");
+                    "yca.subagents.maxConcurrent", "4",
+                    "yca.labels.assistantTemplate", "kid {{> logsTemplate}} {{provider}}/{{modelName}}",
+                    "yca.labels.logsTemplate", "{{#if timestampKnown}}[{{formatDate \"HH:mm:ss\"}}]{{/if}}");
         }
     }
 

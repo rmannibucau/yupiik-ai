@@ -46,16 +46,12 @@ import org.jline.terminal.TerminalBuilder;
  * the prompt row. The completion kept working in the buffer (a Tab then Enter
  * still dispatched the command) but the screen went stale - the "completion
  * is a rendering/flushing issue" bug.
- * <p>
- * The {@code HackStdIo} parameter is retained so the generated Fusion bean
- * (which invokes {@code terminal(HackStdIo)}) stays binary compatible; the
- * hijack does not influence the terminal selection anymore.
  */
 @DefaultScoped
 public class JLineProducer {
     @Bean
     @ApplicationScoped
-    public Terminal terminal(final HackStdIo stdio) {
+    public Terminal terminal() {
         try {
             return TerminalBuilder.builder().system(true).build();
         } catch (final IOException e) {

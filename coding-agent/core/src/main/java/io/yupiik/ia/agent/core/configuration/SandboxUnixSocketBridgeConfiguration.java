@@ -11,8 +11,12 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 
 @JsonModel
 public record SandboxUnixSocketBridgeConfiguration(
-        @Property(documentation = "Existing absolute canonical Unix stream socket path (no symlink aliases).")
+        @Property(
+                documentation =
+                        "Absolute path to an existing Unix stream socket. Use its canonical path, not a symbolic link.")
         String path,
 
-        @Property(documentation = "Sandbox loopback TCP port, 1024..65535 except the reserved proxy port 3128.")
+        @Property(
+                documentation =
+                        "TCP port inside the sandbox for this socket. Use 1,024-65,535 except for the reserved proxy port, 3128.")
         int port) {}

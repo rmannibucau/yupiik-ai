@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.notifications;
 
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.notifications.tray.LinuxTray;
 import io.yupiik.ia.agent.notifications.tray.MacTray;
 import io.yupiik.ia.agent.notifications.tray.NativeTray;
@@ -24,10 +25,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class TrayService {
     private final NotificationEndpoint endpoint;
     private final Clock clock;
+    private final Stdout stdout;
 
-    public TrayService(final NotificationEndpoint endpoint, final Clock clock) {
+    public TrayService(final NotificationEndpoint endpoint, final Clock clock, final Stdout stdout) {
         this.endpoint = endpoint;
         this.clock = clock;
+        this.stdout = stdout;
     }
 
     public void run(final ServiceConfiguration configuration) throws IOException, InterruptedException {
@@ -35,8 +38,9 @@ public class TrayService {
         try (final var icon = new AppIcon();
                 final var listener = endpoint.listen(configuration, unread)) {
             final var tray = tray(icon, configuration);
-            System.out.println("YCA notifications tray initialized on loopback port " + listener.port()
-                    + ". Visibility depends on the desktop tray host.");
+            stdout.stream()
+                    .println("YCA notifications tray initialized on loopback port " + listener.port()
+                            + ". Visibility depends on the desktop tray host.");
             run(unread, tray, configuration.blink());
         }
     }

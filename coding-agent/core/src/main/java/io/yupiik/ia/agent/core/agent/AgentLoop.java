@@ -46,6 +46,7 @@ import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.Tool;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.notifications.NotificationService;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
 import io.yupiik.ia.agent.core.question.UserFeedbackService;
@@ -55,6 +56,7 @@ import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
 import io.yupiik.ia.agent.core.snapshot.SnapshotStore;
 import io.yupiik.ia.agent.core.todo.TodoStore;
+import io.yupiik.ia.agent.core.tools.ArtifactOutput;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolExecutionService;
@@ -80,6 +82,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -90,6 +93,13 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class AgentLoop {
+    final AtomicInteger executingTurns = new AtomicInteger();
+
+    /** Execution ownership, not a claim that tools or asynchronous descendants have drained. */
+    public boolean hasActiveExecution() {
+        return executingTurns.get() != 0;
+    }
+
     static final Logger LOGGER = Logger.getLogger(AgentLoop.class.getName());
 
     /** P2: after this many consecutive tool rounds with no new information, the turn is stopped. */
@@ -231,6 +241,8 @@ public class AgentLoop {
     volatile SubagentBudget subagentBudget;
     /** Set when the loop/session is closed so {@link #close()} fires the SessionEnded hook only once. */
     volatile boolean closed;
+
+    private SubagentExecution ownedSubagentExecution;
 
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     /** True when the last persistContext failed: the on-disk session lags the in-memory one until the next retry. */
@@ -482,6 +494,7 @@ public class AgentLoop {
     }
 
     public AgentLoop(
+            final SubagentDeliveryBus deliveryBus,
             final ChatClient chatClient,
             final ToolRegistry toolRegistry,
             final ToolExecutionService toolExecutionService,
@@ -508,6 +521,7 @@ public class AgentLoop {
             final Path workdir,
             final Sandbox sandbox) {
         this(
+                deliveryBus,
                 chatClient,
                 toolRegistry,
                 toolExecutionService,
@@ -545,6 +559,7 @@ public class AgentLoop {
     }
 
     AgentLoop(
+            final SubagentDeliveryBus deliveryBus,
             final ChatClient chatClient,
             final ToolRegistry toolRegistry,
             final ToolExecutionService toolExecutionService,
@@ -573,6 +588,7 @@ public class AgentLoop {
             final Path workdir,
             final Sandbox sandbox) {
         this(
+                deliveryBus,
                 chatClient,
                 toolRegistry,
                 toolExecutionService,
@@ -611,6 +627,7 @@ public class AgentLoop {
 
     protected AgentLoop(final Path workdir, final Sandbox sandbox) {
         this(
+                null, // non-executing subclass stub; real loops require an explicitly owned delivery bus
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, workdir,
                 sandbox);
@@ -624,6 +641,7 @@ public class AgentLoop {
      * the shell registry routes the stream to the owning tab.
      */
     public AgentLoop(
+            final SubagentDeliveryBus deliveryBus,
             final ChatClient chatClient,
             final ToolRegistry toolRegistry,
             final ToolExecutionService toolExecutionService,
@@ -658,6 +676,82 @@ public class AgentLoop {
             final AgentTurnExecutor turnExecutor,
             final Path workdir,
             final Sandbox sandbox) {
+        this(
+                deliveryBus,
+                chatClient,
+                toolRegistry,
+                toolExecutionService,
+                configuration,
+                permissionService,
+                usageTracker,
+                quotaStore,
+                contextManager,
+                contextView,
+                sessionStore,
+                systemPromptBuilder,
+                memoryExtractor,
+                statusReporter,
+                emitter,
+                mapper,
+                structuralCodeGraph,
+                providerManager,
+                agentProvider,
+                clock,
+                snapshotStore,
+                todoStore,
+                executor,
+                sessionId,
+                subagentId,
+                subagentName,
+                userFeedbackService,
+                precisionDurationMarker,
+                pairingRepair,
+                notificationService,
+                todoContinuation,
+                turnNotificationReporter,
+                turnExecutor,
+                workdir,
+                sandbox,
+                null);
+    }
+
+    public AgentLoop(
+            final SubagentDeliveryBus deliveryBus,
+            final ChatClient chatClient,
+            final ToolRegistry toolRegistry,
+            final ToolExecutionService toolExecutionService,
+            final CodingAgentConfiguration configuration,
+            final PermissionService permissionService,
+            final UsageTracker usageTracker,
+            final QuotaSnapshotStore quotaStore,
+            final ContextManager contextManager,
+            final ContextView contextView,
+            final SessionStore sessionStore,
+            final SystemPromptBuilder systemPromptBuilder,
+            final MemoryExtractor memoryExtractor,
+            final StatusReporter statusReporter,
+            final Emitter emitter,
+            final JsonMapper mapper,
+            final StructuralCodeGraph structuralCodeGraph,
+            final ProviderManager providerManager,
+            final AgentProvider agentProvider,
+            final Clock clock,
+            final SnapshotStore snapshotStore,
+            final TodoStore todoStore,
+            final ExecutorService executor,
+            final String sessionId,
+            final String subagentId,
+            final String subagentName,
+            final UserFeedbackService userFeedbackService,
+            final PrecisionDurationMarkerProvider precisionDurationMarker,
+            final ToolCallPairingRepair pairingRepair,
+            final NotificationService notificationService,
+            final TodoContinuation todoContinuation,
+            final TurnNotificationReporter turnNotificationReporter,
+            final AgentTurnExecutor turnExecutor,
+            final Path workdir,
+            final Sandbox sandbox,
+            final ArtifactOutput artifactOutput) {
         this.sessionWorkdir = Objects.requireNonNull(workdir, "workdir");
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
         this.chatClient = chatClient;
@@ -673,7 +767,13 @@ public class AgentLoop {
         this.contextView = contextView;
         this.sessionStore = sessionStore;
         this.systemPromptBuilder = systemPromptBuilder;
-        this.memoryExtractor = memoryExtractor;
+        if (systemPromptBuilder != null) {
+            systemPromptBuilder.attachScratch(sandbox.tempDir());
+        }
+        this.memoryExtractor = systemPromptBuilder != null
+                        && systemPromptBuilder.knowledgeSelection().canonicalRequired()
+                ? null
+                : memoryExtractor;
         this.statusReporter = statusReporter;
         this.emitter = emitter;
         this.mapper = mapper;
@@ -731,7 +831,11 @@ public class AgentLoop {
                 () -> this.servedToolNames,
                 this::chatSettings,
                 () -> this.closed,
-                sandbox);
+                sandbox,
+                systemPromptBuilder == null
+                        ? CanonicalKnowledgeAccess.capture(configuration)
+                        : systemPromptBuilder.knowledgeSelection(),
+                artifactOutput);
         this.todoContinuation = todoContinuation == null
                 ? new TodoContinuation(
                         configuration,
@@ -760,7 +864,7 @@ public class AgentLoop {
                         sessionWorkdir)
                 : turnNotificationReporter;
         this.loopGuards = new LoopGuards(providerManager, configuration, () -> this.maxIterationsCap);
-        this.turnExecutor = turnExecutor == null ? new AgentTurnExecutor(this) : turnExecutor;
+        this.turnExecutor = turnExecutor == null ? new AgentTurnExecutor(this, deliveryBus, chatClient) : turnExecutor;
     }
 
     /**
@@ -797,6 +901,10 @@ public class AgentLoop {
     public boolean updateChatSettings(final ChatSettings value, final BooleanSupplier cancelled) {
         Objects.requireNonNull(cancelled, "cancelled");
         final var alt = value == null ? ChatSettings.EMPTY : value;
+        if (systemPromptBuilder != null
+                && systemPromptBuilder.knowledgeSelection().canonicalRequired()) {
+            systemPromptBuilder.knowledgeSelection().access().checkRoute(alt);
+        }
         final ChatSettings current;
         lifecycleLock.lock();
         try {
@@ -899,26 +1007,38 @@ public class AgentLoop {
      * first call only (a TUI may dispose a tab and later re-close, or the CLI and process shutdown may overlap).
      */
     public void close() {
+        final boolean dispose;
         lifecycleLock.lock();
         try {
-            if (closed) {
-                return;
-            }
+            dispose = !closed;
             closed = true;
         } finally {
             lifecycleLock.unlock();
         }
-        usageReporter.close();
-        if (contextManager != null) {
-            contextManager.shutdownSpeculation();
-        }
-        if (emitter != null) {
-            final var id = currentSessionId != null ? currentSessionId : this.sessionId;
-            emitter.emit(new SessionEndedEvent(
-                    new EventContextBuilder()
-                            .build(permissionService, chatSettings(), id, subagentId, subagentName, sessionWorkdir),
-                    id,
-                    null));
+        try {
+            if (!dispose) {
+                return;
+            }
+            if (notificationService != null && subagentId == null) {
+                notificationService.onSessionInteraction(currentSessionId != null ? currentSessionId : sessionId);
+            }
+            usageReporter.close();
+            turnExecutor.close();
+            if (contextManager != null) {
+                contextManager.shutdownSpeculation();
+            }
+            if (emitter != null) {
+                final var id = currentSessionId != null ? currentSessionId : this.sessionId;
+                emitter.emit(new SessionEndedEvent(
+                        new EventContextBuilder()
+                                .build(permissionService, chatSettings(), id, subagentId, subagentName, sessionWorkdir),
+                        id,
+                        null));
+            }
+        } finally {
+            if (ownedSubagentExecution != null) {
+                ownedSubagentExecution.closeChildren();
+            }
         }
     }
 
@@ -1010,6 +1130,11 @@ public class AgentLoop {
      * simply cannot call them - the strongest form of "plan must not build".
      */
     List<Tool> wireTools() {
+        return wireTools(effectiveToolRegistry(chatSettings));
+    }
+
+    /** Uses the exact caller snapshot also passed to runtime tool dispatch. */
+    List<Tool> wireTools(final ToolRegistry toolRegistry) {
         if (toolRegistry == null) {
             return List.of();
         }
@@ -1032,10 +1157,19 @@ public class AgentLoop {
 
     /** Borrowed registry owned by this loop's runtime, never by a child or side question. */
     public ToolRegistry effectiveToolRegistry() {
+        return effectiveToolRegistry(chatSettings);
+    }
+
+    /** Fresh immutable projection from the stable base, including explicit profile selections. */
+    public ToolRegistry effectiveToolRegistry(final ChatSettings settings) {
         if (closed) {
             throw new IllegalStateException("Session is closed");
         }
-        return toolRegistry;
+        if (toolRegistry == null) {
+            return null;
+        }
+        final var resolved = resolvedModel(settings == null ? chatSettings : settings);
+        return toolRegistry.forCaller(resolved == null ? null : resolved.provider());
     }
 
     /** Captures the current projection, including profile, run, usability and PLAN restrictions. */
@@ -1143,6 +1277,7 @@ public class AgentLoop {
     private final ReentrantLock feedbackLock = new ReentrantLock();
 
     void emit(final AgentEvent event) {
+        TurnObservation.observe(event);
         feedbackLock.lock();
         try {
             feedbackTiming.accept(event, clock, emitter::emit);
@@ -1177,6 +1312,25 @@ public class AgentLoop {
         toolExecution.subagentScope(scope);
     }
 
+    /**
+     * Root handoff, before publication: infrastructure must already be qualified and share root
+     * reservations/accounting. This opt-in does not qualify the global runner's injected services.
+     */
+    public void subagentExecution(final SubagentExecution execution) {
+        lifecycleLock.lock();
+        try {
+            if (executingTurns.get() != 0 || closed) {
+                throw new IllegalStateException("Child execution must be installed before running the loop");
+            }
+            execution.checkBinding(
+                    chatClient, toolExecutionService, usageTracker, systemPromptBuilder.knowledgeSelection(), sandbox);
+            toolExecution.subagentExecution(execution);
+            ownedSubagentExecution = execution;
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
     /** The session's sub-agent admission budget, or null when the loop cannot spawn children. */
     public SubagentBudget subagentBudget() {
         return subagentBudget;
@@ -1197,7 +1351,7 @@ public class AgentLoop {
      * conversation. Delegates to the tool-execution pipeline.
      */
     ToolOutcome runTool(final ToolCall call, final BooleanSupplier cancelled, final ChatSettings settings) {
-        return toolExecution.runTool(call, cancelled, settings);
+        return toolExecution.runTool(call, cancelled, settings, null, effectiveToolRegistry(settings));
     }
 
     /** Unwraps a parallel tool future, rethrowing the cause as the loop would. */
@@ -1407,7 +1561,7 @@ public class AgentLoop {
     }
 
     void emitTurnEndNotification(final String sessionId, final List<Message> messages) {
-        turnNotificationReporter.emitTurnEndNotification(sessionId, messages);
+        turnNotificationReporter.emitTurnEndNotification(sessionId, messages, () -> closed);
     }
 
     static boolean isTruncation(final String finishReason) {
@@ -2141,5 +2295,39 @@ public class AgentLoop {
             final Supplier<String> queuedPrompt,
             final String explicitModel) {
         return turnExecutor.resume(agentName, sessionId, history, cancelled, queuedPrompt, explicitModel);
+    }
+
+    /** Explicit foreground authority; does not replace the runtime prompt/content pin. */
+    public String run(
+            final String prompt,
+            final String agentName,
+            final String sessionId,
+            final List<Message> history,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final String explicitModel,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        return turnExecutor.run(prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, turn);
+    }
+
+    /** A resume is a new foreground request and needs its own explicit turn identity. */
+    public String resume(
+            final String agentName,
+            final String sessionId,
+            final List<Message> history,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final String explicitModel,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        return turnExecutor.doRun(
+                lastUserPrompt(history),
+                null,
+                agentName,
+                sessionId,
+                history,
+                cancelled,
+                queuedPrompt,
+                explicitModel,
+                turn);
     }
 }

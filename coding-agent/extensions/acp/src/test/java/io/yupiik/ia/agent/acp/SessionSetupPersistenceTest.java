@@ -29,6 +29,8 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.events.EventContext;
 import io.yupiik.ia.agent.core.events.ModelSwitchedEvent;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -257,7 +259,8 @@ class SessionSetupPersistenceTest {
                             support.configuration,
                             null,
                             null,
-                            support.commandOptions) {
+                            support.commandOptions,
+                            new Stderr(new PrintStream(OutputStream.nullOutputStream()))) {
                         @Override
                         public void run(
                                 final InputStream commandInput,
@@ -275,7 +278,10 @@ class SessionSetupPersistenceTest {
                         new AcpCommand(
                                         commandBoundOptions,
                                         server,
-                                        new AcpStdio(Optional.empty()) {
+                                        new AcpStdio(
+                                                Optional.empty(),
+                                                new Stdout(output),
+                                                new Stderr(new PrintStream(OutputStream.nullOutputStream()))) {
                                             @Override
                                             public PrintStream protocolOutput() {
                                                 return output;
@@ -284,7 +290,8 @@ class SessionSetupPersistenceTest {
                                         support.providers,
                                         support.chat,
                                         null,
-                                        null)
+                                        null,
+                                        new Stderr(new PrintStream(OutputStream.nullOutputStream())))
                                 .run();
                     }
                     done.complete(null);

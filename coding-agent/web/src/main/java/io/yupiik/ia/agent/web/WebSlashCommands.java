@@ -16,21 +16,25 @@
 package io.yupiik.ia.agent.web;
 
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.CliCommands;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
+import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.core.shell.ShellSession;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
+import io.yupiik.ia.agent.core.shell.slash.OpendiffCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashAction;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommandSet;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -43,10 +47,32 @@ import java.util.regex.Pattern;
 @DefaultScoped
 public class WebSlashCommands {
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final Pattern OPENDIFF_COMMAND = Pattern.compile("(?is)^/opendiff(?:\\s.*)?$");
     private final SlashRegistry registry;
+    private final CodingAgentConfiguration configuration;
 
-    public WebSlashCommands(final SlashRegistry shared, final SubagentRegistry subagents, final SessionStore store) {
+    public WebSlashCommands(
+            final SlashRegistry shared,
+            final SubagentRegistry subagents,
+            final SessionStore store,
+            final CodingAgentConfiguration configuration,
+            final JsonMapper mapper) {
+        this.configuration = configuration;
         final var commands = new ArrayList<SlashCommand>();
+        commands.add(SlashCommand.of(
+                new SlashCommandSpec(
+                        "/subagent-output",
+                        "rolling|separate",
+                        "change this web session's subagent output",
+                        SlashGroup.CONFIG),
+                List.of("rolling", "separate"),
+                SlashAction.sync((arg, env) -> {
+                    if (!List.of("rolling", "separate").contains(arg)) {
+                        return ShellOutcome.error("usage: /subagent-output rolling|separate");
+                    }
+                    frontend(env).subagentOutputMode(arg);
+                    return ShellOutcome.none();
+                })));
         commands.add(SlashCommand.of(
                 new SlashCommandSpec("/tabs", null, "select or close browser session tabs", SlashGroup.SESSION),
                 SlashAction.sync((arg, env) -> {
@@ -136,6 +162,7 @@ public class WebSlashCommands {
                 return outcome;
             });
         }));
+        commands.addAll(new OpendiffCommands(configuration, mapper, store).commands());
         this.registry = new SlashRegistry(List.of(
                 set(commands),
                 set(shared.specs().stream()
@@ -150,7 +177,10 @@ public class WebSlashCommands {
 
     public CompletionStage<ShellOutcome> dispatch(final String text, final ShellEnv env) {
         return registry.dispatch(text, env).thenApply(outcome -> {
-            frontend(env).settings(displaySettings(env.session()));
+            if (OPENDIFF_COMMAND.matcher(text.stripLeading()).matches() && outcome instanceof ShellOutcome.Error) {
+                frontend(env).command("opendiff-failed", Map.of());
+            }
+            frontend(env).settings(displaySettings(env.session(), configuration, frontend(env)));
             return outcome;
         });
     }
@@ -171,6 +201,20 @@ public class WebSlashCommands {
                 "metricsPerTurn", metrics.showPerTurn(),
                 "metricsSession", metrics.showSessionTotals(),
                 "metricsMode", metrics.displayMode().name().toLowerCase(Locale.ROOT));
+    }
+
+    static Map<String, Object> displaySettings(
+            final ShellSession session, final CodingAgentConfiguration configuration, final WebShellFrontend frontend) {
+        final var values = new LinkedHashMap<String, Object>(displaySettings(session));
+        values.put(
+                "subagentActivityVisibleAgents",
+                configuration == null
+                                || configuration.subagents() == null
+                                || configuration.subagents().activity() == null
+                        ? 4
+                        : configuration.subagents().activity().visibleAgents());
+        values.put("subagentOutputMode", frontend.subagentOutputMode());
+        return values;
     }
 
     private static ShellOutcome theme(final ShellEnv env, final String theme) {

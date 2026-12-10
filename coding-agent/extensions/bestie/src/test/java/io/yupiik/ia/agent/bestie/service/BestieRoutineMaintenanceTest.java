@@ -1,0 +1,169 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.bestie.service;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.*;
+
+import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
+import io.yupiik.ia.agent.bestie.learning.LearningSources;
+import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.report.ReportService;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.RetentionRules;
+import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.session.FileSessionStore;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class BestieRoutineMaintenanceTest {
+    @Test
+    void explicitSweepDeletesExpiredReportsAndBackupsWithoutDiscardingSourceOrSafety(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var receipt =
+                    journal.commit("effect", 0, "effect-receipt", "run", "uncertain effect".getBytes(UTF_8));
+            final var hash = receipt.digests().getFirst();
+            final var reports = support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget());
+            final var report = reports.publish(
+                    "report",
+                    journal.snapshot().revision(),
+                    new ReportService.Context("task", "run", "invocation", "attempt", "v1"),
+                    "Report",
+                    "Summary",
+                    Duration.ofMillis(100),
+                    "<html><body><p>Private report</p></body></html>".getBytes(UTF_8));
+            final var backup = journal.createBackup(
+                    "backup",
+                    journal.snapshot().revision(),
+                    "backup-id",
+                    Set.of(hash),
+                    support.clock().instant(),
+                    RetentionRules.defaults(),
+                    Duration.ofMillis(100));
+            final var before = journal.snapshot();
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    reports,
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+            assertEquals(before, journal.snapshot(), "Construction must not sweep");
+            support.clock().set(2000);
+            maintenance.run();
+            assertTrue(journal.snapshot().exclusions().contains(backup.digests().getFirst()));
+            assertThrows(
+                    BestieJournal.JournalException.class,
+                    () -> journal.readBlob(backup.digests().getFirst()));
+            assertThrows(BestieJournal.JournalException.class, () -> reports.content(report.reportId()));
+            assertFalse(Files.exists(
+                    directory.resolve("bestie/reports/tasks/task/runs/run/" + report.reportId() + "/index.html")));
+            assertArrayEquals("uncertain effect".getBytes(UTF_8), journal.readBlob(hash));
+            support.clock().set(1000);
+            new BestieRoutineMaintenance(
+                            journal,
+                            reports,
+                            new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                            sessions(support, directory),
+                            foreground(support, directory),
+                            support.clock(),
+                            RetentionRules::defaults)
+                    .run();
+            assertThrows(
+                    BestieJournal.JournalException.class,
+                    () -> journal.readBlob(backup.digests().getFirst()));
+            assertArrayEquals("uncertain effect".getBytes(UTF_8), journal.readBlob(hash));
+        }
+    }
+
+    @Test
+    void idleTicksThrottleOnlySuccessfulMaintenanceAndNeverReopenAfterClockRollback(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var calls = new AtomicInteger();
+            final var maintenance = new BestieRoutineMaintenance(
+                    support.journal(),
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(support.journal(), support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    () -> {
+                        calls.incrementAndGet();
+                        return RetentionRules.defaults();
+                    });
+            maintenance.run();
+            support.clock().set(100);
+            maintenance.run();
+            support.clock().set(60999);
+            maintenance.run();
+            assertEquals(1, calls.get());
+            support.clock().set(61000);
+            maintenance.run();
+            assertEquals(2, calls.get());
+        }
+    }
+
+    @Test
+    void failedMaintenanceIsNotAcknowledgedOrDelayedByTheThrottle(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var fail = new AtomicBoolean(true);
+            final var maintenance = new BestieRoutineMaintenance(
+                    support.journal(),
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(support.journal(), support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    () -> {
+                        if (fail.get()) {
+                            throw new IllegalStateException("Owner configuration unavailable");
+                        }
+                        return RetentionRules.defaults();
+                    });
+            final var before = support.journal().snapshot();
+            assertThrows(IllegalStateException.class, maintenance::run);
+            assertEquals(before, support.journal().snapshot());
+            fail.set(false);
+            assertDoesNotThrow(maintenance::run);
+        }
+    }
+
+    private BestieForegroundSessionRetention foreground(final ArtifactTestSupport support, final Path directory) {
+        final var records = new KnowledgeRecords(support.journal(), support.mapper());
+        final var configuration = support.mapper()
+                .fromString(CodingAgentConfiguration.class, "{\"storageHome\":\"" + directory.toAbsolutePath() + "\"}");
+        return new BestieForegroundSessionRetention(
+                records,
+                new LearningSources(records, support.mapper()),
+                new FileSessionStore(configuration, support.mapper(), support.clock()),
+                new ServiceAdmissionGate(directory.toAbsolutePath(), support.journal(), support.mapper()),
+                support.mapper(),
+                support.clock());
+    }
+
+    private BestieTaskSessionRetention sessions(final ArtifactTestSupport support, final Path directory) {
+        final var records = new KnowledgeRecords(support.journal(), support.mapper());
+        final var configuration = support.mapper()
+                .fromString(CodingAgentConfiguration.class, "{\"storageHome\":\"" + directory.toAbsolutePath() + "\"}");
+        return new BestieTaskSessionRetention(
+                records,
+                new LearningSources(records, support.mapper()),
+                new FileSessionStore(configuration, support.mapper(), support.clock()),
+                new ServiceAdmissionGate(directory.toAbsolutePath(), support.journal(), support.mapper()),
+                support.mapper(),
+                support.clock(),
+                () -> new BestieTaskSessionRetention.Holds(records.revision(), Set.of()));
+    }
+}

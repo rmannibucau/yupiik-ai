@@ -20,12 +20,18 @@ import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
+import io.yupiik.ia.agent.core.llm.ProviderObservations;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
+import io.yupiik.llm.client.LlmEmptyToolCallsException;
 import io.yupiik.llm.client.LlmHttpFailureException;
+import io.yupiik.llm.client.LlmProtocolException;
+import io.yupiik.llm.client.LlmToolCallPairingException;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -44,6 +50,11 @@ public final class ModelRoundProcessor {
         void toolCallPairingRejected();
 
         void paused(long millis);
+
+        /** Called only on a missing-call rejection; turn owners can share one repair budget across rounds. */
+        default boolean claimToolOutputRepair() {
+            return true;
+        }
     }
 
     private final ChatClient chatClient;
@@ -67,16 +78,86 @@ public final class ModelRoundProcessor {
             final Consumer<LlmStreamEvent> onDelta,
             final Observer observer)
             throws IOException, InterruptedException {
+        return ProviderObservations.call(
+                TurnObservation.emitter(),
+                request,
+                request.settings() == null ? null : request.settings().providerId(),
+                ProviderRequestObservation.Kind.MAIN,
+                cancelled,
+                () -> streamObserved(request, usage, cancelled, pauseListener, onDelta, observer));
+    }
+
+    private Message streamObserved(
+            final ChatCompletionRequest request,
+            final Usage[] usage,
+            final BooleanSupplier cancelled,
+            final Consumer<PauseEvent> pauseListener,
+            final Consumer<LlmStreamEvent> onDelta,
+            final Observer observer)
+            throws IOException, InterruptedException {
         final var maxAttempts = 1 + Math.max(0, configuration.llm().streamRetriesMaxAttempts());
-        IOException last = null;
+        Exception last = null;
+        var currentRequest = request;
+        var pairingRepaired = false;
         observer.begin();
         for (var attempt = 1; attempt <= maxAttempts; attempt++) {
             if (cancelled.getAsBoolean()) {
                 throw new IOException("Cancelled");
             }
             try {
-                return chatClient.stream(request, pauseListener, onDelta, cancelled);
-            } catch (final IOException e) {
+                final var result = chatClient.modelRound(currentRequest, pauseListener, onDelta, cancelled);
+                if (result.usage() != null) {
+                    usage[0] = result.usage();
+                }
+                return result.message();
+            } catch (final IOException | LlmProtocolException e) {
+                // Only an explicitly classified empty tool-call stream can use this budget.
+                // A transport/mid-stream wrapper must not make other protocol violations retryable.
+                final var seen = new HashSet<Throwable>();
+                LlmEmptyToolCallsException emptyToolCalls = null;
+                LlmToolCallPairingException missingCall = null;
+                LlmHttpFailureException pairingRejection = null;
+                for (Throwable cause = e; cause != null && seen.add(cause); cause = cause.getCause()) {
+                    if (cause instanceof LlmHttpFailureException failure
+                            && ToolCallPairingRepair.isPairingRejection(failure)) {
+                        pairingRejection = failure;
+                    }
+                    if (cause instanceof LlmHttpFailureException failure
+                            && failure.status() == 400
+                            && LlmToolCallPairingException.isMissingCall(failure.body())) {
+                        missingCall = new LlmToolCallPairingException();
+                    }
+                    if (cause instanceof LlmProtocolException protocol) {
+                        if (protocol instanceof LlmEmptyToolCallsException empty) {
+                            emptyToolCalls = empty;
+                        } else if (protocol instanceof LlmToolCallPairingException pairing) {
+                            missingCall = pairing;
+                        } else {
+                            observer.resetText();
+                            throw protocol;
+                        }
+                    }
+                }
+                if (missingCall != null) {
+                    // This is a deterministic request defect, not an empty completion or transport retry.
+                    // Inspect the serialized input only on this failure path and never resend it unchanged.
+                    observer.resetText();
+                    if (cancelled.getAsBoolean()) {
+                        throw new IOException("Cancelled");
+                    }
+                    if (!pairingRepaired && observer.claimToolOutputRepair()) {
+                        final var repaired = chatClient.repairRejectedToolOutputs(currentRequest);
+                        if (repaired != currentRequest) {
+                            pairingRepaired = true;
+                            currentRequest = repaired;
+                            observer.retrying(
+                                    "Removed unmatched function-call output; retrying corrected request once.", e);
+                            attempt--; // One corrective resend, independent of the transport retry budget.
+                            continue;
+                        }
+                    }
+                    throw missingCall;
+                }
                 // Azure / litellm strict validators reject an assistant message whose tool_calls are not
                 // answered by a tool message carrying each tool_call_id ("An assistant message with
                 // 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. ...").
@@ -84,29 +165,48 @@ public final class ModelRoundProcessor {
                 // retrying it here is pure waste (same doomed retry, with a backoff sleep, up to the whole
                 // budget). Instead flag the caller (AgentLoop owns the history and repairs it) and rethrow
                 // immediately so the repair runs on the first attempt instead of after a retry storm.
-                if (e instanceof LlmHttpFailureException failure && ToolCallPairingRepair.isPairingRejection(failure)) {
+                if (pairingRejection != null) {
                     observer.toolCallPairingRejected();
-                    throw e;
+                    throw pairingRejection;
                 }
                 if (e instanceof LlmHttpFailureException failure && isToolCallArgumentsRejected(failure)) {
                     observer.malformedToolArguments();
                 }
-                last = e;
+                last = emptyToolCalls == null ? e : emptyToolCalls;
+                if (emptyToolCalls != null && cancelled.getAsBoolean()) {
+                    observer.resetText();
+                    throw new IOException("Cancelled");
+                }
                 if (attempt >= maxAttempts) {
+                    if (emptyToolCalls != null) {
+                        observer.resetText();
+                    }
                     break;
                 }
                 observer.resetText();
                 observer.retrying(
-                        "Stream interrupted (" + causeSummary(e) + "); retrying (" + attempt + '/' + maxAttempts + ").",
+                        (emptyToolCalls != null
+                                        ? "Provider returned an empty tool-call stream"
+                                        : "Stream interrupted (" + causeSummary(e) + ')')
+                                + "; retrying (" + attempt + '/' + maxAttempts + ").",
                         e);
                 final var backoffMs = streamRetryBackoffMs(attempt);
+                ProviderObservations.waitRequested(backoffMs);
                 observer.paused(backoffMs);
-                if (!interruptibleSleep(backoffMs, cancelled)) {
-                    throw new IOException("Cancelled");
+                final var waitStarted = System.nanoTime();
+                try {
+                    if (!interruptibleSleep(backoffMs, cancelled)) {
+                        throw new IOException("Cancelled");
+                    }
+                } finally {
+                    ProviderObservations.waited(waitStarted);
                 }
             }
         }
-        throw last;
+        if (last instanceof LlmEmptyToolCallsException empty) {
+            throw empty;
+        }
+        throw (IOException) last;
     }
 
     private long streamRetryBackoffMs(final int attempt) {

@@ -17,6 +17,8 @@ yca's built-in tools let the agent inspect and edit files, search a codebase, ru
 The generated xref:../tools.adoc[Tools reference] lists every tool's description, read-only status and JSON schema.
 It is generated from the running binary.
 
+Trusted global configuration can also register xref:custom-tools.adoc[custom executable tools] directly through the embedded tool API, without an MCP server.
+
 Availability depends on configuration, the active mode and the agent profile.
 Sandboxed sessions also require an adapted implementation or integration trust; some tools listed in the reference are blocked under sandbox enforcement.
 MCP servers are trusted by default, not confined; see xref:../sandboxing/overview.adoc#_capability_approval_and_integration_limits[integration limits].

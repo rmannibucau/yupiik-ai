@@ -43,6 +43,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
@@ -82,6 +83,8 @@ class AgentEventWorkdirTest {
                 p -> new AgentEvent.TurnCancelled("s", p),
                 p -> new AgentEvent.Error("failure", "s", p),
                 p -> new AgentEvent.SubagentStarted("task", "s", "child", "worker", p),
+                p -> new AgentEvent.SubagentInvocationChanged(
+                        "budget_exhausted", 1, true, "partial", "s", "child", "worker", p),
                 p -> new AgentEvent.SubagentCompleted("done", true, "s", "child", "worker", p),
                 p -> new AgentEvent.SubagentDelivered("done", true, false, "s", p),
                 p -> new AgentEvent.PromptIntegrated("queued", "s", p),
@@ -96,7 +99,12 @@ class AgentEventWorkdirTest {
         }
         for (final var type : AgentEvent.class.getPermittedSubclasses()) {
             for (final var constructor : type.getConstructors()) {
-                assertSame(Path.class, constructor.getParameterTypes()[constructor.getParameterCount() - 1]);
+                assertEquals(
+                        1L,
+                        Arrays.stream(constructor.getParameterTypes())
+                                .filter(Path.class::equals)
+                                .count(),
+                        () -> "Every event constructor must require exactly one explicit root: " + constructor);
             }
         }
     }
@@ -250,6 +258,7 @@ class AgentEventWorkdirTest {
 
     private AgentLoop loop(final Emitter emitter, final String session, final String child, final Path root) {
         final var loop = new AgentLoop(
+                new SubagentDeliveryBus(),
                 null,
                 null,
                 null,

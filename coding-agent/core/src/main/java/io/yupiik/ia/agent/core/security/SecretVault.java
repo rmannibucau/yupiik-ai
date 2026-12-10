@@ -16,10 +16,12 @@
 package io.yupiik.ia.agent.core.security;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 
 /**
@@ -40,79 +42,116 @@ public class SecretVault {
 
     private final ConcurrentHashMap<String, BoundedMap> bySession = new ConcurrentHashMap<>();
 
-    /** Remembers that fake (emitted for sessionId) stands for the real value; null-safe. */
+    /** Remembers a replacement only when its owning session has an explicit identity. */
     public void record(final String sessionId, final String fake, final String real) {
-        if (fake == null || real == null || fake.equals(real)) {
+        if (!identified(sessionId) || fake == null || real == null || fake.equals(real)) {
             return;
         }
-        bySession.computeIfAbsent(safe(sessionId), _ -> new BoundedMap()).record(fake, real);
+        bySession.compute(sessionId, (_, existing) -> {
+            final var map = existing == null ? new BoundedMap() : existing;
+            map.record(fake, real);
+            return map;
+        });
     }
 
-    /** The real value behind {@code fake} in this session, or null when not emitted here. */
     public String realOf(final String sessionId, final String fake) {
-        if (fake == null) {
-            return null;
-        }
-        final var map = bySession.get(safe(sessionId));
-        return map == null ? null : map.fakeToReal.get(fake);
+        final var map = identified(sessionId) ? bySession.get(sessionId) : null;
+        return map == null || fake == null ? null : map.lookup(fake, false);
     }
 
-    /** The fake already associated with {@code real} in this session, or null. */
     public String fakeOf(final String sessionId, final String real) {
-        if (real == null) {
-            return null;
-        }
-        final var map = bySession.get(safe(sessionId));
-        return map == null ? null : map.realToFake.get(real);
+        final var map = identified(sessionId) ? bySession.get(sessionId) : null;
+        return map == null || real == null ? null : map.lookup(real, true);
     }
 
     public int count(final String sessionId) {
-        final var map = bySession.get(safe(sessionId));
-        return map == null ? 0 : map.fakeToReal.size();
+        final var map = identified(sessionId) ? bySession.get(sessionId) : null;
+        return map == null ? 0 : map.snapshot().size();
     }
 
-    /** Invokes {@code consumer} for every recorded {@code (fake, real)} pair, longest fake first. */
+    /** Iterates an immutable snapshot, longest fake first; callbacks never hold a vault lock. */
     public void forEachFake(final String sessionId, final BiConsumer<String, String> consumer) {
-        final var map = bySession.get(safe(sessionId));
-        if (map == null) {
+        final var map = identified(sessionId) ? bySession.get(sessionId) : null;
+        if (map != null) {
+            map.snapshot().stream()
+                    .sorted(Comparator.comparingInt(
+                                    (Map.Entry<String, String> e) -> e.getKey().length())
+                            .reversed())
+                    .forEach(e -> consumer.accept(e.getKey(), e.getValue()));
+        }
+    }
+
+    /**
+     * Explicitly authorizes the child to restore parent placeholders present in the inherited history.
+     * Copies mappings, never aliases the parent's ownership or imports unrelated ancestor secrets.
+     * Call only when passing that history to the child, before starting child execution.
+     */
+    public void inheritHistory(final String parentSessionId, final String childSessionId, final String history) {
+        if (!identified(parentSessionId)
+                || !identified(childSessionId)
+                || parentSessionId.equals(childSessionId)
+                || history == null
+                || history.isEmpty()) {
             return;
         }
-        map.fakeToReal.entrySet().stream()
-                .sorted(Map.Entry.<String, String>comparingByKey().reversed())
-                .forEach(e -> consumer.accept(e.getKey(), e.getValue()));
-    }
-
-    /** Drops all in-session mappings (session close / /secrets toggle). */
-    public void clear(final String sessionId) {
-        bySession.remove(safe(sessionId));
-    }
-
-    private static String safe(final String sessionId) {
-        // For milestone 1 the vault is process-global: yca is a single interactive user per
-        // process (CLI/TUI/run and a serialized web use case), so outbound (in ChatClient, which
-        // has no session id) and tool-arg restore (where the session id IS known) share the same
-        // fake->real mapping. A future multi-session hardening can scope by session id here.
-        return "global";
-    }
-
-    /** A bounded, insertion-ordered bidirectional map (FIFO eviction over the cap). */
-    private static final class BoundedMap {
-        private final LinkedHashMap<String, String> fakeToReal = new LinkedHashMap<>(64, 0.75f, true);
-        private final Map<String, String> realToFake = new ConcurrentHashMap<>();
-        private final AtomicLong seq = new AtomicLong();
-
-        synchronized void record(final String fake, final String real) {
-            final var existing = fakeToReal.putIfAbsent(fake, real);
-            if (existing == null) {
-                realToFake.putIfAbsent(real, fake);
+        forEachFake(parentSessionId, (fake, real) -> {
+            if (history.contains(fake)) {
+                record(childSessionId, fake, real);
             }
-            seq.incrementAndGet();
-            while (fakeToReal.size() > MAX_ENTRIES_PER_SESSION) {
-                final var eldest = fakeToReal.keySet().iterator().next();
-                final var removed = fakeToReal.remove(eldest);
-                if (removed != null) {
+        });
+    }
+
+    /** Drops this session's mappings only. */
+    public void clear(final String sessionId) {
+        if (identified(sessionId)) {
+            bySession.remove(sessionId);
+        }
+    }
+
+    private static boolean identified(final String sessionId) {
+        return sessionId != null && !sessionId.isBlank();
+    }
+
+    /** Bounded insertion-ordered bidirectional map, protected for reads as well as writes. */
+    private static final class BoundedMap {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final LinkedHashMap<String, String> fakeToReal = new LinkedHashMap<>();
+        private final Map<String, String> realToFake = new LinkedHashMap<>();
+
+        private String lookup(final String value, final boolean reverse) {
+            lock.lock();
+            try {
+                return (reverse ? realToFake : fakeToReal).get(value);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private List<Map.Entry<String, String>> snapshot() {
+            lock.lock();
+            try {
+                return fakeToReal.entrySet().stream()
+                        .map(e -> Map.entry(e.getKey(), e.getValue()))
+                        .toList();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void record(final String fake, final String real) {
+            lock.lock();
+            try {
+                final var existing = fakeToReal.putIfAbsent(fake, real);
+                if (existing == null) {
+                    realToFake.putIfAbsent(real, fake);
+                }
+                while (fakeToReal.size() > MAX_ENTRIES_PER_SESSION) {
+                    final var eldest = fakeToReal.keySet().iterator().next();
+                    final var removed = fakeToReal.remove(eldest);
                     realToFake.remove(removed, eldest);
                 }
+            } finally {
+                lock.unlock();
             }
         }
     }

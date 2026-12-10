@@ -27,7 +27,6 @@ import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 
@@ -82,13 +81,18 @@ public class SkillTool implements EmbeddedTool {
             return ToolResult.error("name is required");
         }
         final var workingDir = context.projectDir();
-        final var file = SkillLocator.find(configuration, name, workingDir);
-        if (file == null) {
-            return ToolResult.error("Skill not found: " + name + ". Available: "
-                    + String.join(", ", SkillLocator.skillNames(configuration, workingDir)));
-        }
         try {
-            return ToolResult.ok(Files.readString(file));
+            final var body = SkillLocator.skill(configuration, name, workingDir, context.knowledgeSelection());
+            return body == null
+                    ? ToolResult.error("Skill not found: " + name + ". Available: "
+                            + String.join(
+                                    ", ",
+                                    SkillLocator.availableSkills(
+                                                    configuration, workingDir, context.knowledgeSelection())
+                                            .stream()
+                                            .map(SkillLocator.SkillDescriptor::name)
+                                            .toList()))
+                    : ToolResult.ok(body);
         } catch (final IOException | UncheckedIOException e) {
             return ToolResult.error("Cannot read skill " + name + ": " + e.getMessage());
         }

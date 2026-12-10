@@ -63,6 +63,10 @@ A cancelled transcript is not marked as an error.
 In `web`, slash commands use the same server-side dispatch as the terminals.
 Use `web --session a --session b` to restore sessions in separate tabs.
 
+In CLI, TUI and web, xref:features/opendiff.adoc[`/opendiff`] reviews unstaged Git changes without modifying the index.
+The browser preview is enabled by default; `path` is an optional HTML export, while `gitpath` is a literal capture filter.
+See the feature guide for output ownership, cleanup and frontend-specific browser behavior.
+
 The `cli` and `tui` prompts and speaker labels use Handlebars templates (`yca.prompt.template`, `yca.labels.*`).
 See xref:features/prompt.adoc[Prompt templates] for customization.
 Both engines expose `systemProperty`: `{{systemProperty "user.name" "You"}}` uses a default, while the one-argument form renders empty when absent.

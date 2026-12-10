@@ -20,13 +20,17 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 
 @JsonModel
 public record NotificationsEventConfiguration(
-        @Property(defaultValue = "true", documentation = "Notify when a main turn ends (success or failure).")
+        @Property(
+                defaultValue = "true",
+                documentation =
+                        "Notify when a main turn completes or fails. On by default when notifications are enabled.")
         Boolean turnEnd,
 
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Notify when any permission prompt awaits input, including /btw. Independent of tools switches.")
+                        "Notify when a tool permission prompt needs approval, including in `/btw`. On by default when notifications are "
+                                + "enabled; independent of the feedback switches.")
         Boolean approval) {
     public NotificationsEventConfiguration {
         turnEnd = turnEnd == null || turnEnd;

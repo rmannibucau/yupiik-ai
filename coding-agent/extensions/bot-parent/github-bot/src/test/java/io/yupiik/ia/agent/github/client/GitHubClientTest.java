@@ -21,9 +21,9 @@ import com.sun.net.httpserver.HttpServer;
 import io.yupiik.fusion.framework.api.container.Types;
 import io.yupiik.fusion.json.JsonException;
 import io.yupiik.fusion.json.internal.JsonMapperImpl;
-import io.yupiik.ia.agent.core.llm.JsonMappers;
 import io.yupiik.ia.agent.github.support.BotJsonMapper;
 import io.yupiik.ia.agent.github.support.BotTestConfiguration;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.math.BigDecimal;
@@ -447,7 +447,7 @@ class GitHubClientTest {
             exchange.close();
         });
         server.start();
-        try (final var json = JsonMappers.create(key -> Optional.empty());
+        try (final var json = TestJsonMappers.create(key -> Optional.empty());
                 final var client = new GitHubClient(
                         URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
                         json,
@@ -471,7 +471,7 @@ class GitHubClientTest {
         });
         server.start();
         final var base = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
-        try (final var json = JsonMappers.create(key -> Optional.empty());
+        try (final var json = TestJsonMappers.create(key -> Optional.empty());
                 final var client = new GitHubClient(
                         base, json, () -> "secret", Duration.ofMillis(100), BotTestConfiguration.CLOCK)) {
             assertThrows(
@@ -494,7 +494,7 @@ class GitHubClientTest {
 
     @Test
     void refusesPlaintextRemoteCredentialTransportBeforeReadingToken() {
-        try (final var json = JsonMappers.create(key -> Optional.empty())) {
+        try (final var json = TestJsonMappers.create(key -> Optional.empty())) {
             assertThrows(
                     IllegalArgumentException.class,
                     () -> new GitHubClient(
@@ -518,7 +518,7 @@ class GitHubClientTest {
             exchange.close();
         });
         server.start();
-        try (final var json = JsonMappers.create(key -> Optional.empty());
+        try (final var json = TestJsonMappers.create(key -> Optional.empty());
                 final var client = new GitHubClient(
                         URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
                         json,
@@ -558,7 +558,7 @@ class GitHubClientTest {
             exchange.close();
         });
         server.start();
-        try (final var json = JsonMappers.create(key -> Optional.empty());
+        try (final var json = TestJsonMappers.create(key -> Optional.empty());
                 final var client = new GitHubClient(
                         URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
                         json,
@@ -598,7 +598,7 @@ class GitHubClientTest {
             exchange.close();
         });
         server.start();
-        try (final var json = JsonMappers.create(key -> Optional.empty());
+        try (final var json = TestJsonMappers.create(key -> Optional.empty());
                 final var client = new GitHubClient(base, json, () -> "secret", BotTestConfiguration.CLOCK)) {
             final var first = client.page("/items?page=1", RESPONSE);
             assertEquals(first, client.page("/items?page=1", RESPONSE));
@@ -653,7 +653,7 @@ class GitHubClientTest {
             exchange.close();
         });
         server.start();
-        try (final var json = JsonMappers.create(key -> Optional.empty());
+        try (final var json = TestJsonMappers.create(key -> Optional.empty());
                 final var client = new GitHubClient(base, json, () -> "secret", BotTestConfiguration.CLOCK)) {
             assertEquals(Map.of(), client.get("/retry", RESPONSE));
             assertEquals(3, gets.get());

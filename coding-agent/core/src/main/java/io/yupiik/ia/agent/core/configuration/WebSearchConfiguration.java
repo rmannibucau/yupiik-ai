@@ -37,19 +37,21 @@ public record WebSearchConfiguration(
                                 new WebSearchProviderConfiguration(WebSearchProvider.FIRECRAWL, true, null, null, null),
                                 new WebSearchProviderConfiguration(WebSearchProvider.TINYFISH, true, null, null, null))""",
                 documentation =
-                        "Search providers in fallback order. Default: all four (EXA, PARALLEL, FIRECRAWL, TINYFISH), "
-                                + "anonymously. Explicit entries replace the defaults entirely; an empty list "
-                                + "(yca.tools.websearch.providers.length=0) disables the websearch tool. "
-                                + "Flat configuration format: yca.tools.websearch.providers.length=1, "
-                                + "yca.tools.websearch.providers.0.provider=EXA, "
-                                + "yca.tools.websearch.providers.0.enabled=false, ...")
+                        "Search providers in the order YCA tries them. Defaults to `EXA`, `PARALLEL`, `FIRECRAWL`, and `TINYFISH`, with "
+                                + "no API keys set in the list. An explicit list replaces the defaults; an empty list disables `websearch`. In "
+                                + "flat configuration, set `yca.tools.websearch.providers.length` and entries such as "
+                                + "`yca.tools.websearch.providers.0.provider=EXA`.")
         List<WebSearchProviderConfiguration> providers,
 
         @Property(
                 defaultValue = "8",
                 documentation =
-                        "Number of results to request; providers without a count argument (parallel, tinyfish) ignore it.")
+                        "Number of results to request per search. Defaults to 8. Providers without a result-count option, including "
+                                + "Parallel and TinyFish, ignore it.")
         int numResults,
 
-        @Property(defaultValue = "25", documentation = "MCP request timeout in seconds, per provider call.")
+        @Property(
+                defaultValue = "25",
+                documentation =
+                        "Timeout in seconds for each search provider request, not the whole fallback chain. Defaults to 25.")
         int timeoutSeconds) {}

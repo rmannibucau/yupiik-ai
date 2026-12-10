@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.tui;
 
+import io.yupiik.ia.agent.core.shell.DiffLayout;
 import io.yupiik.ia.agent.core.tools.FileMutation;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -23,6 +24,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.UnaryOperator;
 
 /**
@@ -69,42 +71,149 @@ public final class ToolOutputStore {
     private long latest = -1;
     private long maxOrdinalSeen = -1;
     private long revision;
-    private final Map<Long, List<FileMutation>> captures = new HashMap<>();
+    /** UI-only projection, never a full-file snapshot or an executable patch. */
+    public record FilePreview(
+            Path path, FileMutation.Kind kind, String patch, Notice notice, boolean requestedFallbackAllowed) {}
+
+    /** Known presentation failures only; the capture layer does not supply failure reasons. */
+    public enum Notice {
+        CAPTURE_UNAVAILABLE("Exact applied diff unavailable: before/after capture unavailable"),
+        WITHHELD("Exact applied diff unavailable: withheld by display policy"),
+        PARTIAL_DIFF("Partial applied preview: diff work/output limit; some changes omitted"),
+        RETENTION_LIMIT("Partial applied preview: TUI retention limit; remaining text omitted"),
+        FILES_OMITTED("Partial applied preview: additional files omitted by TUI retention/file limit");
+
+        private final String text;
+
+        Notice(final String text) {
+            this.text = text;
+        }
+
+        public String text() {
+            return text;
+        }
+    }
+
+    private final Map<Long, List<FilePreview>> captures = new HashMap<>();
     private long captureChars;
 
-    /** Retains only exact display-safe captures; oversized/redacted content stays unavailable. */
+    /** Checks complete snapshots before projecting and retaining bounded display-only diffs. */
     public void recordFiles(
             final long ordinal, final List<FileMutation> files, final UnaryOperator<String> displayPolicy) {
         if (!entries.containsKey(ordinal)) {
             return;
         }
-        final var previous = captures.remove(ordinal);
-        captureChars -= captureWeight(previous);
-        final var retained = new ArrayList<FileMutation>();
+        captureChars -= captureWeight(captures.remove(ordinal));
+        final var retained = new ArrayList<FilePreview>();
+        final var args = entries.get(ordinal).metadata.args();
+        final var requestSafe = args != null && args.length() <= maxOutputChars && displaySafe(args, displayPolicy);
         long chars = 0;
         for (final var file : files) {
-            if (retained.size() >= maxEntries) {
-                break;
-            }
             final var path = displayPath(file.path(), displayPolicy);
-            if (chars + path.toString().length() > maxOutputChars) {
+            if (retained.size() >= maxEntries || chars + path.toString().length() > maxOutputChars) {
+                retained.add(new FilePreview(null, null, "", Notice.FILES_OMITTED, false));
                 break;
             }
-            var content = file.content();
-            final var weight = content == null
-                    ? 0L
-                    : (long) (content.oldText() == null ? 0 : content.oldText().length())
-                            + content.newText().length();
-            if (!displaySafe(content, weight + chars + path.toString().length(), displayPolicy)) {
-                content = null;
+            final var remaining =
+                    (int) (maxOutputChars - chars - path.toString().length());
+            final var content = file.content();
+            String patch = "";
+            Notice notice;
+            if (content == null) {
+                notice = Notice.CAPTURE_UNAVAILABLE;
+            } else if (!displaySafe(content, displayPolicy)) {
+                notice = Notice.WITHHELD;
+            } else {
+                final var diff = appliedPreview(content);
+                notice = diff.stream().anyMatch(line -> line.startsWith("...") || line.startsWith("(diff omitted:"))
+                        ? Notice.PARTIAL_DIFF
+                        : null;
+                patch = "--- " + (file.kind() == FileMutation.Kind.CREATE ? "/dev/null" : "a/" + path)
+                        + "\n+++ " + (file.kind() == FileMutation.Kind.DELETE ? "/dev/null" : "b/" + path)
+                        + "\n" + String.join("\n", diff);
+                if (patch.length() > remaining) {
+                    // A preview can end mid-line, but is never passed off as a complete patch.
+                    patch = patch.substring(0, remaining);
+                    if (!patch.isEmpty() && Character.isHighSurrogate(patch.charAt(patch.length() - 1))) {
+                        patch = patch.substring(0, patch.length() - 1);
+                    }
+                    notice = Notice.RETENTION_LIMIT;
+                }
             }
-            retained.add(new FileMutation(path, file.kind(), content));
-            chars += path.toString().length() + (content == null ? 0 : weight);
+            retained.add(new FilePreview(
+                    path,
+                    file.kind(),
+                    patch,
+                    notice,
+                    requestSafe && path.equals(file.path()) && notice != Notice.WITHHELD));
+            chars += path.toString().length() + patch.length();
         }
         captures.put(ordinal, List.copyOf(retained));
         captureChars += chars;
         revision++;
         evict();
+    }
+
+    private static List<String> appliedPreview(final FileMutation.Content content) {
+        var before = content.oldText();
+        var after = content.newText();
+        final var oldEndings = lineEndings(before);
+        final var newEndings = lineEndings(after);
+        final var lines = new ArrayList<String>();
+        if (oldEndings.uniform() && newEndings.uniform()) {
+            // Separate a file-wide conversion from text changes. Mixed endings are compared exactly.
+            if (oldEndings != newEndings) {
+                lines.add("Line endings: " + oldEndings + " -> " + newEndings);
+            }
+            if (oldEndings == Endings.CRLF) {
+                before = before.replace("\r\n", "\n");
+            }
+            if (newEndings == Endings.CRLF) {
+                after = after.replace("\r\n", "\n");
+            }
+        }
+        final var diff = DiffLayout.preview(before, after);
+        // A source CR must not break a display row or disappear as part of CRLF during parsing.
+        // Make zero-width BOM changes visible too. This projection is not an executable patch.
+        if (diff.stream().anyMatch(line -> line.contains("\r") || line.contains("\uFEFF"))) {
+            lines.add("Source escapes: \\r = CR, \\uFEFF = BOM, \\\\ = backslash");
+            for (final var line : diff) {
+                lines.add(
+                        line.startsWith("\\ No newline")
+                                ? line
+                                : line.replace("\\", "\\\\")
+                                        .replace("\r", "\\r")
+                                        .replace("\uFEFF", "\\uFEFF"));
+            }
+        } else {
+            lines.addAll(diff);
+        }
+        return lines;
+    }
+
+    private enum Endings {
+        NONE,
+        LF,
+        CRLF,
+        MIXED;
+
+        private boolean uniform() {
+            return this == LF || this == CRLF;
+        }
+    }
+
+    private static Endings lineEndings(final String text) {
+        var result = Endings.NONE;
+        if (text != null) {
+            for (var i = text.indexOf('\n'); i != -1; i = text.indexOf('\n', i + 1)) {
+                final var current = i > 0 && text.charAt(i - 1) == '\r' ? Endings.CRLF : Endings.LF;
+                if (result != Endings.NONE && current != result) {
+                    return Endings.MIXED;
+                }
+                result = current;
+            }
+        }
+        return result;
     }
 
     private static Path displayPath(final Path path, final UnaryOperator<String> displayPolicy) {
@@ -115,36 +224,31 @@ public final class ToolOutputStore {
         }
     }
 
-    private boolean displaySafe(
-            final FileMutation.Content content, final long weight, final UnaryOperator<String> displayPolicy) {
-        if (content == null || weight > maxOutputChars) {
-            return false;
-        }
+    private static boolean displaySafe(final FileMutation.Content content, final UnaryOperator<String> displayPolicy) {
+        return (content.oldText() == null || displaySafe(content.oldText(), displayPolicy))
+                && displaySafe(content.newText(), displayPolicy);
+    }
+
+    private static boolean displaySafe(final String text, final UnaryOperator<String> displayPolicy) {
         try {
-            return (content.oldText() == null || content.oldText().equals(displayPolicy.apply(content.oldText())))
-                    && content.newText().equals(displayPolicy.apply(content.newText()));
+            return text.equals(displayPolicy.apply(text));
         } catch (final RuntimeException unavailable) {
             return false;
         }
     }
 
-    public List<FileMutation> files(final long ordinal) {
+    public List<FilePreview> files(final long ordinal) {
         return captures.getOrDefault(ordinal, List.of());
     }
 
-    private static long captureWeight(final List<FileMutation> files) {
+    private static long captureWeight(final List<FilePreview> files) {
         if (files == null) {
             return 0;
         }
         long chars = 0;
         for (final var file : files) {
-            chars += file.path().toString().length();
-            if (file.content() != null) {
-                chars += (file.content().oldText() == null
-                                ? 0L
-                                : file.content().oldText().length())
-                        + file.content().newText().length();
-            }
+            chars += (file.path() == null ? 0 : file.path().toString().length())
+                    + file.patch().length();
         }
         return chars;
     }
@@ -193,6 +297,11 @@ public final class ToolOutputStore {
             totalChars += output.length();
         } else {
             totalChars += output.length() - replaced.length();
+            if (!Objects.equals(stored.name(), replaced.metadata.name())
+                    || !Objects.equals(stored.args(), replaced.metadata.args())) {
+                // Preview admission (including requested fallback) belongs to this exact request.
+                captureChars -= captureWeight(captures.remove(ordinal));
+            }
         }
         if (ordinal > latest) {
             latest = ordinal;

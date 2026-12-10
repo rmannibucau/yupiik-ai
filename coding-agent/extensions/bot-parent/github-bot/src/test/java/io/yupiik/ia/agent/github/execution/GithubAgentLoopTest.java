@@ -164,6 +164,10 @@ class GithubAgentLoopTest {
                         "http://127.0.0.1",
                         new ProviderBudgetConfiguration(null, null, null))) {
                     final var prepared = Files.readString(attempt.resolve("configuration.json"));
+                    final var preparedConfiguration =
+                            TaskStore.map(TaskStore.map(json.fromString(Object.class, prepared))
+                                    .get("yca"));
+                    assertEquals(Map.of("enabled", false), preparedConfiguration.get("subagents"));
                     assertFalse(prepared.contains("regression-key"));
                     final var workspace = attempt.resolve("workspace");
                     final var result = attempt.resolve("output/result.json");
@@ -343,7 +347,10 @@ class GithubAgentLoopTest {
                 .register(new ProvidedInstanceBean<>(
                         DefaultScoped.class,
                         ArgsConfigSource.class,
-                        () -> new ArgsConfigSource(List.of("--run-prompt", prompt))))
+                        // Surefire enables subagents through the environment for core tests.
+                        // This in-JVM worker must retain the prepared disabled policy, checked above,
+                        // rather than inherit that unrelated test-JVM override. Do not mutate System properties.
+                        () -> new ArgsConfigSource(List.of("--run-prompt", prompt, "--subagents-enabled", "false"))))
                 .register(new FusionListener<ConfigurationRegistration>() {
                     @Override
                     public Type eventType() {

@@ -122,7 +122,9 @@ class AgentBrokerGatewayTest {
                                 "/inference/12345678-1234-1234-1234-123456789abc/chat/completions",
                                 "http://127.0.0.1:"
                                         + fixture.upstream.getAddress().getPort() + "/unused",
-                                60,
+                                // Keep the gateway alive for the enclosing @Timeout, not just
+                                // the first part of the four sequential bounded CLI operations.
+                                90,
                                 20,
                                 1024,
                                 16 * 1024 * 1024),

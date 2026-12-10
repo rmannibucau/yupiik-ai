@@ -40,6 +40,8 @@ import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiPredicate;
@@ -53,20 +55,173 @@ import org.junit.jupiter.api.io.TempDir;
 
 class ConfigurationJsonSchemaGeneratorTest {
     private static final Pattern JSON_BLOCK = Pattern.compile("(?s)\\[source,json\\]\\s*----\\s*(.*?)\\s*----");
+    private static final Pattern CALLOUT = Pattern.compile(" <[0-9]+>$", Pattern.MULTILINE);
+
+    @Test
+    void documentsEveryNamedSettingInBothSchemas(@TempDir final Path temp) throws Exception {
+        new ConfigurationJsonSchemaGenerator(
+                        temp,
+                        Map.of(
+                                "output",
+                                "schema.json",
+                                "partialOutput",
+                                "copy.json",
+                                "excludedRoots",
+                                excludedRoots(),
+                                "bestieMetadataDir",
+                                "../coding-agent/extensions/bestie/target/classes"))
+                .run();
+        final var missing = new ArrayList<String>();
+        try (final var container = ConfiguringContainer.of()
+                        .register(new SourceModule("{}"))
+                        .start();
+                final var mapper = container.lookup(JsonMapper.class)) {
+            for (final var file : List.of("schema.json", "assets/jsonschema/bestie-configuration.jsonschema.json")) {
+                final var schema =
+                        map(mapper.instance().fromString(Object.class, Files.readString(temp.resolve(file))));
+                collectUndocumentedSettings(file, schema, missing);
+            }
+        }
+        assertTrue(missing.isEmpty(), () -> "Settings without descriptions:\n" + String.join("\n", missing));
+    }
+
+    private void collectUndocumentedSettings(final String path, final Map<?, ?> node, final List<String> missing) {
+        if (node.get("properties") instanceof Map<?, ?> properties) {
+            properties.forEach((name, value) -> {
+                final var property = (Map<?, ?>) value;
+                final var propertyPath = path + "/" + name;
+                if (!(property.get("description") instanceof String help) || help.isBlank()) {
+                    missing.add(propertyPath);
+                }
+                collectUndocumentedSettings(propertyPath, property, missing);
+            });
+        }
+        if (node.get("$defs") instanceof Map<?, ?> definitions) {
+            definitions.forEach(
+                    (name, value) -> collectUndocumentedSettings(path + "/$defs/" + name, (Map<?, ?>) value, missing));
+        }
+        for (final var name : List.of("items", "additionalProperties")) {
+            if (node.get(name) instanceof Map<?, ?> child) {
+                collectUndocumentedSettings(path + "/" + name, child, missing);
+            }
+        }
+    }
+
+    @Test
+    void bestieSchemaSupportsNamedDefinitionsAndTheForegroundExample(@TempDir final Path temp) throws Exception {
+        new ConfigurationJsonSchemaGenerator(
+                        temp,
+                        Map.of(
+                                "output",
+                                "schema.json",
+                                "partialOutput",
+                                "copy.json",
+                                "excludedRoots",
+                                excludedRoots(),
+                                "bestieMetadataDir",
+                                "../coding-agent/extensions/bestie/target/classes"))
+                .run();
+        final var registry = SchemaRegistry.withDefaultDialect(SpecificationVersion.DRAFT_2020_12);
+        final var validator = registry.getSchema(
+                Files.readString(temp.resolve("assets/jsonschema/bestie-configuration.jsonschema.json")));
+        final var onboarding =
+                Files.readString(Path.of("src/main/minisite/content/coding-agent/bestie/onboarding.adoc"));
+        final var examples = JSON_BLOCK.matcher(onboarding);
+        var foregroundExample = false;
+        while (examples.find()) {
+            final var json = CALLOUT.matcher(examples.group(1)).replaceAll("");
+            if (json.contains("\"foreground\"")) {
+                foregroundExample = true;
+                final var errors = validator.validate(json, InputFormat.JSON);
+                assertTrue(errors.isEmpty(), errors::toString);
+            }
+        }
+        assertTrue(foregroundExample, "Expected the authored foreground configuration example");
+
+        final var valid = """
+                {"provider":{"api":"auto"},"bestie":{
+                  "projects":{"demo":{}},"executionPolicies":{"local":{}},"credentialReferences":{"token":{}},
+                  "tasks":{"inspect":{"prompt":"Read the README","restrictions":{"environment":{"TOKEN":"token"}}}},
+                  "automations":{"daily":{"enabled":false}},"git":{"grants":{"demo":{}}},
+                  "inheritance":{"removeTaskIds":["old"]}
+                }}
+                """;
+        final var errors = validator.validate(valid, InputFormat.JSON);
+        assertTrue(errors.isEmpty(), errors::toString);
+        for (final var invalid : List.of(
+                "{\"$schema\":true}",
+                "{\"bestie\":{\"$schema\":\"schema.json\"}}",
+                "{\"bestie\":{\"foreground\":{\"allowCustomProjectDir\":\"true\"}}}",
+                "{\"bestie\":{\"projects\":{\"demo\":{\"foreground\":\"true\"}}}}",
+                "{\"bestie\":{\"learning\":{\"sources\":{\"foreground\":{\"path\":true}}}}}",
+                "{\"bestie\":{\"dataPolicies\":{\"foreground\":false}}}",
+                "{\"bestie\":{\"tasks\":{\"inspect\":{\"unknown\":true}}}}")) {
+            assertFalse(validator.validate(invalid, InputFormat.JSON).isEmpty(), invalid);
+        }
+        assertFalse(
+                registry.getSchema(Files.readString(temp.resolve("schema.json")))
+                        .validate("{\"bestie\":{}}", InputFormat.JSON)
+                        .isEmpty(),
+                "YCA schema must remain independent");
+    }
+
+    @Test
+    void sortsObjectKeysRecursivelyWithoutReorderingArrays(@TempDir final Path temp) throws Exception {
+        new ConfigurationJsonSchemaGenerator(
+                        temp,
+                        Map.of("output", "schema.json", "partialOutput", "copy.json", "excludedRoots", excludedRoots()))
+                .run();
+        final var json = Files.readString(temp.resolve("schema.json"));
+        assertEquals(json, Files.readString(temp.resolve("copy.json")));
+        try (final var container = ConfiguringContainer.of()
+                        .register(new SourceModule("{}"))
+                        .start();
+                final var mapper = container.lookup(JsonMapper.class)) {
+            final var schema = map(mapper.instance().fromString(Object.class, json));
+            assertEquals(
+                    List.of(
+                            "$defs",
+                            "$id",
+                            "$schema",
+                            "additionalProperties",
+                            "description",
+                            "properties",
+                            "title",
+                            "type"),
+                    new ArrayList<>(schema.keySet()));
+            final var properties = map(schema.get("properties"));
+            assertEquals(
+                    List.of("description", "type"),
+                    new ArrayList<>(map(properties.get("$inherit")).keySet()));
+            final var memory = map(map(schema.get("$defs")).get("Memory"));
+            assertEquals(
+                    List.of("additionalProperties", "properties", "title", "type"), new ArrayList<>(memory.keySet()));
+            assertEquals(List.of("BUILD", "PLAN"), map(properties.get("mode")).get("examples"));
+            final var provider = resolve(map(schema.get("$defs")), map(properties.get("provider")));
+            assertEquals(
+                    List.of("AUTO", "COMPLETIONS", "RESPONSES", "ANTHROPIC", "CODEX", "OPENCODE_FREE"),
+                    map(map(provider.get("properties")).get("api")).get("examples"));
+            assertEquals("PLAN", map(properties.get("mode")).get("default"));
+            assertEquals(false, schema.get("additionalProperties"));
+            assertOrderedObjects(schema);
+        }
+    }
+
+    private void assertOrderedObjects(final Object value) {
+        if (value instanceof Map<?, ?> object) {
+            final var keys = object.keySet().stream().map(String.class::cast).toList();
+            for (int i = 1; i < keys.size(); i++) {
+                assertTrue(keys.get(i - 1).compareTo(keys.get(i)) < 0, () -> "Unsorted object keys: " + keys);
+            }
+            object.values().forEach(this::assertOrderedObjects);
+        } else if (value instanceof List<?> array) {
+            array.forEach(this::assertOrderedObjects);
+        }
+    }
 
     @Test
     void schemaMatchesRuntimeConfigurationAndAuthoredExamples(@TempDir final Path temp) throws Exception {
-        final var factory = DocumentBuilderFactory.newInstance();
-        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-        final var pom = factory.newDocumentBuilder().parse(Path.of("pom.xml").toFile());
-        final var excludedRoots = XPathFactory.newInstance()
-                .newXPath()
-                .evaluate(
-                        "/project/build/plugins/plugin[artifactId='yupiik-tools-maven-plugin']/configuration/preActions/"
-                                + "preAction[type='io.yupiik.ia.agent.documentation.ConfigurationJsonSchemaGenerator']"
-                                + "/configuration/excludedRoots",
-                        pom);
-        assertFalse(excludedRoots.isBlank(), "Use the minisite's schema root selection");
+        final var excludedRoots = excludedRoots();
         new ConfigurationJsonSchemaGenerator(
                         temp,
                         Map.of("output", "schema.json", "partialOutput", "copy.json", "excludedRoots", excludedRoots))
@@ -89,6 +244,11 @@ class ConfigurationJsonSchemaGeneratorTest {
             assertFalse(validator
                     .validate("{\"unknownSetting\":true}", InputFormat.JSON)
                     .isEmpty());
+            assertFalse(
+                    validator
+                            .validate("{\"otel\":{\"sdk\":{\"disabled\":true}}}", InputFormat.JSON)
+                            .isEmpty(),
+                    "Standard OTEL settings are not part of the YCA JSON document");
             assertFalse(validator
                     .validate("{\"$inherit\":\"true\"}", InputFormat.JSON)
                     .isEmpty());
@@ -108,6 +268,15 @@ class ConfigurationJsonSchemaGeneratorTest {
                                 .start();
                         final var configuration = scenario.lookup(CodingAgentConfiguration.class)) {
                     final var bound = configuration.instance();
+                    if (json.contains("small-title-model")) {
+                        assertEquals(1, bound.provider().providers().size());
+                        final var configured = bound.provider().providers().getFirst();
+                        assertEquals("default", configured.id());
+                        final var title = configured.backgroundModelOverrides().title();
+                        assertEquals("small-title-model", title.name());
+                        assertEquals(128, title.maxTokens());
+                        assertEquals("none", title.reasoningEffort());
+                    }
                     if (json.contains("command-auth")) {
                         assertEquals(1, bound.provider().providers().size());
                         final var configured = bound.provider().providers().getFirst();
@@ -200,20 +369,20 @@ class ConfigurationJsonSchemaGeneratorTest {
             assertTrue(map(budgetProperties.get("slots"))
                     .get("description")
                     .toString()
-                    .contains("fail closed"));
+                    .contains("requests are blocked"));
             assertTrue(
                     map(provider.get("properties")).containsKey("contextWindow"),
                     "Adding yca.provider.budget must preserve the existing provider schema properties");
             assertTrue(map(map(provider.get("properties")).get("contextWindow"))
                     .get("description")
                     .toString()
-                    .contains("falls back to 32000"));
+                    .contains("32,000 tokens"));
             final var providers = map(map(provider.get("properties")).get("providers"));
             final var entry = resolve(defs, map(providers.get("items")));
             assertTrue(map(map(entry.get("properties")).get("contextWindow"))
                     .get("description")
                     .toString()
-                    .contains("falls back to 32000"));
+                    .contains("32,000 tokens"));
             final var tui = resolve(defs, map(yca.get("tui")));
             final var properties = map(tui.get("properties"));
             assertTrue(properties.containsKey("accent"));
@@ -281,6 +450,21 @@ class ConfigurationJsonSchemaGeneratorTest {
         public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
             return (container, listener) -> false;
         }
+    }
+
+    private String excludedRoots() throws Exception {
+        final var factory = DocumentBuilderFactory.newInstance();
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        final var pom = factory.newDocumentBuilder().parse(Path.of("pom.xml").toFile());
+        final var excludedRoots = XPathFactory.newInstance()
+                .newXPath()
+                .evaluate(
+                        "/project/build/plugins/plugin[artifactId='yupiik-tools-maven-plugin']/configuration/preActions/"
+                                + "preAction[type='io.yupiik.ia.agent.documentation.ConfigurationJsonSchemaGenerator']"
+                                + "/configuration/excludedRoots",
+                        pom);
+        assertFalse(excludedRoots.isBlank(), "Use the minisite's schema root selection");
+        return excludedRoots;
     }
 
     private Map<?, ?> resolve(final Map<?, ?> defs, final Map<?, ?> reference) {

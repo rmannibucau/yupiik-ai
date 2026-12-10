@@ -23,6 +23,7 @@ import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryCompactor;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
@@ -313,7 +314,9 @@ public class MemoryExtractor {
     private boolean enabled() {
         return (productionPolicy == null || productionPolicy.enabled(sessionId))
                 && configuration != null
+                && !CanonicalKnowledgeAccess.installed(configuration)
                 && configuration.memory().enabled()
+                && configuration.memory().automaticExtractionEnabled()
                 && configuration.memory().maxRatio() > 0
                 && configuration.memory().maxChars() > 0;
     }

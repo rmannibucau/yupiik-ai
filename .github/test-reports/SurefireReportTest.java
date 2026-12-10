@@ -29,8 +29,9 @@ public class SurefireReportTest {
         tests.missingReports();
         tests.truncatedReport();
         tests.limitsFailures();
+        tests.siteAcceptanceReport();
         tests.rejectsExternalEntities();
-        System.out.println("All 5 SurefireReport tests passed");
+        System.out.println("All 6 SurefireReport tests passed");
     }
 
     private void combinesReports() throws Exception {
@@ -82,6 +83,19 @@ public class SurefireReportTest {
         contains(output, "60 failed");
         contains(output, "#case49</code>");
         excludes(output, "#case50</code>");
+    }
+
+    private void siteAcceptanceReport() throws Exception {
+        final var output = render(Map.of(
+                "documentation/target/site-surefire-reports/TEST-site.xml", """
+                        <testsuite>
+                          <testcase classname="SiteAcceptanceTest" name="verifiesRenderedSite"><failure/></testcase>
+                        </testsuite>
+                        """));
+        contains(output, "0 passed, 1 failed, 0 errors, 0 skipped / 1 total");
+        contains(output, "1 parsed / 1 found");
+        contains(output, "SiteAcceptanceTest#verifiesRenderedSite");
+        contains(output, "documentation/target/site-surefire-reports/TEST-site.xml");
     }
 
     private void rejectsExternalEntities() throws Exception {

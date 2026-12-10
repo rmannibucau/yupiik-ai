@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.documentation;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -22,10 +23,29 @@ import io.yupiik.fusion.documentation.CliDocumentationGenerator;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.xpath.XPathFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class CodingAgentDocumentationGeneratorTest {
+    @Test
+    void buildsBestieBeforeDocumentationWithoutAddingItsCommandsToDiscovery() throws Exception {
+        final var factory = DocumentBuilderFactory.newInstance();
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        final var pom = factory.newDocumentBuilder().parse(Path.of("pom.xml").toFile());
+        final var xpath = XPathFactory.newInstance().newXPath();
+        final var dependency =
+                "/project/dependencies/dependency[groupId='io.yupiik.ai' and artifactId='coding-agent-bestie']";
+        assertEquals("1", xpath.evaluate("count(" + dependency + ")", pom));
+        assertEquals("${project.version}", xpath.evaluate(dependency + "/version", pom));
+        assertEquals("provided", xpath.evaluate(dependency + "/scope", pom));
+        assertEquals("pom", xpath.evaluate(dependency + "/type", pom));
+        assertEquals(
+                "1",
+                xpath.evaluate("count(" + dependency + "/exclusions/exclusion[groupId='*' and artifactId='*'])", pom));
+    }
+
     @Test
     void cliDiscoveryDoesNotIncludeCompanionCommands(@TempDir final Path root) throws Exception {
         new CliDocumentationGenerator(root, Map.of("outputBase", root.toString())).run();
@@ -39,6 +59,75 @@ class CodingAgentDocumentationGeneratorTest {
             assertFalse(index.contains("== " + command + "\n"), index);
             assertFalse(Files.exists(root.resolve(command + ".adoc")), command);
         }
+    }
+
+    @Test
+    void sortsSchemaObjectKeysRecursivelyWithoutReorderingLists(@TempDir final Path root) throws Exception {
+        new CodingAgentDocumentationGenerator(root, Map.of("output", "references")).run();
+
+        final var tools = Files.readString(root.resolve("references/embedded-tools.adoc"));
+        final var askUser = tools.substring(tools.indexOf("=== `ask_user`\n\n"));
+        final var schema = askUser.substring(askUser.indexOf("----\n") + "----\n".length());
+        assertEquals("""
+                {
+                  "properties": {
+                    "questions": {
+                      "description": "The questions to ask.",
+                      "items": {
+                        "properties": {
+                          "id": {
+                            "description": "Stable unique id; the answer is returned under this key.",
+                            "type": "string"
+                          },
+                          "multiple": {
+                            "description": "false = single choice, true = multiple choice.",
+                            "type": "boolean"
+                          },
+                          "options": {
+                            "description": "Proposed answers (radio single / checkbox multiple). May be empty.",
+                            "items": {
+                              "description": "One proposed answer.",
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "prompt": {
+                            "description": "The question to ask.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "prompt"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "questions"
+                  ],
+                  "type": "object"
+                }
+                """, schema.substring(0, schema.indexOf("----\n")));
+
+        final var compress = tools.substring(tools.indexOf("=== `compress`\n\n"));
+        final var compressSection = compress.substring(0, compress.indexOf("\n----\n===="));
+        assertTrue(compressSection.contains("""
+                        "enum": [
+                                "compress",
+                                "status",
+                                "decompress",
+                                "compact",
+                                "prune"
+                              ]"""), compressSection);
+        assertTrue(compressSection.contains("""
+                        "required": [
+                                  "startId",
+                                  "endId",
+                                  "summary"
+                                ]"""), compressSection);
     }
 
     @Test

@@ -26,38 +26,44 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
  */
 @JsonModel
 public record ProcessorOutputConfiguration(
-        @Property(documentation = "Generic fallback processor tuning (head/tail truncation).")
+        @Property(
+                documentation =
+                        "Fallback filter that keeps the beginning and end of output when no other filter applies.")
         GenericProcessorOutputConfiguration generic,
 
-        @Property(documentation = "Filesystem and search commands processor tuning (ls, find, grep, rg, ...).")
+        @Property(documentation = "Filter for filesystem and search commands such as `ls`, `find`, `grep`, and `rg`.")
         FilesystemProcessorOutputConfiguration filesystem,
 
-        @Property(documentation = "JavaScript/TypeScript tooling processor tuning (tsc, eslint, ...).")
+        @Property(documentation = "Filter for JavaScript and TypeScript tools such as `tsc` and ESLint.")
         JsProcessorOutputConfiguration js,
 
-        @Property(documentation = "JSON-aware processor tuning (kubectl, docker inspect, gh api, aws).")
+        @Property(
+                documentation =
+                        "Filter for JSON responses from commands such as `kubectl`, `docker inspect`, `gh api`, and `aws`.")
         JsonProcessorOutputConfiguration json,
 
-        @Property(documentation = "Kubernetes column-aware processor tuning (kubectl get/logs, ...).")
+        @Property(
+                documentation =
+                        "Filter for Kubernetes command output, including `kubectl get` tables and `kubectl logs`.")
         KubectlProcessorOutputConfiguration kubectl,
 
-        @Property(documentation = "Docker column-aware processor tuning (docker ps/images/logs, ...).")
+        @Property(documentation = "Filter for Docker command output, including container lists, images, and logs.")
         DockerProcessorOutputConfiguration docker,
 
-        @Property(documentation = "Git output processor tuning (raw blob windowing, confirmations).")
+        @Property(documentation = "Filter for Git output, including long file contents and command confirmations.")
         GitProcessorOutputConfiguration git,
 
-        @Property(documentation = "Maven output processor tuning (surefire reports, stack traces).")
+        @Property(documentation = "Filter for Maven output, including test reports and stack traces.")
         MavenProcessorOutputConfiguration maven,
 
-        @Property(documentation = "Gradle output processor tuning (warnings, tasks).")
+        @Property(documentation = "Filter for Gradle output, including warnings and task summaries.")
         GradleProcessorOutputConfiguration gradle,
 
-        @Property(documentation = "GitHub CLI processor tuning (pr view, run list, issue view).")
+        @Property(documentation = "Filter for GitHub CLI output, including pull requests, workflow runs, and issues.")
         GhProcessorOutputConfiguration gh,
 
-        @Property(documentation = "npm/yarn/pnpm processor tuning.")
+        @Property(documentation = "Filter for npm, Yarn, and pnpm command output.")
         NpmProcessorOutputConfiguration npm,
 
-        @Property(documentation = "prettier processor tuning.")
+        @Property(documentation = "Filter for Prettier formatting output.")
         PrettierProcessorOutputConfiguration prettier) {}

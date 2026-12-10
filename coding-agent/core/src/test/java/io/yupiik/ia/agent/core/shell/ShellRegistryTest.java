@@ -35,6 +35,15 @@ class ShellRegistryTest {
     private static Path eventWorkdir;
 
     @Test
+    void headlessRuntimeStillCapturesChildConversationWithoutADisplayOwner() {
+        final var subagents = new SubagentRegistry(null, null);
+        final var registry = new ShellRegistry(collecting(null), subagents);
+        registry.onEvent(new AgentEvent.TextDelta("headless response", "parent", "child", "Worker", eventWorkdir));
+        registry.onEvent(new AgentEvent.TurnDone("headless response", "parent", "child", "Worker", eventWorkdir));
+        assertTrue(subagents.transcriptOf("child").markdown("", "").contains("headless response"));
+    }
+
+    @Test
     void capturesSubagentConversationWithoutSuppressingCliLiveOutput() {
         final var subagents = new SubagentRegistry(null, null);
         final var frontend = new RecordingFrontend();
@@ -67,6 +76,45 @@ class ShellRegistryTest {
         registry.onEvent(new AgentEvent.Error("boom", "s1", eventWorkdir));
 
         assertEquals(List.of("status:working", "notice:WARN:careful", "error:boom"), frontend.calls);
+    }
+
+    @Test
+    void invocationMarkersReachParentEvenWhenChildStreamsAreIsolated() {
+        final var subagents = new SubagentRegistry(null, null);
+        final var transcript = new ConversationTranscript();
+        final ShellFrontend frontend = new RecordingLifecycleFrontend(transcript);
+        final var registry = new ShellRegistry(collecting(null), subagents);
+        registry.bindSubagents(subagents);
+        registry.register(env(frontend, "parent"));
+        registry.onEvent(new AgentEvent.SubagentInvocationChanged(
+                "budget_exhausted", 1, true, "partial", "parent", "child", "Worker", eventWorkdir));
+        assertTrue(transcript.transcript().toString().contains("budget_exhausted (invocation 1, resumable)"));
+        assertEquals("", subagents.transcriptOf("child").transcript().toString());
+    }
+
+    private record RecordingLifecycleFrontend(ConversationTranscript model) implements ShellFrontend {
+        @Override
+        public void onEvent(final AgentEvent event) {
+            model.onEvent(event);
+        }
+
+        @Override
+        public void status(final String message) {}
+
+        @Override
+        public void notice(final AgentEvent.Notice.Level level, final String message) {}
+
+        @Override
+        public void transcript(final String markdown) {}
+
+        @Override
+        public void error(final String message) {}
+
+        @Override
+        public void showThinking(final boolean value) {}
+
+        @Override
+        public void showToolOutput(final ToolOutputVisibility value) {}
     }
 
     @Test

@@ -26,6 +26,7 @@ import io.yupiik.ia.agent.core.events.HookResult;
 import io.yupiik.ia.agent.core.events.PermissionDeniedEvent;
 import io.yupiik.ia.agent.core.events.PermissionRequestedEvent;
 import io.yupiik.ia.agent.core.events.PermissionsChangedEvent;
+import io.yupiik.ia.agent.core.sandbox.ExecutionConstraints;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -60,6 +61,25 @@ public class PermissionService {
     private final CopyOnWriteArrayList<CommandPermissionConfiguration> dynamicRules = new CopyOnWriteArrayList<>();
 
     private volatile ApprovalGate gate;
+    private volatile ExecutionConstraints executionConstraints;
+
+    /** Bind once before exposing a task runtime. No subsequent control can broaden this ceiling. */
+    public void constrain(final ExecutionConstraints constraints) {
+        modeChangeLock.lock();
+        try {
+            if (executionConstraints != null && !executionConstraints.equals(constraints)) {
+                throw new SecurityException("Task execution constraints are already bound");
+            }
+            if (permissionMode() == PermissionMode.FULL_YOLO) {
+                throw new SecurityException("FULL_YOLO is forbidden for mandatory tasks");
+            }
+            mode = constraints.mode();
+            executionConstraints = Objects.requireNonNull(constraints);
+        } finally {
+            modeChangeLock.unlock();
+        }
+    }
+
     private final Set<String> sessionGrants = ConcurrentHashMap.newKeySet();
     private final SubagentRouteApprovals subagentRoutes = new SubagentRouteApprovals();
     private volatile AgentMode mode;
@@ -275,6 +295,9 @@ public class PermissionService {
     public void setMode(final AgentMode mode) {
         modeChangeLock.lock();
         try {
+            if (executionConstraints != null && mode != executionConstraints.mode()) {
+                throw new SecurityException("Task mode is fixed for this run");
+            }
             final var previous = mode();
             final var from = this.mode;
             this.mode = mode;
@@ -306,6 +329,12 @@ public class PermissionService {
     public void setPermissionMode(final PermissionMode permissionMode) {
         modeChangeLock.lock();
         try {
+            if (executionConstraints != null && permissionMode != permissionMode()) {
+                throw new SecurityException("Task consent mode is fixed for this run");
+            }
+            if (executionConstraints != null && permissionMode == PermissionMode.FULL_YOLO) {
+                throw new SecurityException("FULL_YOLO is forbidden for mandatory tasks");
+            }
             final var previous = permissionMode();
             final var from = this.permissionMode;
             this.permissionMode = permissionMode;
@@ -363,10 +392,20 @@ public class PermissionService {
             final Map<String, Object> args,
             final boolean readOnly) {
         currentApprovalGeneration();
+        if (category == ToolCategory.CUSTOM && mode() == AgentMode.PLAN && !readOnly) {
+            return Decision.deny("PLAN mode requires a read-only custom tool");
+        }
+        final var constraints = executionConstraints;
+        if (constraints != null
+                && (!constraints.tools().contains(toolName)
+                        || (constraints.mode() == AgentMode.PLAN
+                                && (category == ToolCategory.BASH || category == ToolCategory.EDIT)))) {
+            return Decision.deny("task tool/mode ceiling: " + toolName);
+        }
         if (permissionMode() == PermissionMode.FULL_YOLO) {
             return Decision.allow();
         }
-        final var permissions = configuration.permissions();
+        final var permissions = configuration == null ? null : configuration.permissions();
         final var command =
                 category == ToolCategory.BASH && args.get("command") instanceof final String c && !c.isBlank()
                         ? c
@@ -430,6 +469,11 @@ public class PermissionService {
     }
 
     private Decision approve(final String toolName, final Map<String, Object> args, final BashRules.Evaluation asked) {
+        if (executionConstraints != null) {
+            final var reason = "task-approval-required [" + executionConstraints.scopeId() + "]: " + toolName;
+            emitDenied(toolName, args, reason);
+            return Decision.deny(reason);
+        }
         final var requestedGeneration = currentApprovalGeneration();
         final var requestedParentGeneration = parent == null ? 0 : parent.currentApprovalGeneration();
         final var g = gate;
@@ -496,6 +540,9 @@ public class PermissionService {
      * Session grants are owned by the sandbox policy, never by the tool permission store.
      */
     public ApprovalGate.Result approveSandbox(final String title, final String detail, final Map<String, Object> args) {
+        if (executionConstraints != null) {
+            return ApprovalGate.Result.DENY;
+        }
         final var requestedGeneration = currentApprovalGeneration();
         final var origin = ApprovalGate.Origin.SANDBOX;
         final var toolName = "sandbox";
@@ -750,7 +797,7 @@ public class PermissionService {
     }
 
     private static String describe(final String toolName, final Map<String, Object> args) {
-        if (args.get("command") instanceof String c) {
+        if ("bash".equals(toolName) && args.get("command") instanceof String c) {
             return "bash: " + c;
         }
         if (args.get("path") instanceof String p) {
@@ -762,7 +809,7 @@ public class PermissionService {
     private static String detail(
             final String toolName, final Map<String, Object> args, final BashRules.Evaluation asked) {
         final var shownInTitle = new HashSet<String>();
-        if (args.get("command") instanceof String) {
+        if ("bash".equals(toolName) && args.get("command") instanceof String) {
             shownInTitle.add("command");
         }
         if (args.get("path") instanceof String) {

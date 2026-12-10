@@ -30,7 +30,7 @@ import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.ContextWindowExceededException;
 import java.io.IOException;
 import java.time.Clock;
@@ -131,6 +131,23 @@ class TokenFitCompactionTest {
     @FusionSupport(modules = AutoModule.class)
     class Auto {
         @Test
+        void promptsForContinuityWithoutAPriorDigest(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration cfg) {
+            final var chat = new RecordingChat();
+            final var messages = history();
+            messages.remove(1);
+            final var result = coordinator(cfg, mapper, chat).compact(messages, true, null, 2);
+            assertEquals(CompactionResult.Mode.SUMMARY, result.mode());
+            final var request = chat.requests.getFirst();
+            final var system = String.valueOf(request.messages().getFirst().content());
+            assertTrue(system.contains(
+                    "### Active Constraints\n### Current Decisions\n### Observed Progress\n### Open Work"));
+            assertTrue(system.contains("distinguish historical results from current verification"));
+            assertTrue(prompt(request).startsWith("Create a new summary"));
+            assertFalse(prompt(request).contains("<prior-summary>"));
+        }
+
+        @Test
         void combinesTheSamePrefixAndPreservesPriorFocusToolsAndTail(
                 final JsonMapper mapper, @Fusion final CodingAgentConfiguration cfg) {
             final var messages = history();
@@ -153,6 +170,7 @@ class TokenFitCompactionTest {
             final var request = chat.requests.getFirst();
             final var text = prompt(request);
             assertTrue(text.contains("<prior-summary>\n" + PRIOR + "\n</prior-summary>"));
+            assertTrue(text.contains("Use the required format even if the previous summary has older headings"));
             assertTrue(text.contains(String.join("", chunks)), "no rendered source event is removed or reordered");
             assertTrue(text.contains("Focus on outstanding checks"));
             assertTrue(text.contains("[Tool result FAILED]: error: missing file"));
@@ -166,6 +184,36 @@ class TokenFitCompactionTest {
                             .sum()
                     + 64;
             assertTrue(input + request.maxTokens() <= 24000 * 80L / 100L);
+        }
+
+        @Test
+        void adaptivePackingReplacesFourCharacterChunksWithTwoRequests(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration cfg) {
+            final var chat = new RecordingChat();
+            final var coordinator = coordinator(cfg, mapper, chat);
+            final var messages = history("x".repeat(1200), PRIOR);
+            final var call = new ToolCall("adaptive-read", "function", new ToolCall.FunctionCall("read", "{}"), 0);
+            messages.add(35, Message.assistant("ADAPTIVE CALL", List.of(call)));
+            messages.add(36, Message.tool(call.id(), "ADAPTIVE RESULT"));
+            final var cutoff = coordinator.eligibleCutoff(messages);
+            final var legacy = coordinator.chunkCompact(messages.subList(2, cutoff), coordinator.effectiveChunkCap());
+            assertEquals(4, legacy.size());
+            assertEquals(
+                    CompactionResult.Mode.SUMMARY,
+                    coordinator.compact(messages, true, null, 2).mode());
+            assertEquals(2, chat.requests.size());
+            final var first = prompt(chat.requests.getFirst());
+            final var second = prompt(chat.requests.getLast());
+            assertTrue(first.contains("(More conversation follows.)"));
+            assertTrue(second.contains("<summary>digest:"));
+            assertTrue(first.contains("ADAPTIVE CALL") || second.contains("ADAPTIVE CALL"));
+            assertEquals(first.contains("ADAPTIVE CALL"), first.contains("ADAPTIVE RESULT"));
+            assertEquals(second.contains("ADAPTIVE CALL"), second.contains("ADAPTIVE RESULT"));
+            final var source = first.substring(
+                            first.indexOf("Conversation:\n") + "Conversation:\n".length(),
+                            first.lastIndexOf("\n(More conversation follows.)"))
+                    + second.substring(second.indexOf("</summary>") + "</summary>".length());
+            assertEquals(String.join("", legacy), source);
         }
 
         @Test
@@ -206,6 +254,10 @@ class TokenFitCompactionTest {
             assertTrue(prompt(chat.requests.get(1)).length()
                     < prompt(chat.requests.getFirst()).length());
             assertTrue(prompt(chat.requests.getLast()).contains("<summary>digest:"));
+            assertTrue(prompt(chat.requests.getLast()).contains("return one replacement handoff"));
+            assertEquals(
+                    chat.requests.getFirst().messages().getFirst().content(),
+                    chat.requests.getLast().messages().getFirst().content());
         }
 
         @Test
@@ -272,6 +324,10 @@ class TokenFitCompactionTest {
             assertEquals(3, chat.requests.size());
             assertEquals(2, candidate.summarizerCalls(), "successful responses retain existing accounting semantics");
             assertFalse(candidate.summary().isBlank());
+            assertTrue(String.valueOf(
+                            chat.requests.getFirst().messages().getFirst().content())
+                    .contains("## Continuity Handoff"));
+            assertTrue(prompt(chat.requests.getLast()).contains("return one replacement handoff"));
         }
 
         @Test
@@ -294,7 +350,8 @@ class TokenFitCompactionTest {
 
     public static class AutoModule extends ConfigurationTestModule {
         public AutoModule() {
-            super(settings(Map.of()));
+            // Keep the 32k-window batching fixture's output reserve independent of the product default.
+            super(settings(Map.of("yca.model.compact.max_tokens", "8192")));
         }
     }
 

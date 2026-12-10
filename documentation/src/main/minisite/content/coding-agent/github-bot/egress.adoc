@@ -20,7 +20,9 @@ No TLS bypass, automatic host networking or implicit private-endpoint exception 
 
 == New Docker-only private restricted services
 
-Restricted services use the existing egress application image as a bounded JRE TLS gateway, not as a generic CONNECT, SOCKS or forwarding service.
+Restricted services use the dedicated `bot-gateway-launcher` services image, not the egress application image or a generic CONNECT, SOCKS or forwarding service.
+The isolated Fusion `Launcher` receives `restricted --config file` for serving and `restricted --check file` for readiness.
+IMPORTANT: Legacy-main final-image acceptance recorded below does not qualify the migrated isolated composition; repeat serving, readiness, shutdown and security acceptance against the new immutable services image before promotion.
 The `github.executor.docker.services` fields are `image`, `controlNetwork`, `keyStore`, `keyStorePasswordEnv`, `serverName`, `providerTarget` and the new nested `dependencyEgress`; see xref:configuration.adoc[configuration contract].
 Restricted services are independently opt-in and mutually exclusive with standalone `github.executor.docker.egress` and a custom/unrestricted agent network.
 They require strict broker execution with `worker.agentCommenting=false` and `worker.source.mode=broker`; legacy `AttemptRelay` is unsupported.

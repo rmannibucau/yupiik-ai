@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.wiring;
 
+import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.configuration.ConfigurationRegistration;
 import io.yupiik.fusion.framework.api.lifecycle.Stop;
 import io.yupiik.fusion.framework.api.main.Args;
@@ -56,14 +57,23 @@ public class StdIoControl {
 
     private final HackStdIo hack = new HackStdIo();
     private final Optional<Args> args;
+    private final Installation installation;
+
+    /** Distributions with mapper-backed sources install after configuration construction completes. */
+    public enum Installation {
+        ON_CONFIGURATION,
+        EXPLICIT
+    }
 
     /** Bean proxy constructor; the active instance uses the injection constructor. */
     protected StdIoControl() {
         this.args = Optional.empty();
+        this.installation = Installation.ON_CONFIGURATION;
     }
 
-    public StdIoControl(final Optional<Args> args) {
+    public StdIoControl(final Optional<Args> args, final Optional<Installation> installation) {
         this.args = args;
+        this.installation = installation.orElse(Installation.ON_CONFIGURATION);
     }
 
     /** The single terminal-stream control shared by every consumer. */
@@ -74,15 +84,20 @@ public class StdIoControl {
     }
 
     public void install(@OnEvent @Order(INSTALL_PRIORITY) final ConfigurationRegistration registration) {
+        if (installation == Installation.EXPLICIT) {
+            return;
+        }
+        install(registration.configuration());
+    }
+
+    /** Explicit lifecycle entry, called only after the owner has completed configuration construction. */
+    public void install(final Configuration configuration) {
         final var arguments = args.map(Args::args).orElseGet(List::of);
         if (!arguments.isEmpty() && "acp".equals(arguments.getFirst())) {
             return;
         }
-        final var auto = registration
-                .configuration()
-                .get("yca.logging.auto")
-                .map(Boolean::parseBoolean)
-                .orElse(true);
+        final var auto =
+                configuration.get("yca.logging.auto").map(Boolean::parseBoolean).orElse(true);
         if (auto) {
             hack.install();
         }

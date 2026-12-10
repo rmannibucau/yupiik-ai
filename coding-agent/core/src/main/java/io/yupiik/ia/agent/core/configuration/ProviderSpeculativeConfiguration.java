@@ -27,13 +27,16 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record ProviderSpeculativeConfiguration(
         @Property(
                 documentation =
-                        "Per-provider speculative compaction policy; null inherits the global yca.compaction.speculative.policy.")
+                        "Use off to summarize only when compaction is due, or concurrent to prepare a summary in the background."
+                                + " Use concurrent only if the selected provider and models can handle overlapping requests. If unset, uses"
+                                + " yca.compaction.speculative.policy.")
         String policy,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Per-provider speculative start percent; a negative value (the default) inherits the global yca.compaction.speculative.startPercent.")
+                        "Start background summarization at this percentage of the normal compaction trigger. Omit it or use a"
+                                + " negative value to inherit yca.compaction.speculative.startPercent.")
         Integer startPercent) {
 
     public ProviderSpeculativeConfiguration {

@@ -1,0 +1,133 @@
+= Bestie worker completion and continuation boundaries
+
+This page describes the implemented JVM worker completion contract, not a declaration of full Bestie production qualification.
+Unsupported provider routes and capabilities remain denied.
+
+== Typed control values
+
+Worker control operations use `WorkerProtocol.Operation` internally and preserve the version 1 wire names: `register`, `heartbeat`, `request`, `settle`, `tool`, `complete`, `report_submit`, and `resources_closed`.
+Service control operations use `ServiceControlChannel.Operation` and preserve `status` and `drain` in the authenticated local frames.
+Task outcomes use `TaskOutcome.Status` and preserve `completed`, `waiting`, `blocked`, and `failed`.
+Worker report acknowledgments use `WorkerReportProtocol.Status` and retain their existing uppercase wire names.
+Unknown, missing, and null operation or outcome values are rejected rather than normalized into an executable action or successful result.
+Request IDs, operation IDs, paths, human text, and provider/model identifiers remain open data, not enums or sources of authority.
+
+== Inline continuation data
+
+A worker can still return a plain `TaskOutcome` when it does not need a new checkpoint.
+A worker needing continuation data returns this envelope instead:
+
+[source,json]
+----
+{
+  "outcome": {
+    "status": "waiting",
+    "summary": "Completed the current bounded observation.",
+    "artifacts": [],
+    "evidence": [],
+    "checkpoint": "observation_1",
+    "reason": "Wait for the next eligible observation.",
+    "nextEvaluation": "2026-12-01T10:05:00Z"
+  },
+  "checkpoints": {
+    "observation_1": "Untrusted continuation data, not executable instructions or authority."
+  }
+}
+----
+
+The checkpoint map contains at most one entry, whose content is 1 through 65,536 UTF-8 bytes.
+Its ID must satisfy the coordinator's blob-identifier grammar; paths and arbitrary external references are not accepted.
+The complete serialized envelope, including JSON escaping, must fit the admitted result-byte ceiling.
+An unreferenced checkpoint, a dangling reference, or a collision with a runtime-provided checkpoint is rejected.
+The inline completion path requires empty artifact and evidence lists; report publication uses its separate authenticated tool/control path.
+
+A waiting outcome is only a request for a later evaluation.
+The coordinator independently validates continuation permission, remaining cumulative budgets, invocation count, minimum delay, original expiry, current authority, claims, and closure evidence.
+A fresh invocation receives the bounded checkpoint data without importing the previous invocation's conversation history.
+Neither checkpoint content nor a new calendar day grants fresh workflow authority or resets consumed budget.
+
+== Independent completion evidence
+
+An outcome supplied by the model cannot certify termination, usage, or external effects.
+`TaskToolEvidence` records actual execution of explicitly bound tool bodies, not the completion state of a cancelled future.
+Exact synchronous local file implementations can establish successful local operation completion.
+Failed or partial mutations, unsupported implementations, and abrupt exits retain effect debt.
+An artifact tool's callback return additionally requires the controller's independent publication receipt.
+A later successful report does not discharge an earlier ambiguous report submission.
+
+Merely advertising a capability does not create an external effect.
+For example, selecting `webfetch` without invoking it does not prevent an otherwise fully drained invocation from resolving its actual effects.
+Once an unsupported network or command body is invoked, its conservative execution/effect debt remains independent of a successful local write or report receipt.
+The factory requires the same mandatory per-dispatch tool evidence, positive resource closure, complete usage settlement and report receipts; it does not replace them with a capability-list classification.
+The isolated `unused-capability-final-tests.log` under `/tmp/yca-work/configuration-fingerprint.pgxBHi` records 56 passing factory tests, including unused web capability, actual denied web invocation plus committed report, and retained failed/ambiguous report debt.
+The old factory fails the unused-capability regression; no actual HTTP request or production provider was needed for that distinction.
+
+An exact Bash invocation can also supply a private Linux command-owner receipt for successful local effects, rather than leaving every command categorically uncertain.
+This requires a mandatory task boundary, empty effective egress, no credential/custom environment or socket-bridge authority, the bundled helper and conservatively inspected local filesystem mounts.
+Zero exit alone is insufficient: Bash readers must finish normally and owned namespace/process cleanup must succeed, without cancellation or interruption.
+Unknown stores, special nodes, inspection failure, oversized mount trees, unsupported backends and custom helpers do not qualify.
+A receipt retires only that invocation's local-effect debt; a nonzero exit, partial mutation or earlier ambiguous invocation remains unresolved even after later success.
+The checkpoint at `/tmp/yca-work/offline-command-evidence/README.txt` records 142 passing tests, including real Linux checks and scripted completed/waiting worker outcomes, plus a receipt-disabled negative control.
+This is not an external-effect receipt for network or credential-bearing commands, nor a whole-worker termination witness.
+
+Task transcript closure requires a closed append descriptor and positively drained owned turn resources.
+Provider, sandbox, dispatcher, process/descendant, accounting, and publication evidence remain separate obligations.
+Privacy deletion and transcript closure do not prove external-effect certainty.
+
+The authenticated `resources_closed` control message supplies scope-qualified closure separately from the model's completion envelope.
+Service handoff release joins that authenticated YCA task-scope receipt with exit of the exact controller-spawned worker Process and durably records the result under the private-home gate.
+The long-running controller starts YCA workers directly; the existing portable YCA sandbox abstraction owns Bubblewrap/tool resources, without a second outer sandbox or a kernel-wide whole-worker witness prerequisite.
+EOF, callback return, cancellation and `onExit` alone do not discharge task resource debt, and this join makes no kernel-wide descendant-death claim.
+The runtime sends cleanup evidence after closing its scope on normal completion, failure and cooperative cancellation, including on the bounded cleanup-only channel after execution authority is revoked.
+Effect certainty remains independent: a drained scope with unknown external effects retains reconciliation/claims, even though resource handoff drainage can finish.
+A registered worker that exits without task cleanup evidence retains debt; a never-registered trusted worker has not constructed a runtime and can close its startup-only handoff.
+Automatic recovery is limited to two retries (at most three attempt generations), for nonzero pre-registration startup failures or fully drained exact read/glob/grep work with settled usage and resolved effects, never for malformed completions, report publication, uncertain effects or cancellation.
+Retries retain the original immutable specification, cumulative ledger, absolute invocation deadline and run expiry; each attempt consumes the existing invocation budget and authority is revalidated before dispatch.
+Normal controller shutdown first revokes workers and permits bounded cleanup/settlement without holding the coordinator lock, then joins exit and records known cleanup; an incomplete join remains debt rather than a death claim.
+
+== Foreground revocation ordering
+
+Cooperating configuration writers and final foreground operation admission use the same private-home service gate.
+Tool admission occurs after tool preparation and permission checks.
+Provider exchange admission occurs after private exchange construction.
+A completed configuration revocation prevents a later operation from being admitted with the old ceiling.
+An already admitted operation remains in flight; revocation is not a claim of instantaneous recall of transmitted bytes or termination.
+The home state gate is released before tool execution or provider streaming and is not held for their potentially blocking work.
+Manual editors outside the configuration writer protocol retain the documented optimistic detection and check-to-replacement limitations.
+
+== Scoped repository control
+
+An owner-defined execution policy can explicitly set `repositoryControl` to `true`.
+Omitting it keeps the version 1 denied default, including when an older worker pin is decoded by Fusion's generated codec.
+The value is retained in the immutable worker pin and passed to the mandatory task sandbox.
+Changing it in either direction invalidates revalidation of an existing admission instead of refreshing that admission.
+This permits repository-control writes only within the admitted workspace and only where every inherited filesystem layer permits them.
+A root or task hard denial for `.git` remains a conflict, not an overridable request.
+Controller task files, other workspaces, `.yca`, and unrelated repository metadata are not admitted by this switch.
+It supplies no credential, network, integration, publication, or remote repository authority.
+
+== Credential publication boundary
+
+Explicit owner local-trust references can deliver Git/GitHub credentials to the final sandboxed Linux command environment, as described in xref:./worker-credentials.adoc[Worker credential references].
+Reference admission requires an execution-policy ceiling, explicit task selection, an allowed model route, and acknowledgment of output disclosure and the credential's actual authority.
+Literal command environment values and inherited environment selections are also rejected before admission pin creation; the worker pin constructor rejects them independently, including during JSON decoding.
+No resolved credential value is an accepted worker-pin field.
+
+The mandatory task compiler keeps ordinary command environment inherit/set collections empty and retains reference-only grants separately.
+At command launch, the trusted resolver rechecks current metadata and policy membership, reads the injected source or protected private file, and registers the exact value with the worker's secret inventory before ephemeral environment delivery.
+This preserves root hard-deny precedence, filesystem/network ceilings, and pinned repository-control authority rather than overriding them.
+No credential copy into the reusable workspace, ambient environment fallback, SSH-agent forwarding, or generic publication helper is installed here.
+
+Local-trust delivery must disclose that shell, repository builds, hooks, and generated helpers can access the supplied credential's actual authority.
+Repository, branch, operation, and push-count instructions remain advisory unless an independently qualified effect boundary enforces them.
+An audit with a broad write credential must not be described as remotely read-only, regardless of PLAN mode, local filesystem restrictions, or host filtering.
+Capability-restricted publication remains unsupported and cannot silently downgrade to local trust.
+Missing provider-route qualification remains an independent admission blocker; no production route is qualified by default.
+
+== Qualification limits
+
+The exact-wire worker and learner boundaries require independently evidenced route, framing, context, output-enforcement, and complete billing guarantees.
+Configured context limits, token prices, owner consent, or synthetic test qualifiers alone do not supply those guarantees.
+No generic production route qualifier is installed by this contract.
+Scoped credential/Git publication, native worker/provider execution, and broader foreground or task-child capabilities require their own completed implementation and qualification.
+JVM regression tests are not native-image, real-systemd, physical power-loss, live-provider utility, or complete A-F acceptance evidence.

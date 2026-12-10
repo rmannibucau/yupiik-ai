@@ -1,0 +1,880 @@
+/*
+ * Copyright (c) 2026 - Yupiik SAS - https://yupiik.io/
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.yupiik.ia.agent.bestie.report;
+
+import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.service.PrivateArtifacts;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
+import io.yupiik.ia.agent.bestie.storage.RetentionAccounting;
+import io.yupiik.ia.agent.bestie.storage.RetentionRules;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+/**
+ * Trusted controller API. Adapters MUST authorize callers and derive Context, transaction identity
+ * and Budget from the admitted invocation, never model arguments. No models, listeners or background
+ * threads are started here. The journal owns commits/exclusions; files are disposable projections.
+ * No report HTML is included in an append-only receipt. Caller owns mapper, clock and journal.
+ */
+public final class ReportService {
+    public static final String MEDIA_TYPE = "text/html; charset=utf-8";
+    private static final String KIND = "report";
+    private final BestieJournal journal;
+    private final JsonMapper mapper;
+    private final Clock clock;
+    private final StaticReportSanitizer sanitizer;
+    private final Policy policy;
+    private final Supplier<Duration> retentionCeiling;
+    private final Budget budget;
+    private final Path home;
+    private final PrivateArtifacts files;
+    private static final ReentrantLock[] HOME_LOCKS =
+            IntStream.range(0, 64).mapToObj(i -> new ReentrantLock()).toArray(ReentrantLock[]::new);
+    private final ReentrantLock lock;
+    private volatile Instant highWater = Instant.MIN;
+    // Guarded by the home lock. Nested expiry repair must retain the outer OS fence.
+    private boolean materializing;
+
+    public ReportService(
+            final BestieJournal journal,
+            final JsonMapper mapper,
+            final Clock clock,
+            final StaticReportSanitizer sanitizer,
+            final Policy policy,
+            final Budget budget,
+            final Path home) {
+        this(
+                journal,
+                mapper,
+                clock,
+                sanitizer,
+                policy,
+                budget,
+                home,
+                () -> Duration.ofMillis(policy.retentionMillis()));
+    }
+
+    public ReportService(
+            final BestieJournal journal,
+            final JsonMapper mapper,
+            final Clock clock,
+            final StaticReportSanitizer sanitizer,
+            final Policy policy,
+            final Budget budget,
+            final Path home,
+            final Supplier<Duration> retentionCeiling) {
+        this.journal = Objects.requireNonNull(journal);
+        this.mapper = Objects.requireNonNull(mapper);
+        this.clock = Objects.requireNonNull(clock);
+        this.sanitizer = Objects.requireNonNull(sanitizer);
+        this.policy = Objects.requireNonNull(policy);
+        this.retentionCeiling = Objects.requireNonNull(retentionCeiling);
+        this.budget = Objects.requireNonNull(budget);
+        this.home = Objects.requireNonNull(home);
+        this.files = new PrivateArtifacts(home);
+        this.lock = HOME_LOCKS[Math.floorMod(home.hashCode(), HOME_LOCKS.length)];
+        if (policy.maxReportBytes() < 1024
+                || policy.maxReportBytes() > 7 * 1024 * 1024
+                || policy.maxReportsPerRun() < 1
+                || policy.maxReportsPerRun() > 100
+                || policy.maxStoredReports() < 1
+                || policy.maxStoredReports() > 1000
+                || policy.maxStoredBytes() < policy.maxReportBytes()) {
+            throw new JournalException("invalid-definition", "Report policy is outside bounded storage limits");
+        }
+        new RetentionRules(Duration.ofMillis(policy.retentionMillis()));
+        PrivateArtifacts.identifier(policy.revision());
+    }
+
+    /** Input is an owned snapshot, NOT a task-selected host path. Budget includes temporary processing. */
+    public Reference publish(
+            final String transactionId,
+            final long expectedRevision,
+            final Context context,
+            final String title,
+            final String summary,
+            final Duration shorterRetention,
+            final byte[] input) {
+        return publishDependent(
+                transactionId, expectedRevision, context, title, summary, shorterRetention, input, Set.of());
+    }
+
+    /** Parents are pinned by trusted runtime code, never selected by the worker or inferred from HTML. */
+    public Reference publishDependent(
+            final String transactionId,
+            final long expectedRevision,
+            final Context context,
+            final String title,
+            final String summary,
+            final Duration shorterRetention,
+            final byte[] input,
+            final Set<String> parents) {
+        return publishDependent(
+                transactionId,
+                expectedRevision,
+                context,
+                title,
+                summary,
+                shorterRetention,
+                input,
+                parents,
+                Long.MAX_VALUE);
+    }
+
+    /** The absolute admission fence is controller-owned, not a relative retry duration. */
+    public Reference publishDependent(
+            final String transactionId,
+            final long expectedRevision,
+            final Context context,
+            final String title,
+            final String summary,
+            final Duration shorterRetention,
+            final byte[] input,
+            final Set<String> parents,
+            final long expiresNoLaterThan) {
+        final var dependencies = Set.copyOf(parents);
+        PrivateArtifacts.identifier(transactionId);
+        validate(context);
+        if (input.length > policy.maxReportBytes()) {
+            throw new JournalException("report-too-large", "Report exceeds its admitted byte ceiling");
+        }
+        final var owned = input.clone();
+        final var safeTitle = sanitizer.metadata(title, 256);
+        final var safeSummary = sanitizer.metadata(summary, 2048);
+        final var age = new RetentionRules(retentionAge()).effectiveAge(shorterRetention);
+        final var identity = new ArrayList<>(Arrays.asList(
+                context.taskId(),
+                context.runId(),
+                context.invocationId(),
+                context.attemptId(),
+                context.definitionRevision(),
+                title,
+                summary,
+                digest(owned),
+                shorterRetention == null ? null : shorterRetention.toString()));
+        identity.addAll(dependencies.stream().sorted().toList());
+        final var fingerprint = requestFingerprint(identity);
+        lock.lock();
+        try {
+            final var state = journal.snapshot();
+            final var duplicate = state.entries().stream()
+                    .filter(e -> e.transactionId().equals(transactionId))
+                    .findFirst();
+            if (duplicate.isPresent()) {
+                final var entry = duplicate.orElseThrow();
+                if (!entry.kind().equals(KIND)
+                        || state.exclusions().contains(entry.digests().getFirst())) {
+                    throw new JournalException("revoked", "Publication is unavailable");
+                }
+                final var previous = decode(entry).metadata();
+                final var lineageId = digest(("dependencies:" + transactionId).getBytes(StandardCharsets.UTF_8));
+                final var previousParents = state.entries().stream()
+                        .filter(e -> e.transactionId().equals(lineageId))
+                        .flatMap(e -> e.digests().stream())
+                        .collect(Collectors.toSet());
+                if (!previous.context().equals(context)
+                        || !previousParents.equals(dependencies)
+                        || !previous.rawDigest().equals(digest(owned))
+                        || !previous.title().equals(safeTitle)
+                        || !previous.summary().equals(safeSummary)
+                        || previous.requestFingerprint() != null
+                                && !previous.requestFingerprint().equals(fingerprint)
+                        || previous.expiresNoLaterThan() != null && previous.expiresNoLaterThan() != expiresNoLaterThan
+                        || previous.expiresAt() > expiresNoLaterThan
+                        // Legacy metadata did not retain the caller duration. Do not guess an exact explicit
+                        // request identity from its rounded/effective retention; read-only receipts still work.
+                        || previous.requestFingerprint() == null && shorterRetention != null) {
+                    throw new JournalException(
+                            "invalid-definition", "Publication identity was reused with different output");
+                }
+                // Validate actual retained age, not an implicit default that may be wider than admission.
+                // The raw caller duration/null above remains the immutable request identity.
+                final var retainedAge = Duration.ofMillis(previous.expiresAt() - previous.publishedAt());
+                budget.validatePublication(context, owned.length, age.compareTo(retainedAge) > 0 ? retainedAge : age);
+                materialize();
+                return receipt(transactionId, context);
+            }
+            if (state.revision() != expectedRevision) {
+                throw new JournalException("stale-revision", "Report state changed; reload before publication");
+            }
+            // Only a new publication interprets an explicit duration relative to now. Replays compare
+            // the original request identity instead; elapsed time must not turn it into a new request.
+            final var remaining = Duration.between(now(), Instant.ofEpochMilli(expiresNoLaterThan));
+            if (remaining.isNegative()
+                    || remaining.isZero()
+                    || shorterRetention != null && shorterRetention.compareTo(remaining) > 0) {
+                throw new JournalException("expired", "Report output expiry cannot extend its admitted ceiling");
+            }
+            budget.validatePublication(context, owned.length, age.compareTo(remaining) > 0 ? remaining : age);
+            final var active = listInternal(state);
+            if (active.size() >= policy.maxStoredReports()
+                    || active.stream()
+                                    .filter(r -> r.context() != null
+                                            && r.context().runId().equals(context.runId()))
+                                    .count()
+                            >= policy.maxReportsPerRun()
+                    || active.stream()
+                                            .mapToLong(
+                                                    r -> r.publishedBytes() == 0 ? 0 : 2 * (r.publishedBytes() + 16388))
+                                            .sum()
+                                    + 2L * (policy.maxReportBytes() + 16388)
+                            > policy.maxStoredBytes()) {
+                throw new JournalException("capacity-exhausted", "Report retention/count ceiling requires cleanup");
+            }
+            // Run count includes expired/deleted publications: continuation must not reset logical-run
+            // quotas.
+            if (state.entries().stream().filter(e -> e.kind().equals(KIND)).count() >= 10000) {
+                throw new JournalException(
+                        "capacity-exhausted", "Report receipt envelope requires a qualified checkpoint");
+            }
+            final var reportId = digest((context.runId() + ":" + context.invocationId() + ":" + context.attemptId()
+                                    + ":" + transactionId)
+                            .getBytes(StandardCharsets.UTF_8))
+                    .substring(0, 48);
+            try (final var reservation = budget.reservePublication(
+                    context, owned.length + (long) policy.maxReportBytes(), reportId, expectedRevision)) {
+                final var html = sanitizer.sanitize(owned, policy.maxReportBytes());
+                final var instant = now();
+                final var expiry = Math.min(instant.plus(age).toEpochMilli(), expiresNoLaterThan);
+                if (instant.toEpochMilli() >= expiry) {
+                    throw new JournalException("expired", "Report output admission has expired");
+                }
+                final var metadata = new Metadata(
+                        reportId,
+                        context,
+                        safeTitle,
+                        safeSummary,
+                        MEDIA_TYPE,
+                        owned.length,
+                        html.length,
+                        digest(owned),
+                        digest(html),
+                        instant.toEpochMilli(),
+                        expiry,
+                        age.toMillis(),
+                        policy.revision(),
+                        List.of("unverified-task-content", "sanitized-static-html-restricted-css-raster"),
+                        fingerprint,
+                        expiresNoLaterThan);
+                final var publicationRevision = reservation.publicationRevision(expectedRevision);
+                budget.validate(context); // recheck admission/generation/purge fences immediately before commit
+                final var entry = journal.commitDependent(
+                        transactionId, publicationRevision, KIND, reportId, encode(metadata, html), dependencies);
+                // A failed acknowledgment is NOT permission to replay a task/effect. Publication is
+                // committed.
+                reservation.committed(reportId, html.length);
+                materialize();
+                return reference(entry, metadata, instant, journal.snapshot(), age);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public List<Reference> list() {
+        lock.lock();
+        try {
+            return listInternal(journal.snapshot());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Recover only an existing publication, with the same content/metadata/lineage validation as publish. */
+    public Reference recoverPublication(
+            final String transactionId,
+            final Context context,
+            final String title,
+            final String summary,
+            final Duration shorterRetention,
+            final byte[] input,
+            final Set<String> parents) {
+        return recoverPublication(
+                transactionId, context, title, summary, shorterRetention, input, parents, Long.MAX_VALUE);
+    }
+
+    /** Recover against the original absolute admission fence. */
+    public Reference recoverPublication(
+            final String transactionId,
+            final Context context,
+            final String title,
+            final String summary,
+            final Duration shorterRetention,
+            final byte[] input,
+            final Set<String> parents,
+            final long expiresNoLaterThan) {
+        validate(context);
+        PrivateArtifacts.identifier(transactionId);
+        lock.lock();
+        try {
+            if (journal.snapshot().entries().stream()
+                    .noneMatch(e -> e.transactionId().equals(transactionId))) {
+                return null;
+            }
+            return publishDependent(
+                    transactionId, 0, context, title, summary, shorterRetention, input, parents, expiresNoLaterThan);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Read-only committed receipt lookup; does not claim that disposable projections are ready. */
+    public Reference receipt(final String transactionId, final Context context) {
+        PrivateArtifacts.identifier(transactionId);
+        validate(context);
+        lock.lock();
+        try {
+            final var state = journal.snapshot();
+            final var entry = state.entries().stream()
+                    .filter(e -> e.operation() == BestieJournal.Operation.PUT
+                            && e.kind().equals(KIND)
+                            && e.transactionId().equals(transactionId))
+                    .findFirst()
+                    .orElse(null);
+            if (entry == null) {
+                return null;
+            }
+            if (state.exclusions().contains(entry.digests().getFirst())) {
+                throw new JournalException("revoked", "Publication is unavailable");
+            }
+            final var metadata = decode(entry).metadata();
+            if (!metadata.context().equals(context)) {
+                throw new JournalException("revoked", "Publication belongs to a different attempt");
+            }
+            // Apply the same durable expiry fence as listing/content, without repairing projections.
+            final var result = reference(entry, metadata, now(), state, retentionAge());
+            if (!result.status().equals("published")) {
+                journal.purge("expire-" + entry.entityId(), state.revision(), Set.copyOf(entry.digests()));
+                throw new JournalException("expired", "Publication has expired");
+            }
+            return result;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** A fresh authorization check belongs in the adapter before EACH call, even for a cached ID. */
+    public byte[] content(final String reportId) {
+        PrivateArtifacts.identifier(reportId);
+        lock.lock();
+        try {
+            final var state = journal.snapshot();
+            final var entry = find(state, reportId);
+            if (state.exclusions().contains(entry.digests().getFirst())) {
+                throw new JournalException("expired", "Report content is no longer available");
+            }
+            final var publication = decode(entry);
+            final var now = now();
+            if (!reference(entry, publication.metadata(), now, state, retentionAge())
+                    .status()
+                    .equals("published")) {
+                journal.purge("expire-" + reportId, state.revision(), Set.copyOf(entry.digests()));
+                materialize();
+                throw new JournalException("expired", "Report content is expired or clock is unsafe");
+            }
+            // readBlob rechecks exclusions, so a concurrent journal purge cannot be bypassed by a cache.
+            return decode(entry).html();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Pins/evidence holds NEVER extend report bytes. Independent run/effect receipts are untouched. */
+    public int retain() {
+        lock.lock();
+        try {
+            final var before = journal.snapshot().exclusions();
+            materialize(); // also reconciles deletion interrupted after journal exclusion
+            return (int) journal.snapshot().exclusions().stream()
+                    .filter(d -> !before.contains(d))
+                    .count();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Owner-qualified expiry inspection. Unlike list/content/recover this never materializes or fences.
+     * No report lock is acquired inside the journal inspection fence (publication takes the opposite order).
+     */
+    public RetentionAccounting.OwnerPlan planRetention(final BestieJournal.Inspection inspection, final Instant asOf) {
+        final var claims = new ArrayList<RetentionAccounting.Claim>();
+        final var state = inspection.snapshot();
+        final var age = retentionAge();
+        final var time = asOf.isBefore(highWater) ? highWater : asOf;
+        long reclaimable = 0;
+        long protectedBytes = 0;
+        int unknown = 0;
+        for (final var entry : state.entries()) {
+            if (entry.operation() != BestieJournal.Operation.PUT
+                    || !entry.kind().equals(KIND)
+                    || state.exclusions().contains(entry.digests().getFirst())) {
+                continue;
+            }
+            try {
+                final var envelope =
+                        ByteBuffer.wrap(inspection.readBlob(entry.digests().getFirst()));
+                final var length = envelope.getInt();
+                if (length < 1 || length > 16384 || length > envelope.remaining()) {
+                    throw new IllegalStateException("Invalid report envelope");
+                }
+                final var json = new byte[length];
+                envelope.get(json);
+                final var metadata = mapper.fromBytes(Metadata.class, json);
+                if (!entry.entityId().equals(metadata.reportId())
+                        || metadata.publishedBytes() != envelope.remaining()) {
+                    throw new IllegalStateException("Report ownership changed");
+                }
+                final var reference = reference(entry, metadata, time, state, age);
+                final var expired = reference.status().equals("expired");
+                claims.add(new RetentionAccounting.Claim(
+                        entry.transactionId(),
+                        expired
+                                ? RetentionAccounting.Disposition.RECLAIMABLE
+                                : RetentionAccounting.Disposition.PROTECTED,
+                        expired,
+                        Instant.ofEpochMilli(reference.expiresAt()).toString(),
+                        expired ? "report-expired" : "report-retained"));
+                final var projection = home.resolve(reportPath(reference));
+                if (Files.exists(projection, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!projection.toRealPath().equals(projection)
+                            || !Files.isRegularFile(projection, LinkOption.NOFOLLOW_LINKS)
+                            || Files.size(projection) != envelope.remaining()) {
+                        unknown++;
+                    } else {
+                        final var expected = new byte[envelope.remaining()];
+                        envelope.get(expected);
+                        final byte[] actual;
+                        try (final var input = Files.newInputStream(projection, LinkOption.NOFOLLOW_LINKS)) {
+                            actual = input.readNBytes(expected.length + 1);
+                        }
+                        if (!Arrays.equals(expected, actual)) {
+                            unknown++;
+                        } else if (expired) {
+                            reclaimable = Math.addExact(reclaimable, actual.length);
+                        } else {
+                            protectedBytes = Math.addExact(protectedBytes, actual.length);
+                        }
+                    }
+                }
+            } catch (final IOException | RuntimeException held) {
+                unknown++;
+            }
+        }
+        return new RetentionAccounting.OwnerPlan(
+                claims,
+                Map.of(
+                        "effectiveCeiling",
+                        age.toString(),
+                        "reclaimableProjectionBytes",
+                        reclaimable,
+                        "protectedProjectionBytes",
+                        protectedBytes,
+                        "unknownProjections",
+                        unknown));
+    }
+
+    /** Exact metadata-only context at the caller's CAS; never expires or materializes report content. */
+    public Context publicationContext(final String reportId, final long sequence, final long expectedRevision) {
+        lock.lock();
+        try {
+            final var snapshot = journal.snapshot();
+            final var entry = find(snapshot, PrivateArtifacts.identifier(reportId));
+            if (snapshot.revision() != expectedRevision || entry.sequence() != sequence) {
+                throw new JournalException("stale-revision", "Report publication changed");
+            }
+            return decode(entry).metadata().context();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Explicit owner purge/delete. Does not assert worker termination or erase external saved copies. */
+    public void remove(final String transactionId, final long expectedRevision, final String reportId) {
+        lock.lock();
+        try {
+            final var entry = find(journal.snapshot(), PrivateArtifacts.identifier(reportId));
+            journal.purge(transactionId, expectedRevision, Set.copyOf(entry.digests()));
+            materialize();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Rebuilds projections ONLY from committed non-excluded journal blobs. Call on controller recovery. */
+    public void recover() {
+        lock.lock();
+        try {
+            materialize();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private List<Reference> listInternal(final BestieJournal.Snapshot state) {
+        final var now = now();
+        final var currentAge = retentionAge();
+        final var result = new ArrayList<Reference>();
+        for (final var entry : state.entries()) {
+            if (entry.operation() == BestieJournal.Operation.PUT && entry.kind().equals(KIND)) {
+                if (state.exclusions().contains(entry.digests().getFirst())) {
+                    final var expired = state.entries().stream()
+                            .anyMatch(e -> e.operation() == BestieJournal.Operation.PURGE_INTENT
+                                    && e.transactionId().equals("expire-" + entry.entityId())
+                                    && e.digests().contains(entry.digests().getFirst()));
+                    result.add(new Reference(
+                            entry.entityId(), null, null, null, 0, 0, 0, expired ? "expired" : "deleted", List.of()));
+                } else {
+                    final var reference = reference(entry, decode(entry).metadata(), now, state, currentAge);
+                    if (reference.status().equals("expired")) {
+                        // Persist the fence when expiry/unsafe rollback is first observed. A restart with
+                        // an earlier wall clock must never resurrect bytes already observed expired.
+                        journal.purge(
+                                "expire-" + entry.entityId(),
+                                journal.snapshot().revision(),
+                                Set.copyOf(entry.digests()));
+                        files.delete(reportPath(reference));
+                    }
+                    result.add(reference);
+                }
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private Reference reference(
+            final BestieJournal.Entry entry,
+            final Metadata metadata,
+            final Instant now,
+            final BestieJournal.Snapshot state,
+            final Duration currentAge) {
+        final var expiresAt = Math.min(
+                metadata.expiresAt(),
+                Instant.ofEpochMilli(metadata.publishedAt()).plus(currentAge).toEpochMilli());
+        final var status = state.exclusions().contains(entry.digests().getFirst())
+                ? "deleted"
+                : now.toEpochMilli() < metadata.publishedAt() || now.toEpochMilli() >= expiresAt
+                        ? "expired"
+                        : "published";
+        return new Reference(
+                metadata.reportId(),
+                metadata.context(),
+                metadata.title(),
+                metadata.summary(),
+                metadata.publishedAt(),
+                expiresAt,
+                metadata.publishedBytes(),
+                status,
+                metadata.warnings());
+    }
+
+    private Duration retentionAge() {
+        final var current = Objects.requireNonNull(retentionCeiling.get());
+        new RetentionRules(current);
+        final var milliseconds = Math.min(policy.retentionMillis(), current.toMillis());
+        if (milliseconds < 1) {
+            throw new JournalException("invalid-definition", "Report retention must be at least one millisecond");
+        }
+        return Duration.ofMillis(milliseconds);
+    }
+
+    private void materialize() {
+        if (materializing) {
+            materializeProjection();
+            return;
+        }
+        // No journal lock is held here. Canonical writers can purge while this fence is held;
+        // their subsequent recovery waits for us, then takes a fresh snapshot of exclusions.
+        files.withWriterFence(Path.of("state", "reports.lock"), () -> {
+            materializing = true;
+            try {
+                materializeProjection();
+            } finally {
+                materializing = false;
+            }
+        });
+    }
+
+    private void materializeProjection() {
+        final var state = journal.snapshot();
+        final var references = listInternal(state);
+        // Read models deliberately contain no HTML or title/summary copies. Purgeable metadata lives in
+        // blobs.
+        files.replace(
+                Path.of("state", "reports.json"),
+                mapper.toBytes(new Index(
+                        state.revision(),
+                        references.stream()
+                                .map(r -> new IndexEntry(r.reportId(), r.status()))
+                                .toList())));
+        final var live =
+                references.stream().filter(r -> r.status().equals("published")).toList();
+        for (final var report : live) {
+            files.replace(reportPath(report), content(report.reportId()));
+        }
+        final var root = home.resolve("reports/tasks");
+        if (Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
+            try (final var paths = Files.walk(root, 7)) {
+                final var candidates = paths.limit(20001).toList();
+                if (candidates.size() > 20000) {
+                    throw new JournalException("capacity-exhausted", "Report projection traversal ceiling reached");
+                }
+                for (final var path : candidates) {
+                    if (path.getFileName().toString().equals("index.html")
+                            && path.getParent() != null
+                            && live.stream()
+                                    .noneMatch(r -> home.resolve(reportPath(r)).equals(path))) {
+                        files.delete(home.relativize(path));
+                    }
+                }
+            } catch (final IOException error) {
+                throw new JournalException("observability-failed", "Report projection cleanup is pending");
+            }
+        }
+    }
+
+    private Path reportPath(final Reference report) {
+        return Path.of(
+                "reports",
+                "tasks",
+                report.context().taskId(),
+                "runs",
+                report.context().runId(),
+                report.reportId(),
+                "index.html");
+    }
+
+    private BestieJournal.Entry find(final BestieJournal.Snapshot state, final String id) {
+        return state.entries().stream()
+                .filter(e -> e.operation() == BestieJournal.Operation.PUT
+                        && e.kind().equals(KIND)
+                        && e.entityId().equals(id))
+                .findFirst()
+                .orElseThrow(() -> new JournalException("not-found", "Report not found"));
+    }
+
+    private byte[] encode(final Metadata metadata, final byte[] html) {
+        final var json = mapper.toBytes(metadata);
+        if (json.length > 16384) {
+            throw new JournalException("invalid-definition", "Report metadata is too large");
+        }
+        return ByteBuffer.allocate(4 + json.length + html.length)
+                .putInt(json.length)
+                .put(json)
+                .put(html)
+                .array();
+    }
+
+    private Publication decode(final BestieJournal.Entry entry) {
+        final var bytes = ByteBuffer.wrap(journal.readBlob(entry.digests().getFirst()));
+        final var length = bytes.getInt();
+        if (length < 1 || length > 16384 || length > bytes.remaining()) {
+            throw new JournalException("reconciliation-required", "Invalid committed report envelope");
+        }
+        final var json = new byte[length];
+        bytes.get(json);
+        final var metadata = mapper.fromBytes(Metadata.class, json);
+        final var html = new byte[bytes.remaining()];
+        bytes.get(html);
+        return new Publication(metadata, html);
+    }
+
+    private Instant now() {
+        final var current = clock.instant();
+        if (current.isAfter(highWater)) {
+            highWater = current;
+        }
+        return highWater;
+    }
+
+    private void validate(final Context context) {
+        Objects.requireNonNull(context);
+        PrivateArtifacts.identifier(context.taskId());
+        PrivateArtifacts.identifier(context.runId());
+        PrivateArtifacts.identifier(context.invocationId());
+        PrivateArtifacts.identifier(context.attemptId());
+        PrivateArtifacts.identifier(context.definitionRevision());
+        budget.validate(context);
+    }
+
+    private static String digest(final byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (final NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    private static String requestFingerprint(final List<String> values) {
+        try {
+            final var hash = MessageDigest.getInstance("SHA-256");
+            for (final var value : values) {
+                final var bytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
+                hash.update(ByteBuffer.allocate(4)
+                        .putInt(bytes == null ? -1 : bytes.length)
+                        .array());
+                if (bytes != null) {
+                    hash.update(bytes);
+                }
+            }
+            return "v1:" + HexFormat.of().formatHex(hash.digest());
+        } catch (final NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    /** Runtime-owned shared artifact ledger. Reservations include staged/rejected/temporary bytes. */
+    public interface Budget {
+        Reservation reserve(Context context, long temporaryByteCeiling, int reports);
+
+        default void validatePublication(final Context context, final long rawBytes, final Duration retention) {
+            validate(context);
+        }
+
+        default Reservation reservePublication(
+                final Context context, final long bytes, final String reportId, final long expectedRevision) {
+            return reserve(context, bytes, 1);
+        }
+
+        void validate(Context context);
+    }
+
+    public interface Reservation extends AutoCloseable {
+        /** Durable shared-journal reservations advance the publication CAS fence. */
+        default long publicationRevision(final long expectedRevision) {
+            return expectedRevision;
+        }
+
+        void committed(String reportId, long publishedBytes);
+
+        @Override
+        void close();
+    }
+
+    @JsonModel
+    public record Policy(
+            int maxReportBytes,
+            int maxReportsPerRun,
+            long maxStoredBytes,
+            int maxStoredReports,
+            long retentionMillis,
+            String revision) {
+        public static Policy defaults() {
+            return new Policy(5242880, 5, 268435456, 1000, Duration.ofDays(7).toMillis(), "v1");
+        }
+    }
+
+    @JsonModel
+    public record Context(
+            String taskId, String runId, String invocationId, String attemptId, String definitionRevision) {}
+
+    @JsonModel
+    public record Reference(
+            String reportId,
+            Context context,
+            String title,
+            String summary,
+            long publishedAt,
+            long expiresAt,
+            long publishedBytes,
+            String status,
+            List<String> warnings) {
+        public Reference {
+            warnings = List.copyOf(warnings);
+        }
+    }
+
+    @JsonModel
+    public record Metadata(
+            String reportId,
+            Context context,
+            String title,
+            String summary,
+            String mediaType,
+            long rawBytes,
+            long publishedBytes,
+            String rawDigest,
+            String publishedDigest,
+            long publishedAt,
+            long expiresAt,
+            long retentionMillis,
+            String policyRevision,
+            List<String> warnings,
+            String requestFingerprint,
+            Long expiresNoLaterThan) {
+        public Metadata(
+                final String reportId,
+                final Context context,
+                final String title,
+                final String summary,
+                final String mediaType,
+                final long rawBytes,
+                final long publishedBytes,
+                final String rawDigest,
+                final String publishedDigest,
+                final long publishedAt,
+                final long expiresAt,
+                final long retentionMillis,
+                final String policyRevision,
+                final List<String> warnings) {
+            this(
+                    reportId,
+                    context,
+                    title,
+                    summary,
+                    mediaType,
+                    rawBytes,
+                    publishedBytes,
+                    rawDigest,
+                    publishedDigest,
+                    publishedAt,
+                    expiresAt,
+                    retentionMillis,
+                    policyRevision,
+                    warnings,
+                    null,
+                    null);
+        }
+
+        public Metadata {
+            warnings = List.copyOf(warnings);
+        }
+    }
+
+    @JsonModel
+    public record Index(long revision, List<IndexEntry> reports) {
+        public Index {
+            reports = List.copyOf(reports);
+        }
+    }
+
+    @JsonModel
+    public record IndexEntry(String reportId, String status) {}
+
+    private record Publication(Metadata metadata, byte[] html) {}
+}

@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionCleanPolicy;
 
@@ -28,6 +29,8 @@ import io.yupiik.ia.agent.core.session.SessionCleanPolicy;
         description =
                 "Delete stored sessions matching all supplied age/size filters, or sessions.clean defaults when neither is supplied. Normal startup housekeeping still runs, including with --dry-run true.")
 public class MaintenanceSessionsCleanCommand implements Runnable {
+    private final Stdout stdout;
+
     private final CleanConfiguration options;
     private final CodingAgentConfiguration configuration;
     private final FileSessionStore sessions;
@@ -35,7 +38,9 @@ public class MaintenanceSessionsCleanCommand implements Runnable {
     public MaintenanceSessionsCleanCommand(
             final CleanConfiguration options,
             final CodingAgentConfiguration configuration,
-            final FileSessionStore sessions) {
+            final FileSessionStore sessions,
+            final Stdout stdout) {
+        this.stdout = stdout;
         this.options = options;
         this.configuration = configuration;
         this.sessions = sessions;
@@ -72,20 +77,24 @@ public class MaintenanceSessionsCleanCommand implements Runnable {
                 options.biggerThan());
         final var source =
                 options.olderThan() != null || options.biggerThan() != null ? "CLI" : "sessions.clean configuration";
-        System.out.println("Session cleanup criteria (" + source + "): older-than="
-                + (policy.olderThan() == null ? "disabled" : policy.olderThan()) + ", bigger-than="
-                + (policy.biggerThanBytes() == null ? "disabled" : policy.biggerThanBytes() + " bytes"));
+        stdout.stream()
+                .println("Session cleanup criteria (" + source + "): older-than="
+                        + (policy.olderThan() == null ? "disabled" : policy.olderThan()) + ", bigger-than="
+                        + (policy.biggerThanBytes() == null ? "disabled" : policy.biggerThanBytes() + " bytes"));
         if (!policy.enabled()) {
-            System.out.println("Session cleanup disabled: no effective criteria.");
+            stdout.stream().println("Session cleanup disabled: no effective criteria.");
             return;
         }
         final var result = sessions.clean(policy, options.dryRun());
         for (final var session : result.sessions()) {
-            System.out.println((options.dryRun() ? "Would delete " : "Deleted ") + session.id() + " ("
-                    + session.sizeBytes() + " bytes)");
+            stdout.stream()
+                    .println((options.dryRun() ? "Would delete " : "Deleted ") + session.id() + " ("
+                            + session.sizeBytes() + " bytes)");
         }
-        System.out.println((options.dryRun() ? "Dry-run: would delete " : "Deleted ")
-                + result.sessions().size() + " sessions, " + result.bytes() + " estimated bytes; kept=" + result.kept()
-                + ", protected=" + result.protectedSessions());
+        stdout.stream()
+                .println((options.dryRun() ? "Dry-run: would delete " : "Deleted ")
+                        + result.sessions().size() + " sessions, " + result.bytes() + " estimated bytes; kept="
+                        + result.kept()
+                        + ", protected=" + result.protectedSessions());
     }
 }

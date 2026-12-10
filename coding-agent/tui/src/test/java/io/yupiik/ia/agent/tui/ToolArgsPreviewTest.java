@@ -27,7 +27,7 @@ import dev.tamboui.text.Span;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
-import io.yupiik.ia.agent.test.TestJsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -92,6 +92,58 @@ class ToolArgsPreviewTest {
             assertNotNull(diff);
             assertTrue(text(diff).contains("Requested changes"));
         }
+    }
+
+    @Test
+    void writeReplacementUsesAdditionStylingWithoutInventingAnOldFile() {
+        final var palette = PaletteTest.darkPalette();
+        for (final var mode : DiffViewMode.values()) {
+            for (final var content : List.of("", "   ", "\n", "a  \n\n", "a\r\n", "++ header\n-- source")) {
+                final var lines = preview()
+                        .replacementPreview(
+                                mapper.toString(Map.of("path", "a.txt", "content", content)), 120, palette, mode);
+                assertNotNull(lines);
+                final var text = text(lines);
+                assertTrue(text.contains("Replacement content"), text);
+                assertTrue(
+                        text.contains("content: " + (content.isEmpty() ? "empty" : content.length() + " characters")),
+                        text);
+                assertFalse(text.contains("/dev/null"), text);
+                assertFalse(text.contains("--- a/"), text);
+                if (!content.isEmpty()) {
+                    assertTrue(text.contains(" + "), text);
+                    if (!content.isBlank()) {
+                        assertTrue(
+                                lines.stream()
+                                        .flatMap(line -> line.spans().stream())
+                                        .anyMatch(span -> span.style().bg().isPresent()),
+                                text);
+                    }
+                }
+                assertEquals(!content.isEmpty() && !content.endsWith("\n"), text.contains("\\ No newline"), text);
+                if (content.startsWith("++")) {
+                    assertTrue(text.contains(" + ++ header"), text);
+                    assertTrue(text.contains(" + -- source"), text);
+                }
+            }
+        }
+    }
+
+    @Test
+    void replacementPreviewRejectsMalformedRequestsAndBoundsOutput() {
+        final var preview = preview();
+        for (final var args : List.of("", "not json", "{}", "{\"path\":\"a\",\"content\":false}")) {
+            assertNull(preview.replacementPreview(args, 80, PaletteTest.palette(), DiffViewMode.SIMPLE));
+        }
+        assertNull(preview.replacementPreview(null, 80, PaletteTest.palette(), DiffViewMode.SIMPLE));
+        final var lines = preview.replacementPreview(
+                mapper.toString(Map.of("path", "a.txt", "content", "x\n".repeat(21_000))),
+                80,
+                PaletteTest.palette(),
+                DiffViewMode.SIMPLE);
+        assertNotNull(lines);
+        assertTrue(lines.size() <= 20_003);
+        assertTrue(text(lines).contains("[diff truncated]"));
     }
 
     @Test

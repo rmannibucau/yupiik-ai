@@ -24,5 +24,6 @@ public record FilesystemProcessorOutputConfiguration(
         @Property(
                 defaultValue = "true",
                 documentation =
-                        "Enable the filesystem/search processor. When false it behaves as identity (passthrough).")
+                        "Shorten filesystem and search command output before sending it to the model. On by default; turn off to leave "
+                                + "output unchanged by this filter.")
         boolean enabled) {}

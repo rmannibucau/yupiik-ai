@@ -24,34 +24,24 @@ public record BashPermissionsConfiguration(
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.configuration.CommandPermissionConfiguration.defaultRules()",
                 documentation =
-                        "Bash command rules evaluated for every `bash` tool call. Each rule matches command segments"
-                                + " by their leading tokens (opencode arity style, eg. `git status`) and can exclude write"
-                                + " option forms (eg. `sed` with `-i`). A rule resolving to `all` (yolo) for the active"
-                                + " agent mode allows the command without prompting, any other value falls back to the"
-                                + " normal ask/gate flow. Rules are evaluated per segment: every segment of a compound"
-                                + " command must match an allowing rule, otherwise the whole command asks.")
+                        "Rules for commands run by the `bash` tool. A rule matches the start of a command and can exclude options such "
+                                + "as `sed -i`. A matching `all` (`yolo`) rule allows the command without prompting; otherwise normal permission "
+                                + "checks apply. Every segment of a compound command must be allowed to skip the prompt.")
         List<CommandPermissionConfiguration> rules,
 
         @Property(
                 defaultValue =
                         "\"Plan-mode bash is limited to read-only command families (git status, git diff, git log, git show, ls, cat, grep, head, tail, unzip -l, jar tf, tar tf, ...); commands that mutate repository state such as git add are denied.\"",
-                documentation = "Free text injected into the plan-mode system prompt summarizing which bash command"
-                        + " families are treated as read-only (eg. \"git status/diff/log/show, ls, cat,"
-                        + " grep, ...\"). Kept as curated prose rather than a dynamic render of `rules`"
-                        + " for brevity and scalability: the full rule list is long and per-workspace,"
-                        + " so the model only needs a compact, human-maintained summary. The rules"
-                        + " remain the enforcement gate; this text only explains them to the model."
-                        + " A blank value omits the sentence entirely.")
+                documentation =
+                        "Short explanation of read-only shell commands included in plan-mode instructions. The default names examples "
+                                + "such as `git status`, `ls`, and `grep`. This text does not enforce permissions; `rules` does. Leave blank to "
+                                + "omit the explanation.")
         String readOnlyPromptHints,
 
         @Property(
                 defaultValue = "1024",
                 documentation =
-                        "Maximum number of compiled rule evaluations (configured rules merged with the session's"
-                                + " dynamic overrides) kept in the application-scoped registry cache. When a session"
-                                + " adds dynamic bash rules (per-session overrides cleared on switch back to plan and"
-                                + " when the session closes), each distinct override set compiles once and is cached"
-                                + " here; beyond this bound the whole combined cache is cleared and rebuilt on demand,"
-                                + " so the memory footprint of dynamic overrides stays bounded. The configured rules"
-                                + " themselves are compiled once for the app lifecycle and are not counted in this bound.")
+                        "Maximum number of cached rule sets that combine configured rules with session overrides. Defaults to 1,024; "
+                                + "YCA clears the combined cache when it reaches the limit and rebuilds entries as needed. The configured rules "
+                                + "do not count toward this cap.")
         int maxCombined) {}

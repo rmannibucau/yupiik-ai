@@ -29,6 +29,13 @@ describe('eventKey dedup identity (tool/usage occurrences must stay distinct)', 
 });
 
 describe('dedupKey (usage-updated / state-carrying events must survive the dedup)', () => {
+  it('preserves repeated title changes, including a return to a previous title', () => {
+    const first = ev('title-changed', 's', 'Title A');
+    const second = ev('title-changed', 's', 'Title B');
+    const third = ev('title-changed', 's', 'Title A');
+    expect(new Set([dedupKey(first, 1), dedupKey(second, 2), dedupKey(third, 3)]).size).toBe(3);
+  });
+
   it('usage-updated frames with the same model stay distinct via the sequence', () => {
     const u1 = ev('usage-updated', 's', 'deepseek-v4-flash', { promptTokens: 100, contextPercent: 1 });
     const u2 = ev('usage-updated', 's', 'deepseek-v4-flash', { promptTokens: 999, contextPercent: 50 });

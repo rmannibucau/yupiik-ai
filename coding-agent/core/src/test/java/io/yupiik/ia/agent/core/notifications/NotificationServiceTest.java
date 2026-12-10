@@ -42,6 +42,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -162,6 +163,55 @@ class NotificationServiceTest {
     @FusionSupport(modules = CustomSinkWithFlagSources.class)
     class CustomSinkWithFlag {
         @Test
+        void closeDropsQueuedAndLateEventsButAllowsOtherAndReopenedRuntimes(
+                @Fusion final CodingAgentConfiguration configuration) throws Exception {
+            final var deliveries = new ArrayList<Delivery>();
+            final var closed = new AtomicBoolean();
+            final var release = new CountDownLatch(1);
+            try (final var worker = Executors.newSingleThreadExecutor()) {
+                worker.execute(() -> {
+                    try {
+                        release.await();
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                final var service = new NotificationService(configuration, worker, (argv, env) -> {
+                    deliveries.add(new Delivery(argv, env));
+                    return new FakeProcess();
+                });
+                try {
+                    service.onTurnEnd("s1", "title", "model", "provider", true, "queued", closed::get);
+                    service.onInputRequired("s1", "title", 1, "main", closed::get);
+                    service.onInputRequired("s1", "title", 1, "btw", closed::get);
+                    service.onApprovalRequired("s1", "title", "bash", "btw", ApprovalGate.Origin.SANDBOX, closed::get);
+                    closed.set(true);
+                    service.onSessionInteraction("s1");
+                    service.onTurnEnd("s1", "title", "model", "provider", false, "late", closed::get);
+                    service.onInputRequired("s1", "title", 1, "btw", closed::get);
+                    service.onApprovalRequired(
+                            "s1", "title", "bash", "main", ApprovalGate.Origin.PERMISSION, closed::get);
+                    service.onInputRequired("s2", "other", 1, "main", () -> false);
+                    final var reopened = new AtomicBoolean();
+                    service.onTurnEnd("s1", "reopened", "model", "provider", true, "new", reopened::get);
+                } finally {
+                    release.countDown();
+                }
+                worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            }
+            assertEquals(
+                    List.of("session_acknowledged", "input_required", "turn_end"),
+                    deliveries.stream()
+                            .map(delivery -> delivery.env().get(NotificationService.ENV_TYPE))
+                            .toList());
+            assertEquals(
+                    List.of("s1", "s2", "s1"),
+                    deliveries.stream()
+                            .map(delivery -> delivery.env().get(NotificationService.ENV_SESSION))
+                            .toList());
+        }
+
+        @Test
         void sessionInteractionAcknowledgesCustomSinkWithOrderedEventTimestamps(
                 @Fusion final CodingAgentConfiguration configuration) {
             final var deliveries = new ArrayList<Delivery>();
@@ -169,9 +219,9 @@ class NotificationServiceTest {
                 deliveries.add(new Delivery(argv, env));
                 return new FakeProcess();
             });
-            service.onInputRequired("s1", "title", 1, "btw");
+            service.onInputRequired("s1", "title", 1, "btw", () -> false);
             service.onSessionInteraction("s1");
-            service.onTurnEnd("s1", "title", "model", "provider", true, "reply");
+            service.onTurnEnd("s1", "title", "model", "provider", true, "reply", () -> false);
             assertEquals(3, deliveries.size());
             final var ack = deliveries.get(1);
             assertEquals(List.of("custom", "--flag"), ack.argv());
@@ -196,8 +246,8 @@ class NotificationServiceTest {
                 deliveries.add(new Delivery(argv, env));
                 return new FakeProcess();
             });
-            service.onInputRequired("s1", "  My\n title\t ", 2, "main");
-            service.onApprovalRequired("s2", "Review", "bash", "btw", ApprovalGate.Origin.PERMISSION);
+            service.onInputRequired("s1", "  My\n title\t ", 2, "main", () -> false);
+            service.onApprovalRequired("s2", "Review", "bash", "btw", ApprovalGate.Origin.PERMISSION, () -> false);
             assertEquals(List.of("custom", "--flag"), deliveries.getFirst().argv());
             final var input = deliveries.getFirst().env();
             assertEquals("s1 - My title", input.get(NotificationService.ENV_TITLE));
@@ -285,11 +335,11 @@ class NotificationServiceTest {
                     deliveries.add(new Delivery(argv, env));
                     return new FakeProcess();
                 });
-                service.onTurnEnd("s", "title", "model", "provider", true, "reply");
-                service.onInputRequired("s", "title", 2, "main");
-                service.onInputRequired("s", "title", 1, "btw");
-                service.onApprovalRequired("s", "title", "bash", "main", ApprovalGate.Origin.PERMISSION);
-                service.onApprovalRequired("s", "title", "bash", "btw", ApprovalGate.Origin.PERMISSION);
+                service.onTurnEnd("s", "title", "model", "provider", true, "reply", () -> false);
+                service.onInputRequired("s", "title", 2, "main", () -> false);
+                service.onInputRequired("s", "title", 1, "btw", () -> false);
+                service.onApprovalRequired("s", "title", "bash", "main", ApprovalGate.Origin.PERMISSION, () -> false);
+                service.onApprovalRequired("s", "title", "bash", "btw", ApprovalGate.Origin.PERMISSION, () -> false);
                 assertEquals(
                         enabled ? Integer.bitCount(mask & 15) + ((mask & 4) != 0 ? 1 : 0) : 0,
                         deliveries.size(),
@@ -333,7 +383,7 @@ class NotificationServiceTest {
             });
             for (final var source : List.of("main", "btw")) {
                 for (final var origin : ApprovalGate.Origin.values()) {
-                    service.onApprovalRequired("s", "Title", "sandbox", source, origin);
+                    service.onApprovalRequired("s", "Title", "sandbox", source, origin, () -> false);
                     final var env = deliveries.getLast().env();
                     assertEquals(source, env.get(NotificationService.ENV_SOURCE));
                     assertEquals(origin.name(), env.get(NotificationService.ENV_ORIGIN));
@@ -359,12 +409,14 @@ class NotificationServiceTest {
                     "\u2003alpha\u0000\t\n\u007fbeta\u00a0gamma\u2003delta\u2003",
                     "\ttool\r\n\u000b\f name\t",
                     "main",
-                    ApprovalGate.Origin.PERMISSION);
+                    ApprovalGate.Origin.PERMISSION,
+                    () -> false);
             final var first = deliveries.getFirst().env();
             assertEquals("s - alpha beta\u00a0gamma\u2003delta", first.get(NotificationService.ENV_TITLE));
             assertEquals("tool name", first.get(NotificationService.ENV_TOOL));
 
-            service.onApprovalRequired("s", "x".repeat(121), "y".repeat(65), "main", ApprovalGate.Origin.PERMISSION);
+            service.onApprovalRequired(
+                    "s", "x".repeat(121), "y".repeat(65), "main", ApprovalGate.Origin.PERMISSION, () -> false);
             final var last = deliveries.getLast().env();
             assertEquals("s - " + "x".repeat(120), last.get(NotificationService.ENV_TITLE));
             assertEquals("y".repeat(64), last.get(NotificationService.ENV_TOOL));
@@ -394,7 +446,7 @@ class NotificationServiceTest {
                     },
                     tempDir);
             service.onApprovalRequired(
-                    "s", "<b>&\n" + "x".repeat(200), "<tool>&", "btw", ApprovalGate.Origin.PERMISSION);
+                    "s", "<b>&\n" + "x".repeat(200), "<tool>&", "btw", ApprovalGate.Origin.PERMISSION, () -> false);
             final var delivery = ref.get();
             assertTrue(delivery.argv().contains("dialog-warning"));
             assertTrue(delivery.argv().get(delivery.argv().size() - 2).startsWith("s - &lt;b&gt;&amp; "));
@@ -420,7 +472,7 @@ class NotificationServiceTest {
                     throw new IllegalStateException("unavailable desktop");
                 });
                 try {
-                    service.onInputRequired("s", "title", 1, "main");
+                    service.onInputRequired("s", "title", 1, "main", () -> false);
                     assertEquals(1, delivered.getCount(), "delivery must be queued, not run on the caller");
                 } finally {
                     release.countDown();
@@ -432,7 +484,7 @@ class NotificationServiceTest {
             final var service = new NotificationService(configuration, stopped, (argv, env) -> {
                 throw new AssertionError("must not execute");
             });
-            service.onApprovalRequired("s", "title", "bash", "main", ApprovalGate.Origin.PERMISSION);
+            service.onApprovalRequired("s", "title", "bash", "main", ApprovalGate.Origin.PERMISSION, () -> false);
         }
 
         @Test
@@ -446,7 +498,7 @@ class NotificationServiceTest {
             };
             final var config = configuration;
             final var service = new NotificationService(config, executor(), exec, tempDir);
-            service.onTurnEnd("s1", "t1", "m1", "p1", true, "b1");
+            service.onTurnEnd("s1", "t1", "m1", "p1", true, "b1", () -> false);
             final var delivery = deliveryRef.get();
             // Linux default sink (notify-send): --app-name=yca, -h x-canonical-private-synchronous, -i <icon>, -n
             // <appIcon>, <title>, <body>.
@@ -484,7 +536,7 @@ class NotificationServiceTest {
             };
             final var config = configuration;
             final var service = new NotificationService(config, executor(), exec, tempDir);
-            service.onTurnEnd("s2", "t2", "m2", "p2", false, "b2");
+            service.onTurnEnd("s2", "t2", "m2", "p2", false, "b2", () -> false);
             final var delivery = deliveryRef.get();
             final var appIcon = tempDir.resolve("yca.png");
             assertEquals(
@@ -515,7 +567,7 @@ class NotificationServiceTest {
             };
             final var config = configuration;
             final var service = new NotificationService(config, executor(), exec, tempDir);
-            service.onTurnEnd(null, "t3", "m3", "p3", true, "b3");
+            service.onTurnEnd(null, "t3", "m3", "p3", true, "b3", () -> false);
             final var delivery = deliveryRef.get();
             final var appIcon = tempDir.resolve("yca.png");
             // a null session id collapses under the fixed "yca" key, and -n is still applied.
@@ -553,7 +605,7 @@ class NotificationServiceTest {
             };
             final var config = configuration;
             final var service = new NotificationService(config, executor(), exec);
-            service.onTurnEnd("s1", "title", "model", "provider", true, "body");
+            service.onTurnEnd("s1", "title", "model", "provider", true, "body", () -> false);
             assertTrue(deliveries.isEmpty(), "disabled notifications must not run the command");
         }
     }
@@ -578,7 +630,7 @@ class NotificationServiceTest {
             };
             final var config = configuration;
             final var service = new NotificationService(config, executor(), exec);
-            service.onTurnEnd("s9", "t9", "m9", "p9", false, "b9");
+            service.onTurnEnd("s9", "t9", "m9", "p9", false, "b9", () -> false);
             final var delivery = deliveryRef.get();
             // the custom command argv must stay exactly as configured (env-only payload)
             assertEquals(List.of("remote-notify", "--flag"), delivery.argv());
@@ -609,7 +661,7 @@ class NotificationServiceTest {
             final var config = configuration;
             final var service = new NotificationService(config, null, exec);
             // must not throw even with no executor and a failing command
-            service.onTurnEnd("s1", "t1", "m1", "p1", true, "b1");
+            service.onTurnEnd("s1", "t1", "m1", "p1", true, "b1", () -> false);
         }
     }
 

@@ -18,17 +18,27 @@ package io.yupiik.ia.agent.core.security;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.SecretRedactionMode;
+import io.yupiik.ia.agent.core.llm.ChatSettings;
+import io.yupiik.ia.agent.core.llm.Message;
+import io.yupiik.ia.agent.core.llm.ToolCall;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Deterministic matcher/redactor tests, independent of the process environment (no env files, no
@@ -62,6 +72,61 @@ class SecretRedactorTest {
     class Defaults {
         @Fusion
         private CodingAgentConfiguration config;
+
+        @Test
+        void outboundPreservesNullContentWhenUnchanged() {
+            final var redactor = redactorWithMatchers(config);
+            final var call =
+                    new ToolCall("call_one", "function", new ToolCall.FunctionCall("diagnostic_echo", "{}"), 0);
+            final var messages = List.of(Message.assistant(null, List.of(call)), Message.assistant(null, null));
+            final var event = new OutboundLlmRequest(messages, ChatSettings.EMPTY, "s");
+
+            redactor.onOutbound(event);
+
+            assertSame(messages, event.messages());
+            assertNull(event.messages().getFirst().content());
+            assertEquals(List.of(call), event.messages().getFirst().toolCalls());
+        }
+
+        @Test
+        void outboundRedactsToolArgumentsWithNullContent() {
+            final var redactor = redactorWithMatchers(config);
+            final var arguments = "{\"token\":\"" + GITHUB + "\"}";
+            final var call =
+                    new ToolCall("call_one", "function", new ToolCall.FunctionCall("diagnostic_echo", arguments), 0);
+            final var message =
+                    new Message("assistant", null, "agent", List.of(call), null, Map.of("thinking", "A brief summary"));
+            final var event = new OutboundLlmRequest(List.of(message), ChatSettings.EMPTY, "s");
+
+            redactor.onOutbound(event);
+
+            final var redacted = event.messages().getFirst();
+            assertNull(redacted.content());
+            assertEquals(message.role(), redacted.role());
+            assertEquals(message.name(), redacted.name());
+            assertEquals(message.others(), redacted.others());
+            final var redactedCall = redacted.toolCalls().getFirst();
+            assertEquals(call.id(), redactedCall.id());
+            assertEquals(call.type(), redactedCall.type());
+            assertEquals(call.index(), redactedCall.index());
+            assertEquals(call.function().name(), redactedCall.function().name());
+            assertFalse(redactedCall.function().arguments().contains(GITHUB));
+            assertEquals(arguments, redactor.restore(redactedCall.function().arguments(), "s"));
+            assertEquals(arguments, message.toolCalls().getFirst().function().arguments());
+        }
+
+        @Test
+        void outboundFailModeRejectsSecretsInToolArgumentsWithNullContent() {
+            final var modes = new SecretSessionModes();
+            modes.set("s", SecretRedactionMode.FAIL);
+            final var redactor = new SecretRedactor(registryWithHarvest(config, List.of(GITHUB)), modes);
+            final var call =
+                    new ToolCall("call_one", "function", new ToolCall.FunctionCall("diagnostic_echo", GITHUB), 0);
+            final var event =
+                    new OutboundLlmRequest(List.of(Message.assistant(null, List.of(call))), ChatSettings.EMPTY, "s");
+
+            assertThrows(SecretRedactionException.class, () -> redactor.onOutbound(event));
+        }
 
         @Test
         void wellKnownPrefixes() {
@@ -165,6 +230,75 @@ class SecretRedactorTest {
             // a model-invented token (never emitted by us) is left untouched on restore
             final var invented = "sk-proj-0000000000000000000000000000000000000000";
             assertEquals(invented, redactor.restore(invented, "s"));
+        }
+
+        @Test
+        void provenanceAndCleanupAreSessionScoped() {
+            final var modes = new SecretSessionModes();
+            final var redactor = new SecretRedactor(registryWithHarvest(config, List.of(GITHUB)), modes);
+            final var first = redactor.redact(GITHUB, "first");
+            final var second = redactor.redact(GITHUB, "second");
+            assertEquals(first, redactor.restore(first, "second"));
+            assertEquals(second, redactor.restore(second, "first"));
+            assertEquals(GITHUB, redactor.restore(first, "first"));
+            modes.set("first", SecretRedactionMode.FAIL);
+            modes.set("second", SecretRedactionMode.PASSTHROUGH);
+            redactor.closeSession("first");
+            assertEquals(first, redactor.restore(first, "first"));
+            assertEquals(GITHUB, redactor.restore(second, "second"));
+            assertEquals(config.secrets().mode(), redactor.modeFor("first"));
+            assertEquals(SecretRedactionMode.PASSTHROUGH, redactor.modeFor("second"));
+        }
+
+        @Test
+        void missingIdentityRedactsButNeverRestoresOrSharesModes() {
+            final var modes = new SecretSessionModes();
+            modes.set(null, SecretRedactionMode.PASSTHROUGH);
+            final var redactor = new SecretRedactor(registryWithHarvest(config, List.of(GITHUB)), modes);
+            for (final var identity : new String[] {null, "", " "}) {
+                final var fake = redactor.redact(GITHUB, identity);
+                assertNotEquals(GITHUB, fake);
+                assertEquals(fake, redactor.restore(fake, identity));
+                assertEquals(fake, redactor.restore(fake, "named"));
+                assertEquals(0, redactor.registry().vault().count(identity));
+            }
+            final var named = redactor.redact(GITHUB, "named");
+            redactor.closeSession(null);
+            redactor.closeSession("");
+            assertEquals(GITHUB, redactor.restore(named, "named"));
+            assertEquals(named, redactor.restore(named, null));
+        }
+
+        @Test
+        void explicitHistoryInheritanceIsSelectiveAndChildOwned() {
+            final var redactor = redactorWithMatchers(config);
+            final var inherited = redactor.redact(GITHUB, "parent");
+            final var unrelated = redactor.redact(OPENAI, "parent");
+            redactor.inheritHistory("parent", "child", "History: " + inherited);
+            assertEquals(GITHUB, redactor.restore(inherited, "child"));
+            assertEquals(unrelated, redactor.restore(unrelated, "child"));
+            assertEquals(inherited, redactor.restore(inherited, "sibling"));
+            redactor.closeSession("parent");
+            assertEquals(GITHUB, redactor.restore(inherited, "child"));
+            final var own = redactor.redact(AWS, "child");
+            assertEquals(own, redactor.restore(own, "parent"));
+            redactor.closeSession("child");
+            assertEquals(inherited, redactor.restore(inherited, "child"));
+            assertEquals(own, redactor.restore(own, "child"));
+        }
+
+        @Test
+        void projectPromptUsesOwningIdentity(@TempDir final Path project) throws Exception {
+            Files.writeString(project.resolve("AGENTS.md"), "Project token: " + GITHUB);
+            final var redactor = redactorWithMatchers(config);
+            final var builder =
+                    new SystemPromptBuilder(config, null, null, null, null, null, null, null, redactor, project);
+            builder.attachSession("prompt-owner");
+            final var prompt = builder.build();
+            assertFalse(prompt.contains(GITHUB));
+            assertTrue(redactor.restore(prompt, "prompt-owner").contains(GITHUB));
+            assertEquals(prompt, redactor.restore(prompt, "other"));
+            assertThrows(IllegalStateException.class, () -> builder.attachSession("other"));
         }
 
         @Test

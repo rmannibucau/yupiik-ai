@@ -20,16 +20,17 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 
 @JsonModel
 public record SessionConfiguration(
-        @Property(documentation = "Session cleanup age and size criteria.")
+        @Property(documentation = "Age and size criteria for removing saved sessions.")
         SessionCleanConfiguration clean,
 
         @Property(
                 defaultValue = "7",
                 documentation =
-                        "Sessions inactive longer than this many days are gzip compressed at startup (0 disables compression).")
+                        "At startup, gzip sessions inactive for more than this many days. Defaults to 7 days; `0` disables compression.")
         int compressDays,
 
         @Property(
                 defaultValue = "true",
-                documentation = "Whether to scan session storage and perform housekeeping at startup.")
+                documentation =
+                        "Scan saved sessions at startup and apply age-based cleanup and compression. On by default.")
         boolean startupCleanup) {}

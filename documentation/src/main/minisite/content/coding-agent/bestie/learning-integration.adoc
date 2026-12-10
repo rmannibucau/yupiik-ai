@@ -1,0 +1,201 @@
+= Bounded learning parent integration
+
+== Ownership and producer dependencies
+
+`BestieLearningProducer` produces one application-scoped `BestieLearningAuthority`, `BestieLearningSettings`, and `BestieLearningLifecycle` per Bestie process/home.
+It creates no scheduler, worker runtime, journal, provider client or agent loop on lookup.
+`BestieKnowledgeProducer` already produces the single shared `KnowledgeRecords`, `LearningSources`, `BestieKnowledgeService`, and `BestieKnowledgeAdapter` beans; reuse those exact beans in foreground and coordinator composition.
+Do not create parallel knowledge authorities in the domain or coordinator producers.
+CLI discovery and the learning command allowlist do not authorize spending.
+
+IMPORTANT: The default hard-qualified path still requires an independent exact-route tokenizer/framing and complete-billing contract.
+Price eligibility and expiring consent alone do not provide that contract.
+Without exactly one applicable `LearningRouteQualification` bean, this default path rejects before client lookup or reservation.
+An explicitly reviewed `learning.requestPolicy` may instead select `FREE_REQUEST_COUNT` or `PAID_REQUEST_BUDGET` for an exact provider, literal model and endpoint.
+These modes enforce their finite request, byte, batch-deadline and reviewed monetary-reservation bounds, but report tokens as `UNQUALIFIED` and do not construct a token qualifier.
+FREE requires explicit `FREE` billing; paid reservations are owner-priced assumptions, not a server-enforced or independently verified final charge.
+HTTP additionally requires the exact-route opt-in.
+Both JVM and native paths use the mandatory single-attempt task transport; JVM retry flags are not its enforcement mechanism.
+Transport support does not itself qualify any provider route or authorize transmission.
+No price or token conversion is invented; configured fallback routes and non-UTC accounting remain unsupported.
+`learning.enabled`, `idleGrace`, and `modelRef` do not bypass this boundary; in particular idle grace is not treated as a scheduling interval or proof of idleness.
+
+The registered authority uses exactly these existing dependencies (do not register another):
+
+[source,java]
+----
+new BestieLearningAuthority(records, clock, reviewedSettings);
+----
+
+* `records`: the existing `KnowledgeRecords` over the parent's private shared `BestieJournal`, not a new journal or ledger.
+* `clock`: the same trusted clock used for learning and knowledge policy checks.
+* `reviewedSettings`: the live `BestieLearningSettings::authorization` supplier over the injected typed configuration service; it returns null when unavailable or unsupported.
+
+The supplier describes eligibility and finite limits, not consent.
+Do not manufacture consent from `learning.enabled`, source eligibility, publication mode, invocation of `bestie learn`, or service generation.
+Reject unsupported budget timezones (the existing learner accounts in UTC), unresolved model aliases, unqualified costs and configured fallback routes rather than silently substituting a route.
+The adapter requires a plain explicit model and provider, supported fixed API, no executable dynamic headers, and explicit context/output caps.
+
+The registered lifecycle uses exactly these dependencies (the provider argument is a lazy extraction callback, not an eagerly resolved client):
+
+[source,java]
+----
+new BestieLearningLifecycle(
+    records, sources, knowledge, mapper, clock, learnerLock,
+    authority,
+    lazyExistingProviderExtraction,
+    idleObservation, interval);
+----
+
+* `sources`, `knowledge`, `mapper`: the existing shared `LearningSources`, `BestieKnowledgeService` and `JsonMapper`.
+* `learnerLock`: a stable absolute normalized path inside the existing private home with a real existing parent; never unlink or replace this lock inode.
+* `authority`: the shared authority above.
+* `chatClient`: the borrowed existing `ChatClient`, including its provider concurrency gates; the lifecycle never closes it.
+* `chatSettings`: explicitly qualified provider ID and plain model, never a new provider backend.
+* `destination`: trusted provider/account/endpoint binding matching the reviewed authorization and source disclosure policies.
+* `idleObservation`: a fresh `Supplier<BestieLearningLifecycle.Idle>` covering foreground and background work; missing or failed observations are `UNKNOWN`, never `IDLE`.
+* `interval`: an explicit `Duration` between 60 and 86400 seconds, inclusive.
+
+The provider interface remains injectable for offline testing; scripted success does not qualify real-provider dispatch.
+On the default hard-qualified path, the production extraction callback checks transport prerequisites and the unambiguous qualification extension before resolving the shared client.
+The extension must establish finite billable input/output bounds for the exact serialized request, pinned provider fingerprint, literal model and resolved provider dialect.
+Its evidence must cover server-side framing, hidden context, output enforcement and all billable categories, not just a local token estimate or a byte count.
+The callback cannot probe the provider, run helpers, or transmit requests; absent, expired or inapplicable evidence must reject.
+Bestie provides no generic qualifier, permissive boolean, or owner-asserted substitute for this runtime contract.
+The supplied wire bytes are detached, and provider headers are snapshotted before qualification so later configuration mutation cannot change the authorized request.
+After qualification, the adapter rechecks live authority and durably reserves the existing conservative 6000-input-token maximum plus the requested output cap before sending.
+Qualification exceeding either cap rejects rather than silently raising the reservation.
+Each extraction owns one derived task client; closing it drains its private transport without closing the borrowed application client.
+There is no implicit second transport attempt, fallback or repair request.
+The derived client renders owner-configured dynamic headers, including `exec`, independently of monetary policy.
+Dialects that require SSE are decoded from a bounded response; provider-specific payload overrides remain unsupported for learning.
+Usage can release conservative debt only when the independently qualified contract covers the complete plain-text bill and the response passes validation, durable storage and publication.
+Otherwise missing, partial, excessive or ambiguous usage retains the maximum debt.
+Request-count modes use their separate reviewed request reservations instead; missing complete trusted charge evidence cannot refund a paid reservation.
+The parent owns exclusive home access and must serialize trusted authority mutations with its existing controller policy; these APIs are not model tools or authentication endpoints.
+
+== Explicit authority
+
+After authenticating a local-owner action and displaying the complete reviewed route, publication mode and finite limits, the controller may call:
+
+[source,java]
+----
+authority.authorize(transaction, expectedJournalRevision,
+    authenticatedHumanAction, reviewedAuthorization, expiresAt);
+----
+
+This is a durable expiring grant in the existing knowledge journal.
+Every settings field must still equal the reviewed grant; a revision label alone is insufficient.
+Each grant has a distinct identity, so revocation followed by a fresh identical grant cannot revive an already admitted request.
+Call `authority.revoke(transaction, expectedJournalRevision, authenticatedHumanAction)` for explicit durable revocation.
+Neither operation dispatches work or changes source eligibility.
+Dispatch and publication recheck the live grant and idle state through the existing learner authorization boundary.
+Revocation cannot cancel an already accepted bill; its reservation and usage receipt remain authoritative.
+
+== Parent controller hook and scheduling contract
+
+The existing controller should inject the shared `BestieLearningLifecycle` and call `lifecycle.idleTick(freshObservation)` only for an admitted built-in learning occurrence from the same coordinator scheduler, after trusted work observations are available.
+`freshObservation` is a `Supplier<BestieLearningLifecycle.Idle>` covering foreground turns, subagents, native resources, and background workers.
+It is re-read at admission, dispatch and publication boundaries, retained only during the synchronous callback, and discarded even on failure.
+Null observations and observation exceptions become `UNKNOWN`.
+The production default observation is `UNKNOWN`, so standalone commands never infer idleness from an empty or stale journal.
+The lifecycle retains a conservative 15-minute minimum cadence guard, independent of the typed `idleGrace` setting; the coordinator's explicit schedule selects calendar opportunities and installs no separate timer.
+It returns one `BestieLearningService.Tick`; it does not arrange another callback.
+A tick starts at most one batch, bounded by existing per-tick requests, per-request input/output caps, daily requests/tokens/money and the existing cross-process learner lock.
+The facade reserves its next opportunity in the shared journal before running, including failures.
+The reservation uses the journal revision to exclude competing process admissions; a conflicting write skips the opportunity rather than silently retrying.
+The reserved deadline survives process restart, and a clock rollback or shorter interval cannot reopen an already reserved opportunity.
+There is no catch-up, spinning, automatic retry, response repair, fallback or second dispatch within a provider attempt.
+The opportunity record is non-content scheduling metadata, not spending permission or a resource-closure receipt.
+The lifecycle accepts fixed intervals up to one day, including hourly and 24-hour opportunities; these are elapsed-time intervals, not a local-time daily cron schedule with DST semantics.
+Do not add another scheduler or run this synchronously on a latency-sensitive foreground turn.
+The existing source stability grace is 15 minutes and does not substitute for a positive controller idle observation.
+
+=== Owner schedule definition adapter
+
+`BestieLearningProducer` also produces a lazy `BestieLearningSchedule` definition adapter over the existing typed configuration service.
+It owns no timer, clock, journal writer, provider or admission authority.
+Both `learning.enabled` and `learning.schedule.enabled` must be explicitly true to expose a live definition; absence or either disabled flag exposes no definition.
+Exposing a definition, previewing it or evaluating due occurrences never grants consent or invokes a model.
+`idleGrace` remains source stability, not an interval, activation boundary or timezone.
+
+The bounded hourly form uses the ordinary elapsed-time `interval` trigger with exactly `PT1H` and an explicit UTC anchor:
+
+[source,json]
+----
+{"learning":{"enabled":true,"schedule":{"enabled":true,"trigger":{
+  "type":"interval","anchor":"2026-01-01T00:00:00Z","interval":"PT1H"
+}}}}
+----
+
+The calendar daily form uses the ordinary `daily` trigger with an explicit local time and timezone, without a weekday filter:
+
+[source,json]
+----
+{"learning":{"enabled":true,"schedule":{"enabled":true,"trigger":{
+  "type":"daily","time":"02:30","timezone":"Europe/Paris"
+}}}}
+----
+
+These are fragments inside the existing `bestie` configuration object, not complete learning authorizations.
+Other trigger kinds, non-hourly intervals, missing anchors, invalid timezones, mixed trigger fields and weekday-filtered daily definitions reject rather than silently falling back.
+The schedule object replaces as one complete definition during configuration merging.
+The adapter delegates preview and evaluation to the coordinator's existing `ScheduleCalculator` with the existing `AutomationDefinition.Trigger` model.
+Daily scheduling therefore retains the existing calendar semantics: gaps move to the first valid instant and overlaps select the earlier offset once.
+A calendar day is not an elapsed `PT24H` interval, and `PT24H` is deliberately not accepted as the learning hourly form.
+Preview is bounded by the existing evaluator's 1..100 occurrence limit; overdue evaluation returns its bounded latest due/expired/coalesced result, not an unbounded replay list.
+
+The production coordinator join is implemented in `BestieCoordinator.admitLearningOpportunity` and the existing controller's serialized idle callback.
+It uses the same scheduler, lock, service-admission exclusion and journal transitions as ordinary coordinated work, without a second timer or worker.
+
+The production sequence is:
+
+. Snapshot `BestieLearningSchedule.current()` once per coordinator iteration.
+. A disabled definition exposes no opportunity; the callback may still perform independent staging cleanup without dispatching learning.
+. For an active definition, reuse `ScheduleCalculator` and `CoordinatorModels.Schedule` activation, revision, evaluated-through, pending and expired state under the reserved `@learning` key.
+. Commit evaluation high-water, due/expired/coalesced metadata and occurrence consumption atomically before making a scheduled callback eligible.
+. Retain at most the latest pending occurrence under existing catch-up/expiry bounds; work, held claims or protected receipt-capacity exhaustion prevent consumption.
+. Invoke `lifecycle.idleTick(freshObservation)` only for the admitted occurrence, never `lifecycle.tick()` or a worker/model action masquerading as learning.
+. Preserve `BestieLearningCadence.reserve(true)` inside the lifecycle; the calendar occurrence cannot bypass this second admission guard, live consent, idleness or spending bounds.
+
+Disabling or editing persists supersession and preserves evaluation high-water through clock rollback.
+Receipt consumption precedes the synchronous callback, so duplicate ticks, restart or callback failure cannot redispatch the same occurrence.
+
+Do not reset or delete cadence reservations when disabling, changing a schedule, renewing consent, observing a failure or restarting.
+An occurrence consumed before a failed or crashed batch must not be replayed as a new opportunity.
+Ordinary automations and their scheduler rules are unchanged by this adapter.
+
+`lifecycle.tick()` is the explicit one-batch entry and bypasses only the cadence delay, never authority, idle state or accounting.
+An admitted explicit batch also reserves the next scheduled opportunity without shortening an existing reservation.
+The generated optional systemd oneshot targets `bestie learn`, implemented by `BestieLearningTickCommand`.
+This explicit command authenticates to the already-running controller and synchronously requests one batch with fresh controller-scoped idle observations.
+Offline, stale, replayed or fenced requests fail without falling back to standalone execution or starting a controller.
+The existing controller iteration lock serializes manual learning with scheduled work and drain operations.
+`bestie learning status`, implemented by `BestieLearningStatusCommand`, reads authority and aggregate charged usage without discovering sessions or contacting a provider.
+Both commands output JSON; neither grants consent or installs a timer.
+The provider adapter borrows the application client and owns only its derived task client.
+Production composition rejects before that lookup or construction when the selected policy's prerequisites are missing, even with an otherwise valid grant.
+Status and unauthorized ticks do not construct `ChatClient` or `ProviderManager`, including when the process has no provider configuration.
+No provider is polled to determine status, idleness or whether unchanged evidence needs assessment.
+
+Uncertain reservations remain charged across UTC days and across restarts.
+Neither status, renewed consent nor another tick reconciles usage or grants an implicit retry.
+Use the existing `BestieLearningService.reconcileUsage` and `authorizeRetry` trusted APIs with their respective evidence and explicit approval; do not erase debt or introduce a second accounting authority.
+
+== Private staging, preview and cleanup
+
+The existing admitted tick freezes the entire bounded request selection into private immutable journal blobs before its first provider callback.
+Dispatch uses the frozen requests, with source, catalog, disclosure, consent, exclusion and deadline rechecks; publication also rejects expired or purged staging.
+Staging uses the existing journal and `commitDependent`, not a second storage or authorization authority.
+Independent content-free manifests record cleanup debt before content installation.
+Staging is limited to 32 requests, 6000 UTF-8 input bytes per request and 48000 serialized bytes per wrapper, with lifetime bounded by the original batch deadline and consent expiry.
+These are preparation bounds, not tokenizer guarantees or a whole-corpus scan quota.
+
+`bestie learning preview` prints the current exact selected evidence, preceding context, catalog and controls to local owner stdout without constructing a provider client, granting consent or mutating learning state.
+The output is sensitive source content, not a redacted status projection.
+Preview is not a reservation or authorization for a future batch; execution independently selects and revalidates its inputs.
+
+Normal exits clean staging in the tick's `finally` path.
+Recovery ticks, including disabled or revoked learning, and `bestie learning cleanup` use the same learner lock and journal-controlled purge to discharge abandoned staging debt.
+Failed cleanup remains outstanding in status; a cleanup request alone is not completion evidence.
+The owner-configurable hourly/daily definition adapter and evaluator semantics are implemented; the parent coordinator admission hook above, fresh-controller admission for standalone manual learning, full CLI/native qualification and live-provider staging qualification remain separate qualification joins.

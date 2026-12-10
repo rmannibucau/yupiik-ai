@@ -26,61 +26,53 @@ Do not add history or file scopes merely to make natural-language requests appea
 
 == Operator-vetted images
 
-The Slack POM offers the opt-in `image-all` profile with Jib 3.5.2, matching the GitHub profile name and default `dockerBuild` goal.
-One reactor command packages dependencies and builds four independent images: controller, agent, provider-services gateway and dependency-egress gateway.
-Ordinary builds never create images; only `image-all` binds these four Jib executions to `package`.
-Every execution has its own base, output reference, main class and output paths, so this does not rely on merging individual image profiles.
-The `image-all` profile validates all four base properties as `@sha256:` digest references during `validate`.
-A digest proves identity, not provenance or security: the operator must review the base and its tools.
+The Slack POM's `image-all` profile builds controller, agent and dependency-egress images with Jib 3.5.2.
+The services image is now built exclusively from `bot-gateway-launcher`, not from the Slack application classpath.
+Ordinary builds never create images.
+All four operator-vetted bases must be pinned by digest; identity alone is not provenance or security evidence.
 
-* `slack-bot.controller.base-image`: JDK 25 with a native, architecture-matching Docker CLI already installed by the base-image owner.
-* `slack-bot.agent.base-image`: credential-free JDK 25 plus only the required shell/development toolchain; no Docker socket or embedded controller secrets.
-* `slack-bot.services.base-image` / `slack-bot.egress.base-image`: operator-vetted JDK/JRE 25 bases for the provider-services and dependency-egress gateways.
-* `slack-bot.image.architecture`: target architecture for all four images, default `amd64`; use `arm64` only with matching, verified base manifests and tool binaries.
-* `slack-bot.controller.image` / `slack-bot.agent.image`: output references, defaulting to `yca-slack-controller:local` / `yca-slack-agent:local`.
-* `slack-bot.services.image` / `slack-bot.egress.image`: output references, defaulting to `yca-services:local` / `yca-egress:local`.
+* `slack-bot.controller.base-image`: JDK 25 with architecture-matching native Docker CLI, matching passwd/group/admission entries and no embedded secrets.
+* `slack-bot.agent.base-image`: credential-free JDK 25, required development tools and public CA trust, with no Docker socket or controller material.
+* `slack-bot.egress.base-image`: JDK/JRE 25 for the separate credential-free `EgressGateway`.
+* `bot-gateway.services.base-image`: JDK/JRE 25 for the isolated Fusion Launcher services composition.
+* `slack-bot.image.architecture` and services `jib.arch`: explicitly select the same qualified architecture.
 
-No base image is selected implicitly by the Slack profiles.
-There is no Maven-managed Docker CLI download, Docker binary unpacking, or Maven-triggered Dockerfile build.
-The controller base must supply Docker itself; Jib only layers application classes and dependencies on the supplied base.
-Controller and agent images use the Fusion CLI launcher and UID/GID `10001:10001`; this is not itself a sandbox boundary.
-Before generating the vetted base digests and building images, provision the host admission group and bake its exact `yca-bots` name/GID into the controller base, with real execution passwd/group entries in controller and agent bases.
-The agent must not be an admission-group member; numeric `--user`/`--group-add` options do not create the required image account database entries.
+Controller/agent images use `CliLauncher` as `10001:10001`; services use the dedicated `Launcher` composition as `10001:10001` and egress uses `EgressGateway` as `65532:65532`.
+Bake the exact host admission group name/GID into the controller base, but not into the agent base.
 The agent image sets `HOME=/attempt/storage`, `MAVEN_CONFIG=/attempt/storage/.m2` and `MAVEN_OPTS=-Duser.home=/attempt/storage`.
-The services image runs the neutral `ProviderServicesGateway` as `10001:10001`, not the GitHub broker.
-The egress image runs the shared `EgressGateway` as `65532:65532`; its historical Java package name does not make it GitHub-specific.
-The Slack module explicitly depends on `bot-gateway`, putting both gateway entry points on the packaged Jib dependency classpath.
-No image embeds an application credential.
+The services launcher artifact must never become a Slack dispatcher dependency.
+The dependency on the shared `bot-gateway` library does not install that isolated module.
+No image embeds application credentials.
+Building egress does not enable it; inference-only deployments still disable dependency egress explicitly.
 
-The profile builds egress as well because it covers all Docker runtime capabilities, just as GitHub's `image-all` includes egress.
-Inference-only Slack deployments do not need to start that image, and building it does not enable dependency egress.
-When restricted-services dependency egress is enabled, the runtime starts the separate egress container alongside the provider-services gateway, so the all-images profile includes its image even though the inference-only sample disables that capability.
-
-From the repository root, set the four `VETTED_*_BASE_WITH_DIGEST` variables to reviewed `registry/repository@sha256:<64 lowercase hex digits>` references, then run this single command:
+From the repository root, install dependencies without image profiles, then build the Slack and isolated services images separately:
 
 [source,bash]
 ----
-mvn -pl coding-agent/extensions/bot-parent/slack-bot -am -Pimage-all -DskipTests package \
+mvn install -DskipTests
+mvn -pl coding-agent/extensions/bot-parent/slack-bot -Pimage-all -DskipTests package \
   -Dslack-bot.controller.base-image="$VETTED_CONTROLLER_BASE_WITH_DIGEST" \
   -Dslack-bot.agent.base-image="$VETTED_AGENT_BASE_WITH_DIGEST" \
-  -Dslack-bot.services.base-image="$VETTED_SERVICES_BASE_WITH_DIGEST" \
   -Dslack-bot.egress.base-image="$VETTED_EGRESS_BASE_WITH_DIGEST" \
-  -Dslack-bot.controller.image="yca-slack-controller:local" \
-  -Dslack-bot.agent.image="yca-slack-agent:local" \
-  -Dslack-bot.services.image="yca-services:local" \
-  -Dslack-bot.egress.image="yca-egress:local" \
+  -Dslack-bot.controller.image=yca-slack-controller:local \
+  -Dslack-bot.agent.image=yca-slack-agent:local \
+  -Dslack-bot.egress.image=yca-egress:local \
   -Dslack-bot.image.architecture=amd64
+mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pimage-services validate compile jib:dockerBuild \
+  -Dbot-gateway.services.base-image="$VETTED_SERVICES_BASE_WITH_DIGEST" \
+  -Dbot-gateway.services.image=yca-services:local -Djib.arch=amd64
 ----
 
-The default goal loads all four images into the local Docker daemon, which must already be available to the operator.
-For four tar archives without a daemon, add `-Dslack-bot.images.goal=buildTar` to the same command; for an operator-authorized registry push use `-Dslack-bot.images.goal=build` and set all four output references to your registry.
-Each execution writes distinct `jib-controller-image`, `jib-agent-image`, `jib-services-image` or `jib-egress-image` metadata (`.digest` and `.id`) under `coding-agent/extensions/bot-parent/slack-bot/target`; `buildTar` also writes the corresponding `.tar` files there.
-Do not use the global `jib.from.image` or `jib.to.image` overrides for this multi-image command.
-Do not combine `image-all` with individual image profiles.
-The retained `image-controller` and `image-agent` profiles support one-image direct Jib invocations only, without lifecycle image bindings; select one at a time and include `validate` before the Jib goal to enforce its required base digest.
-The separate `bot-gateway` module's `image-services` profile is not needed by this command and is not activated.
-Do not use host architecture as evidence that a different target architecture works.
-Image creation, vulnerability scanning and startup have not been executed as part of these documentation/static XML checks.
+Tests must be run separately before promotion; `-DskipTests` is not test evidence.
+Do not use `-am -Pimage-all` for services: the launcher's GitHub dependency would select GitHub image executions too.
+For Slack archives use `-Dslack-bot.images.goal=buildTar`; for services replace `jib:dockerBuild` with `jib:buildTar`.
+Registry pushes require explicit operator authorization and approved output references.
+Slack's controller/agent/egress metadata belongs to `slack-bot/target/jib-{controller,agent,egress}-image.*`.
+Services metadata belongs to `bot-gateway-launcher/target/jib-services-image.*`.
+Do not use global `jib.from.image`/`jib.to.image` overrides for multi-image builds or combine Slack individual image profiles with `image-all`.
+The retained `image-controller` and `image-agent` profiles support single-image direct Jib invocations with `validate` before the Jib goal.
+Services require Java and `/app/jib-classpath-file` from this isolated image, never a general Slack/GitHub bot or egress image with its main changed.
+Image creation, native compilation, vulnerability scanning and final-image startup are unverified for this migration.
 
 == Hardened controller samples
 
@@ -177,11 +169,11 @@ Request and response limits are 4 MiB and 16 MiB; selected provider `maxConcurre
 Use xref:../bots/cohosting.adoc#_llm_limits_and_spend[external provider/account limits] if an aggregate tighter than host slots times per-attempt concurrency is required.
 The separate xref:../bots/cohosting.adoc#_shared_provider_request_budget[shared provider request budget] can constrain participating trusted forwarders across gateway processes; it does not cover unmanaged traffic or replace account-side controls.
 
-The standalone gateway entrypoint is `io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway --config /services/config.json`; `--check` performs a bounded TLS readiness probe.
+The isolated services entrypoint is `io.yupiik.fusion.framework.api.main.Launcher provider --config /services/config.json`; readiness uses `Launcher provider --check /services/config.json` on the same isolated classpath.
 Attempt preparation writes its private `Settings` JSON outside handoff mounts, with TLS name/port/store, the pinned inference route/target, lifetime, timeout, body bounds and per-instance concurrency.
 Secrets are separate trusted process configuration: `YCA_SERVICES_PROVIDER_TOKEN` is a fresh 43-character URL-safe attempt token, `YCA_SERVICES_UPSTREAM_TOKEN` is the optional permanent upstream credential, and the password uses the configured `keyStorePasswordEnv` name.
 Never pass these values in command arguments or diagnostic dumps.
-The adapter's execution policy selects the gateway entrypoint, not runtime-name prefixes; the reviewed services image must contain that entrypoint and its dependencies.
+The adapter's trusted execution policy selects the gateway mode, not runtime-name prefixes; the reviewed services image must contain the isolated launcher composition and its dependencies.
 
 The sample explicitly sets `services.dependencyEgress.enabled=false` so it grants no public dependency downloads.
 Omitting that nested configuration would enable the shared dependency-host defaults; do not omit it when intending inference-only access.

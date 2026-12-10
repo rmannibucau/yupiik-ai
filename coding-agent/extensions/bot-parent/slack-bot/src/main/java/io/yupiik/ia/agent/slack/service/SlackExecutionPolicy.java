@@ -15,7 +15,6 @@
  */
 package io.yupiik.ia.agent.slack.service;
 
-import io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway;
 import io.yupiik.ia.agent.bot.runtime.ExecutionPolicy;
 import java.util.Set;
 
@@ -28,7 +27,7 @@ public final class SlackExecutionPolicy {
     public static final ExecutionPolicy POLICY = new ExecutionPolicy(
             "io.yupiik.yca.slack-bot",
             new ExecutionPolicy.Gateway(
-                    ProviderServicesGateway.class.getName(),
+                    "provider",
                     Set.of("YCA_SERVICES_PROVIDER_TOKEN", "YCA_SERVICES_UPSTREAM_TOKEN"),
                     Set.of("YCA_SERVICES_PROVIDER_TOKEN")));
 

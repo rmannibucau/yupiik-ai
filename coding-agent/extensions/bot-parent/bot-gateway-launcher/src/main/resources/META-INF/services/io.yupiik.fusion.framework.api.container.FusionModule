@@ -1,0 +1,2 @@
+io.yupiik.ia.agent.bot.gateway.launcher.IsolatedGatewayModule
+io.yupiik.ia.agent.bot.gateway.launcher.GatewayBindings

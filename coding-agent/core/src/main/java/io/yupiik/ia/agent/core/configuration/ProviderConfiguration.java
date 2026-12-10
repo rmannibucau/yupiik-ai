@@ -26,124 +26,151 @@ import java.util.Map;
 public record ProviderConfiguration(
         @Property(
                 defaultValue = "\"default\"",
-                documentation = "Unique identifier of this provider, referenced in model properties as $<id>/<model>.")
+                documentation =
+                        "Unique provider ID. Use $<id>/<model> to select a model from this provider. The default ID is default.")
         String id,
 
         @Property(
                 defaultValue = "\"https://api.openai.com/v1\"",
                 documentation =
-                        "Base URL of the LLM endpoint. This is the full endpoint including the API route: it may end with /chat/completions (OpenAI chat), /responses (OpenAI responses) or /messages (Anthropic messages API). The models endpoint is derived by dropping that route suffix and appending /models. When the base URL ends in /v1 with no route, the models endpoint is a best effort {baseUrl}/models and a warning is logged because the flavor cannot be guessed reliably.")
+                        "Provider endpoint URL. Include the API route, such as /chat/completions, /responses or /messages, to"
+                                + " avoid ambiguity. The default is https://api.openai.com/v1. If the route is missing, YCA appends one for"
+                                + " the selected API. Model listing normally uses /models in place of the chat route.")
         String baseUrl,
 
         @Property(
                 defaultValue = "configuration.get(\"OPENAI_API_KEY\").orElse(\"\")",
                 documentation =
-                        "API key. When unset, defaults to OPENAI_API_KEY through configuration. An explicit empty value disables this default.")
+                        "Key used to authenticate with the provider. If unset, uses OPENAI_API_KEY when available; set it to an"
+                                + " empty string to skip that fallback.")
         String apiKey,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Default chat model (eg. gpt-5-mini). Validated at runtime, not at startup, so `help` works without configuration.")
+                        "Default model for chat with this provider. No model is set by default. YCA checks the model when it is"
+                                + " needed, so help does not require one.")
         String model,
 
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.llm.ApiFlavor.AUTO",
                 documentation =
-                        "API flavor: auto (detect from the base URL route suffix), completions, responses, anthropic, codex or experimental opencode-free.")
+                        "API to use: auto (default), completions, responses, anthropic, codex or experimental opencode-free. With"
+                                + " auto, YCA checks the endpoint URL and uses Chat Completions when it cannot identify the API.")
         ApiFlavor api,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Context window size in tokens, used by the usage gauges and thresholds. Zero or negative (the default) auto-detects it from the provider /v1/models vendor extensions (context_window, model_context_window, context_length, top_provider.context_length, max_model_len, max_input_tokens, llama.cpp meta.n_ctx, or meta.n_ctx_train when smaller than the default), caches it one day per provider and model under the storage home and falls back to 32000. Detected values are totals (prompt + completion combined): the usable input budget subtracts the declared output cap (per-model behavior.outputTokens, outputTokens or the detected top_provider.max_completion_tokens/max_tokens) and falls back to a min(20000, window/4) reserve when no cap is declared.")
+                        "Default total context size for this provider, in tokens (input plus output). A model-specific setting"
+                                + " takes priority. At 0 or below, YCA tries the provider's model metadata, caches the result for a day, and"
+                                + " falls back to 32,000 tokens. The input budget sets aside room for output: if there is no usable output"
+                                + " limit, it reserves one quarter of the window, up to 20,000 tokens.")
         int contextWindow,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Default output token budget (the max_tokens parameter for providers that require it, such as Anthropic). Zero or negative (the default) auto-detects it from the provider /v1/models max_tokens, cached one day per provider and model under the storage home, and falls back to 32000. This is the per-provider default; a per-model value configured in the models behavior field wins over it. A declared value also sizes the completion headroom reserved from the context window (a value greater than the window cannot be honoured and falls back to the min(20000, window/4) heuristic).")
+                        "Default output token limit for this provider, used by APIs that require it, such as Anthropic. A model's"
+                                + " behavior.outputTokens takes priority. At 0 or below, YCA tries the provider's model metadata, caches the"
+                                + " result for a day, and falls back to 32,000 tokens before adjusting for the context size. A usable output"
+                                + " limit also determines how much context is reserved for output.")
         int outputTokens,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Optional ISO-8601 release date (yyyy-MM-dd) of the latest model of this provider. Mirrors opencode's model release date and unlocks the newer reasoning effort tiers (OpenAI 'none' since 2025-11-13 and 'xhigh' since 2025-12-04) for the implicit per-family variant scheme.")
+                        "Optional release date (YYYY-MM-DD) for the latest model on this provider. YCA uses it when choosing"
+                                + " built-in reasoning presets. Where supported by the OpenAI model family, none is available"
+                                + " from 2025-11-13 and xhigh from 2025-12-04.")
         String releaseDate,
 
         @Property(
                 documentation =
-                        "Provider-level tuning defaults (reasoning effort, variants and provider specific options) applied to every model of this provider below the per-model entries. Unset facets fall back to the implicit per-family scheme.")
+                        "Default reasoning levels, variants and request options for this provider's models. Model settings take"
+                                + " priority; otherwise YCA uses built-in model-family defaults for settings you leave unset.")
         ModelTuningConfiguration tuning,
 
         @Property(
                 defaultValue = "java.util.List.of()",
                 documentation =
-                        "Per-model entries for this provider (display style and behavior). Each entry applies to a model id matched exactly or, when the configured id is a substring of the actual model name, by containment. The strongest override is an exact id match, then the first substring match, then the provider defaults (tuning, color, outputTokens and the implicit value-based scheme). The list order defines the implicit bold rule within this provider: the first two listed models are bold.")
+                        "Optional display and behavior settings for individual models. An exact model ID match takes priority"
+                                + " over the first substring match. The first two listed entries are bold by default.")
         List<ProviderModelConfiguration> models,
 
         @Property(
                 defaultValue = "-1",
                 documentation =
-                        "Maximum number of concurrent in-flight LLM requests for this provider. 0 or negative (the default) falls back to the global yca.llm.maxConcurrent; when that is also unset the concurrency is unlimited and adapted from the provider 429 concurrency_limit_exceeded responses.")
+                        "Maximum simultaneous requests to this provider. Use 0 or a negative value (default -1) to use"
+                                + " yca.llm.maxConcurrent. Without a positive limit, YCA starts without a fixed cap and can learn a limit"
+                                + " from a provider's concurrency error.")
         int maxConcurrent,
 
-        @Property(defaultValue = "300", documentation = "HTTP request timeout in seconds (5 minutes).")
+        @Property(
+                defaultValue = "300",
+                documentation =
+                        "HTTP request timeout for this provider, in seconds. Defaults to 300 seconds (5 minutes).")
         int timeoutSeconds,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Optional JSON object merged into the payload of every API call for this provider (eg. {\"reasoning_effort\":\"high\"} or a variant). Empty is ignored.")
+                        "Extra options to merge into this provider's model request body as a JSON object, for example"
+                                + " {\"reasoning_effort\":\"high\"}. Empty by default.")
         String providerSpecificOptions,
 
         @Property(
                 defaultValue = "java.util.Map.of()",
                 documentation =
-                        "Extra HTTP headers added to every request to this provider (eg. beta headers, org identifiers or service tiers). Values are empty-string ignored.")
+                        "Extra HTTP headers to send to this provider. No extra headers are set by default. Entries with empty"
+                                + " values are skipped; a matching dynamicHeaders entry can take priority.")
         Map<String, String> headers,
 
         @Property(
                 defaultValue = "java.util.Map.of()",
                 documentation =
-                        "Dynamic HTTP headers added to every request to this provider. Each value is a handlebars template compiled once per provider and rendered per request; blank rendered values are skipped. A dynamic header wins over the static `headers` map and over the default API-key authorization when it targets the same name (eg. \"authorization\": \"Bearer {{exec \\\"exec_options=ttl=3600,strip=true\\\" \\\"MY_ENV=foo\\\" \\\"somebin\\\" \\\"somearg\\\"}}\" renders the command stdout, cached for 3600 seconds). The exec helper runs the given command with the leading KEY=VALUE arguments as environment entries and returns its stripped stdout; exec_options is a comma-separated key=value list (ttl=N caches the output N seconds, strip=true|false trims it, strip defaults to true).")
+                        "HTTP headers computed for each request from Handlebars templates. Blank results are skipped; other"
+                                + " results override matching headers and can replace API-key authorization. The exec helper runs a local"
+                                + " command and uses its standard output. Put KEY=VALUE environment entries before the command. In"
+                                + " exec_options, ttl=N caches output for N seconds and strip=true or strip=false controls trimming (on by"
+                                + " default). Only use trusted commands.")
         Map<String, String> dynamicHeaders,
 
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Base display tone (hex, eg. #e0a458) for every model of this provider. When blank the provider keeps a tone derived from its id. Per-model styles in the models field may override this tone for individual models.")
+                        "Hex color for this provider's models, such as #e0a458. Leave it blank to derive the color from the"
+                                + " provider ID. Individual model styles can override it.")
         String color,
 
-        @Property(documentation = "Provider-tunable system prompt sections (todo/plan guidance).")
+        @Property(documentation = "Customize the to-do and planning guidance in the system prompt for this provider.")
         PromptConfiguration prompt,
 
         @Property(
                 documentation =
-                        "Sub-agent routing policy for sessions on this provider. Unset fields inherit yca.subagents.")
+                        "Settings for which models sub-agents may use, how deeply they may nest and how many may run. Routing"
+                                + " settings left unset use the global yca.subagents policy.")
         ProviderSubagentConfiguration subagents,
 
         @Property(
                 documentation =
-                        "Per-provider overrides of the global yca.model.* background models (same compact/prune/memory shape). "
-                                + "Resolution per background call (compaction summarizer, memory writes): a non-blank, non-\"inherit\" "
-                                + "value is that model - a bare name is this provider's own model (implicitly routed to this provider), "
-                                + "a $provider/model reference keeps its explicit routing; the \"inherit\" keyword resolves the global "
-                                + "yca.model.* chain (including its compact fallbacks); a blank value (the default) means this provider's "
-                                + "own default model, ie. no dedicated background model for this provider.")
+                        "Choose models for compaction, pruning, memory and title generation. For compact, prune and memory, a"
+                                + " bare name uses this provider, $provider/model selects an explicit route, and inherit uses the"
+                                + " corresponding global yca.model settings and their fallbacks. A blank name in this section uses this"
+                                + " provider's default model. Title generation requires a concrete title.name here (not blank, default or"
+                                + " inherit) and has no global fallback.")
         ModelConfiguration backgroundModelOverrides,
 
         @Property(
                 documentation =
-                        "Per-provider compaction resilience overrides (summarizer retries, backoff, rate limit and "
-                                + "main-model fallback). Unset fields inherit the global yca.llm / yca.compaction values.")
+                        "Settings for shortening long conversations on this provider, including when to compact, what to keep and"
+                                + " how to retry summarization. Settings left unset use their global counterparts.")
         ProviderCompactionConfiguration compaction,
 
         @Property(
                 documentation =
-                        "Declarative capability knobs of this provider (codex client version, encrypted-reasoning include, usage-quota enablement). "
-                                + "These are typed internal options that drive yca behaviour and, unlike providerSpecificOptions, are never merged "
-                                + "into the wire request payload.")
+                        "Optional features that YCA handles for this provider, such as session cache keys, Codex usage and shared"
+                                + " concurrency. Unlike providerSpecificOptions, this settings block is not copied into the request body.")
         ProviderCapabilities capabilities) {
 
     /** The effective per-provider compaction overrides: the configured record, or null when absent. */

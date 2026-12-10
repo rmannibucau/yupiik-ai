@@ -23,8 +23,12 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.io.Stderr;
+import io.yupiik.ia.agent.core.io.Stdout;
+import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
@@ -35,6 +39,8 @@ import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.core.shell.ShellSession;
+import io.yupiik.ia.agent.core.shell.SpeakerLabels;
+import io.yupiik.ia.agent.core.shell.SubagentOutputMode;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -62,6 +68,9 @@ import java.util.logging.Logger;
         description =
                 "Run a single headless prompt and print the answer on stdout. All modes accept --sandbox true|false (yca.sandbox.enabled); sandbox policy is independent of tool permissions.")
 public class RunCommand implements Runnable {
+    private final Stdout stdout;
+    private final Stderr stderr;
+
     private static final Logger LOGGER = Logger.getLogger(RunCommand.class.getName());
     private static final int MAX_PROMPT_FILE_BYTES = 8 * 1024 * 1024;
 
@@ -74,6 +83,9 @@ public class RunCommand implements Runnable {
     private final McpManager mcpManager;
     private final JsonMapper jsonMapper;
     private final FeedbackGate feedbackGate;
+    private final SpeakerLabels speakerLabels;
+    private final ChatClient chatClient;
+    private final SubagentRegistry subagents;
 
     public RunCommand(
             final RunConf conf,
@@ -83,7 +95,44 @@ public class RunCommand implements Runnable {
             final AgentProvider agentProvider,
             final McpManager mcpManager,
             final JsonMapper jsonMapper,
-            final FeedbackGate feedbackGate) {
+            final FeedbackGate feedbackGate,
+            final Stdout stdout,
+            final Stderr stderr) {
+        this(
+                conf,
+                shellRegistry,
+                sessionRuntimeFactory,
+                sessionStore,
+                agentProvider,
+                mcpManager,
+                jsonMapper,
+                feedbackGate,
+                stdout,
+                stderr,
+                null,
+                null,
+                null);
+    }
+
+    public RunCommand(
+            final RunConf conf,
+            final ShellRegistry shellRegistry,
+            final SessionRuntimeFactory sessionRuntimeFactory,
+            final SessionStore sessionStore,
+            final AgentProvider agentProvider,
+            final McpManager mcpManager,
+            final JsonMapper jsonMapper,
+            final FeedbackGate feedbackGate,
+            final Stdout stdout,
+            final Stderr stderr,
+            final SpeakerLabels speakerLabels,
+            final ChatClient chatClient,
+            final SubagentRegistry subagents) {
+        this.speakerLabels = speakerLabels;
+        this.chatClient = chatClient;
+        this.subagents = subagents;
+        this.stdout = stdout;
+        this.stderr = stderr;
         this.feedbackGate = feedbackGate;
         this.jsonMapper = jsonMapper;
         this.mcpManager = mcpManager;
@@ -193,7 +242,52 @@ public class RunCommand implements Runnable {
             @Property(
                     defaultValue = "null",
                     documentation = "Enable or disable sandboxing for this session; defaults to yca.sandbox.enabled.")
-            Boolean sandbox) {}
+            Boolean sandbox,
+
+            @Property(
+                    value = "subagent-output",
+                    defaultValue = "\"separate\"",
+                    documentation =
+                            "Child feedback: separate (compatibility presentation and separate transcripts) or grouped "
+                                    + "(bounded, attributed feedback blocks; no terminal redraw). Independent of the TUI/web activity limit.")
+            String subagentOutput) {
+        public RunConf {
+            SubagentOutputMode.parse(subagentOutput);
+        }
+
+        public RunConf(
+                final String prompt,
+                final String session,
+                final String agent,
+                final boolean showThinking,
+                final String mode,
+                final String showToolOutput,
+                final String metricsOutputFile,
+                final String metricsDetailFile,
+                final String resultFile,
+                final String resultRequiredFields,
+                final int resultMaxBytes,
+                final String resultCorrectionPrompt,
+                final String promptFile,
+                final Boolean sandbox) {
+            this(
+                    prompt,
+                    session,
+                    agent,
+                    showThinking,
+                    mode,
+                    showToolOutput,
+                    metricsOutputFile,
+                    metricsDetailFile,
+                    resultFile,
+                    resultRequiredFields,
+                    resultMaxBytes,
+                    resultCorrectionPrompt,
+                    promptFile,
+                    sandbox,
+                    "separate");
+        }
+    }
 
     private String readPrompt() {
         final var inline = conf.prompt() != null && !conf.prompt().isBlank();
@@ -254,28 +348,62 @@ public class RunCommand implements Runnable {
         final var lastError = new AtomicReference<String>();
         final var metrics = new Metrics();
         final var started = System.nanoTime();
-        final var detailLog = Detail.of(conf.metricsDetailFile());
+        final var detailLog = Detail.of(conf.metricsDetailFile(), stderr);
         final var userCancelled = new AtomicBoolean();
         final var parsedToolOutput = ToolOutputVisibility.parse(conf.showToolOutput());
         final var showToolOutput = parsedToolOutput == null ? ToolOutputVisibility.COLLAPSED : parsedToolOutput;
-        final var frontend = new RunShellFrontend(conf.showThinking(), showToolOutput, new ToolPresenter(jsonMapper)) {
-            @Override
-            public void onEvent(final AgentEvent event) {
-                super.onEvent(event);
-                metrics.accept(event, started, detailLog);
-                if (event instanceof final AgentEvent.Error e) {
-                    if ("Cancelled".equals(e.message()) && userCancelled.get()) {
-                        return; // explicit user interruption, not a failure
+        final var frontend =
+                new RunShellFrontend(
+                        conf.showThinking(), showToolOutput, new ToolPresenter(jsonMapper), stdout, stderr) {
+                    @Override
+                    public void onEvent(final AgentEvent event) {
+                        super.onEvent(event);
+                        metrics.accept(event, started, detailLog);
+                        if (event instanceof final AgentEvent.Error e) {
+                            if ("Cancelled".equals(e.message()) && userCancelled.get()) {
+                                return; // explicit user interruption, not a failure
+                            }
+                            failed.set(true);
+                            lastError.set(e.message());
+                        }
                     }
-                    failed.set(true);
-                    lastError.set(e.message());
-                }
-            }
-        };
+                };
+        frontend.subagentOutput(SubagentOutputMode.parse(conf.subagentOutput()));
         final var shellSession = new ShellSession().sessionId(sessionId);
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, sessionId);
         final var runtime = sessionRuntimeFactory.create(sessionId, workdir, conf.sandbox());
         shellSession.runtime(runtime);
+        if (speakerLabels != null) {
+            frontend.eventFeedbackLabel((event, at) -> {
+                final var identity =
+                        switch (event) {
+                            case AgentEvent.SubagentCompleted completed -> completed.identity();
+                            case AgentEvent.SubagentInvocationChanged changed -> changed.identity();
+                            default -> null;
+                        };
+                if (event.subagentId() != null) {
+                    if (subagents != null) {
+                        return subagents.transcriptOf(event.subagentId()).feedbackLabel(identity, false, at);
+                    }
+                    return speakerLabels.assistantLabel(new SpeakerLabels.Ctx(
+                                    identity == null ? null : identity.model(),
+                                    identity == null ? null : identity.provider(),
+                                    identity == null ? null : identity.agent(),
+                                    null,
+                                    null,
+                                    null)
+                            .at(at));
+                }
+                return speakerLabels.assistantLabel(new SpeakerLabels.Ctx(
+                                chatClient == null ? null : chatClient.model(runtime.chatSettings()),
+                                chatClient == null ? null : chatClient.providerId(runtime.chatSettings()),
+                                conf.agent(),
+                                String.valueOf(runtime.permissions().mode()),
+                                sessionId,
+                                null)
+                        .at(at));
+            });
+        }
         final var shellEnv = new ShellEnv(frontend, null, shellSession, null);
         shellRegistry.register(shellEnv);
         final var permissions = runtime.permissions();
@@ -347,7 +475,8 @@ public class RunCommand implements Runnable {
                 }
             }
         } finally {
-            System.out.flush();
+            frontend.endTurn();
+            stdout.stream().flush();
             shellRegistry.unregister(shellEnv);
             runtime.close();
             // headless run end: persist the mined memory delta now, before the JVM exits
@@ -580,7 +709,7 @@ public class RunCommand implements Runnable {
      */
     private record Detail(BufferedWriter writer) implements AutoCloseable {
 
-        static Detail of(final String path) {
+        static Detail of(final String path, final Stderr stderr) {
             if (path == null || path.isBlank()) {
                 return new Detail(null);
             }
@@ -591,7 +720,7 @@ public class RunCommand implements Runnable {
                         StandardOpenOption.CREATE,
                         StandardOpenOption.TRUNCATE_EXISTING));
             } catch (final IOException e) {
-                System.err.println("[error] failed to open metrics-detail-file " + path + ": " + e.getMessage());
+                stderr.stream().println("[error] failed to open metrics-detail-file " + path + ": " + e.getMessage());
                 return new Detail(null);
             }
         }

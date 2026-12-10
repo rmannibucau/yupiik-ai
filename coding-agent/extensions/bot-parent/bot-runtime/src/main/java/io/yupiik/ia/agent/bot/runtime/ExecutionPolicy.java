@@ -55,14 +55,12 @@ public record ExecutionPolicy(String applicationId, Gateway gateway) {
                 + " \"" + COMPONENT_LABEL + "\"}}";
     }
 
-    public record Gateway(String mainClass, Set<String> allowedTokens, Set<String> requiredTokens) {
-        private static final Pattern MAIN_CLASS =
-                Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+");
+    public record Gateway(String mode, Set<String> allowedTokens, Set<String> requiredTokens) {
+        public static final String MAIN_CLASS = "io.yupiik.fusion.framework.api.main.Launcher";
         private static final Pattern VARIABLE = Pattern.compile("[A-Z_][A-Z0-9_]*");
 
         public Gateway {
-            if (mainClass == null
-                    || !MAIN_CLASS.matcher(mainClass).matches()
+            if (!("provider".equals(mode) || "restricted".equals(mode))
                     || allowedTokens == null
                     || requiredTokens == null
                     || !allowedTokens.containsAll(requiredTokens)

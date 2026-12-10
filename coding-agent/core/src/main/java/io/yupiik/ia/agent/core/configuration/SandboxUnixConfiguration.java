@@ -14,9 +14,9 @@ import java.util.List;
 public record SandboxUnixConfiguration(
         @Property(
                 defaultValue = "java.util.List.of()",
-                documentation = "Explicit Unix stream socket to loopback TCP bridges (Linux only, maximum 32). No"
-                        + " environment variables are injected. Peers are trusted capabilities outside"
-                        + " sandbox policy.")
+                documentation =
+                        "Trusted Unix stream sockets to make available at loopback TCP ports inside the Linux sandbox. None by default; "
+                                + "at most 32. No environment variables are added. The sandbox does not restrict what a trusted peer can do.")
         List<SandboxUnixSocketBridgeConfiguration> socketBridges) {
     public SandboxUnixConfiguration {
         socketBridges = List.copyOf(socketBridges);

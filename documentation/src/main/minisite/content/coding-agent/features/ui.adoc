@@ -70,6 +70,25 @@ For `cli`, verbosity further selects compact, verbose or raw presentation.
 For `run`, the same visibility policy applies to both streamed and final tool output.
 Presentation truncation is separate from the xref:output.adoc[output optimization] performed before results enter the model context.
 
+== Local file links
+
+Markdown links such as `[source](src/Main.java#L12-L20)` resolve relative to the owning session's working directory.
+Absolute paths and local `file:///` URLs are also supported; remote file authorities and executable URL schemes are not.
+Percent escapes are decoded once, while `+` remains a literal filename character.
+
+In the TUI, use `Ctrl+left click` on a local file link to open the file in the operating system's associated application.
+Ordinary clicks and drags retain text-selection behavior.
+The session sandbox checks read access before opening; failures appear as notifications instead of blocking the terminal.
+Line suffixes are removed before launching, since positioning at a source line is not portable across associated applications.
+
+WARNING: The external application is not confined by the agent sandbox; opening requires your explicit click and is never performed automatically by the model.
+
+In the web interface, clicking a local file link opens a text-only preview through the authenticated session API, not a static file URL.
+The preview uses the same session sandbox, limits files to 1 MiB of valid UTF-8 text and shows at most 400 lines per page.
+Source-line links select their initial page; previous/next controls navigate the file and `Escape` closes the dialog.
+File contents are displayed as text, never executed as HTML, and are not added to the conversation or model context.
+Missing files, denied access, directories, binary data and oversized files produce a visible error.
+
 == File diff views
 
 The CLI, TUI and web interface default to `auto` diff mode.
@@ -112,6 +131,17 @@ Applied-file sections come only from execution-time before/after captures, inclu
 Requests remain labeled as requested changes and never prove a successful write.
 Unavailable or redacted captures do not imply an empty old file, and no interface rereads the filesystem to fill them in.
 Captures are live presentation data, not model context or persisted historical diffs.
+
+The TUI retains compact, best-effort applied previews instead of complete before/after snapshots.
+It checks the display policy against both complete snapshots before extracting any hunks, so a secret outside the visible changes still withholds the entire pair.
+Common leading and trailing lines are trimmed before comparison limits, allowing a small edit in a large captured file to remain visible with its original line coordinates.
+Oversized changed regions show exact before/after excerpts with explicit omissions rather than a diff computed from clipped files.
+`Partial applied preview` identifies work/output limits, TUI retention limits or omitted files in both inline cards and `Ctrl+O`.
+These are display previews, not complete patches suitable for reapplication.
+Capture budgets and permissions are unchanged; the default TUI retention budget remains 256 Ki characters per call's applied previews.
+When a capture is missing, the TUI says `before/after capture unavailable` without guessing whether size, encoding or permissions caused it.
+If the complete request passes the display policy and fits the preview budget, an edit/patch request may appear separately as `Requested patch - applied diff unavailable`; this is not evidence that the request was applied.
+Withheld snapshots never fall back to requested content, and no files are reread or persisted to fill gaps.
 
 == Token metrics
 
@@ -273,6 +303,12 @@ Set a hex color to pin a level's tone.
 Log panels have no background tint.
 Level colors appear on the thin left bar and `[LEVEL]` marker; logger and timestamp stay muted.
 WARNING and SEVERE messages are also bold.
+
+== Review local changes
+
+In CLI, TUI and web sessions, use xref:opendiff.adoc[`/opendiff`] to inspect unstaged Git changes without staging files.
+The default opens an HTML preview; `browser=false` prints text, `path=<output.html>` exports HTML and `gitpath=<literal project-relative file/dir>` filters the capture.
+See the feature guide for preview cleanup, web isolation and trusted template settings.
 
 == Side questions (/btw)
 

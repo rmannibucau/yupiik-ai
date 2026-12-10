@@ -1,0 +1,230 @@
+import { useEffect, useRef, useState } from 'react';
+import { ConfigurationError, configurationRequest, isConfigurationDocument,
+  type ConfigurationChange, type ConfigurationDocument, type ConfigurationDraft, type GuidedEdit } from './configuration';
+import { GuidedConfiguration } from './GuidedConfiguration';
+import { ConfigurationFieldReference } from './ConfigurationFieldReference';
+import { GuidedDraftFields, LearningDiagnostic, guidedDisplay, samePath } from './GuidedDraftFields';
+
+type Layer = 'base' | 'overlay';
+type Operation = 'read' | 'preview' | 'save';
+const json = (document: ConfigurationDocument) => JSON.stringify(document, null, 2);
+
+export function ConfigurationPage({ capability, onAccessLost }: { capability?: string; onAccessLost: () => void }) {
+  return <main className="bestie-page bestie-management">
+    <h1>Configuration</h1>
+    <p>Choose which AI service Bestie uses, how it checks spending, and what it can learn from. Nothing changes until you review and save.</p>
+    {capability ? <ConfigurationEditor capability={capability} onAccessLost={onAccessLost} />
+      : <p role="status">Owner configuration access is unavailable or expired. Log out and pair again using the
+        single-use Configuration pairing credential issued by local management control.</p>}
+  </main>;
+}
+
+function ConfigurationEditor({ capability, onAccessLost }: { capability: string; onAccessLost: () => void }) {
+  const [draft, setDraft] = useState<ConfigurationDraft>();
+  const [documents, setDocuments] = useState<Record<Layer, string>>({ base: '', overlay: '' });
+  const [layer, setLayer] = useState<Layer>('overlay');
+  const [mode, setMode] = useState<'guided' | 'json'>('guided');
+  const [edits, setEdits] = useState<GuidedEdit[]>([]);
+  const [preview, setPreview] = useState<{ change: ConfigurationChange; result: ConfigurationDraft }>();
+  const [busy, setBusy] = useState<Operation>();
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const request = useRef<AbortController>(null);
+
+  function applyDraft(value: ConfigurationDraft) {
+    setDraft(value);
+    setDocuments({ base: json(value.base), overlay: json(value.overlay) });
+    setEdits([]);
+    setReloadRequired(false);
+  }
+
+  async function send(operation: Operation, change?: ConfigurationChange) {
+    if (request.current) { return; }
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(operation);
+    setError('');
+    setNotice('');
+    setPreview(undefined);
+    try {
+      const value = await configurationRequest(capability, operation, controller.signal, change);
+      if (controller.signal.aborted) { return; }
+      if (operation === 'preview' && change) { setPreview({ change, result: value }); }
+      else { applyDraft(value); }
+      if (operation === 'save') { setNotice(value.restartNotice ? `Configuration saved. ${value.restartNotice}` : 'Configuration saved.'); }
+    } catch (failure) {
+      if (controller.signal.aborted) { return; }
+      const status = failure instanceof ConfigurationError ? failure.status : undefined;
+      if (status === 401 || status === 403) { onAccessLost(); }
+      else if (status === 409) {
+        setReloadRequired(true);
+        setError('Configuration changed on disk. Reload before previewing or saving again.');
+      } else if (status === 400 || status === 413 || status === 422) {
+        setError('The server rejected the configuration. Check document size, setting names, values, and references.');
+      } else if (operation === 'save') {
+        setReloadRequired(true);
+        setError('The save result is unknown. Reload to check the stored configuration before trying again.');
+      } else {
+        setError(operation === 'read' ? 'Could not load configuration.' : 'Could not preview configuration. Nothing was saved.');
+      }
+    } finally {
+      if (request.current === controller) { request.current = null; setBusy(undefined); }
+    }
+  }
+
+  useEffect(() => {
+    void send('read');
+    return () => { request.current?.abort(); request.current = null; };
+  }, [capability]);
+
+  function edit(text: string) {
+    setDocuments(previous => ({ ...previous, [layer]: text }));
+    setPreview(undefined);
+    setError('');
+    setNotice('');
+  }
+
+  function stage(next: GuidedEdit) {
+    setEdits(previous => {
+      const index = previous.findIndex(edit => edit.layer === next.layer && samePath(edit.path, next.path));
+      return index < 0 ? [...previous, next] : previous.map((edit, i) => i === index ? next : edit);
+    });
+    setPreview(undefined);
+    setError('');
+    setNotice('');
+  }
+
+  function discard(layer: Layer, path: string[]) {
+    setEdits(previous => previous.filter(edit => edit.layer !== layer || !samePath(edit.path, path)));
+    setPreview(undefined);
+    setError('');
+  }
+
+  function previewDraft() {
+    if (!draft || reloadRequired) { return; }
+    try {
+      const base = draft.baseWritable ? parseDocument(documents.base, 'Base') : draft.base;
+      const overlay = parseDocument(documents.overlay, 'Overlay');
+      const unchanged = documents.base === json(draft.base) && documents.overlay === json(draft.overlay);
+      const ordered = [...edits.filter(edit => edit.op !== 'configure'), ...edits.filter(edit => edit.op === 'configure')];
+      void send('preview', edits.length && unchanged ? { revision: draft.revision, edits: ordered }
+        : { revision: draft.revision, base, overlay, ...(edits.length ? { edits: ordered } : {}) });
+    } catch (failure) { setError((failure as Error).message); }
+  }
+
+  const readOnly = layer === 'base' && !draft?.baseWritable;
+  const selectedLabel = layer === 'base' ? 'Base' : 'Overlay';
+  let selected: ConfigurationDocument | undefined;
+  try { selected = parseDocument(documents[layer], selectedLabel); } catch { /* Leave invalid JSON in the draft. */ }
+
+  return <>
+    {busy && <p role="status">{busy === 'read' ? 'Loading configuration...' : busy === 'preview' ? 'Previewing configuration...' : 'Saving configuration...'}</p>}
+    {error && <p role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {draft && <section className="bestie-management-editor" aria-label="Configuration draft">
+      <fieldset disabled={!!busy}>
+        <legend>Set up Bestie</legend>
+        <details>
+          <summary>Advanced: shared defaults and file editor</summary>
+          <p>Use Bestie settings for changes that should apply only here. Shared defaults may also be used by other tools.</p>
+          <label>Document<select value={layer} onChange={event => setLayer(event.target.value === 'base' ? 'base' : 'overlay')}>
+            <option value="overlay">Bestie settings</option><option value="base">Shared defaults{draft.baseWritable ? '' : ' (view only)'}</option>
+          </select></label>
+          <p>Shared defaults: <code>{draft.basePath}</code><br />Bestie settings: <code>{draft.overlayPath}</code></p>
+          <div className="bestie-actions" aria-label="Editor mode">
+            <button type="button" aria-pressed={mode === 'guided'} onClick={() => setMode('guided')}>Guided</button>
+            <button type="button" aria-pressed={mode === 'json'} onClick={() => setMode('json')}>JSON</button>
+          </div>
+          {draft.effective && <details><summary>Combined settings (private values hidden)</summary><pre>{json(draft.effective)}</pre></details>}
+          <ConfigurationFieldReference />
+        </details>
+        {layer === 'base' && <p role="status">Viewing shared defaults{readOnly ? '. These settings cannot be changed here.' : '. Changes here may also affect other tools.'}{' '}
+          <button type="button" onClick={() => setLayer('overlay')}>Return to Bestie settings</button></p>}
+        {edits.length > 0 && <p role="status">{edits.length} unsaved {edits.length === 1 ? 'change' : 'changes'}.{mode === 'json' && ' Guided changes are not shown in this editor.'}{' '}
+          <button type="button" onClick={() => { setEdits([]); setPreview(undefined); setError(''); }}>Discard guided changes</button></p>}
+        {mode === 'guided' && edits.some(edit => edit.op === 'create' || edit.op === 'configure') && <ul aria-label="New setup choices">
+          {edits.filter(edit => edit.op === 'create' || edit.op === 'configure').map(edit =>
+            <li key={`${edit.layer}:${edit.path.join('/')}`}>{setupChange(edit)}{' '}
+              <button type="button" onClick={() => discard(edit.layer, edit.path)}>Undo</button></li>)}
+        </ul>}
+        {mode === 'json' ? <>
+          <label>{selectedLabel} JSON<textarea value={documents[layer]} readOnly={readOnly}
+            spellCheck={false} autoComplete="off" onChange={event => edit(event.target.value)} /></label>
+          {documents[layer].includes('"<redacted>"') && <p>Leave existing <code>{'<redacted>'}</code> values in place to keep them.</p>}
+        </>
+          : selected ? draft.guided ? <>
+            <GuidedDraftFields key={draft.revision} guided={draft.guided} layer={layer} readOnly={readOnly} edits={edits}
+              baseWritable={draft.baseWritable} onSharedDefaults={() => setLayer('base')} onStage={stage} onDiscard={discard} />
+          </> : <GuidedConfiguration document={selected} layer={layer} readOnly={readOnly} onChange={value => edit(json(value))} />
+          : <p>Switch to JSON mode to fix this document. Your draft has been kept.</p>}
+      </fieldset>
+    </section>}
+    <div className="bestie-actions">
+      <button type="button" disabled={!!busy} onClick={() => void send('read')}>{draft ? 'Reload and discard draft' : 'Reload configuration'}</button>
+      {draft && <button type="button" className="bestie-primary" disabled={!!busy || reloadRequired} onClick={previewDraft}>Preview changes</button>}
+    </div>
+    {preview && <section ref={element => element?.focus()} tabIndex={-1} className="bestie-management-editor" aria-label="Configuration preview">
+      <h2>Review configuration before saving</h2>
+      <p>Nothing has been saved yet. Saving keeps your choices for the next time Bestie starts. It will not restart Bestie.</p>
+      {preview.result.restartNotice && <p>{preview.result.restartNotice}</p>}
+      {draft && preview.result.guided && <GuidedReview initial={draft} proposed={preview.result} change={preview.change} />}
+      <details open={mode === 'json' && layer === 'base'}><summary>Preview base JSON</summary><pre>{json(preview.result.base)}</pre></details>
+      <details open={mode === 'json' && layer === 'overlay'}><summary>Preview overlay JSON</summary><pre>{json(preview.result.overlay)}</pre></details>
+      {preview.result.effective && <details><summary>Proposed effective settings (redacted)</summary><pre>{json(preview.result.effective)}</pre></details>}
+      <button type="button" onClick={() => setPreview(undefined)}>Cancel preview</button>
+      <button type="button" className="bestie-primary" onClick={() => void send('save', preview.change)}>Confirm and save configuration</button>
+    </section>}
+  </>;
+}
+
+function GuidedReview({ initial, proposed, change }: {
+  initial: ConfigurationDraft; proposed: ConfigurationDraft; change: ConfigurationChange;
+}) {
+  return <>
+    {proposed.guided && <LearningDiagnostic learning={proposed.guided.learning} />}
+    {(['base', 'overlay'] as const).map(layer => {
+      const staged = change.edits?.filter(edit => edit.layer === layer) ?? [];
+      const fields = proposed.guided?.fields.flatMap(field => {
+        const previous = initial.guided?.fields.find(item => samePath(item.path, field.path));
+        if (jsonValue(previous?.[layer]) === jsonValue(field[layer]) && !staged.some(edit => samePath(edit.path, field.path))) {
+          return [];
+        }
+        return [{ field, previous }];
+      }) ?? [];
+      const raw = change[layer];
+      const rawChanged = raw !== undefined && json(raw) !== json(initial[layer]);
+      return <div key={layer}>
+        <h3>{layer === 'base' ? 'Shared defaults' : 'Bestie settings'}</h3>
+        {staged.some(edit => edit.op === 'create' || edit.op === 'configure') && <ul>{staged
+          .filter(edit => edit.op === 'create' || edit.op === 'configure').map(edit =>
+            <li key={JSON.stringify(edit.path)}>{setupChange(edit)}</li>)}</ul>}
+        {!rawChanged && staged.length === 0 && json(initial[layer]) === json(proposed[layer]) && <p>No changes requested.</p>}
+        {fields.length > 0 && <ul>{fields.map(({ field, previous }) => <li key={JSON.stringify(field.path)}>
+          <strong>{field.label}</strong>: {guidedDisplay(field, previous?.[layer])} to {guidedDisplay(field, field[layer])}.
+          {' '}Bestie will use: {guidedDisplay(field, field.effective)}.
+        </li>)}</ul>}
+        {rawChanged && <p>This file also has JSON draft changes. Open its redacted JSON preview to inspect them.</p>}
+      </div>;
+    })}
+  </>;
+}
+
+const jsonValue = (value: unknown) => JSON.stringify(value ?? { state: 'unset' });
+
+function setupChange(edit: GuidedEdit) {
+  if (edit.op === 'configure') {
+    return edit.value.mode === 'PAID_REQUEST_BUDGET' ? 'Set aside money for each paid learning request.' : 'Count learning requests for a model that does not charge per request.';
+  }
+  if (edit.op !== 'create') { return ''; }
+  if (edit.path[0] === 'provider') { return `Connect ${edit.path[2]} using model ${edit.value.model}.`; }
+  if (edit.path[0] === 'model') { return `Add model shortcut ${edit.path[1]}.`; }
+  return `Add ${edit.path[3]} as a learning source with the ${edit.value.dataPolicy} data-sharing rules.`;
+}
+
+function parseDocument(text: string, label: string): ConfigurationDocument {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { /* Use a fixed message; parser errors may echo config content. */ }
+  if (!isConfigurationDocument(value)) { throw new Error(`${label} must be a valid JSON object.`); }
+  return value;
+}

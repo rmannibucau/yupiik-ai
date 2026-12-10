@@ -31,10 +31,8 @@ public record SecretHttpConfiguration(
                         "java.util.List.of(\"Authorization\", \"Proxy-Authorization\", \"Api-Key\", \"X-Api-Key\", "
                                 + "\"Cookie\")",
                 documentation =
-                        "Known secret HTTP header names whose credential value is treated as a secret and redacted on "
-                                + "the wire wherever header values are harvested (Maven settings, YCA config). Matched "
-                                + "case-insensitively, so \"authorization\" and \"Authorization\" both match. For a value "
-                                + "with a scheme prefix ('Bearer xyz', 'Basic abc', 'token xyz') only the part after the "
-                                + "first space is harvested; without a space the whole value is kept. Empty/absent uses "
-                                + "this default.")
+                        "HTTP header names whose values should be treated as secrets when scanning configuration. Matching ignores "
+                                + "case. Defaults to `Authorization`, `Proxy-Authorization`, `Api-Key`, `X-Api-Key`, and `Cookie`; an empty list "
+                                + "keeps these defaults. If a value has a scheme such as `Bearer`, YCA records only the part after the first "
+                                + "space.")
         List<String> headerNames) {}

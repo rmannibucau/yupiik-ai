@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.xpath.XPathFactory;
 
 /**
  * Offline source checks. From the repository root:
@@ -44,6 +46,7 @@ public class ValidateBotSamples {
     }
 
     private void validate() throws Exception {
+        validateGatewayPackaging();
         final var content = Path.of("documentation/src/main/minisite/content/coding-agent");
         final var slack = Path.of("coding-agent/extensions/bot-parent/slack-bot/src/main");
         int links = 0;
@@ -168,6 +171,68 @@ public class ValidateBotSamples {
         System.out.println(
                 "Validated " + links
                         + " local documentation links/anchors, restricted Slack deployment wiring and 7 mocked graceful-stop cases (offline).");
+    }
+
+    private void validateGatewayPackaging() throws Exception {
+        final var root = Path.of("coding-agent/extensions/bot-parent");
+        final var factory = DocumentBuilderFactory.newInstance();
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        final var xpath = XPathFactory.newInstance().newXPath();
+        final var launcher = factory.newDocumentBuilder()
+                .parse(root.resolve("bot-gateway-launcher/pom.xml").toFile());
+        final var main = "io.yupiik.fusion.framework.api.main.Launcher";
+        require(
+                main.equals(xpath.evaluate(
+                        "/project/build/plugins/plugin[artifactId='jib-maven-plugin']/configuration/container/mainClass",
+                        launcher)),
+                "Services image must use Fusion Launcher");
+        require(
+                main.equals(xpath.evaluate(
+                        "/project/build/plugins/plugin[artifactId='maven-shade-plugin']//transformer/mainClass",
+                        launcher)),
+                "Services fat JAR must use Fusion Launcher");
+        final var nativeConfig =
+                "/project/profiles/profile[id='native']/build/plugins/plugin[artifactId='arthur-maven-plugin']/configuration";
+        require(
+                main.equals(xpath.evaluate(nativeConfig + "/main", launcher)),
+                "Native gateway must use Fusion Launcher");
+        require(
+                "${project.build.directory}/yca-bot-gateway".equals(xpath.evaluate(nativeConfig + "/output", launcher)),
+                "Native gateway executable name changed");
+        require(
+                "no".equals(xpath.evaluate(nativeConfig + "/fallbackMode", launcher)),
+                "Native gateway must not fall back to JVM");
+        for (final var profile : List.of("image-services", "image-all")) {
+            require(
+                    "bot-gateway.services.base-image"
+                            .equals(xpath.evaluate(
+                                    "/project/profiles/profile[id='" + profile + "']//requireProperty/property",
+                                    launcher)),
+                    "Missing services base validation: " + profile);
+        }
+        final var service = Files.readString(
+                root.resolve(
+                        "bot-gateway-launcher/src/main/resources/META-INF/services/io.yupiik.fusion.framework.api.container.FusionModule"));
+        require(
+                service.contains("io.yupiik.ia.agent.bot.gateway.launcher.IsolatedGatewayModule"),
+                "Missing isolation module service entry");
+        for (final var module : List.of("bot-gateway", "bot-runtime", "github-bot", "slack-bot")) {
+            final var pom = factory.newDocumentBuilder()
+                    .parse(root.resolve(module + "/pom.xml").toFile());
+            require(
+                    "0"
+                            .equals(xpath.evaluate(
+                                    "count(/project/dependencies/dependency[artifactId='bot-gateway-launcher'])", pom)),
+                    "Isolated module must never be on dispatcher/shared classpath: " + module);
+            require(
+                    "0".equals(xpath.evaluate("count(//execution[id='services-image'])", pom)),
+                    "Services image must be built only from isolated artifact: " + module);
+            require(
+                    "0".equals(xpath.evaluate("count(//mainClass[contains(., 'ServicesGateway')])", pom)),
+                    "Legacy service main in packaging: " + module);
+        }
+        System.out.println(
+                "Validated isolated gateway JVM/native packaging and dispatcher dependency boundaries (offline XML).");
     }
 
     private void validateWrapperStop(final String wrapper) throws Exception {

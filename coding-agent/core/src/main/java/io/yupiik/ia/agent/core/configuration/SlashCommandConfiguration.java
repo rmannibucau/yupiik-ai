@@ -22,5 +22,9 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 public record SlashCommandConfiguration(
         @Property(
                 documentation =
-                        "Side question (/btw) settings: answers a question out of band, without interrupting the running turn and without touching the conversation history.")
-        BtwConfiguration btw) {}
+                        "Configure `/btw` side questions, which can run without interrupting the current turn or adding to the main "
+                                + "conversation history.")
+        BtwConfiguration btw,
+
+        @Property(documentation = "Configure `/opendiff`, which opens a local HTML preview of Git changes.")
+        OpendiffConfiguration opendiff) {}

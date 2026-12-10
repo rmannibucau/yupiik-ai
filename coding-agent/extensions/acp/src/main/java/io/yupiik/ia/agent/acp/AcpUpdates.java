@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.acp;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent.CompactionPass;
+import io.yupiik.ia.agent.core.shell.SubagentLifecycle;
 import io.yupiik.ia.agent.core.todo.TodoItem;
 import io.yupiik.ia.agent.core.tools.FileMutation;
 import java.nio.file.InvalidPathException;
@@ -45,6 +46,7 @@ import java.util.function.UnaryOperator;
  * not merged into the parent's conversation; child tool activity retains its coordinates in _meta.
  */
 public final class AcpUpdates implements AutoCloseable {
+    private final SubagentLifecycle subagentLifecycle = new SubagentLifecycle();
     private final String sessionId;
     private final JsonMapper mapper;
     private final Consumer<Map<String, Object>> output;
@@ -427,7 +429,7 @@ public final class AcpUpdates implements AutoCloseable {
 
     /** Live events only. This API never changes the server's prompt result or stop reason. */
     public void event(final AgentEvent event) {
-        if (!accepts(event)) {
+        if (!accepts(event) || !subagentLifecycle.accept(event)) {
             return;
         }
         if (event instanceof AgentEvent.ToolStarted
@@ -464,6 +466,19 @@ public final class AcpUpdates implements AutoCloseable {
             usage(usage, null);
         } else if (event instanceof AgentEvent.Error error) {
             feedback("error", error.message(), null, event, false);
+        } else if (event instanceof AgentEvent.SubagentInvocationChanged changed) {
+            if (!"running".equals(changed.state())
+                    && !"continuing".equals(changed.state())
+                    && !"budget_exhausted".equals(changed.state())) {
+                endTurn(event.subagentId(), "cancelled".equals(changed.state()));
+            }
+            feedback(
+                    "failed".equals(changed.state()) ? "warning" : "info",
+                    "Subagent " + changed.state() + " (invocation " + changed.invocation() + ", "
+                            + (changed.resumable() ? "resumable" : "not resumable") + ")",
+                    changed.summary(),
+                    event,
+                    false);
         } else if (event instanceof AgentEvent.SubagentStarted started) {
             feedback("info", "Subagent started", started.task(), event, false);
         } else if (event instanceof AgentEvent.SubagentCompleted completed) {
@@ -787,7 +802,13 @@ public final class AcpUpdates implements AutoCloseable {
     }
 
     private static Map<String, Object> coordinates(final AgentEvent event) {
-        return coordinates(event.subagentId(), event.subagentName());
+        final var coordinates = coordinates(event.subagentId(), event.subagentName());
+        if (event instanceof AgentEvent.SubagentInvocationChanged changed) {
+            coordinates.put("state", changed.state());
+            coordinates.put("invocation", changed.invocation());
+            coordinates.put("resumable", changed.resumable());
+        }
+        return coordinates;
     }
 
     private static Map<String, Object> coordinates(final String subagentId, final String subagentName) {

@@ -17,12 +17,11 @@ package io.yupiik.ia.agent.core.mcp;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.StandardWatchEventKinds;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.locks.LockSupport;
 import java.util.regex.Pattern;
 
 /** Deterministic subprocess used to exercise transport failure boundaries. */
@@ -34,13 +33,7 @@ public class AdversarialMcpServer {
         final var directory = Path.of(args[1]);
         Files.writeString(
                 directory.resolve("pid"), Long.toString(ProcessHandle.current().pid()));
-        try (final var signal = "eof".equals(mode) || "malformed".equals(mode)
-                        ? FileSystems.getDefault().newWatchService()
-                        : null;
-                final var reader = new BufferedReader(new InputStreamReader(System.in))) {
-            if (signal != null) {
-                directory.register(signal, StandardWatchEventKinds.ENTRY_CREATE);
-            }
+        try (final var reader = new BufferedReader(new InputStreamReader(System.in))) {
             String line;
             int pages = 0;
             while ((line = reader.readLine()) != null) {
@@ -96,9 +89,10 @@ public class AdversarialMcpServer {
                     Files.writeString(directory.resolve("ready"), "ready");
                     if (!"blocked".equals(mode)) {
                         while (!Files.exists(directory.resolve("terminate-reader"))) {
-                            final var key = signal.take();
-                            key.pollEvents();
-                            key.reset();
+                            if (Thread.interrupted()) {
+                                throw new InterruptedException();
+                            }
+                            LockSupport.parkNanos(1_000_000);
                         }
                         if ("malformed".equals(mode)) {
                             System.out.println("{broken");
