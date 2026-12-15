@@ -64,7 +64,7 @@ public final class BestieChatTools {
                 tool("bestie_run", "Inspect metadata for a specific run.", "runId", true),
                 tool(
                         "bestie_reports",
-                        "List report metadata, or inspect a specific report. Does not read the report.",
+                        "List report metadata (omit reportId), or inspect a specific report by ID. Does not read the report.",
                         "reportId",
                         false),
                 tool(
@@ -135,7 +135,7 @@ public final class BestieChatTools {
                             task);
                 }
                 case "bestie_run" -> inspect("runs", argument(args, "runId", true));
-                case "bestie_reports" -> inspect("reports", argument(args, "reportId", false));
+                case "bestie_reports" -> inspect("reports", reportFilter(args));
                 case "bestie_automations" -> inspect("automations", argument(args, "automationId", false));
                 case "bestie_activity" -> inspect("activity", argument(args, "", false));
                 case "bestie_inbox" -> inspect("inbox", argument(args, "inboxId", false));
@@ -161,6 +161,20 @@ public final class BestieChatTools {
             return id;
         }
         throw new InvalidArguments();
+    }
+
+    /** Empty string selects the report list; a nonempty ID selects exactly one report. */
+    public static String reportFilter(final Map<String, Object> args) {
+        if (args.isEmpty()) {
+            return "";
+        }
+        if (args.size() == 1 && args.containsKey("reportId")) {
+            final var id = args.get("reportId");
+            if (id == null || (id instanceof String text && text.isBlank())) {
+                return "";
+            }
+        }
+        return argument(args, "reportId", false);
     }
 
     private View read(final String page, final String target) {
@@ -494,5 +508,5 @@ public final class BestieChatTools {
         }
     }
 
-    private static final class InvalidArguments extends RuntimeException {}
+    private static final class InvalidArguments extends IllegalArgumentException {}
 }

@@ -12,14 +12,12 @@ import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.http.HttpMatcher;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.framework.build.api.metadata.BeanMetadata;
 import io.yupiik.fusion.http.server.api.Request;
 import io.yupiik.fusion.http.server.api.Response;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.fusion.json.internal.parser.BufferProvider;
-import io.yupiik.fusion.json.internal.parser.JsonParser;
-import io.yupiik.fusion.json.spi.Parser;
 import io.yupiik.ia.agent.bestie.cli.BestieForegroundCommand;
 import io.yupiik.ia.agent.bestie.cli.BestieForegroundFrontend;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
@@ -30,7 +28,6 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.io.ByteArrayOutputStream;
-import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -88,6 +85,7 @@ public class BestieForegroundEndpoints {
     private final BiPredicate<String, String> permits;
     private final BestieWebSecurity security;
     private final JsonMapper mapper;
+    private final JsonMapper inputMapper;
     private final Supplier<Map<String, Object>> projects;
 
     /** Proxy construction only; all real instances go through a validated constructor. */
@@ -96,6 +94,7 @@ public class BestieForegroundEndpoints {
         permits = null;
         security = null;
         mapper = null;
+        inputMapper = null;
         projects = null;
     }
 
@@ -234,16 +233,33 @@ public class BestieForegroundEndpoints {
         this.permits = Objects.requireNonNull(permits);
         this.projects = Objects.requireNonNull(projects);
         security = new BestieWebSecurity(null, List.of(), mapper);
+        inputMapper = mapper.as(JsonMapper.Configuring.class)
+                .orElseThrow()
+                .rejectUnknownFields(true)
+                .rejectIncompatibleValues(true)
+                .rejectDuplicateKeys(true)
+                .rejectTrailingTokens(true)
+                .maxDepth(64)
+                .build();
     }
 
     public Endpoint forListener(final BiPredicate<String, String> authority) {
-        final var delegate = new BestieForegroundEndpoints(chat, authority, mapper, projects);
-        return Endpoint.of(request -> request.path().startsWith(PREFIX), delegate::handle);
+        Objects.requireNonNull(authority);
+        return Endpoint.of(request -> request.path().startsWith(PREFIX), request -> handle(request, authority));
+    }
+
+    @Destroy
+    public void close() {
+        inputMapper.close();
     }
 
     @HttpMatcher(path = PREFIX, pathMatching = HttpMatcher.PathMatching.STARTS_WITH)
     @BeanMetadata(name = ENDPOINT_GROUP_KEY, value = ENDPOINT_GROUP)
     public CompletionStage<Response> handle(final Request request) {
+        return handle(request, permits);
+    }
+
+    private CompletionStage<Response> handle(final Request request, final BiPredicate<String, String> permits) {
         final var denied = security.rejectManagement(request, permits);
         if (denied != null) {
             return completedFuture(denied);
@@ -295,17 +311,20 @@ public class BestieForegroundEndpoints {
                     final var owner = ownerBinding(authorization);
                     if (request.path().equals(PREFIX + "feedback")
                             || request.path().equals(PREFIX + "feedback-answer")) {
-                        final var answering = request.path().equals(PREFIX + "feedback-answer");
-                        final var data = feedbackInput(text, answering);
-                        if (!answering) {
-                            return response(200, chat.feedback(data.get("requestId"), owner));
+                        if (request.path().equals(PREFIX + "feedback")) {
+                            final var data = decode(FeedbackInput.class, text);
+                            return response(200, chat.feedback(feedbackField(data.requestId()), owner));
                         }
-                        final var accepted =
-                                chat.answer(data.get("requestId"), owner, data.get("challengeId"), data.get("answer"));
+                        final var data = decode(FeedbackAnswer.class, text);
+                        final var answer = feedbackField(data.answer());
+                        if (!Set.of("Confirm", "Cancel").contains(answer)) {
+                            throw new IllegalArgumentException("Invalid feedback answer");
+                        }
+                        final var accepted = chat.answer(
+                                feedbackField(data.requestId()), owner, feedbackField(data.challengeId()), answer);
                         return response(accepted ? 200 : 409, Map.of("status", accepted ? "accepted" : "unavailable"));
                     }
-                    validate(text);
-                    final var data = mapper.fromString(Input.class, text);
+                    final var data = commandInput(text);
                     if (!Boolean.TRUE.equals(data.send())) {
                         throw new IllegalArgumentException("Explicit send and CLI arguments required");
                     }
@@ -372,80 +391,47 @@ public class BestieForegroundEndpoints {
         }
     }
 
-    private Map<String, String> feedbackInput(final String text, final boolean answering) {
-        final var expected = answering ? Set.of("requestId", "challengeId", "answer") : Set.of("requestId");
-        final var values = new HashMap<String, String>();
-        try (final var parser = new JsonParser(new StringReader(text), 8192, new BufferProvider(8192, 2), true)) {
-            parser.enforceNext(Parser.Event.START_OBJECT);
-            while (parser.hasNext()) {
-                final var event = parser.next();
-                if (event == Parser.Event.END_OBJECT) {
-                    if (parser.hasNext()
-                            || !values.keySet().equals(expected)
-                            || (answering && !Set.of("Confirm", "Cancel").contains(values.get("answer")))) {
-                        throw new IllegalArgumentException("Invalid feedback envelope");
-                    }
-                    return Map.copyOf(values);
-                }
-                if (event != Parser.Event.KEY_NAME) {
-                    throw new IllegalArgumentException("Flat feedback envelope required");
-                }
-                final var key = parser.getString();
-                if (!expected.contains(key) || values.containsKey(key)) {
-                    throw new IllegalArgumentException("Unknown or duplicate feedback field");
-                }
-                parser.enforceNext(Parser.Event.VALUE_STRING);
-                final var value = parser.getString();
-                if (value.isBlank() || value.length() > 128) {
-                    throw new IllegalArgumentException("Feedback field exceeds bound");
-                }
-                values.put(key, value);
-            }
-            throw new IllegalArgumentException("Incomplete feedback envelope");
-        } catch (final RuntimeException invalid) {
-            throw new IllegalArgumentException("Invalid feedback JSON", invalid);
+    @JsonModel
+    public record FeedbackInput(String requestId) {}
+
+    @JsonModel
+    public record FeedbackAnswer(String requestId, String challengeId, String answer) {}
+
+    private String feedbackField(final String value) {
+        if (value == null || value.isBlank() || value.length() > 128) {
+            throw new IllegalArgumentException("Invalid feedback field");
         }
+        return value;
     }
 
-    private void validate(final String text) {
-        // Validate the command envelope before the generated codec decodes it.
-        // ConfigurationDocument intentionally rejects null, whereas optional CLI arguments need it.
-        try (final var parser = new JsonParser(new StringReader(text), 8192, new BufferProvider(8192, 2), true)) {
-            parser.enforceNext(Parser.Event.START_OBJECT);
-            final var fields = new HashSet<String>();
-            while (parser.hasNext()) {
-                final var event = parser.next();
-                if (event == Parser.Event.END_OBJECT) {
-                    if (parser.hasNext()) {
-                        throw new IllegalArgumentException("Trailing JSON");
-                    }
-                    if (!(fields.equals(FIELDS)
-                            || (fields.size() == FIELDS.size() - 1
-                                    && !fields.contains("profile")
-                                    && FIELDS.containsAll(fields)))) {
-                        throw new IllegalArgumentException("Explicit CLI arguments required");
-                    }
-                    return;
-                }
-                if (event != Parser.Event.KEY_NAME) {
-                    throw new IllegalArgumentException("Flat command required");
-                }
-                final var key = parser.getString();
-                if (!FIELDS.contains(key) || !fields.add(key)) {
-                    throw new IllegalArgumentException("Unknown or duplicate argument");
-                }
-                final var value = parser.next();
-                final var valid = key.equals("send")
-                        ? value == Parser.Event.VALUE_TRUE || value == Parser.Event.VALUE_FALSE
-                        : value == Parser.Event.VALUE_STRING
-                                || value == Parser.Event.VALUE_NULL
-                                        && !key.equals("requestId")
-                                        && !key.equals("prompt");
-                if (!valid) {
-                    throw new IllegalArgumentException("Invalid CLI argument type");
-                }
+    private Input commandInput(final String text) {
+        final var fields = decodeObject(text);
+        final var keys = fields.keySet();
+        if (!(keys.equals(FIELDS)
+                || (keys.size() == FIELDS.size() - 1 && !keys.contains("profile") && FIELDS.containsAll(keys)))) {
+            throw new IllegalArgumentException("Explicit CLI arguments required");
+        }
+        final var input = decode(Input.class, text);
+        if (input.requestId() == null || input.prompt() == null) {
+            throw new IllegalArgumentException("Request ID and prompt are required");
+        }
+        return input;
+    }
+
+    private Map<?, ?> decodeObject(final String text) {
+        if (decode(Object.class, text) instanceof Map<?, ?> object) {
+            return object;
+        }
+        throw new IllegalArgumentException("Foreground JSON object required");
+    }
+
+    private <T> T decode(final Class<T> type, final String text) {
+        try {
+            final var value = inputMapper.fromString(type, text);
+            if (value == null) {
+                throw new IllegalArgumentException("Foreground JSON object required");
             }
-            throw new IllegalArgumentException("Incomplete command");
+            return value;
         } catch (final RuntimeException invalid) {
             throw new IllegalArgumentException("Invalid foreground JSON", invalid);
         }

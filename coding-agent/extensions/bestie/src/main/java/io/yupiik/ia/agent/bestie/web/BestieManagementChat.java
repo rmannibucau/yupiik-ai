@@ -6,10 +6,10 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
-import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import io.yupiik.fusion.json.JsonException;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -52,6 +52,28 @@ final class BestieManagementChat {
         this.mapper = mapper;
         this.tools = tools;
         this.model = model;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> arguments(final String text) {
+        if (text == null || text.isBlank()) {
+            return Map.of();
+        }
+        try (final var strict = mapper.as(JsonMapper.Configuring.class)
+                .orElseThrow()
+                .rejectDuplicateKeys(true)
+                .rejectTrailingTokens(true)
+                .maxDepth(64)
+                .build()) {
+            final var decoded = strict.fromString(Object.class, text);
+            if (decoded == null) {
+                return Map.of();
+            }
+            if (decoded instanceof Map<?, ?> object) {
+                return (Map<String, Object>) object;
+            }
+            throw new IllegalArgumentException("Tool arguments must be a JSON object");
+        }
     }
 
     Map<String, Object> send(final Access access, final String id, final String input)
@@ -123,8 +145,8 @@ final class BestieManagementChat {
                                 || call.function() == null
                                 || call.function().name() == null
                                 || call.function().name().length() > 100
-                                || call.function().arguments() == null
-                                || call.function().arguments().length() > 1_024) {
+                                || (call.function().arguments() != null
+                                        && call.function().arguments().length() > 1_024)) {
                             throw new IOException("Invalid model tool call");
                         }
                     }
@@ -136,8 +158,8 @@ final class BestieManagementChat {
                         if (names.contains(name)) {
                             try {
                                 toolResult = tools.call(
-                                        name, parse(mapper, call.function().arguments()), access.admin());
-                            } catch (final IllegalArgumentException invalid) {
+                                        name, arguments(call.function().arguments()), access.admin());
+                            } catch (final IllegalArgumentException | JsonException invalid) {
                                 toolResult =
                                         new ToolResult(Map.of("status", "invalid-tool-arguments"), List.of(), null);
                             }

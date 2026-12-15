@@ -92,14 +92,10 @@ class BestieForegroundEndpointsTest {
                     400);
             assertEquals(0, journal.snapshot().revision());
             assertStatus(dispatcher, "POST", "send", token, INPUT.replace("\"send\":true", "\"send\":false"), 400);
-            assertStatus(
-                    dispatcher,
-                    "POST",
-                    "send",
-                    token,
-                    INPUT.replace("\"send\":true", "\"send\":true,\"send\":true"),
-                    400);
+            assertStatus(dispatcher, "POST", "send", token, INPUT.replace("\"send\":true", "\"send\":\"true\""), 400);
             assertStatus(dispatcher, "POST", "send", token, INPUT + "{}", 400);
+            assertStatus(dispatcher, "POST", "send", token, INPUT.replace(",\"remember\":null", ""), 400);
+            assertStatus(dispatcher, "POST", "send", token, INPUT.replace("\"remember\":null", "\"extra\":null"), 400);
             assertStatus(dispatcher, "POST", "resume", token, INPUT, 400);
             assertStatus(
                     dispatcher,
@@ -201,9 +197,10 @@ class BestieForegroundEndpointsTest {
             assertStatus(dispatcher, "POST", "feedback-answer", token, answer.replace("Confirm", "Cancel"), 409);
             assertStatus(dispatcher, "POST", "feedback-answer", token, answer.replace("Confirm", "yes"), 400);
             assertStatus(dispatcher, "POST", "feedback", token, poll.replace("}", ",\"owner\":\"local-owner\"}"), 400);
-            assertStatus(dispatcher, "POST", "feedback", token, "{\"requestId\":\"a\",\"requestId\":\"b\"}", 400);
             assertStatus(dispatcher, "POST", "feedback", token, poll + "{}", 400);
             assertStatus(dispatcher, "POST", "feedback", token, "{\"requestId\":{}}", 400);
+            assertStatus(dispatcher, "POST", "feedback", token, "{\"requestId\":\" \"}", 400);
+            assertStatus(dispatcher, "POST", "feedback", token, poll.replace("human-request", "a".repeat(129)), 400);
             final var foreign = headers(token, poll.length());
             foreign.put("origin", "http://foreign.invalid");
             assertEquals(403, dispatch(dispatcher, request("POST", "feedback", "", foreign, immediate(poll))));
@@ -217,6 +214,28 @@ class BestieForegroundEndpointsTest {
             delayed.complete();
             assertEquals(401, response.join().status());
             assertEquals(0, journal.snapshot().revision(), "Polling/answering must not create durable turn claims");
+        }
+    }
+
+    @Test
+    void rejectsDuplicateMembersForBothEnvelopes() {
+        final var journal = new BestieJournal(home.resolve("duplicates-state"));
+        final var chat = new BestieForegroundChat(
+                new BestieForegroundReceipts(journal, mapper),
+                () -> fail("Invalid requests must not resolve the runtime"));
+        try (final var credentials = new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"))) {
+            final var token = "Bearer " + credentials.pair(credentials.createPairing());
+            final var adapter = BestieForegroundEndpoints.embedded(chat, credentials, mapper);
+            final var endpoint = Endpoint.of(request -> true, adapter::handle);
+            assertStatus(
+                    endpoint,
+                    "POST",
+                    "send",
+                    token,
+                    INPUT.replace("\"send\":true", "\"send\":true,\"send\":true"),
+                    400);
+            assertStatus(endpoint, "POST", "feedback", token, "{\"requestId\":\"a\",\"requestId\":\"b\"}", 400);
+            assertEquals(0, journal.snapshot().revision());
         }
     }
 

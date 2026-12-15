@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.management;
 
+import static java.util.Collections.singletonMap;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -82,6 +83,30 @@ class BestieChatToolsTest {
         assertFalse(result.data().toString().contains(URL));
         assertNull(result.proposal());
         assertTrue(reports.commands.isEmpty());
+    }
+
+    @Test
+    void reportsListWithoutAFilterAndValidateExplicitFilters() {
+        final var reports = new RecordingPort("reports", List.of(row("report-1", Map.of()), row("report-2", Map.of())));
+        final var chat = tools(reports);
+        final var listed = chat.call("bestie_reports", Map.of(), true);
+        assertEquals(
+                List.of(Map.of("id", "report-1"), Map.of("id", "report-2")),
+                listed.data().get("items"));
+        for (final var value : new String[] {null, "", " \t"}) {
+            assertEquals(listed, chat.call("bestie_reports", singletonMap("reportId", value), true));
+        }
+        assertEquals(
+                List.of(Map.of("id", "report-2")),
+                chat.call("bestie_reports", Map.of("reportId", "report-2"), true)
+                        .data()
+                        .get("items"));
+        for (final var invalid : List.<Map<String, Object>>of(
+                Map.of("reportId", 1), Map.of("reportId", "../report-1"), Map.of("reportId", "", "extra", true))) {
+            assertEquals(
+                    "invalid-arguments",
+                    chat.call("bestie_reports", invalid, true).data().get("status"));
+        }
     }
 
     @Test

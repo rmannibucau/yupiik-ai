@@ -8,8 +8,6 @@ package io.yupiik.ia.agent.bestie.configuration;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
-import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
-import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parseBase;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationFiles.LOCAL;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationFiles.identity;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationMerger.SCHEMA_HINT;
@@ -59,6 +57,7 @@ public class BestieConfigurationService {
     private static final Set<String> EDITOR_MODES = Set.of("PLAN", "BUILD");
     private final BestieProductProfile profile;
     private final JsonMapper mapper;
+    private final BestieConfigurationDocument documents;
     private final PrettyJsonMapper prettyMapper;
     private final BestieRuntimeConfiguration runtime;
     private final BestieConfigurationFiles files;
@@ -68,6 +67,7 @@ public class BestieConfigurationService {
             final BestieProductProfile profile, final JsonMapper mapper, final BestieRuntimeConfiguration runtime) {
         this.profile = profile;
         this.mapper = mapper;
+        this.documents = new BestieConfigurationDocument(mapper);
         this.prettyMapper = new PrettyJsonMapper(mapper);
         this.runtime = runtime;
         this.files = profile == null ? null : new BestieConfigurationFiles(profile);
@@ -121,7 +121,7 @@ public class BestieConfigurationService {
         if (foregroundProjectFile != null) {
             final var text = read(foregroundProjectFile);
             if (text != null) {
-                final var project = parse(mapper, text);
+                final var project = documents.parse(text);
                 inherited = merger.admitForeground(base, project);
                 origins(
                         project,
@@ -416,7 +416,7 @@ public class BestieConfigurationService {
     private String editorText(
             final String originalText, final Map<String, Object> original, final Map<String, Object> candidate) {
         final var restored = restore(candidate, original, editorRedact(original));
-        final var normalized = parse(mapper, mapper.toString(restored));
+        final var normalized = documents.parse(mapper.toString(restored));
         return normalized.equals(original) ? originalText : configurationText(normalized);
     }
 
@@ -540,7 +540,7 @@ public class BestieConfigurationService {
     public void validateOverlay(final String expectedRevision, final String candidate) {
         final var pair = files.readPair();
         requireRevision(expectedRevision, pair);
-        projectRuntime(merger.merge(parseBaseOrEmpty(pair.base()), parse(mapper, candidate)));
+        projectRuntime(merger.merge(parseBaseOrEmpty(pair.base()), documents.parse(candidate)));
     }
 
     public Snapshot importOverlay(final String expectedRevision, final String candidate) {
@@ -554,7 +554,7 @@ public class BestieConfigurationService {
      * External editors that ignore this gate do not participate in that ordering.
      */
     public Snapshot importOverlay(final String requestId, final String expectedRevision, final String candidate) {
-        final var parsed = parse(mapper, candidate);
+        final var parsed = documents.parse(candidate);
         final var fingerprint = hash(mapper.toString(parsed) + '\n');
         return mutateOverlay(
                 requestId, expectedRevision, "overlayImport", fingerprint, current -> configurationText(parsed));
@@ -683,7 +683,7 @@ public class BestieConfigurationService {
             requireRevision(expectedRevision, current);
             final var encoded = candidate.apply(current);
             checkSize(encoded);
-            projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), parse(mapper, encoded)));
+            projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), documents.parse(encoded)));
             final var intent = new LinkedHashMap<String, Object>();
             intent.put("expectedRevision", expectedRevision);
             intent.put("beforeBase", identity(current.base()));
@@ -738,7 +738,7 @@ public class BestieConfigurationService {
                 continue;
             }
             final var intent =
-                    parse(mapper, new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
+                    documents.parse(new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
             final var actualBase = read(profile.baseConfiguration());
             final var actualOverlay = read(profile.overlay());
             final var baseHash = actualBase == null ? "absent" : hash(actualBase);
@@ -765,7 +765,7 @@ public class BestieConfigurationService {
                 .orElse(null);
         return entry == null
                 ? null
-                : parse(mapper, new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
+                : documents.parse(new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
     }
 
     private void commitMutation(
@@ -870,11 +870,11 @@ public class BestieConfigurationService {
     }
 
     private Map<String, Object> parseBaseOrEmpty(final String text) {
-        return text == null ? Map.of() : parseBase(mapper, text);
+        return text == null ? Map.of() : documents.parseBase(text);
     }
 
     private Map<String, Object> parseOrEmpty(final String text) {
-        return text == null ? Map.of() : parse(mapper, text);
+        return text == null ? Map.of() : documents.parse(text);
     }
 
     static String read(final Path file) {

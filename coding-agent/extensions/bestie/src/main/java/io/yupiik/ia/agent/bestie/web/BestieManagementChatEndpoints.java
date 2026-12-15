@@ -97,14 +97,13 @@ public final class BestieManagementChatEndpoints {
                     final String name, final Map<String, Object> args, final boolean admin) {
                 if (!admin) {
                     // Report accounts get precisely the published browser index, not the owner's management view.
-                    if (!"bestie_reports".equals(name)
-                            || !Set.of("reportId").containsAll(args.keySet())
-                            || (!args.isEmpty() && !(args.get("reportId") instanceof String))) {
+                    if (!"bestie_reports".equals(name)) {
                         return new BestieManagementChat.ToolResult(Map.of("status", "forbidden"), List.of(), null);
                     }
+                    final var reportId = BestieChatTools.reportFilter(args);
                     final var index = reports.browserIndex().stream()
                             .filter(report ->
-                                    args.isEmpty() || report.reportId().equals(args.get("reportId")))
+                                    reportId.isEmpty() || report.reportId().equals(reportId))
                             .limit(12)
                             .toList();
                     final var items = index.stream()

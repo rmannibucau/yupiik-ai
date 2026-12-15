@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.web;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.yupiik.ia.agent.bestie.management.BestieChatTools;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -21,10 +22,70 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class BestieManagementChatTest {
     @TempDir
     Path home;
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" ", "null", "{}", "{\"reportId\":null}", "{\"reportId\":\" \"}"})
+    void decodesOptionalReportArguments(final String arguments) throws Exception {
+        checkReportArguments(arguments, true);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"[]", "{", "{} {}", "{\"reportId\":null,\"reportId\":null}"})
+    void rejectsMalformedOrAmbiguousArguments(final String arguments) throws Exception {
+        checkReportArguments(arguments, false);
+    }
+
+    private void checkReportArguments(final String arguments, final boolean valid) throws Exception {
+        final var route = new ChatSettings("exact", "tool-model", null, null);
+        final var called = new AtomicBoolean();
+        final var tools = new BestieManagementChat.Operations() {
+            public List<Tool> definitions(final boolean admin) {
+                return BestieChatTools.definitions(admin);
+            }
+
+            public BestieManagementChat.ToolResult call(
+                    final String name, final Map<String, Object> decoded, final boolean admin) {
+                assertEquals("bestie_reports", name);
+                assertEquals("", BestieChatTools.reportFilter(decoded));
+                called.set(true);
+                return new BestieManagementChat.ToolResult(Map.of("status", "available"), List.of(), null);
+            }
+        };
+        try (final var support = new ArtifactTestSupport(home)) {
+            final var chat =
+                    new BestieManagementChat(support.mapper(), tools, (actual, messages, allowed, cancelled) -> {
+                        if (!"tool".equals(messages.getLast().role())) {
+                            return Message.assistant(
+                                    null,
+                                    List.of(new ToolCall(
+                                            "one",
+                                            "function",
+                                            new ToolCall.FunctionCall("bestie_reports", arguments),
+                                            0)));
+                        }
+                        final var result = support.mapper().fromString(Map.class, (String)
+                                messages.getLast().content());
+                        assertEquals(valid ? "available" : "invalid-tool-arguments", result.get("status"));
+                        return Message.assistant("Done", null);
+                    });
+            assertEquals(
+                    "Done",
+                    chat.send(
+                                    new BestieManagementChat.Access("session", false, route, () -> true),
+                                    null,
+                                    "List reports")
+                            .get("text"));
+            assertEquals(valid, called.get());
+        }
+    }
 
     @Test
     void boundedToolsFollowupsAndProposalConfirmationStayWithTheSession() throws Exception {

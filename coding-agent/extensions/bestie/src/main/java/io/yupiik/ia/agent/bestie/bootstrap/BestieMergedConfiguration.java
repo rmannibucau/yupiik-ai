@@ -47,10 +47,9 @@ public class BestieMergedConfiguration {
                 final var documents = BestieConfigurationService.readDocuments(selected);
                 final var base = documents.base();
                 final var overlay = documents.overlay();
-                final var baseDocument =
-                        base == null ? Map.<String, Object>of() : BestieConfigurationDocument.parseBase(mapper, base);
-                final var overlayDocument =
-                        overlay == null ? Map.<String, Object>of() : BestieConfigurationDocument.parse(mapper, overlay);
+                final var parser = new BestieConfigurationDocument(mapper);
+                final var baseDocument = base == null ? Map.<String, Object>of() : parser.parseBase(base);
+                final var overlayDocument = overlay == null ? Map.<String, Object>of() : parser.parse(overlay);
                 final var merged = new BestieConfigurationMerger().merge(baseDocument, overlayDocument);
                 final var values = new BestieConfigurationSource(merged, mapper);
                 final var scratchDocument =

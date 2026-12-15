@@ -154,7 +154,8 @@ class BestieBootstrapLifecycleRepairTest {
         Files.writeString(directory.resolve("configuration.json"), "invalid JSON");
         final var lifecycle = lifecycle(args());
         assertNull(lifecycle.get("fusion.json.maxStringLength"));
-        assertThrows(JsonException.class, () -> lifecycle.get("yca.provider.model"));
+        final var failure = assertThrows(IllegalArgumentException.class, () -> lifecycle.get("yca.provider.model"));
+        assertInstanceOf(JsonException.class, failure.getCause());
     }
 
     @Test

@@ -6,29 +6,29 @@
  */
 package io.yupiik.ia.agent.bestie.configuration;
 
+import io.yupiik.fusion.json.JsonException;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.fusion.json.internal.parser.BufferProvider;
-import io.yupiik.fusion.json.internal.parser.JsonParser;
-import java.io.StringReader;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /** Strict, bounded configuration JSON. No helpers, interpolation or executable configuration. */
 public final class BestieConfigurationDocument {
     public static final int MAX_BYTES = 1024 * 1024;
 
-    private BestieConfigurationDocument() {}
+    private final JsonMapper mapper;
+
+    public BestieConfigurationDocument(final JsonMapper mapper) {
+        this.mapper = mapper;
+    }
+
     /** Reads the trusted YCA base, including its optional namespace and editor metadata. */
-    public static Map<String, Object> parseBase(final JsonMapper mapper, final String text) {
-        final var base = new LinkedHashMap<>(parse(mapper, text));
+    public Map<String, Object> parseBase(final String text) {
+        final var base = new LinkedHashMap<>(parse(text));
         base.remove("x-disabled-providers");
         final var namespace = base.remove("yca");
         if (namespace != null) {
@@ -42,45 +42,23 @@ public final class BestieConfigurationDocument {
     }
 
     public static Map<String, Object> parse(final JsonMapper mapper, final String text) {
+        return new BestieConfigurationDocument(mapper).parse(text);
+    }
+
+    public Map<String, Object> parse(final String text) {
         if (text.length() > MAX_BYTES) {
             throw new IllegalArgumentException("Configuration exceeds size limit");
         }
-        // Object codecs overwrite duplicate keys: reject them before decoding, including escaped aliases.
-        try (final var parser = new JsonParser(new StringReader(text), 8192, new BufferProvider(8192, 2), true)) {
-            final var objects = new ArrayDeque<Set<String>>();
-            var depth = 0;
-            while (parser.hasNext()) {
-                final var event = parser.next();
-                switch (event) {
-                    case START_OBJECT -> {
-                        objects.push(new HashSet<>());
-                        depth++;
-                    }
-                    case START_ARRAY -> depth++;
-                    case END_OBJECT -> {
-                        objects.pop();
-                        depth--;
-                    }
-                    case END_ARRAY -> depth--;
-                    case KEY_NAME -> {
-                        if (!objects.peek().add(parser.getString())) {
-                            throw new IllegalArgumentException("Duplicate configuration key");
-                        }
-                    }
-                    case VALUE_NULL ->
-                        throw new IllegalArgumentException("Configuration null values are not supported");
-                    default -> {}
-                }
-                if (depth > 64) {
-                    throw new IllegalArgumentException("Configuration nesting exceeds limit");
-                }
-            }
+        try (final var strict = mapper.as(JsonMapper.Configuring.class)
+                .orElseThrow()
+                .rejectDuplicateKeys(true)
+                .rejectTrailingTokens(true)
+                .maxDepth(64)
+                .build()) {
+            return object(freeze(strict.fromString(Object.class, text)));
+        } catch (final JsonException invalid) {
+            throw new IllegalArgumentException("Invalid configuration JSON", invalid);
         }
-        final var value = mapper.fromString(Object.class, text);
-        if (!(value instanceof Map<?, ?>)) {
-            throw new IllegalArgumentException("Configuration must be a JSON object");
-        }
-        return object(freeze(value));
     }
 
     public static Object freeze(final Object value) {
