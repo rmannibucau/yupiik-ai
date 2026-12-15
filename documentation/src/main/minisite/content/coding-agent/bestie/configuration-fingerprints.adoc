@@ -1,0 +1,38 @@
+= Cross-process configuration fingerprints
+
+Bestie admission and worker preflight use the same injected Fusion JSON mapper and canonical configuration fingerprint.
+The typed codecs first encode the complete configuration or provider; the fingerprint then recursively orders JSON object keys while retaining array order and encoded value distinctions.
+An Object-valued `@JsonModel` envelope keeps Fusion's generic JSON value semantics during canonical serialization.
+Only the SHA-256 fingerprint is retained in the worker pin, not credential-bearing configuration JSON.
+
+Foreground disclosure destinations, explicit remembering, learning price review and worker disclosure destinations use this same provider identity.
+Object insertion order, including independently randomized immutable-map iteration order in another JVM, is not a configuration change.
+An actual change to a provider, runtime mode, sandbox enablement, working directory, list order or encoded value still changes identity and must not bypass current pin, policy or price checks.
+This normalization is not provider qualification or permission to transmit.
+
+== Compatibility and authority
+
+Previously admitted order-sensitive fingerprints are not silently rewritten, retried or treated as equivalent by a permissive fallback.
+A pin, consent or price bound carrying an old identity can therefore remain blocked and require explicit review and fresh admission against the current identity.
+Historical knowledge restrictions are not automatically broadened or migrated to a new destination.
+Canonicalization does not resolve credentials, refresh knowledge pins, change secret-reference revisions or replace the current policy and revocation checks.
+
+== Executed evidence
+
+The 2026-11-28 isolated verification is recorded in `/tmp/yca-work/configuration-fingerprint.pgxBHi/{final-current-compile.log,final-current-tests.log,current-files.sha256,verified-classpath,integrated-format.log}`.
+The final joined run passed 153 tests in 21 successful containers, with zero failures, skips or aborts.
+The six fingerprint cases include independent JVM comparisons using actual injected runtime configuration codecs, meaningful typed authority changes and foreground/learning/worker identity agreement.
+The same run includes all 18 producer child-control cases, worker factory/admission tests, the seven scripted worker-child journeys, qualified learner guards and generated learning/worker composition tests.
+
+The subsequent `precision-compile.log` and `precision-tests.log` record seven passing fingerprint tests, adding adjacent integer limits above double precision and at both long extrema.
+This guards against collapsing distinct authority values during generic JSON decoding; it does not change the earlier 153-test checkpoint or qualify subsequent external edits.
+The module-local fixture subsequently passed all seven cases using only the shaded artifact and JUnit dependencies, with no import of core's unpublished test helpers (`module-local-artifact-compile.log` and `module-local-artifact-tests.log`).
+
+`BestieWorkerProducerTest.clearedEnvironmentChildResolvesPrivateSourceThroughGeneratedProductionAdapter` now serializes the actual controller RunSpec, revalidates its full pin in an independent empty-environment JVM, resolves the admitted protected private-file reference, sanitizes a checkpoint and rejects subsequent reference rotation and policy revocation.
+Its exact-wire qualifier is admission-only and throws if asked to qualify or dispatch a request.
+This is cross-process pin and credential-boundary evidence, not a live provider invocation or remote publication test.
+
+Compilation used repository lint flags and `-Werror`, existing generated metadata and isolated class outputs; it was not a clean full-reactor annotation-processing build.
+Targeted Palantir formatting and whitespace checks passed.
+Earlier duplicate-codec and incomplete-classpath experiments are not passing evidence; `final-current-tests.log` is the final joined result.
+The real route, complete native worker, full service/backend drainage and both complete release journeys remain separately unqualified.

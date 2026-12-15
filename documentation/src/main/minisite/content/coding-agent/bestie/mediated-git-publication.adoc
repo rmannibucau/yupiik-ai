@@ -1,0 +1,227 @@
+= Mediated Git publication prerequisites
+
+WARNING: Mediated publication remains release-unqualified and requires explicit owner policy; no write authority is enabled by default.
+The protocol helpers alone do not enable publication.
+The controller transaction and mediated receive endpoint are being joined under the existing task, session, invocation, policy and resource boundaries.
+Read-only Git completion and publication certainty remain separate contracts.
+
+== Receive-pack command grammar
+
+`GitReceivePackCommand.read` parses only one classic SHA-1 existing-branch update packet and its mandatory flush.
+The old object and full branch ref must exactly match trusted controller inputs; creation, deletion, no-op updates, extra commands, push certificates and malformed framing are refused.
+Only `report-status` and optional `object-format=sha1` are admitted capabilities.
+No sideband, push-options, agent capability or additional transport feature is implicitly negotiated.
+The borrowed stream remains open and positioned at the first unvalidated pack byte, including with fragmented reads.
+A parsed command is neither a validated pack nor an upstream write permission.
+The owner must enforce the whole request deadline, cancellation, upload-byte bounds and subsequent quarantine; the parser's command-byte ceiling alone does not bound blocking IO.
+Only the controller mediator may use this parser for publication admission; the proxy never forwards an unvalidated receive-pack body upstream.
+
+== Private upload ownership and pack preflight
+
+`GitUploadQuarantine.receive` accepts an already byte-bounded in-memory request, checks its command binding, and stages only the remaining pack bytes in a fresh private directory.
+It does not read a live HTTP body or provide the caller's upload deadline, cancellation, admission budget, or concurrent-upload ceiling.
+The private root must already be canonical, current-user owned and exactly mode `0700`; the pack is created privately and sealed read-only.
+The caller must keep these namespaces outside worker mutation authority, not merely rely on same-UID permissions.
+Only the owned file and directory can be removed; replacements, hardlinks, symlinks, unknown entries and cleanup failures retain visible cleanup debt.
+Positive `resourcesDrained()` requires actual owned deletion, namespace durability and descriptor closure.
+This operation-local object is not restart recovery authority; durable upload ownership and interrupted-preparation cleanup still need the controller join.
+
+`GitPackPreflight.inspect` independently checks a single PACK-v2 checksum, every object header, exact compressed-stream consumption, per-object inflation, total inflation, object count and duplicate object identities.
+It processes unreferenced objects under the same limits and retains no object bodies.
+The initial supported language contains complete non-delta objects only; both delta representations, thin packs and trailing data are refused.
+This is a deliberately narrower upload language, not general Git-client pack compatibility.
+The current maxima are 16 MiB compressed bytes, 4096 objects, 16 MiB per object and 64 MiB total inflation, with caller-selected smaller bounds and cooperative duration/interruption checks.
+Checksum and object-name observations do not establish native Git semantics, collision safety, reachability, disclosure permission, or candidate policy.
+Native indexing/integrity checks, bounded native execution, trusted-base materialization and candidate-only graph reconstruction remain separate required boundaries.
+Neither helper independently enables upstream forwarding or a write grant.
+
+== Isolated native upload indexing
+
+`GitPackNativeIndex.inspect` rechecks a live immutable quarantine through resource preflight and native `index-pack --strict`, then compares the complete native index inventory with the preflight object identities.
+`inspect` returns immutable metadata only; it neither retains a repository nor grants permission to forward the received pack.
+The explicit `index` entry point additionally returns a defensively owned native version-two index for local staging.
+Its bounded export must match the complete object inventory, fanout, ordinary offsets, pack checksum and index checksum; large-offset representations are not supported.
+The exported index is not trusted-base provenance, candidate-policy validation, or permission to publish.
+The temporary index lives only in a private namespace, not beside the quarantined input.
+The caller must keep the quarantine open and its namespaces immutable throughout the operation.
+Native Git, bubblewrap, prlimit, the shell, and runtime libraries must be trusted immutable installations.
+
+The Linux backend requires separate user, PID and network namespaces, dropped capabilities, an empty environment, no owner home or repository configuration, read-only runtime mounts and a read-only input pack.
+It has no base object database or alternates, so strict indexing also refuses missing referenced objects; trusted-base assembly is not implemented by this entry point.
+Both delta forms remain unsupported before native launch.
+There is no host fallback when isolation or resource setup fails.
+
+One wall deadline covers reading, preflight, native indexing and inventory checks.
+Native limits include 256 MiB address space, five CPU seconds per process, one indexing thread, 64 descriptors, disabled core files, 256 KiB per output file, and a 2 MiB writable work tmpfs.
+Output pipes have independent byte ceilings; failures terminate the namespace launcher and await launcher and reader cleanup before returning.
+These are not a whole-process-tree CPU allowance, a complete native-exploit guarantee, whole-worker termination evidence, or aggregate controller admission quotas.
+The caller still owns cumulative attempts, upload storage, durable recovery and cleanup debt.
+
+== Sealed local staging
+
+`GitStagingRepository.create` assembles a minimal bare repository from a caller-authorized trusted-base quarantine and the candidate upload.
+The caller, not the pathname or this builder, establishes the trusted base's provenance and repository/ref authority.
+The exact requested old object must match the admitted base and occur in the native base inventory; the candidate must occur in the native upload inventory.
+Both packs are independently strictly indexed with one shrinking staging deadline, so this initial profile requires each pack to be non-delta and self-contained, including every referenced parent and tree.
+It does not yet admit incremental uploads that rely on objects supplied only by the base pack.
+
+The builder copies only checked pack bytes and their checked native indexes into a fresh private child, with the exact minimal configuration, an unborn staging HEAD and empty refs.
+No hooks, alternates, loose objects, borrowed repository configuration or refs are copied.
+Files are exclusively created, forced and sealed read-only; directories are sealed after namespace synchronization.
+The private root and all borrowed namespaces must remain caller-controlled and immutable throughout use; sealing is not hostile same-user confinement.
+The builder retains inode-bound descriptors and rechecks ownership, permissions, hardlinks, sizes and content before lending the path or cleaning it.
+Cleanup checks the entire owned tree before changing it, refuses unknown or replaced entries, and reports drainage only after deletion, namespace synchronization and descriptor closure.
+Cleanup failure remains sticky debt rather than permission to sweep the root or replace the staging input.
+
+The exported inventory can be passed directly to `GitCandidateValidator.validateUpload` while the stage remains open.
+This join supplies complete upload membership, not disclosure authority, a remote ref observation or publication permission.
+Candidate-only outbound construction is a separate operation below.
+
+== Local candidate validation
+
+The shared `git-proxy` module provides `GitCandidateValidator` for a controller-owned immutable bare staging repository and a trusted native Git installation.
+The caller must keep the staging directory, its ancestors, its objects, the native executable and its installed helper directory outside worker write authority throughout validation.
+Filesystem checks are not a replacement for that ownership boundary.
+
+The initial representation is deliberately narrow: full lowercase SHA-1 object names, the exact minimal format-zero bare configuration, no repository indirection, and linear introduced history ending at the admitted base.
+Native Git inspects commit/tree types and differences and runs strict object-integrity validation.
+Every introduced commit is checked, so adding a prohibited file and removing it at the tip does not hide the change.
+`validateUpload` additionally requires every object in a bounded upload inventory to be reachable from the exact candidate, rejecting unrelated commits, unused blobs and absent objects.
+That inventory must come from the complete immutable upload; accepting its membership does not establish inventory completeness or authorize forwarding the original pack.
+The original `validate` entry point retains its local-candidate-only semantics.
+Allowed paths are explicit directory prefixes; workflow, submodule and security-policy paths remain denied.
+Symlink/gitlink modes, empty subtree entries, ambiguous paths, replacement refs, alternates, grafts, shallow state, unknown configuration and filesystem symlinks are refused.
+The empty root tree remains valid; empty subtree entries are refused because recursive leaf-only differences omit them.
+
+Subprocesses use argument vectors and a scrubbed environment without inherited Git configuration, credential helpers or proxy settings.
+The native installation's ordinary helper directory remains available because strict integrity checking invokes Git's own refs and multi-pack-index helpers.
+Output bytes and the whole validation duration are bounded rather than reset per Git command.
+Failure cleanup waits for process exit and reader completion, with separate bounded cleanup waits; cleanup uncertainty throws instead of returning validation success.
+
+The immutable result identifies the admitted base, exact candidate commit/tree, introduced commits and changed paths.
+It is local evidence only.
+This component does not ingest HTTP packs, establish receive-pack quarantine, filter the outbound reachable graph, authorize disclosure, or attest to an upstream ref.
+
+== Candidate-only outbound reconstruction
+
+`GitOutboundPack.build` borrows a live sealed `GitStagingRepository`, revalidates the candidate/path policy and complete upload reachability, and reconstructs a new incremental pack.
+It never accepts a caller-created candidate-validation result as authority and never forwards the original upload bytes.
+Native `rev-list --objects --no-object-names <candidate> ^<base>` selects the exact candidate-minus-base object set, including intermediate introduced commits and their content.
+Native `pack-objects` consumes only those object names, disables object/delta reuse and delta search, and emits a non-thin, non-delta PACK-v2 stream.
+The returned inventory must include the candidate, exclude the base commit, and exactly match independent pack preflight identities and all output/inflation limits.
+The private result retains immutable local validation/inventory metadata and defensively copied pack bytes; it is not publication authority.
+Trusted base objects and unrelated objects present in staging are not included merely because they occur in a source pack.
+
+Reconstruction runs with read-only staging/runtime mounts, isolated user/PID/network namespaces, no credentials or owner environment, one packing thread, 256 MiB native address space, five CPU seconds per process, 64 descriptors, and a 2 MiB private work tmpfs.
+Preceding candidate-policy revalidation retains the existing host-native validator boundary with wall/output bounds; it does not acquire the reconstruction phase's memory/CPU containment.
+One shrinking wall deadline covers both phases, input checks and output preflight, with separate bounded cleanup work.
+Interruption cannot skip independent stream-close, process-reap and reader-join attempts; uncertain cleanup throws rather than returning a pack.
+The caller must keep staging and its ancestors open and immutable throughout the operation, retain trusted native installations, and account for cumulative attempts, bytes, cleanup debt and downstream disclosure authority.
+This reconstruction helper updates no ref, contacts no network endpoint and grants no write permission.
+The generated incremental pack still depends on the admitted base graph being present at its eventual destination; construction does not establish that remote fact or expected-head CAS.
+
+== Exact publication wire preparation
+
+`GitPublicationProtocol.prepare` builds one classic receive-pack command from a privately constructed `GitOutboundPack.Result`, an exact admitted branch and its matching validated base.
+It appends only the reconstructed pack, requests only `report-status` and `object-format=sha1`, and rechecks the generated command through the strict receive-pack parser.
+The immutable prepared request exposes defensive bytes and a SHA-256 body digest for durable intent binding; it is not dispatch permission and is not connected to the live proxy.
+The expected old object is included in the update itself, not just compared in an earlier discovery step.
+Disposable native Git tests exercise matching-head acceptance, stale-head rejection and rejection of replayed expected-old requests.
+These tests establish the local native receiver behavior, not an arbitrary remote server's implementation or production transport qualification.
+
+`requireAcknowledged` accepts an already byte-bounded, owned report-status response only when it contains unpack-ok, exactly one matching ref-ok, a flush and EOF.
+Negative status, malformed or truncated framing, additional refs/options, sideband, oversized replies and trailing bytes are refused with a value-free reconciliation error.
+This deliberately narrow language also refuses noncanonical reply framing rather than negotiating extensions.
+A valid acknowledgment is never independent remote ref/commit/tree observation, never settles durable uncertainty by itself, and never authorizes retransmission.
+The caller still owns compatible receiver discovery, trusted base provenance, policy and credential revalidation, durable intent, single-attempt transport, and independent recovery observations.
+This encoding helper introduces no HTTP endpoint, upstream forwarding or production write grant.
+
+== Receiver discovery and structural post-state observations
+
+`GitReceiverAdvertisement.parse` accepts only an already bounded, privately owned classic smart-HTTP receive-pack advertisement with the exact service preamble, bounded packet framing, one first-ref capability list, a final flush and EOF.
+It caps the body at 1 MiB and the ref inventory at 4096 entries; duplicate refs/capability names, zero or non-SHA-1 object names, malformed or unsupported refs, shallow/peeled entries, protocol-v2 and trailing bytes are refused.
+This conservative profile supports ordinary ASCII branch/tag refs, not every valid Git ref spelling or server extension.
+Explicit `report-status` and `object-format=sha1` support are mandatory.
+Other advertised features are not implicitly negotiated; the prepared request continues to request only its two fixed capabilities.
+`requireHead` checks the exact controller-selected ref and object, not a prefix or another advertised branch.
+Discovery is neither a base-object inventory nor atomic expected-head publication: the actual update must still carry its exact old object.
+
+`GitPublicationObservation.verify` compares a separately obtained advertisement and raw commit with the validated prepared request.
+It requires the selected ref to name the exact candidate, verifies the first tree header against the validated candidate tree, and hashes the complete bounded raw commit using the Git commit type/length framing.
+The initial raw-commit ceiling is 64 KiB; the helper retains only ref/commit/tree and SHA-256 request/advertisement/commit digests, not commit text.
+Changed message bytes cannot borrow a matching tree header, and matching object bytes cannot borrow another branch's advertisement.
+Disposable native tests distinguish pre-update discovery, acknowledgment, post-update ref/commit observation and a subsequently reversed ref.
+
+Neither helper authenticates bytes, contacts a repository or establishes that an observation is fresh or independent.
+The trusted controller must separately obtain discovery and commit bytes from the exact authorized, authenticated repository after the attempted dispatch; a worker-supplied payload or push acknowledgment is not that source.
+Structural success does not settle the ledger, prove remote side-effect cessation, authorize a resend, or release worker/resource/conflict ownership.
+These observations acquire authenticated-source and reconciliation meaning only inside the controller-owned transaction below.
+
+== Authenticated controller transaction
+
+`BestieGitPublisher` joins authenticated discovery and upload-pack acquisition with bounded pack preflight, isolated native indexing, sealed staging, candidate validation and candidate-only outbound reconstruction.
+`Gits.resolve(System.getenv("PATH"))` resolves the trusted caller's contextual Git installation once and pins its canonical executable path; empty and relative PATH entries are not searched.
+Executable resolution is not an installation-trust or worker-filesystem guarantee.
+The initial fetch and upload profile remains self-contained, non-delta PACK-v2; unsupported negotiation and representations fail closed.
+
+The publisher's advertisement exposes only the owner-selected existing branch and the two implemented receive capabilities.
+It does not relay the receiver's full ref inventory or negotiate additional capability.
+Each `GitPublicationTransport` owns one HTTPS exchange with hostname verification, bounded framing, fresh host-side authorization and final dispatch authority checks.
+There is no redirect, automatic retry, proxy, connection pooling or authentication-challenge replay.
+Advertisement, upload-pack and receive-pack use independent one-shot transport instances.
+
+The durable intent binds the exact repository URI, owner authority, ref, expected old object, candidate, tree and request digest.
+The ledger reservation precedes mutation, and the final transport callback commits UNCERTAIN before transmitting the exact prepared body.
+A lost reply cannot authorize retransmission.
+Independent authenticated discovery, commit acquisition and a final ref observation are required for confirmation.
+Automatic reconciliation shares the original publication deadline; explicitly requested read-only recovery can use a new observation deadline but cannot restore a write allowance.
+The receiver's expected-old compare-and-swap behavior requires independently established owner qualification; an advertised capability or successful acknowledgment is not that evidence.
+
+`EmbeddedGitProxy` receive-pack discovery and POST both require an explicit write grant and a controller mediator.
+A coarse write flag without that mediator returns 403 before upstream credentials or transport are consulted.
+The mediator receives bounded owned request bytes and the authenticated scope identity, not worker-controlled upstream credentials or URLs.
+Cancellation requests interruption and closes owned transport resources; a handler remains undrained until it actually returns.
+Confirmed publication never substitutes for proxy, relay, worker or descendant drainage.
+
+== Durable publication accounting
+
+`BestieGitPublicationLedger` uses the existing home-scoped journal, with generated Fusion codecs and no second store.
+An intent binds the logical run, stable operation, repository alias, exact branch ref, expected old object, candidate object/tree, authority fingerprint, exact request SHA-256 and body size.
+`Intent.prepared` derives the object identities and body binding from the validated prepared request, without establishing trusted-base provenance or remote authority.
+The current account format is version two; earlier, missing or unknown formats are refused rather than migrated into new dispatch permission.
+The admitted publication ceiling and deadline are pinned for the logical run and cannot be raised or reset by a retry or continuation.
+Reservations, including confirmed and uncertain reservations, continue to consume that ceiling.
+
+The transitions are:
+
+[source,text]
+----
+RESERVED -> UNCERTAIN -> CONFIRMED
+----
+
+`reserve` durably records intent and consumes one allowance before any upstream mutation.
+`begin` requires equality of the complete retained intent and verifies a private copy of the exact supplied body before any dispatch-state mutation.
+It commits `UNCERTAIN` before returning a privately constructed, single-consumption `Dispatch` handoff.
+Concurrent `takeBody` calls can yield bytes only once, and mutation of the caller's original array cannot change those bytes.
+This is a local handoff rule, not mechanical prevention of a trusted caller copying bytes; the transaction uses the separate one-shot transport and fresh policy authorization above.
+A unique journal transaction identity and revision check prevent two concurrent controllers from both obtaining that permission from the same reservation.
+A repeated call, restart, or lost commit acknowledgment never supplies permission to dispatch again.
+A crash after that commit but before transmission deliberately remains uncertain.
+Losing the handoff without consuming it does not permit recreation or refund.
+There is no automatic reset or retry operation.
+
+`confirm` is a trusted controller boundary for an independently observed matching ref, commit and tree, not a worker/model declaration or a successful push response.
+It can settle an exact intent after expiry, but neither refunds publication allowance nor proves local process or task drainage.
+A matching old ref alone does not clear uncertainty because an earlier update could have been reverted independently.
+Observed deadline expiry is durable and cannot be undone by clock rollback.
+Missing, purged or unsupported account state cannot be interpreted as a fresh allowance.
+
+== Remaining production join
+
+Before enabling writes, join these prerequisites to typed owner ref/path authority, controller-owned receive-pack staging/quarantine, and candidate-only reachable-object publication.
+Maintain repository/ref conflict ownership across waiting and uncertainty.
+Revalidate credentials and policy at the actual transport boundary, use exact expected-head enforcement where qualified, and independently observe the published ref/commit/tree before confirming its receipt.
+Recover uncertain intents model-free without rerunning the worker or blindly replaying the push.
+Join the resulting exact effect receipt with, rather than replace, existing worker-local evidence and controller resource drainage.
+
+Local Git tests and journal tests are not remote publication, packaged-artifact, native or final-reactor qualification.

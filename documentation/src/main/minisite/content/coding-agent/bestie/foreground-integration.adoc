@@ -1,0 +1,145 @@
+= Trusted foreground integration
+
+The production `BestieForegroundProducer` connects the existing canonical store, session store, foreground ownership, resource tracking and shared frontend through Fusion.
+The same trusted entry is used by `bestie cli`, the full-screen terminal and paired web conversations.
+Inspecting a page, opening the terminal or resolving configuration does not create a conversation runtime or dispatch a model request.
+There is no second agent loop, automatic historical import or legacy memory fallback.
+The shared admission selects an owner-registered foreground project or an explicitly enabled custom directory, and resume stays bound to its original canonical project and workdir.
+The foreground data policy authorizes the route independently of whether that conversation is eligible for inferred learning.
+
+== Composition and resource ownership
+
+`BestieForegroundSessions` borrows the home's existing `KnowledgeRecords`, knowledge service, learning sources, canonical adapter, foreground ownership, session store, clock and exact route resolver.
+Its explicit `RuntimeFactory` is supplied by the producer using `BestieForegroundResources`, rather than constructing a second provider client or session store.
+The producer records foreground runtime ownership for the controlled transcript-cleanup participant before constructing that generation.
+Do not add another producer or a constant-true termination verifier to use this integration.
+
+The default foreground path is conversation-only.
+An owner may explicitly configure `bestie.execution.foregroundTools` with a subset of `read`, `glob` and `grep` in the trusted configuration.
+Omitting the list or setting it to `[]` grants no tools; persona profiles cannot change this separate ceiling.
+`bestie.execution.foregroundMode` defaults to `PLAN`; explicitly selecting `BUILD` also permits `write_file`, `edit_file` and `apply_patch` in the separate `foregroundTools` list.
+BUILD alone grants no tools, and selecting a persona never upgrades the mode or tool ceiling.
+The owner may separately name `spawn_subagent`, `check_subagents` and `list_subagent_options` in that same explicit ceiling.
+Only those exact direct core controls activate the retained `createForegroundDelegating` seam; omitting them retains the existing conversation/local construction paths.
+Unknown tools, duplicate names, shell execution, web tools and integrations are rejected; PLAN rejects writes.
+The enabled tools are exact built-in implementations, confined by mandatory PLAN or BUILD task constraints, the existing trusted sandbox policy and an additional workspace-only filesystem layer with no network.
+Children borrow the retained qualified client, reserved tool execution service, usage accounting and canonical authority; their explicit tool selection cannot exceed the parent ceiling.
+An already selected core child reference such as `$p/m` is accepted only with explicit provider `p` and canonicalized to the retained literal model before transport dispatch; another provider/model, variant or sampling selection remains denied.
+This reference normalization performs no provider discovery, fallback, profile-based route upgrade or additional request.
+The selected workspace cannot contain or belong to controller storage; lexical and canonical checks prevent a symlink from exposing controller files.
+The runtime owns a private scratch scope, not the shared scratch root, and cannot use FULL_YOLO to bypass these constraints.
+Changing the configured tool or mode ceiling fences dispatch by the existing runtime and requires explicit runtime replacement; it does not mutate the live pin or silently grant new tools.
+The final tool/provider ceiling comparison uses the home admission gate shared with cooperating configuration publication, after tool preparation or transport construction, without retaining that gate across IO.
+This is dispatch-admission enforcement, not per-filesystem-open mediation: an already admitted synchronous operation may finish under its original ceiling.
+Provider transport construction is followed by another live ceiling check before transmission; an observed changed or unreadable ceiling permanently retires that runtime generation, even if old settings are restored later.
+There is no claim that an uncoordinated external editor atomically cancels already admitted operations or retracts bytes already read.
+Failed construction deletes only the exact fresh empty scratch scope allocated for that attempt; it never recursively cleans the shared root, a reusable workspace or unexpected content.
+It rejects sandbox overrides, hooks and unbound auxiliary requests before dispatch.
+Automatic context compaction uses the shared YCA thresholds and recovery rules, with synchronous summaries dispatched through the foreground exchange on the exact authorized provider and model.
+Use the trusted YCA compaction settings to disable automatic compaction or select `no_llm` for local-only compaction; speculative summaries and alternate summarizer routes are not used in Bestie.
+Each actual provider exchange owns its private HTTP transport while borrowing application configuration and provider collaborators.
+Foreground supports OpenAI Completions, OpenAI Responses, Anthropic Messages, Codex and OpenCode Free through the shared YCA dialects.
+`AUTO` follows the same URL detection and protocol fallback rules as ordinary YCA, without changing the authorized provider or model.
+An explicitly selected literal model need not match the provider's default, and absent token limits use core YCA behavior.
+The source policy must still authorize the exact route.
+Owner-configured dynamic headers use the same helpers as YCA, including `exec`, installed plugin helpers and Codex credential resolution and refresh.
+Treat provider configuration as executable owner configuration; repositories and model input cannot supply it.
+Provision any interactive credentials separately before using a route that requires them.
+Workers and automated learning retain separate provider qualification and budget enforcement; foreground support does not qualify a route for unattended use.
+Resource retirement fences later dispatch, closes owned exchanges and retains unconfirmed resources as generation-specific debt.
+A completed model future or UI event is not termination evidence.
+Actual tool-body receipts, retained explicit turn/descendant resource receipts and positive drainage of derived child sandboxes establish local quiescence.
+Idle retained workspaces are distinguished from terminal sandbox drainage.
+An open or unproven turn/child receipt blocks idle even when every model or control-tool future has returned or been cancelled.
+Failed mutable operations retain effect uncertainty even after their local resources terminate; resource drainage does not certify that no partial write occurred.
+Failed drainage prevents automatic retry or a competing writable runtime; it does not fabricate reconciliation from a stale PID or metadata timestamp.
+
+The session store and journal are not transactionally atomic.
+Failed setup may leave a registered empty session or durable binding for inspection, not a historical session that can be silently imported or replayed.
+
+== Trusted route and persona selection
+
+Only direct private-home owner input or the paired owner capability supplies execution intent.
+The entry validates enabled foreground source setup, the real project and workdir, exact provider/model and current source/data policy before creating a runtime.
+Learning eligibility does not authorize separate inferred-learning spending.
+Provider selection is exact and model-free; a changed provider cannot inherit the previous provider's model.
+Explicit route values take precedence over supported saved values and then the distribution route default.
+Unsupported saved fields fail explicitly rather than being silently discarded.
+
+`--profile <name>` selects an exact, unambiguous owner-configured agent entry as persona prose.
+Web conversations expose the same selection, and the full-screen terminal supports `/agent <name>` before the first send.
+The profile cannot supply a model override or a nonempty tool list.
+Configured hooks remain rejected independently of the selected profile.
+Prompt files are expanded before runtime construction; the retained result is immutable prose, not a path reinterpreted during a turn.
+No profile selection grants tools, children, integrations, sandbox authority or permission upgrades.
+
+The admitted provider/model and profile name are persisted through the existing session preset, including `SessionMetadata.agent`.
+Resume restores only a previously bridge-owned session and revalidates its saved profile against the current trusted catalog, even when an explicit override is supplied.
+An unknown, ambiguous or now-unsupported saved profile fails before transport creation.
+Explicit profile selection takes precedence over a valid saved selection; omitting both uses the base foreground persona.
+Changing a live profile, route or expanded prompt does not silently mutate its runtime or canonical pin; leave and explicitly reopen the supported replacement.
+
+== Canonical turns and evidence
+
+`openNew` creates an owned session, registers its real foreground source and persists a fresh canonical pin and runtime binding before prompt-cache construction.
+`resume` creates a replacement runtime and fresh durable pin; it does not replay historical human prompts or restore an old protected remember instruction.
+Project or workdir changes require a new session.
+
+The frontend calls `beginTurn`, retains the returned explicit authority across asynchronous dispatch and passes `turn.knowledge()` to the existing `TurnRunner.TurnRequest`.
+It uses no queued historical prompt source or ambient authority scope.
+Repeated sends retain the attachment's canonical pin rather than refreshing it implicitly.
+Protected remember authority comes only from validated authenticated human input and is not inherited by another turn or child.
+
+The actual core append path calls `Session.appendEvidence` with the exact user, assistant or tool protocol `SessionEntry` through explicit turn-bound `SessionEvidence` authority.
+Assistant tool-call identities and paired tool results are preserved in order, while provider-authored metadata cannot manufacture evidence lineage or qualification.
+It computes the record digest, publishes exposure from retained runtime authority and then calls the shared store exactly once under the home admission exclusion.
+Journal failure prevents the transcript append; append failure can leave conservative exposure and requires inspection before retry.
+Repeated identical digests merge exposure conservatively.
+Operational events and logs are not relabelled as real conversation evidence.
+Per-turn local resource leases fence replay and retain debt until admitted tool bodies actually return and registered resources positively drain.
+Closing a turn does not terminate the persistent sandbox or authorize process/descendant closure; those remain separately evidenced.
+A terminal or browser rendering is not a second persistent append.
+
+Web sends durably bind their request identity and all submitted arguments, including profile selection, before dispatch.
+An exact retry recovers its receipt rather than replaying a model call; changed arguments under the same identity fail.
+The foreground ownership boundary still permits only one writable runtime for a conversation across processes.
+A lost response, cancellation request or closed UI does not authorize a replacement while resources remain uncertain.
+
+== Verification boundary
+
+=== Explicit canonical side questions
+
+The trusted embedding hook `BestieForegroundResources.ask` retains the separately admitted idle-turn path through the existing core `BtwAnswerer.askPinned` boundary.
+The foreground attachment also supports an explicit human `/btw` request while its main turn is executing, without queuing another ordinary turn or selecting an ordinary/default BTW backend.
+The concurrent side request derives canonical child authority without protected remembering and retains independent execution, history, provider and resource receipts.
+Its context contains completed root history and the persisted current human prompt, not streaming assistant output or a partially paired tool exchange.
+Its paired protocol evidence is written to an independently registered child transcript under the same home gate, rather than interleaved into root history.
+Submission retains a real execution lease before queuing; cancelling the returned future does not release it.
+The side request borrows the exact scope client, transport ownership, usage accounting, canonical pin and reserved tool evidence, never the answerer's ordinary or dedicated backend.
+The configured BTW model override, cross-session recall, pairing-repair retries and empty-output retries cannot add routes or hidden calls on this path.
+When BTW tools are enabled, its projection contains only exact `read`, `glob` and `grep` implementations already present in the owner ceiling, even for a BUILD/delegating runtime.
+Writes, child controls, shell, integrations and named tool spoofs remain unavailable.
+Both paths retain the existing canonical exposure-before-transcript boundary; neither is an unlabelled out-of-band store write.
+Ordinary BTW entry points fail closed for an installed canonical backend rather than falling through to legacy memory or an ordinary provider.
+Side cancellation or failure does not prematurely terminate an executing main turn, and main completion cannot publish idle while side resource debt remains.
+The side loop is bounded to one tool-less request or at most six tool rounds, with the retained route's context/output limits and a 16384-character question ceiling.
+
+The exact `/btw` command is connected to the CLI attachment and shared full-screen TUI overlay; other busy input remains unqueued.
+Authenticated web `/api/bestie/foreground/btw` and `/api/bestie/foreground/btw-cancel` requests target the existing attachment by session or main-request identity, with retained-configuration checks and durable stable-ID receipts.
+Browser controls provide separate human cost consent, side-answer/receipt inspection and model-free side-only cancellation, without constructing a competing attachment.
+
+=== Synthetic checks
+
+Focused tests exercise actual Fusion producer discovery, core runtime construction, file-backed evidence, explicit canonical turns, saved route/profile restoration, immutable prompt expansion and no-replay receipts with synthetic providers.
+The terminal tests also exercise shared full-screen input, cancellation and retained drainage debt.
+Additional real-runtime synthetic tests cover explicit local reads, mandatory confinement, symlink denial, exact tool-call/result persistence, fixed-pin reuse, ceiling revocation and unknown/duplicate ceiling rejection.
+The bounded BUILD tests run real write, edit, patch and read-back implementations across two turns with scripted provider replies, paired file-backed evidence, source/policy and final mode revocation, denied paths and retained effect/resource debt.
+Additional synthetic tests exercise root-child and nested child dispatch through the retained client, persisted child source evidence, explicit descendant debt, independent scratch scopes and positive child-sandbox closure.
+The foreground child authority now retains the owner's existing home gate through nested descendants, and the session registers its lifetime drain callback only once.
+The recorded child-gate regressions include root/depth-three open/append/close contention and an old-null-gate negative control; no optimistic retry or test serialization substitutes for the exclusion.
+Pinned side-question tests exercise the exact route despite a conflicting configured BTW model, read-only projection, denied write attempts, paired canonical evidence, retained pins across turns, queued cancellation and permanent observed ceiling revocation without any provider attempt.
+The concurrent BTW checkpoint at `/tmp/yca-work/foreground-btw/RESULTS.md` records 188 passing Java tests with 52 successful containers, 54 frontend tests and a successful TypeScript check.
+It covers both main/side completion orders, root accounting, provenance, read-only projection, cancellation/revocation/purge fences, retained side-transport debt, exact web receipts and actual TUI product dispatch.
+This is a compiled scoped checkpoint, not a clean current-latest reactor or real-browser qualification; five other-owned files changed after its main-source compilation.
+These local/synthetic checks do not qualify real-provider billing, broader tools, native worker launch or complete A-F production acceptance.
+See xref:privacy-purge.adoc[controlled content deletion] for the separately qualified transcript cleanup subset and pending representations.

@@ -1,0 +1,151 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cache xmlns="http://maven.apache.org/BUILD-CACHE-CONFIG/1.4.0"
+       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+       xsi:schemaLocation="http://maven.apache.org/BUILD-CACHE-CONFIG/1.4.0 https://maven.apache.org/xsd/build-cache-config-1.4.0.xsd">
+  <configuration>
+    <enabled>true</enabled>
+    <hashAlgorithm>XX</hashAlgorithm>
+    <!-- Not implemented by 1.3.0; retained for forward compatibility. -->
+    <validateXml>true</validateXml>
+    <mandatoryClean>false</mandatoryClean>
+    <local>
+      <!-- XML locations are literal, not interpolated system properties. -->
+      <location>/tmp/m2-build-cache</location>
+      <!-- Per-project build records, not a byte quota. -->
+      <maxBuildsCached>2</maxBuildsCached>
+    </local>
+    <!--
+    <remote enabled="true" saveToRemote="false" id="build-cache">
+      <url>https://cache.example.invalid/maven/</url>
+    </remote>
+    -->
+    <projectVersioning adjustMetaInf="true"/>
+    <!-- Restore classpath resources and test classes for runAlways verify executions. -->
+    <attachedOutputs>
+      <dirNames>
+        <dirName>classes</dirName>
+        <dirName>test-classes</dirName>
+      </dirNames>
+    </attachedOutputs>
+  </configuration>
+  <input>
+    <global>
+      <!-- Include binary assets as well as source code and configuration. -->
+      <glob>*</glob>
+      <includes>
+        <include>src/</include>
+        <include>config/</include>
+      </includes>
+      <excludes>
+        <!-- Empty values scope the filename glob to the module, at any depth.
+             Pruning the directory also excludes all descendants, including .mvn/target. -->
+        <exclude glob="{target,node_modules,.node,.frontend,.yca,graft,generated,.spotless}" entryType="DIRECTORY"/>
+        <exclude glob="dependency-reduced-pom.xml" entryType="FILE"/>
+        <exclude glob="**/_partials/generated" entryType="DIRECTORY" matcherType="PATH"/>
+        <exclude>src/main/minisite/content/coding-agent/cli</exclude>
+        <exclude>src/main/minisite/assets/jsonschema</exclude>
+      </excludes>
+    </global>
+    <plugins>
+      <plugin groupId="com.github.eirslett" artifactId="frontend-maven-plugin">
+        <dirScan mode="auto">
+          <excludes>
+            <!-- The installed toolchain is not an input; keep workingDirectory scanned. -->
+            <exclude tagName="installDirectory"/>
+          </excludes>
+        </dirScan>
+        <executions>
+          <execution>
+            <execIds>
+              <execId>shared-node-setup</execId>
+            </execIds>
+            <!-- Node/npm versions remain fingerprinted in the effective POM. -->
+            <dirScan mode="skip"/>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </input>
+  <output>
+    <exclude>
+      <!-- Java regular expressions matched against attached artifact basenames,
+           not globs or paths inside packaged resources. -->
+      <patterns>
+        <pattern>.*\.graal\.bin</pattern>
+        <pattern>.*\.(so|dylib|dll|aot|log)</pattern>
+        <pattern>bestie</pattern>
+        <pattern>jib-.*\.(tar|digest|id)</pattern>
+      </patterns>
+    </exclude>
+  </output>
+  <executionControl>
+    <runAlways>
+      <plugins>
+        <plugin groupId="org.apache.maven.plugins" artifactId="maven-enforcer-plugin"/>
+        <plugin groupId="com.diffplug.spotless" artifactId="spotless-maven-plugin"/>
+        <plugin groupId="org.apache.geronimo.arthur" artifactId="arthur-maven-plugin"/>
+      </plugins>
+      <executions>
+        <!-- target/site is not restored as a default cache output. -->
+        <execution groupId="io.yupiik.maven" artifactId="yupiik-tools-maven-plugin">
+          <execIds>
+            <execId>doc</execId>
+          </execIds>
+        </execution>
+        <execution groupId="org.apache.maven.plugins" artifactId="maven-surefire-plugin">
+          <execIds>
+            <execId>verify-rendered-site</execId>
+          </execIds>
+        </execution>
+      </executions>
+      <goalsLists>
+        <goalsList groupId="org.apache.maven.plugins" artifactId="maven-install-plugin">
+          <goals>
+            <goal>install</goal>
+          </goals>
+        </goalsList>
+        <goalsList groupId="org.apache.maven.plugins" artifactId="maven-deploy-plugin">
+          <goals>
+            <goal>deploy</goal>
+          </goals>
+        </goalsList>
+        <goalsList groupId="com.google.cloud.tools" artifactId="jib-maven-plugin">
+          <goals>
+            <goal>build</goal>
+            <goal>dockerBuild</goal>
+            <goal>buildTar</goal>
+          </goals>
+        </goalsList>
+      </goalsLists>
+    </runAlways>
+    <reconcile>
+      <plugins>
+        <plugin groupId="org.apache.maven.plugins" artifactId="maven-surefire-plugin" goal="test">
+          <reconciles>
+            <reconcile propertyName="skip" skipValue="true"/>
+            <reconcile propertyName="skipTests" skipValue="true"/>
+            <reconcile propertyName="skipExec" skipValue="true"/>
+            <reconcile propertyName="testFailureIgnore" skipValue="true"/>
+          </reconciles>
+        </plugin>
+        <plugin groupId="org.apache.maven.plugins" artifactId="maven-enforcer-plugin" goal="enforce">
+          <reconciles>
+            <reconcile propertyName="skip" skipValue="true"/>
+          </reconciles>
+        </plugin>
+        <plugin groupId="com.github.eirslett" artifactId="frontend-maven-plugin" goal="install-node-and-npm">
+          <reconciles>
+            <reconcile propertyName="skip" skipValue="true"/>
+          </reconciles>
+        </plugin>
+        <plugin groupId="com.github.eirslett" artifactId="frontend-maven-plugin" goal="npm">
+          <reconciles>
+            <reconcile propertyName="skip" skipValue="true"/>
+            <reconcile propertyName="skipTests" skipValue="true"/>
+            <reconcile propertyName="testFailureIgnore" skipValue="true"/>
+          </reconciles>
+        </plugin>
+      </plugins>
+    </reconcile>
+  </executionControl>
+</cache>

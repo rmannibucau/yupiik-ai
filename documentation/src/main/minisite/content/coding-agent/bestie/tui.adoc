@@ -1,0 +1,78 @@
+= Bestie full-screen terminal
+
+`bestie tui` uses the existing coding-agent full-screen TUI engine, including its responsive conversation view, editor, keyboard handling, pickers, tool-event rendering and terminal cleanup.
+It does not start the ordinary coding-agent session runtime with different branding.
+The product-neutral `TuiSessionLifecycle` replaces ordinary session creation, slash dispatch, history replay and startup prompts for this invocation only.
+Ordinary `tui` keeps its existing lifecycle.
+
+== Opening and sending
+
+Opening the screen, listing status, opening management views and quitting do not resolve a foreground admission or call a model.
+Foreground authorities are looked up lazily for the first explicit human prompt.
+Enter submits the text currently entered by the human; `/send <prompt>` is also supported.
+Unknown slash commands are rejected, not converted to model prompts.
+Ordinary input while a verified foreground operation is still in flight is rejected rather than queued or replayed.
+The exact human `/btw <question>` command has a separate admitted side-question path; it is not another ordinary queued turn.
+
+A new conversation needs an exact configured provider and literal model, supplied through `--provider` and `--model`, or through `/provider <id>` and `/model <literal>` before the first send.
+Changing the provider clears the locally selected model to avoid inheriting another provider's model.
+`--resume <session>` or `/resume <session>` selects a previously bridge-owned session and restores its supported saved route on the first send.
+Selecting a resume in the screen clears local route overrides.
+Historical user input is never replayed into the view or automatically submitted as another turn.
+
+The trusted entry authority validates setup, real project/workdir, source policy, exact destination and the current foreground capability qualification.
+Missing or unsupported authority denies the send.
+The TUI does not silently fall back to the ordinary runtime or a legacy memory backend.
+After attachment, changing route or setup requires leaving and reopening; another send cannot silently refresh the live canonical pin.
+
+== Management and cancellation
+
+Use `/manage` or the clickable management entry to open the existing `TuiUiContribution` pages.
+`/manage <page>` and `/management <page>` open a page directly.
+Tasks, runs, activity and other management pages retain their existing service-side authorization, explicit actions, revisions and receipts.
+Viewing a page is not paid-action consent and is not acknowledgment of a delivery.
+The management view receives no canonical turn or bound foreground runtime.
+
+`/status` shows the selected or admitted route and session without provider discovery.
+`/help` lists the available commands.
+Esc requests cancellation; `/quit`, closing a tab or closing the screen tears down its owned session.
+UI completion and `TurnDone` do not prove provider, descendant or native-resource termination.
+The TUI waits for the attachment's verified completion and closes it through the existing foreground ownership authority.
+An open management picker or form is cancelled during screen teardown, including interactions requested concurrently with closure.
+Failed drainage retains the existing ownership debt; the UI does not reconcile it or retry a send.
+
+An explicitly admitted `/btw` can use the existing side-question overlay while main execution is active.
+It borrows the retained qualified route, accounting and pin, with canonical child evidence and only the already admitted read-only tool projection.
+Cancelling the side question does not prematurely cancel the main turn; main completion cannot publish idle until side resources have positively drained.
+There is no ordinary/default BTW backend fallback, protected remembering, write authority or permission upgrade on this path.
+
+== Canonical runtime and evidence
+
+Each explicit send goes through `EntryAuthority.resolve`, `BestieForegroundFrontend.open` and `Attachment.submit`.
+The attachment supplies the existing explicit canonical turn to the shared `TurnRunner` with no queued prompt source.
+The UI never constructs a knowledge pin, runtime, tool registry or child authority itself.
+Conversation evidence uses the runtime's existing canonical conversation appender and `BestieForegroundSessions.Session.appendEvidence` boundary.
+The terminal projection is not another persistent evidence append.
+Streamed assistant text is not duplicated by the attachment's final terminal echo; a non-streaming response still displays that verified final echo.
+
+== Qualification boundaries and remaining integration handoffs
+
+The production foreground authority defaults to conversation-only execution with an exact provider and model, shared YCA provider settings, synchronous context compaction and no configured hooks.
+Explicit trusted configuration can separately admit the bounded PLAN/BUILD and child-control subsets described in xref:foreground-integration.adoc[foreground integration].
+The TUI does not broaden this ceiling, tool permissions, sandbox policy or worker capabilities.
+The full-screen lifecycle does not add extraction or learning calls; compaction is handled by the shared conversation runtime.
+
+The entry accepts an exact trusted persona-only profile through `--profile <name>` or `/agent <name>` before the first send.
+It persists the selected name in `SessionMetadata.agent` and restores it only after revalidating the saved entry against the current owner catalog.
+Unknown or ambiguous profiles, model overrides and nonempty tool lists fail without sending.
+Expanded prompt prose is fixed before runtime/cache construction; changing the live profile or file contents requires an explicit replacement rather than an implicit refresh.
+Tool/child-enabled production foreground execution remains subject to capability qualification and descendant/native-resource termination evidence.
+A successful conversation-only full-screen send does not qualify those paths or establish full A-F completion.
+
+== Headless verification
+
+`BestieTuiCommandTest` drives real paste/key events through a headless `TuiRunner` while retaining the production foreground entry, session ownership, canonical runtime, fake provider and file-evidence path.
+It checks model-free navigation and quit, exact route selection/restoration, no historical replay, repeated sends retaining a pin, evidence exposure before append, changed-setup denial, cancellation/drain separation, unresolved drainage debt, narrow-screen management and picker teardown.
+Provider transport is synthetic; the tests do not spend tokens, activate a service or capture global standard streams.
+The concurrent BTW checkpoint at `/tmp/yca-work/foreground-btw/RESULTS.md` includes actual TUI product dispatch among 188 passing Java tests, alongside 54 frontend component tests.
+It is not physical-terminal, real-provider or whole-current-tree release qualification.

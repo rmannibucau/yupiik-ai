@@ -1,0 +1,106 @@
+= Native static-report sanitizer qualification
+
+== Scope
+
+`NativeReportSanitizerFixture` is a test-only standalone main that invokes the actual `StaticReportSanitizer`.
+It does not substitute an HTML parser, start Fusion, inject test beans into Bestie, or change production standard streams.
+It requires positive HTML 3.2 table/entity output as well as rejection/removal checks, so an empty or degraded parser cannot pass solely by removing hostile input.
+It exercises PNG and JPEG reader/writer discovery, decoding and production re-encoding, output dimensions, removal of trailing untrusted raster bytes, mismatched media rejection, secret checks over decoded attributes/text, UTF-8 rejection and structural bounds.
+These are focused regression checks, not exhaustive browser-equivalent parsing, image fuzzing, resource-exhaustion or end-to-end report-controller qualification.
+
+IMPORTANT: Executing this fixture as a native executable does not establish that the same code paths executed in the preserved full Bestie ELF.
+A CLI configuration/activity smoke does not exercise the report sanitizer.
+The fixture cannot be injected into an existing native executable.
+
+== Build discipline
+
+Use a fresh private directory below `/tmp/yca-work/native-report-*`, with `umask 077`.
+Keep sources, compiled classes, metadata, commands, logs, hashes and executable in that directory, not in Maven targets.
+Do not run a parallel Maven lane, install dependencies or use locally installed project JARs.
+
+Compile these current production sources and the test fixture together with annotation processing disabled:
+
+* `src/main/java/io/yupiik/ia/agent/bestie/report/StaticReportSanitizer.java`
+* `src/main/java/io/yupiik/ia/agent/bestie/storage/BestieJournal.java`
+* `src/main/java/io/yupiik/ia/agent/bestie/storage/RetentionRules.java`
+* `src/main/java/io/yupiik/ia/agent/bestie/storage/RetentionAccounting.java`
+* `src/test/java/io/yupiik/ia/agent/bestie/report/NativeReportSanitizerFixture.java`
+
+`BestieJournal` supplies the actual production rejection exception; its retention dependencies are compile-time closure, not additional runtime qualification.
+The only compile classpath dependency is the already cached `fusion-build-api` annotation JAR at the version in the root POM.
+Use `javac -proc:none --release 25 -classpath <annotation-jar> -d <private-classes> <explicit-source-files>`.
+Run the main on the JVM with only the new private classes on its classpath before attempting native-image.
+
+Copy the Arthur-generated `META-INF/native-image/org.apache.geronimo.arthur/reachability-metadata.json` from the recorded Bestie native build into a private configuration directory and verify its hash.
+Check its resource/reflection entries against the current Bestie native profile before reuse; configuration from a different profile is not interchangeable.
+Include Bestie's reviewed `src/main/resources/META-INF/native-image/io.yupiik.ai/coding-agent-bestie/reachability-metadata.json` as well.
+The production native profile explicitly loads that directory with `-H:ConfigurationFileDirectories` because the existing fat-JAR shade filter removes project native-image metadata.
+Resource copying alone is therefore not evidence that the final native build consumed this metadata.
+For the native fixture, the exact classpath is `<private-classes>:<private-configuration-directory>`.
+No preserved fat JAR, Maven repository project JAR, or existing `target/classes` is on that classpath.
+This deliberately retains the production resource/reflection configuration while changing the entry point and limiting reachable application code to the sanitizer fixture.
+
+Use the recorded native-image options, including `--enable-native-access=ALL-UNNAMED`, `--future-defaults=all`, `-march=compatibility`, `-H:+UnlockExperimentalVMOptions`, `-H:MaxRuntimeCompileMethods=1000`, `-H:+EnforceMaxRuntimeCompileMethods`, `-H:+AddAllCharsets`, `-H:+ReportExceptionStackTraces` and `--no-fallback`.
+Bound the builder with `-J-Xmx6g --parallelism=2` and a process deadline.
+These are build bounds, not production runtime resource-enforcement claims.
+Do not add DTD resources, codec registrations or reachability dependencies speculatively.
+Only an observed failure justifies a minimal production-native configuration repair and a targeted regression run.
+
+Run the fixture with `-Djava.awt.headless=true` and a private `-Djava.io.tmpdir=<namespace>`.
+Use separate private HOME/TMPDIR namespaces for JVM, builder and native execution, scrub inherited environment options and record the exact environment.
+A successful fixture prints one fixed PASS line; raw sanitized markup and credentials are never printed.
+Capture process stdout/stderr externally, preserve failure logs, inventory and delete only the owned disposable namespaces, and verify their absence even on failure.
+Retain evidence and generated native library sidecars beside the executable.
+
+== Evidence requirements
+
+Record SHA-256 hashes of all explicit sources, the Bestie POM, annotation JAR, copied metadata, tools and resulting executable.
+Record exact argument vectors, effective classpaths, tool versions, start/finish times, exit status and per-process stdout/stderr.
+Compare source hashes before and after execution.
+Distinguish Java compilation/preflight failures, native-image build failures and native runtime failures; do not describe a preflight failure as an attempted native build.
+Do not silently retry native builds or convert a failure into a pass by changing the parser under test.
+Keep the preserved full-artifact hashes separate from the fixture executable hash.
+The full application must be rebuilt and exercised through a production report path before claiming that artifact's sanitizer qualification.
+
+== Original bounded attempt: 2026-11-29
+
+The standalone JVM fixture passed on the cached Oracle GraalVM JDK.
+One native-image build with the recorded Arthur metadata and options succeeded in 2m47s, with a reported peak RSS of 2.27 GiB.
+Native execution exited 134 before the first HTML assertion, during `ParserDelegator.getDefaultDTD` -> `AppContext` -> `Toolkit.loadLibraries`.
+The first failure was `NoClassDefFoundError: java/awt/GraphicsEnvironment`, followed by `Fatal error reported via JNI: FindClass java/awt/GraphicsEnvironment failed`.
+This demonstrates an AWT/JNI reachability blocker in this standalone configuration, not a confirmed missing HTML DTD or image-codec resource.
+No speculative resource/POM repair or second native build was made.
+Native HTML behavior, raster codecs and secret/output assertions remain unverified because execution did not reach them.
+The preserved full Bestie executable was not exercised through its report path, so neither success nor identical failure in that artifact is established.
+
+Private evidence is retained at `/tmp/yca-work/native-report-20261129.ucPr6Q`.
+It includes explicit source snapshots/hashes, classpaths, copied metadata, tool/input/artifact hashes, process argument vectors/environments, build and runtime logs, failure results, and namespace cleanup verification.
+An initial Java compilation preflight omitted the journal's two same-package retention dependencies; its failed logs are retained separately under `preflight-compile`, and the corrected explicit compile closure passed before the single native build.
+
+== Agent-derived repair and native fixture qualification: 2026-11-29
+
+The authorized follow-up used the installed Oracle GraalVM at `/home/rmannibucau/.sdkman/candidates/java/25.4.4+1-graal` to compile the same five current sources into a fresh private class directory.
+It executed the unchanged fixture with `-agentlib:native-image-agent=config-output-dir=<private-agent-metadata>`, `-Djava.awt.headless=true`, private HOME/user.home/TMPDIR/java.io.tmpdir, and an otherwise empty inherited environment.
+No display, X server, AWT knight, dependency installation, provider call or Maven execution was needed.
+The JVM agent run passed all assertions and emitted one unified `reachability-metadata.json`.
+
+The reviewed production metadata retains the agent's exact AWT/JNI and ImageIO classes, fields and methods, including `GraphicsEnvironment.isHeadless` and native graphics-primitive initialization members.
+The named `sun.awt` and `sun.java2d` registrations are observed JNI accesses, not substitutions or wildcard registrations.
+It retains five exact ImageIO SPI resource names, the module-scoped HTML32 DTD, the observed English AWT resource and the AWT resource bundle; it does not include all service descriptors.
+No fixture classes or private filesystem paths were emitted.
+Only the `sun.security.provider.NativePRNG(SecureRandomParameters)` and `sun.security.provider.SHA()` constructor entries were removed as unrelated security-provider startup reflection.
+The raw agent output and the review decision remain in the private evidence directory.
+Agent observations cover these exercised paths, not every possible desktop/image input.
+
+With the original Arthur metadata plus the reviewed Bestie metadata, one cause-based native rebuild succeeded in 2m43s with a reported peak RSS of 2.19 GiB.
+The resulting native executable exited zero and printed the fixture's final PASS line after HTML tables/entities, adversarial CSS/attributes, PNG/JPEG re-encoding, secrets and bounds assertions all executed.
+No production sanitizer source or existing test was changed to obtain that result.
+The original failed executable and logs remain intact in their original directory.
+
+A separate native-profile wiring check then removed Bestie's metadata from the fixture classpath and loaded the repository directory solely through the new `-H:ConfigurationFileDirectories` option, leaving the original Arthur metadata on the classpath.
+That bounded build succeeded in 2m35s with a reported peak RSS of 2.17 GiB, and its separate executable also passed every fixture assertion headlessly.
+This checks the explicit configuration-directory option without relying on shade resource inclusion; it is not a Maven/Arthur plugin execution or a full application build.
+
+Follow-up evidence is retained at `/tmp/yca-work/native-parser-20261129.zZjkQA`.
+This is standalone native fixture qualification on the recorded Linux/GraalVM installation, not qualification of the preserved or future full Bestie ELF.
+The parent integration lane must consume the reviewed metadata during the actual full native build, retain required native sidecars, and execute the production report path before claiming full-artifact qualification.

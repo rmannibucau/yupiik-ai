@@ -1,0 +1,531 @@
+= Bestie remaining implementation and qualification plan
+
+== Status and execution boundaries
+
+This is the 2026-11-30 closure plan, not evidence that the following gates have passed.
+See xref:production-closure-20261201.adoc[the 2026-12-01 production closure review] for the current ordered implementation/acceptance gates and newly executed frontend evidence.
+The xref:release-matrix.adoc[release matrix] remains the release authority and still says BLOCKED.
+Keep the existing controller, YCA worker, sandbox, journal, provider transport and frontend architecture.
+Do not introduce an outer worker sandbox, a second scheduler, a new agent loop or a test-only publication command to make a qualification pass.
+Heavy validation uses CPUs `0-13`, the existing eight-class / maximum-sixteen JUnit concurrency, unchanged production deadlines and the currently authorized finite harness waits.
+Do not run heavy lanes concurrently.
+
+The immediate authorized action is a fresh isolated offline full-root `verify` after the worker free-provider policy change.
+Two launch preflights on 2026-11-30 refused overlapping Maven work, so no new root build or test result was produced by this closure-planning step.
+The second launch-time blocker was a separate `/tmp/bestie-perf-isolated-20261130` packaging run; it was not terminated or treated as this plan's verification.
+See `/tmp/bestie-free-worker-root-blocked-PwmjDkqi/RESULTS.md` and `/tmp/bestie-policy-root-hestchyz/RESULTS.md` for those preflight records.
+Reserve an exclusive heavy-build lane before launching the outstanding root verification; neither preflight substitutes for that run.
+Planning below does not activate services, authorize additional provider requests, import real conversations or authorize remote Git writes.
+Provider and service execution require the specifically reviewed synthetic fixtures and explicit operational authorization before activation.
+No commits, resets or cleanup of unrelated work are part of this plan.
+
+== Background provider parity budgets
+
+These are target defaults for multi-dialect background dispatch and its synthetic qualification fixtures, not currently shipped defaults or permission to activate work.
+
+[cols="2,1,1",options="header"]
+|===
+|Limit |Worker, per run |Automated learning, per batch
+|Provider attempts, including retries |48 |16
+|Cumulative input token target |50,000,000 |5,000,000
+|Cumulative output token target |1,000,000 |1,000,000
+|Wall-clock deadline |60 minutes |20 minutes
+|Spend ceiling, if paid execution is enabled |USD 10 |USD 2
+|===
+
+Paid background execution remains off by default, with a shared USD 25 daily ceiling across workers and learning when explicitly enabled.
+Use the shared YCA provider client for request encoding, dialect selection, streaming and owner-configured header helpers; Bestie adds its dispatch checks and accounting around that client, not a second implementation of each dialect.
+Allow one provider attempt in flight per run or batch, check cumulative reported usage before each attempt, and keep the last response if it crosses a token target.
+After crossing or reaching a target, report the usage and stop before another request.
+Missing usage is unknown, not zero; hard attempt and time limits still apply.
+Each retry counts as an attempt, and actual paid dispatch requires a separate spend reservation before each attempt.
+Test each dialect with synthetic worker and learning exchanges, covering success, cancellation, retries, a last-response overshoot, and denial before the next send.
+If live paid evaluation is unavailable or not authorized, record it as not evaluated and exclude it from the compatibility pass/fail criteria.
+This does not establish real billing compatibility or waive authorization and accounting checks for an actual paid request.
+
+=== Provider-level live paid evaluation opt-out
+
+Proposed Bestie overlay setting, keyed by an existing YCA provider ID:
+
+[source,json]
+----
+{
+  "bestie": {
+    "providerOverrides": {
+      "codex-yupiik": { "livePaidEvaluation": false }
+    }
+  }
+}
+----
+
+An explicit `false` skips live paid evaluation for that provider across worker and learning qualification, before any provider request or authentication helper runs.
+An omitted setting leaves the global evaluation policy unchanged; `true` never grants permission to spend.
+Report an opted-out provider as `not evaluated (disabled by configuration)` for the live paid check only.
+This setting does not declare a provider free, skip synthetic compatibility tests, or change ordinary foreground use or live production spending policy.
+Keep the setting in Bestie's owner configuration, not the shared YCA provider definition.
+
+== Recommended solution for usable batch learning
+
+=== Controller-owned hourly or daily batches
+
+Learning is an explicitly enabled controller job, not an extra operation after an ordinary conversation turn.
+Use the existing coordinator for an hourly cadence or a daily time with an explicit timezone; offer hourly as the initial setup recommendation and daily as the lower-cost alternative.
+These are proposed setup choices, not changes to the current implementation's interval or permission to activate it.
+Manual `learn` uses the same admission and batch path, not a separate learner.
+No additional daemon, OS cron entry, per-session timer or agent loop is needed.
+The controller evaluates due work model-free and dispatches only after source stability, idle, authorization and budget checks.
+If busy, defer one bounded pending occurrence rather than accumulating overlapping batches or replaying every missed hour after restart.
+Daily scheduling uses the shared timezone/DST rules; the batch's accounting day uses its pinned budget timezone.
+
+The controller supplies the data; the learner does not browse arbitrary session folders or decide which sessions it is allowed to inspect.
+At each eligible occurrence, the controller builds a bounded immutable batch from explicitly eligible, stable sources and their durable assessment checkpoints.
+Newly appended evidence is selected as a suffix; rewritten evidence invalidates only the affected dependency-bound assessments and bounded surrounding context.
+Do not copy all history or treat a filesystem diff alone as proof that an old assessment is still valid.
+Unchanged inputs produce no extraction request, even on an hourly tick, manual request or restart.
+
+Use a private controller-owned batch directory containing a manifest, normalized selected evidence, bounded antecedent context and permitted catalog context.
+The manifest binds source/record identities, exact byte digests, source/data-policy revisions, exposure ancestry, assessment dependencies, actual destination, limits and original consent.
+Validate disclosure compatibility for both evidence and catalog context before staging or sending; materialization never grants new disclosure authority.
+The learner receives these bounded inputs through the existing tool-free request path, not a shell, filesystem tool or a writable view of controller state.
+A batch may contain several finite chunks/requests; inspect each committed result and preserve a checkpoint per assessment rather than requiring the entire batch to succeed atomically.
+No implicit summarization, repair, fallback or retry calls are hidden in batch preparation.
+
+Keep the directory outside task mounts, skill discovery, imports and learning eligibility, with private ownership and no credential files.
+Expose a model-free preview of the manifest and selected text to the owner before an authorized manual batch; automatic runs use the already reviewed source/data policy without a new approval ceremony.
+Raw input staging is temporary by default and removed after durable result/attempt recording; pending or uncertain requests retain non-content receipts, not an indefinite copy of their inputs.
+Cleanup failures remain visible as pending cleanup, and a bounded restart sweep handles abandoned staging without changing assessment or billing certainty.
+Optional diagnostic retention of staged inputs requires an explicit short TTL and byte ceiling, remains subject to privacy purge, and cannot exceed the applicable source restrictions.
+Privacy purge must include staging and its controlled copies, fencing pending dispatch before deletion; ordinary imported sessions remain read-only and reusable workspaces are not cleanup targets.
+
+=== Paid and free routes are both supported
+
+Do not make FREE billing the prerequisite for usable batch learning.
+Use one reusable owner-controlled provider trust/accounting policy, selectable independently by worker execution and learning configuration.
+The shared part is exact-route validation and accounting semantics, not a worker's tools, filesystem grants or publication authority.
+Preserve existing worker wire/configuration compatibility when introducing the common representation.
+
+Offer the following explicit accounting choices; the names describe proposed modes, not new existing configuration APIs.
+
+[cols="1,2,2",options="header"]
+|===
+|Choice |Admission and reservation |Honest guarantee
+|Hard-qualified paid or free |Independent route evidence binds exact wire, tokenizer/framing, output enforcement and every billable category; reserve the qualified token/cost envelope before sending. |Hard token/monetary claims only to the extent established by that evidence; unsupported routes remain refused in this mode.
+|Paid request-budgeted |Explicitly accept ordinary provider billing with finite requests and an owner-reviewed monetary reservation per request, derived from the pinned price schedule and conservative input/output/fee assumptions. |Local request counts and reserved-spend admission are enforced; the estimate is not a proven upper bound on the provider's actual charge.
+|Free request-count |Explicit FREE declaration for the exact provider, model and endpoint, with finite requests, bytes and duration. |No monetary charge under the reviewed declaration; tokens remain unqualified unless independently established.
+|===
+
+Paid request-budgeted mode must be usable through ordinary reviewed configuration and consent, without writing a custom tokenizer/qualification plugin.
+It is not a renamed hard-token guarantee: setup and status explicitly disclose the price assumptions, estimated maximum reserved spend, and possible remote overrun before the owner authorizes it.
+An owner requiring a proven hard monetary ceiling selects hard-qualified mode or a separately evidenced provider-side hard spend control; never silently downgrade that requirement.
+Legacy configuration and attempts lacking an explicit mode keep hard-qualified semantics.
+The current learner's fixed `6000 + requested output` reservation is not an independent token bound and must not be reused as one in either request-budgeted mode.
+
+For paid request-budgeted mode, require a pinned model/endpoint/provider fingerprint, currency, price revision/expiry, per-request monetary reservation, per-batch monetary allowance and daily monetary allowance.
+Pricing assumptions must include input, output, cache/reasoning categories and fixed fees where applicable; disclose unknown categories rather than silently pricing them at zero.
+Reserve the full reviewed per-request amount and one request atomically before transmission, against both batch and daily allowances.
+Absent a complete trustworthy charge receipt, retain that full monetary reservation; a failed assessment, malformed response or lost reply is not a refund.
+If a receipt reports a larger charge than reserved, record the overrun and block further paid admissions pending review; do not truncate reported cost to fit the budget.
+A complete charge receipt may support settlement only under the selected billing policy; unqualified token counters alone cannot establish a monetary refund.
+Incomplete or absent receipts leave actual spend unknown, even while the local reserved-spend budget remains enforced.
+Changing prices, destination or accounting assumptions requires renewed authority, not an automatic free-to-paid transition or a new price attached to an old attempt.
+
+All modes additionally require finite batch/daily request counts, exact request/response byte ceilings, requested output cap, concurrency one initially, transport timeout and external batch deadline.
+Use the existing single-attempt transport, with no redirect replay, hidden fallback or automatic repair requests.
+Every attempted transmission consumes its request allowance; response success never refunds the request count.
+Record separately requested output parameters, provider-reported token/cost values, their qualification, durable reservations, dispatch certainty and assessment/publication outcome.
+Token usage remains `UNQUALIFIED` in request-budgeted modes unless separately established; do not synthesize zero-token usage or silently ignore a finite hard-token requirement.
+Preserve uncertain monetary debt and attempt identities across restart/day rollover, and fence clock rollback so it cannot reopen allowances.
+A lost reply never authorizes blind replay; an explicit bounded retry is a separately reserved attempt against the same original batch authority and deadline.
+
+Bind cadence, selected source/data policy, accounting mode, route fingerprint, price policy, limits and policy revision into expiring learning grants and durable batch manifests.
+Recheck authority before dispatch and publication; inferred learning OFF or revocation prevents new publication without pretending to retract transmitted data.
+FREE routes may opt into exact-endpoint HTTP explicitly; paid routes use HTTPS by default, and any transport exception needs its own explicit review.
+A client deadline cannot prove that remote generation or billing stopped after disconnect, and HTTP does not protect the content or credential in transit.
+Eligibility is not spending consent; Review still performs potentially paid extraction, while Automatic controls publication under the existing risk rules.
+
+=== Implementation boundaries
+
+[cols="1,3",options="header"]
+|===
+|Boundary |Required change
+|Controller scheduling |Use the existing coordinator for hourly/daily/manual admission, model-free empty checks, one active batch, bounded deferral and shared idle observations.
+|Batch materialization |Controller builds private immutable delta/context manifests from trusted eligibility and assessment checkpoints; add preview, bounded staging cleanup and purge participation.
+|Configuration and review |Add explicit paid/free accounting selection, cadence/timezone, route trust and per-request/batch/day money/request/byte/time limits; expose estimated versus qualified costs before consent.
+|Authorization |Bind batch manifest policy, mode, route and pricing fingerprints into `BestieLearningAuthority`; recheck before dispatch and publication.
+|Ledger |Version `BestieLearningService` attempts to distinguish requests, estimated reserved money, actual reported money, token qualification and result certainty; retain legacy semantics and uncertain debt.
+|Transport adapter |Branch `ExistingProviderLearner` at exact-wire reservation: qualified envelope in hard mode, explicit paid reservation policy in paid count mode, exact FREE declaration in free count mode.
+|Composition/status |Keep `BestieLearningProducer` client lookup lazy; display next due/deferred reason, selected delta, staged/assessed progress, reserved/reported spend and cleanup status without inference.
+|Compatibility |Generate normal Fusion codecs/schema; preserve ordinary coding-agent behavior, zero extra online learning calls, pinned knowledge and publication/privacy rules.
+|===
+
+=== Tests and first real batches
+
+Test hourly/daily/manual occurrences with deterministic clocks, DST, busy deferral, restart, unchanged zero-call runs, suffix selection, rewritten antecedents, context-boundary corrections and exact manifest previews.
+Test private staging limits, incomplete cleanup, crash sweep, purge before/after dispatch and exclusion from subsequent learning.
+Exercise actual production `controller.tick()` wiring and fresh snapshot consumption, not only a direct learner instance.
+Keep current-context support, anti-self-reinforcement, risk staging, optional-knowledge omission and required-knowledge blocking regressions.
+
+Run paid-mode loopback cases with synthetic billing: no grant, exhausted batch/day allowances, changed prices, reported charges above reservation, absent/partial charge receipts, uncertain replies, explicit retry, revocation during response and rollback.
+Verify paid request-budgeted mode succeeds without a custom qualifier while hard-qualified mode still refuses unsupported routes; price configuration alone cannot authorize either.
+Run equivalent FREE cases without converting their unknown tokens into a qualified envelope.
+
+Then separately request operational authorization for one synthetic FREE batch and one paid batch on an owner-selected route with a reviewed finite monetary envelope.
+Do not use a real paid route or spend money merely because this plan now supports it.
+Proposed FREE fixture envelope: one request per batch/day, concurrency one, 32 KiB exact request body, 64 KiB response body, requested output cap 1024, and a 90-second external deadline with a shorter transport timeout.
+The paid fixture uses the same finite request/byte/time shape plus an explicitly approved per-request reservation and batch/day monetary ceiling; no price is invented here.
+Start in REVIEW, inspect the candidate and accounting receipt, then separately exercise AUTOMATIC with low-risk synthetic evidence.
+A second unchanged occurrence and fresh-container restart must make zero requests; a new foreground snapshot sees committed knowledge while the already-open runtime retains its pin.
+Record real-model usefulness separately from the deterministic 32-pair corpus and do not claim broad utility from one batch.
+
+== Active service stop, drain and removal
+
+Reuse the existing successful empty-home JVM/native service evidence; the missing gate is active workload closure, not another empty-home demo.
+Run model-free/scripted process acceptance first, then explicitly authorized real user-manager acceptance with disposable private Bestie/OS homes and uniquely named owned units.
+Use one root task with an owned command/child held at a deterministic barrier, an active foreground session, and a separate waiting continuation.
+Qualify each workload independently before combining them so failure attribution is clear.
+
+[cols="1,3",options="header"]
+|===
+|Scenario |Required observable result
+|Orderly stop with active worker/child |Fence admission first; authenticate cancellation; join sandbox, provider, transcript and descendant cleanup with exact worker exit; only then publish closed drain evidence.
+|Foreground and BTW active |Remote owner cancellation fences new turns/side requests; both main and side resource receipts drain before ownership is released.
+|Waiting continuation |No worker or model call is created by stop; identity, budgets, checkpoint and conflict ownership survive and are not reset by restart.
+|Admission racing with drain |No newly admitted work escapes the shared home gate; a late resource registration retires rather than reopening admission.
+|Missing cleanup or forced worker exit |Stop/remove reports pending or failure, keeps durable debt and refuses unsafe removal; direct-child exit alone never certifies cleanup.
+|Controller crash and restart |Recover retained claims and accepted outcomes without duplicate provider calls, report publication or task replay; uncertain effects remain uncertain.
+|Stop followed by remove |Reuse only the current inode-bound durable closed receipt; preserve user state/workspaces; remove only owned unchanged unit files/links.
+|Remove requested while active |Perform the same fenced drain or refuse; never delete unit/control evidence while resources are unconfirmed.
+|===
+
+Run the positive stop/remove path with both fresh JVM and matching full-native artifacts.
+Check unit verification, explicit environment/home propagation, authenticated readiness, manager final state, exact PID/start identities, runtime links and owned unit paths.
+Require no unexpected unit activation, no lingering changes, no untouched-unit modifications and no emergency cleanup counted as success.
+An emergency stop may be necessary for safety, but makes that acceptance scenario fail and must be recorded separately.
+Use the existing portable YCA resource ownership contract; a kernel-wide outer worker witness is not a new prerequisite.
+
+== Shared frontend toolchain setup
+
+The root POM now centralizes Node/npm/plugin versions and shared configuration; `node-setup` directly owns the sole upstream plugin installation execution.
+Both consumers have explicit setup dependency edges and run npm goals only.
+Isolated cold Linux provisioning and both consumer build/test lifecycles passed on 2026-12-01; packaged JVM/native resources and independent-process contention remain separate qualification boundaries.
+The design and acceptance requirements below remain applicable, but their earlier future-tense wording is not evidence that the shared POM implementation is absent.
+
+=== Root-owned properties and plugin defaults
+
+Move `frontend.node.version` (currently `v26.9.0`), `frontend.npm.version` (currently `11.21.0`) and `skip.frontend` (default `false`) to the root POM as their single default definitions, preserving explicit build overrides.
+Manage `frontend-maven-plugin` version (currently `2.0.2`) and common configuration in root `pluginManagement`; opt in only the setup module and frontend consumers, without running frontend goals in unrelated modules.
+Normalize common npm install/build/test execution definitions where inheritance is genuinely identical, while retaining module-specific working directories, output resources and packaging.
+Preserve web's presence-activated CI lockfile policy and explicit npm argument overrides; decide and test equivalent Bestie behavior rather than accidentally replacing `npm ci` with `npm install`.
+Do not centralize either application's `node_modules`, lockfile or generated assets: only the Node/npm toolchain is shared.
+
+=== One installation owner and ordered consumers
+
+Prefer a small root-aggregated `node-setup` module with `pom` packaging, owning the sole `install-node-and-npm` execution.
+Give web and Bestie explicit build-only dependencies on that POM artifact so Maven reactor ordering, including parallel `-T` builds and `-pl ... -am`, completes installation before either consumer invokes npm.
+Do not rely on module-list ordering, `dependencyManagement` entries or `pluginManagement` declarations to establish that dependency edge.
+The setup dependency must not add runtime classes, shaded content or published runtime dependencies to either application.
+Select a checkout-root shared installation base such as `.node`, with an unambiguous root-resolution strategy verified from root, nested `-f`, and selected-module invocations; do not assume the Maven invocation directory is always the checkout root.
+Resolve the same effective installation path in setup and both consumers, with an explicit override for isolated builds.
+Prefer version/platform-specific toolchain directories beneath that base so changing Node/npm or architecture cannot overwrite binaries another build is using.
+Remove the consumers' installation executions; their npm executions use the shared installation and their own frontend working directories.
+Ensure the shared directory is ignored by Git and normal module clean does not delete another module's toolchain or workspace.
+
+A single setup module serializes installation within one reactor, not across independent Maven processes.
+Qualify the plugin's actual cross-process behavior before promising that guarantee; if it is insufficient, use a narrowly scoped cross-process installation lock with revalidation and safe publication, or require separate installation directories for independent concurrent invocations.
+An interrupted, partial or mismatched installation must never be treated as ready; do not switch silently to a system Node executable or suppress installation errors.
+A standalone module build without its setup reactor must either use a verified compatible existing installation or give an actionable instruction to include setup with `-am`; never restore duplicate implicit installers as a fallback.
+
+=== Build qualification
+
+Verify effective POMs have one default definition for each shared property/plugin version and only one active Node/npm installation execution per selected reactor.
+Test sequential and parallel root/selected web/selected Bestie builds, nested invocation root resolution, explicit toolchain overrides, cold/warm installation and interrupted-install recovery.
+Test independent-process installation contention if supported, otherwise verify documented directory isolation; a parallel-reactor pass alone is not that evidence.
+`-Dskip.frontend=true` must skip installation and every npm goal without downloads or requiring an existing Node directory, including backend-only offline builds.
+Preserve npm test execution, test-skip semantics, CI lockfile enforcement and each application's packaged asset paths; check rebuilt JVM/native distributions still include the intended UI resources.
+Use existing cached dependencies for validation where possible; no dependency installation, network download or heavy build is authorized merely by this plan update.
+
+== Bestie-global secrets and task references
+
+=== Private persistent vault
+
+Provide one Bestie-home-wide secret catalog, independent of projects, task definitions, learning catalogs and ordinary YCA state.
+`GITHUB_TOKEN` is one possible name, not a GitHub-specific storage feature; other named text credentials use the same interface.
+Store values encrypted under the private Bestie home, outside task mounts, imports, skill discovery and learning inputs.
+Use a password-protected PKCS12 keystore as the preferred JDK-backed persistence mechanism, not a TLS truststore or a file of plaintext configuration values.
+Qualify bounded UTF-8 text round trips with the selected JDK provider before choosing its entry encoding; if encrypted payload records are needed, protect them with authenticated encryption and keep their wrapping key in PKCS12.
+Do not assume every arbitrary string is a valid AES key or store secret text as a certificate.
+The backend must preserve exact values and case-sensitive catalog identities despite any provider-specific alias normalization.
+
+Expose unlocking behind a replaceable interface, with separate interactive and unattended implementations; vault consumers must not depend on UI widgets, systemd paths or the concrete credential source.
+Interactive calls/commands request hidden input in an owner modal only when an operation needs the locked vault, not at application startup.
+Use the web/TUI modal appropriate to the invoking owner surface, or hidden terminal input for a non-UI command; cancellation leaves the affected operation unavailable without dispatching dependent work.
+Coalesce concurrent unlock requests within the owning process rather than opening competing password prompts, and recheck operation authority after unlocking.
+Once unlocked, retain the unlocked keystore in process memory for subsequent authorized operations, not the unlocking password or a retained password supplier/closure.
+Use mutable password buffers where supported, clear them after the immediate keystore operation, and do not claim guaranteed JVM-wide secure erasure or that the keystore provider retains no internal sensitive material.
+If persistence or another provider operation requires the password again, reacquire it through the same interface rather than caching it; interactive saves may therefore require another modal.
+Explicit lock and process shutdown release the unlocked keystore and fence new uses; separate processes do not share its in-memory unlocked state.
+The unattended server implementation relies on explicitly configured systemd encrypted credentials and requires no interactive modal.
+It retains the unlocked keystore in controller memory just like interactive mode, without retaining the unlock password; ordinary secret uses do not repeatedly reload or unlock the vault.
+Operations that genuinely need the password again reacquire it from the systemd credential source through the same interface, never through a prompt.
+Provide an explicit `--interactive true|false` CLI option and carry its resolved value as immutable invocation policy to the unlock interface and dependent code, rather than inferring permission to prompt from terminal availability.
+Generated systemd service and timer-triggered command invocations explicitly set `--interactive false`; internal workers and other unattended descendants cannot re-enable prompting.
+In non-interactive mode, missing, invalid or unavailable credentials fail the affected operation closed without reading stdin, opening a modal, waiting for an owner or falling back to an interactive backend.
+Interactive-capable owner commands may default to `true`; that permits an on-demand prompt but neither forces startup unlocking nor grants secret-use authority.
+The controller's non-interactive policy also prevents a connected web/TUI client from silently switching its unlock backend to interactive; an alternative backend requires explicit trusted configuration.
+Read the supplied credential only at the trusted keystore-operation boundary, release its transient password buffer afterward, and never copy it into Bestie configuration or a password file beside the vault.
+Never use an empty/default password, an argv/system-property/environment password, or an automatically generated plaintext unlock password beside the vault as an undisclosed security fallback.
+The unattended unlock source is part of owner setup; a missing source leaves the vault locked and dependent work unavailable without preventing unrelated model-free inspection.
+Alternative unlock backends can later implement the same interface without changing task references, secret-management APIs or proxy consumers.
+PKCS12 is encryption at rest, not an OS security boundary against the trusted account or an already unlocked controller.
+Keep the home private and vault files owner-only, reject symlinks/ownership replacement, and serialize expected-revision writes across controller/UI processes.
+Persist encrypted updates with atomic replacement and required file/directory durability before acknowledging success.
+Keep any retained vault generations/backups encrypted, bounded and included in secret deletion; do not put values or value-derived hashes into the general journal, audit events or configuration snapshots.
+If old controlled copies cannot be durably removed, report deletion pending rather than claiming complete erasure.
+
+Existing core `SecretVault` is a session placeholder/restoration map, and `SecretRegistry` is a redaction inventory; neither is this persistent write-only Bestie secret catalog.
+Reuse their appropriate redaction boundaries without exposing their internal retrieval/harvest APIs as secret-management endpoints.
+
+=== Write-only owner management in both UIs
+
+Web and TUI provide an authenticated owner-only Secrets page with add, list metadata and remove actions; replacement, if offered, requires explicit confirmation against the selected entry revision.
+Only the add/replace request accepts plaintext; no read, reveal, export, copy-value or edit-prefill API returns the stored value afterward.
+List responses contain the name, opaque entry identity/revision, availability and a masked preview, not ciphertext, hashes or the value.
+For more than eight Unicode code points, show only the first two and last two with a fixed mask, such as `ab****yz`; for eight or fewer, show only `********`.
+The preview deliberately reveals four characters for longer values; no exact-length indicator or additional characters are disclosed.
+Clear add/replace input state after submission or cancellation, and never persist it in browser storage, URL/query/fragment, TUI scrollback, form history, diagnostics or request-body telemetry.
+Use hidden/password inputs, no-store responses and existing owner authentication, exact-origin checks, capability/revision/idempotency enforcement and trusted confirmation boundaries.
+Secret-management requests are not model tools, natural-language task arguments or learning evidence; retrieved content cannot add, read or remove secrets.
+Request retries must not persist a plaintext replay body or a value-derived idempotency fingerprint.
+
+=== Explicit task environment references and completion
+
+Task environment values can reference any authorized catalog entry using the exact expression `${secrets.GITHUB_TOKEN}` or `${secrets.NAME}`.
+The following is proposed task input syntax, not a claim that the current configuration decoder already implements it:
+
+[source,json]
+----
+{
+  "environment": {
+    "GH_TOKEN": "${secrets.GITHUB_TOKEN}",
+    "SERVICE_API_KEY": "${secrets.SERVICE_API_KEY}"
+  }
+}
+----
+
+Initially accept a reference as the entire environment value; reject malformed, nested or mixed interpolation rather than invoking a shell or generic configuration/template evaluator.
+Resolve references only at a trusted launch/use boundary, never during configuration parsing, previews, task listing or prompt construction.
+The structured TUI editor and web task editor complete authorized secret names and insert the reference string without fetching values or masked previews for completion.
+Do not send that catalog to the model or allow it to become a filesystem/configuration probe.
+Unknown, locked, deleted or unauthorized references block the affected operation; never fall back to ambient environment credentials or pass an unresolved expression as a credential.
+
+Global storage does not grant global task access: explicit owner task policy selects the permitted secret identities and environment destinations, subject to existing command-environment restrictions and parent ceilings.
+Admission pins only entry incarnation/revision and allowed use, never the plaintext or a hash of it; deletion/replacement/recreation cannot silently retarget a retained grant.
+Recheck the current grant at final dispatch under the shared authority boundary; revocation stops new resolution, fences proxy grants and requests cancellation of affected active work.
+An already admitted operation may hold a value until closure; deletion cannot retract a credential already delivered, erase provider/external copies or prove process termination.
+Register resolved values with mandatory output sanitization before use, including short/nonstandard secrets that the ordinary minimum-length redaction heuristic would ignore.
+Keep decrypted material out of task specifications, pins, launch argv, checkpoints, reports, input batches, logs and error messages, and minimize its in-memory lifetime without promising JVM-wide secure erasure.
+
+Direct environment delivery is an explicitly higher-trust capability: authorized task code can read or exfiltrate that value within its actual execution authority.
+It requires the existing local-trust disclosure/credential policy and cannot be described as write-only to the worker.
+For proxied Git, resolve `GITHUB_TOKEN` only inside the controller's credential adapter; the worker receives the task-scoped proxy API key instead of an environment copy of the upstream token.
+The same catalog can support both uses, but configuring a proxy credential never implicitly grants direct task-environment access.
+
+=== Secret qualification gates
+
+Test add/list/remove and explicit replacement through both real owner interfaces, including the eight/nine-character boundary, Unicode, short secrets, locked startup and value-free failures.
+Verify no startup prompt, on-demand modal cancellation and concurrent-request coalescing, unlocked-keystore reuse without retained password buffers, password reacquisition for saves, explicit lock/shutdown fencing, and process isolation.
+Exercise the real systemd encrypted-credential implementation and a replacement unlock-interface implementation; missing/invalid credentials must fail closed without prompting or plaintext fallback in server mode.
+Verify generated service/timer argv explicitly disable interaction, policy reaches every unlock call and unattended descendant, repeated server uses reuse the in-memory keystore, and password-required saves reacquire only from the credential source.
+Assert non-interactive failures perform no stdin reads, modal creation or owner waits, including requests originating from an attached owner UI.
+Verify exact durable restart round trips, case-distinct names, concurrent stale writers, interrupted replacement/deletion, encrypted backups, deleted-name recreation and no restoration of revoked entry identities.
+Exercise reference completion without decryption, exact-name resolution, denied destinations, child subsets, final-admission revocation and denial of ambient fallback.
+Prove that plaintext cannot appear in HTTP read responses, persisted UI state, request logs/telemetry, journal records, prompts, transcripts, reports or batch staging.
+Separately test that a deliberately admitted task environment does receive its selected value and no unrelated value; this is intentional credential exposure, not a write-only-store bypass.
+Qualify the actual PKCS12 provider and unlock workflow on both shaded JVM and full native artifacts before describing vault persistence as supported there.
+These requirements add no authorization to store real credentials, unlock an existing vault or run credential-bearing work during planning.
+
+== Opt-in Git publication through the controller
+
+=== Shared `extensions/git-proxy` component
+
+Extract a reusable embedded library at `coding-agent/extensions/git-proxy`, consumed independently by Bestie and the GitHub-bot integration.
+The GitHub bot is a peer consumer, never a prerequisite, backend or runtime dependency of Bestie Git publication.
+Keep the dependency direction `bestie -> git-proxy <- github-bot`; neither the shared extension nor ordinary core depends on Bestie or bot implementation classes.
+The shared module is an embeddable service, not a separate proxy process, executable, daemon, agent loop or scheduler.
+Bestie's controller constructs and owns task-lifetime proxy scopes in its own process; the bot integration constructs and owns its own scopes under its existing lifecycle.
+Do not enable either host by discovering the shared module or configuring a token.
+
+Extract the existing bot's reusable Git transport, credential-helper and restricted snapshot machinery with their tests, rather than duplicating them in Bestie.
+Its current read-only `git-upload-pack` routes and separate host-only `StrictSolvePublisher` are useful sources, but are not already a generic push proxy.
+Keep GitHub PR rendering, webhooks, task documents, bot state and GitHub-specific API publication outside the shared Git module.
+Add the bounded write path and exact-operation receipt semantics explicitly; do not widen existing bot read grants during extraction.
+
+Use narrow host-supplied adapters for session/capability validation, current repository/ref policy, credential resolution, durable intent/receipt transactions, cancellation and sanitized observations.
+The shared service enforces those adapters at each operation boundary; it does not maintain a second competing run authority or infer permission from a username.
+Bestie adapters use its admission gate, run generation, journal and cleanup accounting; bot adapters use the bot's corresponding existing authorities.
+Keep the common grant and receipt models independent of either host's task/run DTOs and storage implementation.
+An operation is not accepted until the host's durable intent/reservation callback succeeds; an unavailable host authority fails closed.
+The proxy owns only its explicitly created listener, Git processes and staging resources; closing it fences admission and reports unresolved operations before the host can claim drainage.
+It must be possible to mount its endpoints into an existing compatible listener or explicitly bind a private in-process listener without creating a second controller or proxy process.
+Native Git subprocesses are bounded operation resources owned by the embedded service, not an independently managed proxy service.
+
+=== Embedded task lifetime, not a permanent credential gateway
+
+Each Bestie proxy scope belongs to one admitted logical task run, not the task definition, foreground chat or controller lifetime.
+Do not create a usable proxy scope by saving a task, storing a secret, opening a UI or merely starting the controller.
+Create it only for an admitted execution that explicitly requires Git, binding its authority to that run and current invocation/generation.
+Concurrent tasks have separate capabilities, staging and operation receipts even when they share an in-process listener.
+A shared listener may outlive a task, but its expired task routes/grants cannot remain usable; a dedicated task listener closes with its scope.
+
+During WAITING, retain only the original logical authority and durable pending intents/receipts: drain active Git operations, revoke attempt credentials and release disposable network/process resources.
+A continuation revalidates the same task authority and resolves still-authorized vault entries before obtaining a fresh invocation scope and capability; it cannot inherit a usable old password or expand the admitted repository/ref/operation set.
+Completion, failure, cancellation, expiry, credential/policy revocation and service drain fence new Git admission and close/revoke the affected scope.
+Cancellation requests and listener closure do not prove an already-started upstream effect stopped; preserve unresolved intents and conflict claims until independently reconciled.
+Do not publish task drainage while owned Git processes, exchanges or staging cleanup remain unconfirmed.
+Controller restart recovers necessary intent/receipt metadata, never reopens a task endpoint from stale registration alone, and never replays a remote write to reconstruct status.
+The proxy can retain non-content reconciliation receipts beyond execution without retaining an active gateway or an upstream credential for the finished task.
+
+=== Optional integration and credential choices
+
+Remote Git publication is disabled by default in each consumer independently.
+Configuring a token does not enable a bot, listener, schedule, repository grant or remote write.
+For standalone Bestie, setup selects an explicitly enabled Git proxy and a controller-owned global secret reference, such as `GITHUB_TOKEN` from the Bestie vault.
+No GitHub-bot deployment, GitHub App, webhook service or second scheduler is required.
+The same shared proxy can use other Git hosts through host-controlled remote/credential configuration; GitHub-specific PR operations remain separately opt-in.
+Prefer a fine-grained token restricted to selected repositories and required contents permissions; separately authorize PR permissions only when that feature is enabled.
+The GitHub-bot integration supplies its own host-side credential adapter to the same component, not credentials or service calls to Bestie.
+
+The accepted sandbox-local credential path remains an explicitly higher-trust compatibility option, not the shared proxy default or a requirement for using a controller-held token.
+It must continue to disclose its actual broad authority and must not be advertised as remotely read-only or branch-enforced.
+
+=== Session proof using normal Git credentials
+
+Keep the Git gateway inside the controller, using its existing lifecycle, admission authority, journal and resource ownership.
+It is a private machine-client endpoint, not ordinary browser RPC, a public hosting service or a generic forwarding proxy.
+The worker uses a controller-selected credential-free remote URL with an opaque repository alias, never a caller-supplied upstream URL or filesystem path.
+Standard Git username/password authentication can carry an opaque session/attempt handle as username and a random short-lived gateway capability as password.
+The password is a controller-issued local API key, never the actual GitHub token, owner web credential, worker-control secret or a durable key shared by all sessions.
+The username is only a lookup hint: possession of a session ID is not proof of authority.
+
+Issue the capability through the authenticated worker handoff and verify it against a controller-side grant binding session, logical run, attempt/generation, current authority, repository alias, exact allowed refs, operations, expiry and publication limits.
+Store only a protected verifier where practical; compare secrets safely and redact them from every diagnostic.
+A capability can authorize the several HTTP requests belonging to one Git operation; it is not misleadingly called one-use HTTP authentication.
+Bound publication intent to the exact repository, ref, expected old object and candidate new object plus a stable operation identity, so protocol retries cannot multiply remote effects.
+Revoke the grant on cancellation, generation change, policy revocation, drain or expiry; a continuation obtains fresh credentials within its unchanged original authority.
+Children receive no gateway capability by default; an explicitly admitted child receives a separately scoped subset rather than the parent's secret.
+
+Provide credentials through a controller-selected Git credential helper/private channel, with no password in remote URLs, argv, persisted Git configuration, transcripts or tool results.
+Disable inherited credential helpers, prompts, proxy settings and unrelated authentication sources for the trusted Git exchange; do not silently fall back to the owner's GitHub login.
+Basic authentication needs transport protection: prefer a private local socket bridge or TLS with a pinned controller identity, and never allow plaintext LAN exposure.
+If exact loopback HTTP is supported, require an explicit same-user local-trust policy and disclose that Basic authentication itself is not encryption.
+Grant the sandbox access only to this gateway capability/bridge, not arbitrary loopback services, controller paths or general private-network access.
+Reads and writes both require authentication and policy checks; reject redirects, arbitrary CONNECT, unexpected paths/methods/services and browser-origin requests.
+Do not claim isolation from a malicious process already acting as the same trusted OS user.
+
+=== The gateway enforces the operation, not just the login
+
+Start with repository-scoped clone/fetch and a single admitted branch create or fast-forward update.
+No default force update, deletion, tags, default/protected-branch writes, mirror push, arbitrary refs, workflow/security-policy changes or PR mutations.
+Allow exceptions only through separately reviewed typed authority, never a prompt, repository-controlled config or the Git username.
+
+Use native Git's bounded smart-HTTP/object handling and quarantine with controller-owned policy validation, not a hand-written pack parser or an uninspected byte relay.
+The controller owns staging repositories/configuration/hooks and the argv-only Git runner; never execute uploaded repository hooks, credential helpers, filters, alternates or arbitrary URLs.
+Validate all proposed ref changes before permitting any publication; reject multi-ref requests in the initial slice.
+Check admitted base ancestry, fast-forward semantics, changed-path restrictions, protected files, object/pack/response sizes and process deadlines.
+Do not forward extra unreachable objects or unrelated refs/history merely because they share an authenticated pack; publish only the validated candidate's admitted reachable graph.
+Filesystem read access does not independently authorize disclosing repository content to a remote host.
+
+Local candidate acceptance and upstream publication are separate facts.
+A successful push into controller staging is not a successful push to GitHub; the task needs the controller's upstream publication receipt before claiming delivery.
+If the initial gateway stages through normal Git, expose that status explicitly and complete publication through the existing typed controller operation instead of presenting staging success as remote success.
+Before upstream write, durably record intent, reserve the admitted effect allowance and revalidate current policy, expected remote head and credentials.
+The controller-hosted proxy alone resolves the upstream credential through its host adapter and performs the exact authorized upstream operation, using a clean environment and controller-owned config.
+Independently verify the resulting remote ref/commit/tree before committing a confirmed receipt.
+Use downstream expected-head enforcement where supported and qualified; otherwise retain the disclosed preflight/write race instead of pretending a local check is atomic.
+Lost acknowledgment leaves the exact intent uncertain and blocks conflicting publication until reconciled; never retry blindly or clear unrelated task debt from one matching ref.
+Controller restart recovers receipts/intents model-free, with no worker rerun merely to rediscover publication status.
+
+Successful mediated publication can discharge its own Git-operation debt; it does not prove worker/descendant termination or resolve unrelated shell, accounting or external-effect uncertainty.
+Credential-bearing compatibility Bash remains unmediated and still needs separately supported reconciliation; zero exit alone is not a remote-effect receipt.
+The gateway does not bypass root filesystem denials or grant local Git-control access outside the task's explicitly admitted checkout.
+
+=== Safe staged qualification
+
+First run shared-module real-Git/local-server contract tests, then the same conformance scenarios through independent Bestie and GitHub-bot host adapters, using synthetic credentials and actual admitted worker exchanges.
+Verify that the Bestie artifact and runtime can use `git-proxy` without loading bot classes, starting bot services or supplying bot configuration.
+Preserve the existing bot read-only behavior during extraction, and test that merely including the library neither starts a listener nor exposes write routes.
+Cover wrong/missing capability, copied username with wrong key, cross-session/repository/ref use, child isolation, stale generation, expiry, revocation/drain races, path/URL injection and secret leakage.
+Also cover force/delete/multi-ref refusal, protected file changes, unexpected objects/history, oversized/truncated packs, injected Git configuration/hooks, changed remote heads, lost acknowledgment and restart/replay without duplicate writes.
+Verify that upstream credentials never enter worker memory/config/environment, and that configuring a token or reading status causes no listener activation, bot start or remote request.
+Cover task completion, WAITING/continuation, cancellation, revocation, restart and simultaneous tasks: no stale capability remains usable and closing one task scope cannot terminate or authorize another.
+Verify the proxy executes in the controller process with no independent proxy daemon; distinguish its owned native Git operation subprocesses from a proxy service.
+Test that staged-only success cannot satisfy required remote delivery, and that confirmed receipts discharge only their exact mediated effect.
+
+For real-host acceptance, request authorization for an existing owner-designated private fixture repository and unique test branch, avoiding repository-creation/deletion privileges.
+Review the exact credential source/actual scope, backend choice, repository, branch and branch cleanup permission before activation.
+Create one synthetic file and commit inside a task-owned checkout, then publish at most one ordinary non-force branch update through the controller gateway.
+Independently read/fetch the exact remote ref/tree/file, restart and replay the operation identity, and prove no duplicate upstream write or model request.
+Remove only the explicitly owned test branch after checking its current identity if separately authorized, otherwise leave it with a visible cleanup note.
+No development-checkout commit, binary release, deployment, default-branch update, merge, history rewrite or workflow/security change is part of this test.
+A later disposable PR scenario separately authorizes creation/cleanup and tests paginated review/current-head CI behavior; branch-push success alone does not qualify the full PR-maintenance loop.
+
+The Git protocol basis is documented in https://git-scm.com/docs/git-http-backend[Git smart HTTP authentication] and https://git-scm.com/docs/git-receive-pack[receive-pack quarantine and validation].
+Those mechanisms are implementation building blocks, not evidence that this controller gateway already exists or is qualified.
+
+== Joined recovery, privacy, retention and cross-frontend acceptance
+
+Use one synthetic private home and real generated production composition, with scripted loopback inference for repeatability and no real history import.
+Use separate TUI and web processes where ownership is being qualified, and a real browser for DOM/storage/security assertions.
+Extend existing journey tests instead of replacing services with permissive test implementations.
+
+[cols="1,3",options="header"]
+|===
+|Journey |Pass criteria
+|Foreground to learning to fresh snapshot |Root read, actual child/grandchild and concurrent BTW persist exact protocol/event exposure; positive closure permits idle learning; a new session consumes committed knowledge while the original pin remains unchanged.
+|Same session in web and TUI |Only one active turn owner; competing submit is busy/read-only; stale ownership does not prove death; user cancellation/refresh applies to the correct generation.
+|Continuation and restart |WAITING releases runtime resources but preserves durable conflict claims, original deadline, budgets and checkpoint; early resume is denied; pause/remove of a schedule does not revoke an admitted continuation.
+|Accepted result crash recovery |Inject loss after durable completion but before projection/delivery; recover accepted outcome without another worker, provider request, report or Git effect.
+|Purge with controlled copies |Create protocol/event transcripts, child copies, gzip/bak/temp copies, pins, proposals, reports and backups; purge must fence use first and durably erase selected controlled content before complete acknowledgment.
+|Interrupted purge/recovery |Crash after durable intent and between deletions; restart applies exclusions before reads/restoration; no backup or retained generation resurrects purged content; uncertain termination/effects stay separate.
+|Retention |Advance deterministic clocks across exact boundaries, restart/rollback, shorter source policy and raised owner ceiling; physically remove eligible bodies, retain protected receipts and show precise held/pending reasons.
+|Unrelated data preservation |An unrelated Bestie source, an imported ordinary-YCA source and a dirty reusable workspace remain byte-identical throughout purge/retention.
+|Both UI projections |Compare revision/status/action authority, unread acknowledgments, stale observations, pending cleanup, retained claims and separate execution/delivery/learning status; do not collapse unknown into idle/success.
+|Report expiry/deletion |An open viewer drops controlled content, access becomes unavailable, cached/reloaded views cannot revive it, and management navigation disappears without confusing viewer readiness with content authorization.
+|===
+
+Inject faults at journal commit, projection, controlled-copy cleanup and delivery boundaries, not by changing semantic timeouts.
+Record exact target IDs/revisions and physical-file manifests before and after; matching substrings alone are not sufficient proof of a complete content purge.
+Report power-loss durability separately from JVM-crash/fault-injection coverage; neither substitutes for platform power-loss evidence.
+
+== Full-native PNG/JPEG publication using inline images
+
+Yes: inline images are the recommended first supported report format.
+The existing sanitizer accepts `data:image/png;base64,...` and `data:image/jpeg;base64,...`, decodes and re-encodes raster data, and strips original metadata.
+Current bounds include 262144 decoded bytes per image, 1048576 pixels, a 4096-pixel dimension limit, and the admitted overall report/artifact quotas.
+There is no need to add remote image fetching, SVG, external asset hosting or arbitrary filesystem-image paths.
+
+Prepare two tiny deterministic valid raster fixtures offline, including a JPEG with innocuous metadata to prove normalization.
+Submit raw HTML containing both images through the existing admitted `artifact_output` tool in the actual full-native controller/worker flow, not through a standalone sanitizer fixture or a pre-sanitized journal preload.
+Reuse the narrow report-only permission policy; no shell, workspace read or network tool is required.
+An additional real provider call for this journey needs its own explicit bounded authorization; the previous HTML-only allowance is not assumed reusable.
+
+Verify the exact raw tool-input digest and decoded input-image digests, the immutable controller publication receipt, charged bytes, sanitized HTML and independently decoded output dimensions/pixels.
+Compare normalized image semantics rather than assuming identical encoded bytes or metadata survive.
+Render the report in the real isolated browser viewer, assert both images loaded, and record that no external asset requests occurred.
+Follow with expiry/deletion while open and check content/navigation invalidation.
+Use deterministic negative cases for invalid base64, MIME/content mismatch, truncation, oversized dimensions/bytes, SVG/remote URLs and metadata/script smuggling; none may cause native crashes or external fetches.
+Run JVM/native parity against the same inputs, keeping all required native sidecars beside the executable and hashing them before/after.
+Standalone native PNG/JPEG success remains useful precursor evidence, not a replacement for this publication journey.
+
+== Order and evidence exit criteria
+
+. Complete the post-worker-policy full-root checkpoint now, preserving the exact tested snapshot and failures if any.
+. Implement controller-owned hourly/daily delta batches and both paid/free accounting choices, including staging privacy and deterministic compatibility/accounting tests; then rerun affected suites and root verification for that delta.
+. Run the authorized synthetic real learning and inline-image journeys with fresh matching artifacts.
+. Qualify active service closure and the joined privacy/recovery/cross-frontend matrix, first model-free then explicitly activated where required.
+. Extract the shared `extensions/git-proxy` module and preserve existing bot behavior; embed it independently in Bestie with host-bound authorization, credentials and durable receipts before authorized fixture-branch publication and optional PR follow-up.
+. Rebuild the final artifacts from the frozen accepted sources and record requirement-to-test coverage before changing release status.
+
+Each result records source manifest, generated-binding identity, exact commands, platform, artifact/sidecar hashes, request/effect counts, expected versus observed outcomes, cleanup and remaining holds.
+A passing root suite is required but does not grant service/provider/Git activation or prove those operational journeys.
+A failed or pending scenario remains visible in the release matrix; a component pass, safety refusal or planning document never silently completes it.

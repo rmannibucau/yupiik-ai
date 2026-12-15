@@ -1,0 +1,62 @@
+= Privacy purge implementation boundary
+
+== Controlled journal and report copies
+
+Owner forget and source-purge operations use stable request identities and expected journal revisions through `BestieKnowledgeManagementService`.
+The journal durably records exclusions before deleting selected blobs and dependent controlled backups; recovery applies those exclusions before exposing referenced content.
+Independent accounting, idempotency and safety receipts are not deletion targets.
+
+Forget preserves unrelated surviving knowledge in separate dependency-bound publications rather than copying the entire catalog into an untracked blob.
+Each survivor retains its own source lineage, so a later source purge also excludes its preservation copies and controlled backups without deleting unrelated survivors or body-free forget tombstones.
+
+Production management runs the report owner's recovery participant before its completion receipt.
+Report materialization takes a private cross-process writer fence before reading journal authority.
+Cleanup therefore waits for an earlier materializer, reads current exclusions, and durably removes the excluded HTML projection rather than allowing a late writer to restore it after acknowledgment.
+A failed participant leaves the durable operation pending; an identical retry reconciles controlled copies instead of repeating inference or external effects.
+
+== Bounded owned transcript cleanup
+
+Foreground evidence append and management purge share the private-home service exclusion around validation, exposure publication and transcript append.
+Before content exclusions, `BestieOwnedSessionPurge` records content-free registration and record-digest locators that survive restart and source-registry deletion.
+Each manifest is bounded to 1,024 registration locators and 4,096 record digests.
+Incomplete legacy locators and capacity exhaustion refuse completion rather than silently forgetting cleanup debt.
+
+The file-backed participant supports a bounded rewrite of closed, creation-proven Bestie foreground sessions and their creation-proven one-shot child transcripts.
+It verifies the original session-directory identity and closed ownership generation under the shared service exclusion before touching transcript copies.
+Child creation proof is published only by `BestieChildSessions`, after `SessionStore.create()` reserves a fresh generated directory and before the retained descriptor is returned to the runner.
+The proof joins the exact configured store-root digest, source ID, directory inode, trusted child-origin binding and original foreground generation; nested children retain that same root generation.
+Closing the child history fences further append, closes its retained descriptor, and only then publishes an independent, content-free closure receipt repeating that exact proof.
+Descriptor closure alone is insufficient: cleanup also requires the same creation-proven foreground generation to be positively resource-verified closed by the existing ownership/service-gate protocol.
+A resumed root generation, an active or uncertain root, an active child descriptor, missing or mismatched receipts, and legacy children without original proof remain pending.
+Neither source registration, the origin mapping alone, a generated-looking pathname nor a successful model response grants rewrite ownership.
+The session store serializes rewriting with appends and housekeeping, validates all selected records before replacement, and removes matching role/content digests from recognized JSONL, gzip, backup and temporary representations.
+Private replacement files are flushed before atomic replacement, and directory changes are synchronized before cleanup is acknowledged.
+Interrupted cleanup remains pending and can be retried after restart without restoring excluded records.
+
+This is not a general transcript eraser.
+Unsupported formats, ambiguous JSON, unsafe links, changed directory identity, exceeded bounds, incomplete locators and unproven closure refuse completion.
+Task, unproven child, unknown and imported-session copies remain pending rather than being treated as covered by the rewrite.
+Both management frontends receive `incomplete` when a participant cannot establish cleanup, even if canonical blobs and report projections have already been removed.
+Merely removing source eligibility metadata is not evidence that transcript bytes are gone.
+
+Historical imports remain read-only even when their registered root resembles a Bestie-owned directory.
+Source revocation without controlled-copy purge remains an independent authority operation and does not require unrelated pending privacy cleanup to finish.
+
+== Task boundary and parent integration
+
+No bootstrap or parent hook is needed for the child proof above: the existing discovered `BestieChildSessions` producer already reaches the real create/close boundaries.
+This does not backfill proof for existing children, children of task workers, or children whose original foreground generation was not creation-proven.
+
+Current `BestieWorkerSessionFactory.open` invents a `bestie-worker-*` runtime ID rather than reserving a generated session with `SessionStore.create()`.
+It does not register a `TASK` learning source or retain an original transcript-directory proof and positively verified resource-closure generation.
+`SessionRuntimeFactory.createTask` uses that supplied ID with the ordinary store; neither append-created files nor worker exit, scope close, cancellation or coordinator completion can substitute for those missing facts.
+Consequently task rewrite eligibility remains disabled, including for manually registered TASK sources at generated-looking paths.
+Enabling it requires an explicit parent-owned join at fresh store creation/source registration before runtime return, and a matching generation receipt only after positive verification of all task resources under the same service exclusion.
+There is no sound registration-only one-line hook in the current worker lifecycle; adding a synthetic closure callback would overstate the existing verifier.
+Those parent changes are outside this bounded implementation, not an implicit permission to rewrite legacy task files.
+
+== Limits of the claim
+
+These operations do not prove process or descendant termination, erase active model memory, remove provider logs, or retract exports and browser copies outside application control.
+The report viewer's controlled-content invalidation is separately qualified on headless Linux Firefox; this is not forensic disk, swap, power-loss or cross-platform erasure qualification.
+Product-wide privacy completion remains unqualified while task, unproven child, unknown and other unregistered-copy consumers are unsupported.

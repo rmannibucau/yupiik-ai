@@ -1,0 +1,184 @@
+= OpenTelemetry
+
+The coding agent can push session-centric traces, cumulative metrics and JUL logs to an OpenTelemetry Collector.
+Export is disabled by default and uses OTLP HTTP/JSON, not gRPC or HTTP/protobuf.
+The implementation uses Fusion events and the shared injected HTTP client; it does not require the OpenTelemetry SDK or Fusion tracing.
+HTTP server instrumentation and the GitHub/Slack bot distributions are outside this integration's scope.
+
+== Enable export
+
+Use trusted environment variables, system properties or the global configuration file, not a repository's `.yca/configuration.json`.
+The configuration root is `otel`, not `yca.opentelemetry`.
+A repository must not enable export, redirect its destination or replace its credentials.
+
+[source,shell]
+----
+export OTEL_SDK_DISABLED=false
+export OTEL_SERVICE_NAME=yupiik-coding-agent
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+export OTEL_EXPORTER_OTLP_COMPRESSION=gzip
+----
+
+With only `OTEL_SDK_DISABLED=false`, the default destination is `http://localhost:4318` and compression is `gzip`.
+Set compression to `none` to disable it.
+A common endpoint retains its path prefix and appends `/v1/traces`, `/v1/metrics` or `/v1/logs`.
+A signal-specific endpoint is used unchanged, including its path.
+Use TLS and trusted Collector authentication headers for a remote endpoint.
+Never put credentials into project configuration or task launch arguments.
+
+[source,shell]
+----
+export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=development,service.namespace=yupiik
+export OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20example
+# Overrides the common endpoint only for logs:
+export OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=https://collector.example.invalid/tenant/v1/logs
+----
+
+Headers are comma-separated, percent-encoded `key=value` pairs.
+Resource attributes use the standard comma-separated `key=value` form.
+Only explicitly supported configuration is implemented; this is not a drop-in implementation of every SDK environment variable.
+Unsupported protocols are rejected rather than silently interpreted as HTTP/JSON.
+
+[cols="2,1,3",options="header"]
+|===
+|Setting (environment form) |Default |Purpose
+|`OTEL_SDK_DISABLED` |`true` |Explicit opt-in; endpoints alone do not enable export.
+|`OTEL_EXPORTER_OTLP_ENDPOINT` |`http://localhost:4318` |Common base URL.
+|`OTEL_EXPORTER_OTLP_PROTOCOL` |`http/json` |Only the JSON HTTP transport is implemented.
+|`OTEL_EXPORTER_OTLP_COMPRESSION` |`gzip` |`gzip` or `none`.
+|`OTEL_EXPORTER_OTLP_HEADERS` |empty |Collector authentication headers, never included in diagnostic messages.
+|`OTEL_EXPORTER_OTLP_TIMEOUT` |`10000` |Export timeout in milliseconds.
+|`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` |inherit |Exact signal URLs.
+|`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS` |inherit |Signal headers override common headers.
+|`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` |inherit |Only `http/json` is supported, including signal overrides.
+|`OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION`, `OTEL_EXPORTER_OTLP_LOGS_COMPRESSION` |inherit |Signal compression: `gzip` or `none`.
+|`OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT` |inherit |Signal export timeouts in milliseconds.
+|`OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, `OTEL_BSP_EXPORT_TIMEOUT` |`5000`, `2048`, `512`, `30000` |Trace processor settings, durations in milliseconds.
+|`OTEL_BLRP_SCHEDULE_DELAY`, `OTEL_BLRP_MAX_QUEUE_SIZE`, `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`, `OTEL_BLRP_EXPORT_TIMEOUT` |`1000`, `2048`, `512`, `30000` |Log processor settings, durations in milliseconds.
+|`OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_METRIC_EXPORT_TIMEOUT` |`60000`, `30000` |Metric snapshot interval and export timeout in milliseconds.
+|===
+
+YCA-specific transport bounds are under `otel.exporter.otlp.yca.*`, not a separate configuration root.
+These include `queue.items`, `queue.bytes`, `max.payload.bytes`, `max.inflight`, `max.attempts`, `export.deadline`, `retry.initial.delay`, `retry.max.delay` and `close.timeout`.
+Transport admission includes queued, retrying and in-flight envelopes; an overflow is dropped rather than blocking an agent operation.
+See xref:observability-events.adoc[event coverage and accounting authorities] before interpreting the measurements.
+
+== Collector
+
+The following local validation configuration uses the `otel/opentelemetry-collector-contrib:0.123.0` image.
+Pin and maintain the Collector version according to your deployment policy.
+The debug exporter is suitable for development only: replace it with authenticated, access-controlled storage for production.
+There is no filelog or journald reader requirement and no log offset/checkpoint file.
+
+[source,yaml]
+----
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 128
+    spike_limit_mib: 32
+  batch:
+    timeout: 1s
+exporters:
+  debug:
+    verbosity: detailed
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+----
+
+[source,shell]
+----
+docker run --rm --name yca-otel \
+  --memory=256m --cpus=1 \
+  -p 127.0.0.1:4318:4318 \
+  -v "$PWD/collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+  otel/opentelemetry-collector-contrib:0.123.0
+----
+
+Do not expose an unauthenticated receiver on a public interface.
+Configure backend retention, Collector queue limits, TLS and authentication separately from the agent.
+Purging a local session does not delete data already exported to an external backend.
+
+== Accounting and dashboards
+
+Session and turn identifiers belong in trace/log attributes, not metric dimensions.
+A resumed session keeps its correlation identity but must not become a single unbounded trace.
+Build dashboards around logical requests versus actual provider attempts, reported tokens versus estimates/unavailable usage, operation durations and failures.
+Do not count UI usage refreshes, parent summaries of child usage or reserved budget as additional consumed tokens.
+Cumulative metrics reset when the exporter instance restarts; use their start timestamps and backend rate/reset handling.
+Sampled traces and aggregate metrics are not an exact per-session historical billing ledger.
+
+Useful starting instruments include `yca.turns`, `yca.turn.duration`, `yca.provider.requests`, `yca.provider.attempts`, `yca.provider.duration`, `yca.provider.waits`, `yca.llm.requests`, `yca.llm.tokens`, `yca.tools`, `yca.tool.duration` and `yca.compactions`.
+Token counters distinguish their token category and usage quality; cache/reasoning fields must not be added blindly to totals because providers can report them as subsets.
+`yca.provider.requested.wait` is a histogram of requested delays, not a claim about actual elapsed waiting.
+`yca.provider.wait.duration` records measured admission/throttle/retry waiting, while `yca.provider.first.output.duration` records the first output delta when observed; unavailable measurements are omitted, not reported as zero.
+Use `yca.sessions.created`, `yca.sessions.opened` and `yca.sessions.closed` as different lifecycle facts rather than treating runtime detachment as session deletion or task completion.
+
+== Bestie workers
+
+The Bestie owner exports committed run transitions, budget observations and delivery outcomes through the same integration.
+Workers do not inherit exporter endpoints, headers, resource attributes or credentials, and their exporter remains disabled.
+A separate private observation socket accepts a closed scalar protocol only after authenticating the admitted worker's ticket and process identity.
+It does not add operations to the lease, cancellation or budget-control protocol.
+
+Observation packets are capped at 1 KiB, sender and owner queues at 256 items each, and connection counts, rates, lineage and drain deadlines are bounded.
+Offers do not wait for IPC or queue capacity; overload and forced termination can lose observations without delaying execution controls.
+The owner reconstructs allowlisted session, turn, provider and MAIN-usage facts; it does not replay arbitrary worker events or hooks.
+Worker logs forward severity metadata only, never the message, parameters, logger/source names or throwable.
+Provider/model labels from this bridge are the owner constant `worker`, not worker-supplied configuration labels.
+
+Authenticated root-session boundaries associate worker turn/provider spans and unambiguous logs with the owner's run trace.
+Session identities are namespaced by run/attempt/generation and hashed before export; the association is bounded, expires and is removed at scope close.
+Ordinary in-process foreground turns retain independent trace roots rather than acquiring an ambient session-wide trace.
+Child-worker lineage and child observation forwarding are not supported by this bridge.
+Scope closure is not proof that every descendant or backend workload has terminated, and observation loss must not be interpreted as success.
+
+== Validation
+
+Focused protocol/observer tests use loopback HTTP servers and synthetic domain facts; they do not contact a model provider.
+An additional opt-in test sends valid gzipped JSON for all three signals to a real running Collector:
+
+[source,shell]
+----
+mvn -pl coding-agent/core -am test \
+  -Dtest=OpenTelemetryCollectorTest \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dyca.test.otel.collector=http://127.0.0.1:4318
+----
+
+Inspect the Collector output for `yca-collector-qualification`, `yca.qualification.turn`, the qualification metric instruments and the correlated log record.
+This qualifies wire ingestion, not a full model-backed session or a native-image build.
+The worker protocol/authentication and control-starvation tests use synthetic workload facts; they do not qualify provider billing, worker resource accounting or native-image execution.
+
+== Logging and lifecycle
+
+The integration installs its own JUL handler on the normal Fusion `Start` event and detaches it on `Stop`.
+Existing handlers and logger thresholds remain in place; it does not redirect protocol or answer stdout.
+Logs before `Start` or after `Stop` are intentionally not captured.
+Logging messages may contain application data even when known credentials are redacted; review the logs you permit and backend access/retention before enabling export.
+Do not configure a second Collector path for the same logs unless duplicate delivery is intentional.
+
+Exports use bounded, asynchronous queues and finite retry deadlines.
+Transient network failures and HTTP 429/502/503/504 can be retried with backoff and jitter; permanent failures and partial-success responses are not replayed.
+Shutdown makes a finite best-effort flush before releasing the integration's own resources; the borrowed HTTP client is not closed by the exporter.
+No custom shutdown hook or uncaught-exception handler is installed.
+There is no durable spool: queue overflow, long Collector outages, process crashes, SIGKILL and power loss can lose telemetry.
+Monitor Collector refusals, exporter drops and backend ingestion rather than assuming that an enabled exporter guarantees delivery.

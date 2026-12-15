@@ -1,0 +1,204 @@
+= Custom tasks with Bestie
+
+Bestie's foreground conversation is for interactive work; a saved task is a reusable definition for background work owned by the controller.
+You can create and review tasks in the management UI, or ask the assistant to prepare one and confirm it interactively.
+Saving, admitting a run, executing it and reading its result are separate steps.
+
+Tasks can also use explicitly admitted xref:../features/custom-tools.adoc[custom executable tools] when the owner enables controller-side custom-tool execution.
+
+Workspace enrichment is off by default and is pinned to the task revision.
+In a trusted task definition, set `enrichment.structuralCodeGraph` to `true` and add `code_resolve` to `restrictions.tools` to enable on-demand Java symbol lookup.
+Set `enrichment.mavenRepositoryKnowledge` to `true` and add `maven_knowledge_content` to `restrictions.tools` to read pre-generated sidecars under the workspace's `.m2/repository` for literal direct dependencies in its `pom.xml`.
+The assigned agent and execution policy must also allow the selected tools.
+Neither tool calls a model, writes an index to the project, reads project `.yca` configuration, or changes Bestie's canonical knowledge.
+The Maven tool neither resolves dependencies nor falls back to the operator's home repository.
+Definitions and credentials remain on the controller; policy, agent and task tool ceilings still apply.
+
+WARNING: Product-wide production qualification remains blocked as described in xref:release-matrix.adoc[the release matrix].
+This guide describes the implemented workflow, not permission to activate a service, spend money or publish to a remote repository.
+
+== Create a task in the management UI
+
+. Open Tasks in the paired management browser, or enter `/management tasks` in `bestie tui`.
+. Use New task or SAVE to create a definition with a stable task ID, instructions, an execution policy and finite budgets.
+. Use the structured fields for the task definition, or use Advanced JSON for fields not shown in the form.
+. Review the exact proposed input before confirming the save.
+. After a confirmed save, choose Open saved task to read the definition back from the connected owner.
+. Select RUN only when ready, review its concrete inputs and confirm that separate action.
+. Inspect Runs for state and progress, Inbox for delivered outcomes, and Reports for available report artifacts.
+
+A SAVE does not start a worker or enable an automation.
+Configured reference suggestions do not grant permissions or guarantee that a worker can run with those settings.
+In Web Management, create a missing agent, project, or execution policy from its task field, or create a missing data policy from a knowledge provider exception.
+Use Configuration to manage those definitions directly.
+In the TUI, open `/management configuration` for guided owner setup, or create a missing agent, project, or execution policy from the corresponding task picker.
+An in-context save leaves the parent draft open and does not save it.
+In Web Management, review the confirmed child and explicitly rebase the draft before selecting it.
+In the TUI, the confirmed child save updates the parent draft's revision without saving the parent.
+An unrelated concurrent change makes the draft stale rather than silently overwriting that change.
+Use Knowledge > Remember knowledge or Import knowledge to add content under an existing data policy; use Configuration to set up that policy, not to add knowledge content.
+If the exact saved identity cannot be read back, check the connected owner and profile before trying to create it again.
+RUN requests admission through the existing coordinator; the controller must be running to execute admitted work.
+An admitted or waiting run is not a successful result.
+The explicit `bestie serve` entry owns the controller loop; `bestie management` starts only the management listener.
+Do not start a second controller for the same home to make a pending run advance.
+
+In Automations, calendar shortcuts only fill the draft: use a future instant for a one-shot, the current UTC instant as an interval anchor, or the current wall time in the selected timezone for a daily schedule.
+Automations can use an existing saved task with its declared inputs, an inline task, a reminder, or a learning action.
+Use the saved-task picker to find an existing task or create one with separate save consent.
+For new timezone values, the UI suggests its local timezone without overwriting existing or inherited settings.
+
+== Ask the assistant to create a task
+
+An owner can opt the foreground conversation into the `bestie_tasks` tool in its execution settings:
+
+[source,json]
+----
+{
+  "bestie": {
+    "execution": {
+      "foregroundMode": "BUILD",
+      "foregroundTools": ["bestie_tasks"]
+    }
+  }
+}
+----
+
+This is a partial overlay fragment, not a complete installation or provider configuration.
+Lists replace rather than merge: retain any other tools you intend to allow when editing `foregroundTools`.
+The default remains no foreground tools, and a live conversation does not acquire new capabilities merely because settings were edited; reopen it after reviewing the change.
+The task tool is not available in PLAN mode or to child agents.
+
+For example, ask:
+
+[quote]
+Prepare a task that audits the tests in my configured project, writes a summary report, and makes no remote changes.
+Use the existing workspace and execution policy, show me the definition, and ask before saving or running anything.
+
+After configuring a private home, scratch directory and permitted provider route, the single-turn entry is:
+
+[source,shell]
+----
+java -Dyca.bestie.home=/absolute/private/bestie-home \
+     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
+     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar \
+     bestie cli --project OWNER_PROJECT --working-dir /absolute/project \
+     --provider CONFIGURED_PROVIDER --model EXACT_MODEL --send true \
+     --prompt 'Prepare my test-audit task; show its definition and ask before saving. Do not run it yet.'
+----
+
+Replace every placeholder with an already reviewed local setting; sending the prompt is a real foreground model request, not a setup check.
+Use the full-screen `bestie tui` for an ongoing conversation, or resume the displayed session through `bestie cli --resume SESSION_ID` with another explicitly sent prompt and the required project/provider options.
+Interactive input must remain available for confirmation questions.
+
+The assistant can read current task definitions and run, inbox and report projections through `bestie_tasks`.
+It uses the same management adapters as the UI, not a second scheduler or agent engine.
+It can request SAVE, RUN and run cancellation; each requires its own interactive Confirm answer showing the exact target, revisions, request ID and input.
+A model argument, an ordinary tool-permission approval or an earlier confirmation is not that answer.
+Cancel, unavailable interactive feedback, revoked capability and cancelled turns must not dispatch the management mutation.
+The paired browser conversation polls for the active turn's task-confirmation challenge and displays the full prompt with explicit Confirm and Cancel controls.
+Each challenge belongs to the capability that submitted the turn, expires after two minutes, and accepts only one answer.
+Answer acceptance means that the answer was consumed, not that SAVE or RUN completed; wait for the turn's management receipt before assuming success.
+Closing or replacing the turn stops polling, and unavailable or expired challenges must not authorize a mutation.
+General tool-permission approvals remain unavailable through this channel.
+
+Task definitions still require the configured workspace, route, knowledge and budget policies.
+The assistant cannot invent an execution policy, grant itself credentials, increase spending limits or bypass failed admission.
+Saving a definition and running it are two separate confirmations, so you can save a useful task without starting it.
+
+[#github-pr-report]
+== Example: a private GitHub pull request report
+
+Create a task that reads open pull requests from GitHub and publishes one private Bestie report without changing anything on GitHub.
+Use the same owner-reviewed collector in either strategy below; only the launch and credential binding differ.
+Assume `/srv/bestie/pr-report/collect-prs` is an installed executable that reads `GH_TOKEN`, honors the sandbox HTTPS proxy, and emits one xref:../features/custom-tools.adoc#_simple_json_response[`simple-json` response].
+The paths and model below are placeholders; the fragments complement an existing Bestie installation.
+
+=== Shared setup
+
+. Save a dedicated GitHub token in Bestie Secrets as `GITHUB_PR_REPORT_TOKEN`, with read-only pull request access to the repositories you intend to cover.
+. Use `/srv/bestie/pr-report` as the task workspace under the selected project, and keep the collector and its dependencies read-only to the task.
+. Use a Linux sandbox with no inherited or literal command environment values and no workspace writes.
+Allow `api.github.com:443` both in the execution policy's sandbox network ceiling and in the task's `restrictions.network.allowedDomains`.
+. Choose an authorized model route and finite budgets, and enable private task reports.
+Allow `artifact_output` and the chosen collector capability in the agent, execution policy, and task.
+Select `github-pr-read` in the task's `restrictions.credentials` and allow that same reference in the execution policy's `credentials`.
+
+Add this entry to the owner's `bestie.credentialReferences` map:
+
+[source,json]
+----
+{
+  "github-pr-read": {
+    "revision": "r1",
+    "configurationKey": "${secrets.GITHUB_PR_REPORT_TOKEN}",
+    "environment": "GH_TOKEN",
+    "trustMode": "local-trust",
+    "enabled": true,
+    "allowOutputDisclosure": true,
+    "allowedModelRefs": ["$provider/model"],
+    "exactArgv": ["/srv/bestie/pr-report/collect-prs"]
+  }
+}
+----
+
+The command receives the full token, so review its code and output and restrict the token at GitHub.
+The network allowlist is separate from authentication and does not limit the token to particular repositories or API methods.
+
+=== Strategy A: call a named custom tool, without `bash`
+
+Prefer this for a recurring report with a single reviewed collector and a fixed interface.
+Set `bestie.customTools.enabled` to `true`, add `custom:github_pr_collect_readonly` to the trusted `sandbox.trustedIntegrations`, and allow the tool in owner permissions.
+Add this entry to `tools.custom` in the trusted runtime configuration:
+
+[source,json]
+----
+{
+  "name": "github_pr_collect_readonly",
+  "description": "Read open GitHub pull requests for the private report.",
+  "jsonSchema": "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+  "binary": "/srv/bestie/pr-report/collect-prs",
+  "args": [],
+  "directory": "/srv/bestie/pr-report",
+  "enabled": true,
+  "readonly": true,
+  "outputProtocol": "simple-json"
+}
+----
+
+Select `github_pr_collect_readonly` and `artifact_output` for the `BUILD` task, not `bash` or any other custom executable.
+This credentialed path also requires `BUILD` in the trusted runtime, no repository-control capability, and no Unix socket bridges.
+The real executable must be inside the workspace, and `exactArgv` must equal the configured binary followed by its literal `args`.
+Leave the custom tool's environment inheritance and literal values empty: the controller binds `GH_TOKEN` to the sandboxed collector process, not to the worker or the model.
+Use a Bestie build that supports controller-bound custom-tool credentials and restart the controller through its supported lifecycle after changing the trusted custom-tool configuration.
+
+=== Strategy B: run the same collector with sandboxed `bash`, without a custom tool
+
+Do not add a `tools.custom` entry or `custom:` trust entry for this task.
+Instead, select `bash` and `artifact_output` in the agent, execution policy, and task, and make sure ordinary command permissions allow the configured invocation.
+Tell the task to request `/srv/bestie/pr-report/collect-prs` from its workspace, exactly as configured, without shell syntax, extra arguments, or a pipeline.
+With `exactArgv`, Bestie starts the matching vector directly and delivers the selected credential only to that sandboxed command, not to the worker process or the model.
+Do not combine this exact credential and a selected custom executable in a `bash`-capable task.
+
+=== Run and read the report
+
+In both strategies, ask the task to call the collector once, treat its output as data, and publish one private report through `artifact_output`.
+Report which pull requests were verified, explain any incomplete coverage without claiming a complete inventory, and list pull requests on confirmed archived base repositories separately without suggesting actions.
+A sandbox and a credential do not execute a command by themselves: select one of the two execution capabilities.
+Save the task, run it manually once, then inspect Runs and Reports before considering an automation.
+For credential rotation and security details, see xref:worker-credentials.adoc[worker credential references].
+
+== Follow a run without replaying it
+
+Ask the assistant to inspect the exact run ID, or use Runs and Activity directly.
+Read-only inspection does not construct a worker or call its provider.
+Use the run's returned identity for subsequent inspection rather than treating its task ID as a new run request.
+Review Inbox and Reports after completion; a report is an artifact, not proof that every effect or cleanup succeeded.
+
+On a timeout or unknown command response, inspect the existing request/run receipt before issuing another command.
+Keep the original request ID and arguments; changing them is a new request and can cause duplicate work.
+Waiting and resume retain the logical run's original deadline, attempt ceiling and cumulative budget.
+Cancellation requests do not by themselves prove that a worker or its owned resources have stopped.
+
+For configuration and provider setup, continue with xref:onboarding.adoc[onboarding] and xref:free-provider-policy.adoc[explicit free-provider policies].
+For task execution details, see xref:coordinator.adoc[the coordinator].

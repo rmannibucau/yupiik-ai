@@ -1,0 +1,70 @@
+= Task monetary reservations
+
+Task admission may include an explicit `bestie.execution.money` configuration alongside the existing `dailyLimits` request/token policy.
+The monetary policy is a reviewed upper price envelope, not spending consent, a tokenizer guarantee, a provider billing contract, or proof of successful external effects.
+Never infer a zero price from missing settings.
+
+An owner can set `bestie.providerOverrides.<provider-id>.enforceCostBudget` to `false` to skip Bestie's monetary reservation for that provider on admitted worker and learning routes.
+For learning with a paid request policy, this preserves the route, request-size, and batch-time restrictions but drops the price expiry and monetary reservation at review time.
+It does not declare the provider free, satisfy the separate free-route contract, change provider billing, or qualify an otherwise unsupported route.
+Other applicable request, token, consent, and execution controls remain in effect.
+Background requests can use the configured YCA dialect and owner dynamic-header templates, including `exec`, independently of the cost override and without automatic fallback or authentication replay.
+For `AUTO`, Bestie infers the dialect from the pinned endpoint or defaults to Completions if the endpoint does not identify a dialect.
+For these routes, reported usage counts toward the worker's cumulative token targets or the learner's 5M input and 1M output batch targets; missing usage is unknown, not zero.
+A response may cross a token target and is still processed, but another request cannot be reserved after the target is reached.
+
+The policy contains `currency`, `maxRunMicros`, `maxDailyMicros`, and a `routes` map keyed by the exact `$provider/model` reference.
+An explicitly configured USD worker policy defaults to $10 per run and $25 per day across worker runs; it still needs an exact reviewed price and execution consent.
+Each route requires the actual provider configuration fingerprint, a nonnegative `maximumMicrosPerToken`, an explicit `validUntil` instant, and an opaque `qualification` identity.
+The provider fingerprint binds account, endpoint and configuration; reassigning a provider alias does not preserve the qualification.
+The configured price must conservatively cover all billable categories admitted by the independently qualified transport.
+A configured price does not itself qualify cache, reasoning, framing, hidden input or retries.
+
+== Admission and dispatch
+
+The production admission adapter resolves price settings from trusted owner configuration and pins the selected monetary envelope in the immutable run specification.
+The coordinator pins it in the existing journal-backed `RunBudgetLedger` before the first invocation dispatch.
+Workers cannot submit prices or replace an admitted envelope.
+Current policy is checked on revalidation; changing or removing the original route qualification cannot widen an existing run.
+
+The existing atomic provider reservation enforces request/token limits and, when monetary policy is pinned, both the cumulative logical-run and cross-run daily monetary ceilings.
+The charge is the conservative maximum price multiplied by the bounded input plus output reservation, using checked integer arithmetic.
+Continuations and retries retain the same logical-run accounting.
+Overflow, expired qualification, unpriced history and conflicting currency or daily ceilings block new dispatch rather than falling back to unpriced execution.
+
+Workers using hard token accounting additionally require a trusted `WorkerRouteQualification` against the exact encoded request before accounting reservation or transmission.
+Configured context windows and output limits are ceilings, not evidence of the request's billable input, server framing, hidden context, output enforcement or complete billing categories.
+The qualification must independently bind the literal model, API, endpoint and effective provider configuration, and its input/output bounds must fit the admitted envelope.
+The callback cannot probe a provider or execute a helper; unknown or expired evidence refuses dispatch.
+Generic routes and legacy budget constructors have no implicit qualification, and the byte-only `reserve` entry point is rejected.
+The detached request bytes supplied for qualification cannot alter the payload that will be sent.
+
+Unknown usage retains its complete reservation across restart, day rollover and clock rollback.
+A trusted complete usage settlement can release unused token and corresponding upper-price reservation, but cannot refund the request count or settle twice with different values.
+Refund also requires the attempt's route qualification to establish that the reported usage counters account for the entire bill; otherwise even plausible counters retain the maximum debt.
+Settled usage belongs to its original accounting day; unresolved or undated usage remains conservatively charged.
+The persisted accounting-day high-water mark prevents rolling the clock backward to reopen an allowance.
+
+Usage receipts are bound to the authenticated worker attempt as well as the logical root run.
+A receipt arriving on its existing authenticated control connection may settle a known reservation after lease/invocation expiry, execution-policy revocation, or a home admission fence.
+This receipt-only acknowledgment carries no execution lease, does not change the run status, does not release conflict claims, and cannot authorize another request or tool call.
+Unknown operations, substituted processes or generations, altered receipts, and receipts outside the reserved envelope are rejected without refund.
+A disconnected worker does not gain a new connection or replay authority through this path; its uncertain usage remains reserved until supported reconciliation.
+
+== Compatibility and qualification boundary
+
+Historical token-only ledger records remain readable and are not silently assigned invented prices.
+If monetary enforcement encounters historical dispatches without qualified price envelopes, new affected reservations require reconciliation.
+A logical-run price envelope cannot be replaced, and the current implementation pins one home-wide currency and daily monetary ceiling immutably.
+Changing those home-wide values requires an explicit supported policy migration; editing configuration alone does not bypass the existing journal authority.
+
+Configurations without monetary settings retain the earlier token-only behavior, which is not a qualified monetary spending guarantee.
+No task or learner is activated by configuring these fields or reading their state.
+Actual provider token/framing/billing qualification and explicit activation authority remain separate requirements.
+Real learning transmission remains fail-closed where its independent transport qualification is unavailable.
+
+== Verification
+
+Model-free ledger fixtures exercise concurrent cross-run reservations, exact ceilings, settlement replay, uncertain debt across restart and days, clock rollback, immutable policies, historical compatibility and arithmetic overflow.
+Configuration and pin codec fixtures exercise exact route/account fingerprints, expiry, invalid or missing prices, and immutable round trips.
+These tests do not contact a model or establish real-provider billing behavior.

@@ -1,0 +1,44 @@
+= Observability event coverage
+
+This inventory records why the OpenTelemetry integration reuses or supplements domain events.
+Domain publication does not depend on whether telemetry is enabled.
+Observers select safe scalar fields; exporting an entire event or its hook payload is forbidden.
+
+[cols="2,2,2,3",options="header"]
+|===
+|Measurement |Existing contract |Authoritative producer |Decision / missing information
+|Runtime attachment/detachment |`SessionStartedEvent`, `SessionEndedEvent` |`SessionRuntimeFactory`, `SessionRuntime` |Reuse runtime facts, not session-completion semantics; persisted session creation/resumption is a separate fact.
+|Frontend registration |`ShellRegistered`, `ShellUnregistered` |`ShellRegistry` |Reuse as registration, never infer session creation from a new frontend.
+|Turn completion/display |`TurnDone`, `TurnCancelled`, `TurnMetrics` |Agent turn execution |Reuse measured totals; add explicit invocation identity/start/terminal outcome where existing display contracts cannot distinguish early exits and failures.
+|Successful main logical-call usage |`LlmRequestCompleted` |`ModelRoundProcessor` |Single authority for main usage; do not also sum provider completion or `UsageUpdated`.
+|Provider requests |`OutboundLlmRequest`, `InboundLlmResponse`, `Pause` |Chat client/provider pipeline |Security payloads and free-text reasons cannot be exported wholesale; content-free logical-request observations supply correlation, actual attempts, measured waits and auxiliary usage.
+|Tool elapsed time |`ToolTimingEvent` |`ToolCallExecution` |Reuse timing/outcome only; omit arguments, results, paths and diagnostic contents.
+|Compaction lifecycle |`CompactionPass` |Agent compaction boundaries |Reuse operation identity/status; omit summaries and raw errors.
+|Child activity |Existing subagent lifecycle events |`SubagentRunner`, registry/delivery |Reuse bounded status and opaque lineage; parent summaries are not another token-consumption source.
+|Permission/security decisions |Existing permission/security events |`PermissionService` and security boundaries |Do not create another permission authority; observability must not change policy or export request contents.
+|Bestie run state |Durable coordinator run records |`BestieCoordinator` |Emit content-free observations after successful commits; do not infer verified workload closure from direct process exit.
+|Bestie budgets |Reservations and settlements |`RunBudgetLedger`, `WorkerDispatchBudget` |Reserved, settled and uncertain amounts remain distinct from provider consumption.
+|Bestie delivery |Durable inbox receipt |Delivery service |Delivery outcome is distinct from execution outcome and never replays provider work.
+|Bestie worker observations |Closed authenticated scalar packets |Registered worker and owner-side observation receiver |Reconstruct only root-session, turn, provider and MAIN-usage facts; forward log severity metadata only, with bounded queues and no control authority.
+|===
+
+Provider-reported usage, estimates and unavailable usage have different meanings.
+A missing usage report is not a measured zero.
+Request/attempt metrics measure activity rather than claiming provider billing authority.
+Session IDs must not become high-cardinality metric labels.
+
+The integration's worker observation coverage must be evaluated separately from the in-process event bus: Fusion events do not cross JVM boundaries by themselves.
+A child process must not receive export credentials just to make telemetry work.
+
+== Current boundaries
+
+The first implementation distinguishes in-process observations from durable accounting and cross-process evidence.
+Owner-side Bestie run transitions, budget commits and delivery attempts are observable without sending exporter configuration to a worker.
+Worker scope-closure correlation is not proof that every descendant or backend workload has terminated.
+The private worker observation bridge explicitly authenticates an admitted worker and bounds packet size, queues, rates, lineage, connections and drain time; the owner's Fusion event bus alone is not a transport.
+It never receives exporter credentials and does not forward arbitrary events, hook payloads, log bodies or child observations.
+Root worker turn/provider spans and unambiguous metadata logs join the owning run trace through a bounded session association that is removed at scope close.
+Provider/model dimensions from the bridge are fixed owner labels, not arbitrary worker strings.
+Turn/provider packets must carry their source timestamp; missing, stale or excessively future timestamps are rejected rather than replaced with owner receipt time.
+Reported provider usage is not a billing receipt, and requested retry delay is not measured elapsed wait time.
+Do not label either as exact unless the source event explicitly carries the measured fact.

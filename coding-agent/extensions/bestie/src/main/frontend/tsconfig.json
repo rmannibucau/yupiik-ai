@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "lib": ["ES2023", "DOM", "DOM.Iterable"], "module": "ESNext",
+    "moduleResolution": "Bundler", "resolveJsonModule": true, "jsx": "react-jsx", "strict": true, "skipLibCheck": true,
+    "esModuleInterop": true, "allowSyntheticDefaultImports": true, "noEmit": true,
+    "baseUrl": ".", "paths": { "@shared/*": ["../../../../../web/src/main/frontend/src/*"] }
+  },
+  "include": ["src", "*.config.ts"]
+}

@@ -1,0 +1,247 @@
+= Bounded live operations evidence - 2026-11-29
+
+== Native empty-home follow-up after signal-status repair
+
+One subsequent native-only journey passed production install, runtime-only linking, start, authenticated nondegraded readiness, empty-home stop/drain and owned removal.
+It used the actual full ELF at `/tmp/bestie-native-final-3_ybvhf_/source/coding-agent/extensions/bestie/target/bestie`, SHA-256 `3a0b2416477c80dea597df2ec9fc992bd92ee8f828061cc653bbdcd3807729fa`, with its original adjacent native-library sidecars.
+The generated unit contained `SuccessExitStatus=143`; production stop left the manager inactive without an emergency stop.
+The complete record is `/tmp/yca-work/bestie-native-current-service.Tz7o5X/evidence.log`, including exact argv, installed unit, authenticated status and final manager observations.
+Final cleanup independently reported `LoadState=not-found`, `ActiveState=inactive`, empty `FragmentPath`, `MainPID=0` and an absent runtime link.
+Private fixtures were removed, and the executable plus all eight sidecars remained hash-identical.
+No timer, persistent enablement, lingering change, provider request or repository operation occurred.
+
+The native build and ten JVM/native model-free command smokes are recorded in `/tmp/bestie-native-final-3_ybvhf_/evidence/RESULTS.md`.
+That packaging lane explicitly skipped tests and Spotless after retaining its initial formatting failure; it is not a green verification build.
+Its snapshot predates the later three-file worker control-plane preflight optimization, so this service result is tied to the identified artifact rather than the latest complete tree.
+The earlier native exit-143 failure at `/tmp/yca-work/bestie-native-empty-service.7wdkeW/RESULTS.md` remains failed evidence; the corrected renderer is not retroactively attributed to that older executable.
+This follow-up qualifies only the empty-home service lifecycle, not active worker/descendant drainage, native provider/report execution or full A-F acceptance.
+The generated unit pins the private Bestie home and explicit base configuration, but does not propagate the invoking CLI's private OS/ordinary-home settings; that additional isolation property remains unqualified.
+
+== Latest executed follow-up
+
+This section supersedes the historical attempt and preparation results below, without deleting their failure evidence.
+The fresh JVM distribution was built from the isolated source tree with generated Fusion wiring and freshly verified frontend assets.
+Its SHA-256 is `782a3237c3832983d5187639ed8b6f4d27b5580cd09f90a9327ca284f7d05872`.
+The scoped packaging verification passed 82 Java tests, including 28 durable closed-fence regressions, five directive/native-status rendering cases, real-process service-control tests and the corrected web listener lifecycle tests.
+This is not the full reactor gate: the separate 1,570-test Bestie run retained one failure, eight errors and one skip.
+
+Actual production install, coordinator start, authenticated nondegraded readiness, empty-home admission fencing/drain, stop and owned removal succeeded against the real user manager.
+The renderer now emits scalar working-directory paths correctly and recognizes the JVM's SIGTERM exit code 143 for controller manager status only.
+The client can reuse an unchanged durable closed-fence receipt after the controller stops, while retaining the exclusive gate, fresh worker/foreground closure checks and replacement/revocation fences.
+Neither the success exit code nor an unavailable socket is termination evidence.
+The successful service record is `/tmp/yca-work/bestie-live-corrected.ZASk61/evidence.log`.
+Final state was `LoadState=not-found`, `ActiveState=inactive`, empty `FragmentPath`, `MainPID=0` and no runtime link; private fixtures were removed.
+No persistent enablement, timer activation or preexisting unit was changed.
+This empty-home exercise does not qualify service removal with active workers or uncertain descendants.
+
+One subsequent real foreground turn used the existing configured `yupiik` endpoint/authentication and literal model `qwen3.8-27b`.
+The isolated validation explicitly selected the completions protocol on that unchanged literal completion endpoint, retained only reviewed sampling/thinking options, capped configured output at 256 tokens, disabled retries/continuations, and exposed no tools or children.
+It did not modify global configuration or install a worker/learner route qualifier.
+The production CLI exited zero and its controlled transcript contained one user record, one assistant record equal to `OK`, and zero tool records/calls.
+Evidence is `/tmp/bestie-foreground-once._sgxjc3q/{execution.json,foreground-summary.json,cleanup.txt}`.
+The directly owned JVM exited and its private credential projection, transcript, scratch and copied artifact were deleted.
+The physical provider-request count and billing semantics were not independently measured; a successful turn does not qualify exact billing bounds or learned utility.
+
+Earlier setup failures are retained, not counted as successful turns: ordinary/Bestie home collision, runtime-link versus target identity, the pre-fix JVM stop/removal behavior, strict rejection of unsupported validation options, and a foreground configuration-key startup rejection.
+Model-free configuration diagnostics identified `foregroundMode` missing from the merger whitelist despite its typed configuration field.
+That separate source fix passed 50 configuration tests and its old-whitelist negative control; it postdates the JVM artifact above.
+The live conversation used the existing default PLAN ceiling with no tools rather than claiming that this newer field fix was in that artifact.
+Fixture-only corrections also separated JVM temporary storage from Bestie scratch and used Bestie's actual constrained session-storage home.
+All created units/links and private operational fixtures were cleaned, including the earlier inactive link requiring ownership-checked manual cleanup.
+
+GitHub account authentication and fixture absence were established, but the credential still lacks `delete_repo`.
+No repository was created, no authorization scope was expanded and no remote publication workflow passed.
+Independent worker/learner transport, token/framing and complete-billing qualification remains unavailable for generic routes.
+
+== Initial scope and outcome
+
+This is opt-in Linux operational evidence, not full production acceptance or a provider-route qualification.
+The authorized scope was the configured `yupiik` provider, the current Linux user service manager, and only the disposable GitHub repository `rmannibucau/bestie-1-test`.
+No production source, configuration defaults, dependency declarations or commits were changed by this validation.
+No Maven reactor, dependency installation or source build was run.
+
+[cols="1,3",options="header"]
+|===
+|Check |Observed result
+|Authenticated GitHub connectivity |`gh api user --jq .login` returned `rmannibucau`.
+|Disposable repository absence |Authenticated repository lookup returned HTTP 404 before and after validation.
+|Repository cleanup prerequisite |The active OAuth scopes do not contain `delete_repo`; repository creation was deliberately not attempted.
+|User manager connectivity |The existing systemd user manager was reachable.
+|Preexisting Bestie service |`bestie.service` was not found; its fragment path was empty and candidate unit paths were absent.
+|Real production service installation |Attempted through the packaged `bestie service install --apply true`; failed at real `systemd-analyze --user verify` before installation/activation.
+|Service control/drain/removal |Not qualified: verification prevented activation, so no successful start, authenticated readiness, drain or removal is claimed.
+|Provider calls |Zero requests, zero output tokens; no historical/project content was transmitted.
+|Route activation |None; no synthetic qualifier or consent bypass was installed.
+|===
+
+== Artifact selection
+
+The shared `coding-agent/extensions/bestie/target` had no packaged Bestie JAR.
+The shared YCA fat JAR does not contain Bestie commands and was not treated as a Bestie distribution.
+An existing isolated artifact was used only for the model-free, empty-home service installation attempt:
+
+[source,text]
+----
+/tmp/bestie-integrated-current.SKZaPx/coding-agent/extensions/bestie/target-jq-c6/target/coding-agent-bestie-1.0.0-SNAPSHOT-fatjar.jar
+SHA-256 b4d73eb1b6197e7aeae724455f0fee6159237c826a5a571a027783f79f11273d
+----
+
+That artifact predates current source changes in service observation, closure receipts and accounting.
+It is not evidence that the current source distribution passes acceptance.
+The selected service renderer source was unchanged between the isolated source tree and the current tree at inspection; the failing `WorkingDirectory` construction is present in current source too.
+The live Java executable resolved to Java 25.0.4 and the installed verifier reported systemd 261.3.
+
+== Concrete service blocker
+
+The production renderer emits a quoted path for `WorkingDirectory`, including ordinary paths without whitespace:
+
+[source,text]
+----
+WorkingDirectory="/tmp/yca-work/bestie-live-service.amBHhM/home"
+----
+
+The real verifier returned exit code 1:
+
+[source,text]
+----
+WorkingDirectory= path is not absolute: "/tmp/yca-work/bestie-live-service.amBHhM/home"
+bestie.service: Unit configuration has fatal error, unit will not be started.
+Unit bestie.service has a bad unit file setting.
+----
+
+The `WorkingDirectory` parser consumes its raw value, expands unit specifiers and validates an absolute path; it does not perform the word-unquoting used for `ExecStart` or `Environment`.
+See https://github.com/systemd/systemd/blob/main/src/core/load-fragment.c[the official systemd parser, `config_parse_working_directory`], queried through Context7.
+The relevant parent-owned production location is `ServiceInstaller.generate`, which currently applies `quote(home.toString(), false)` to both coordinator and optional learning-service working directories.
+A directive-specific path rendering fix must preserve percent-specifier safety and correct whitespace/quote/backslash semantics rather than removing all escaping indiscriminately.
+No generated unit was hand-edited to manufacture a passing installation result.
+
+== Executed validation and cleanup
+
+The bounded operational script is retained at `/tmp/yca-work/bestie-live-service-20261129.sh`.
+Its shell syntax check passed.
+Its real service attempt ran from `2026-11-29T14:01:22Z` to `2026-11-29T14:01:26Z` and returned exit code 1.
+The log is `/tmp/yca-work/bestie-live-service.amBHhM/evidence.log`.
+It used a new private home, unit directory, copied fat JAR and empty synthetic base/overlay configuration under the same newly created root.
+It did not load the global provider configuration into the service, select a task, enable automation or authorize learning.
+CLI invocations were bounded by 35-second timeouts; the production service command runner retained its own bounded subprocess handling.
+
+Installation failed before any runtime link, enablement or activation.
+The cleanup handler attempted the production remove command, which correctly refused because no service was installed; this is not counted as a successful remove test.
+The isolated home, unit metadata, copied JAR and synthetic base configuration were removed; only nonsecret logs were retained.
+The final and independently repeated manager observations were:
+
+[source,text]
+----
+LoadState=not-found
+ActiveState=inactive
+FragmentPath=
+MainPID=0
+runtime_link_absent=true
+----
+
+No preexisting repository or service unit was deleted or overwritten.
+No GitHub repository, branch, commit or pull request was created.
+No user-manager defaults, persistent enablement or lingering setting was changed.
+
+A dependency-free Java acceptance reproducer was added at `.validation/bestie-live-20261129/ServiceRendererSystemdAcceptance.java`.
+It invokes the actual `ServiceInstaller` from a supplied built artifact, sends its generated unit to the installed `systemd-analyze --user verify`, and removes its own temporary fixtures in `finally`.
+It does not install or activate a dummy service.
+The reproducer was executed with the artifact above and failed with exit code 1 on the same parser error, including a path with spaces, a percent sign, a dollar sign and a quote.
+Its log is `/tmp/yca-work/bestie-renderer-acceptance-20261129.log`.
+Run it again after the parent supplies a rebuilt artifact:
+
+[source,shell]
+----
+java --class-path /absolute/current-bestie-fatjar.jar .validation/bestie-live-20261129/ServiceRendererSystemdAcceptance.java
+----
+
+== Provider and Git acceptance prerequisites
+
+A narrow configuration projection located the configured `yupiik` provider in the provider array and its selected model `qwen3.8-27b`.
+No API key, header value, full global configuration or endpoint was printed or copied into this evidence.
+No provider request was needed to establish the admission blocker.
+
+`WorkerRouteQualification` requires trusted, independently validated bounds for the exact serialized request, pinned provider/endpoint/headers/billing route, literal model/API, tokenizer/server framing, hidden context, every billable category and server-enforced output cap.
+Current worker composition supplies no default qualifier, passes null when the qualifier registry is empty and rejects an ambiguous registry.
+The learning composition separately requires exactly one `LearningRouteQualification` before provider lookup/dispatch.
+Owner consent, configured prices/context windows, a successful tiny response, or a usage counter cannot establish those guarantees.
+Those independent contracts remain necessary before a real Bestie task or learning route may be enabled.
+
+The GitHub probe establishes authenticated account/API connectivity and repository absence only.
+It is not a local-remote Git fixture, sandbox credential-confinement test, expected-head publication test or Bestie PR workflow acceptance.
+https://cli.github.com/manual/gh_repo_delete[The official GitHub CLI documentation], queried through Context7, requires the `delete_repo` scope for deletion.
+Do not create this fixture until a suitable cleanup-capable credential is available; do not silently refresh or broaden account authorization.
+A future creation must recheck account identity and repository absence, record the newly created repository identity, and delete only that proven creation even if subsequent validation fails.
+
+== Exact parent prerequisites and next acceptance
+
+The parent must fix directive-specific working-directory rendering and package a current Bestie distribution with generated Fusion metadata and current dependency closure.
+The expected JVM artifact is `coding-agent/extensions/bestie/target/coding-agent-bestie-1.0.0-SNAPSHOT-fatjar.jar`, with the configured Fusion `CliLauncher` main class and Bestie module/service commands included.
+This validation did not run or request a competing reactor build.
+The parser reproducer must pass against that artifact before repeating real install/control/drain/remove acceptance in an isolated home.
+A native executable is not required for the JVM service lane and remains a separate acceptance target.
+
+After the renderer/build prerequisite, the next bounded model-free run should exercise production install, actual coordinator start, authenticated readiness, persistent admission fencing, stop/drain, reopening and owned removal with final manager/filesystem cleanup proof.
+It must not substitute systemd active state for controller readiness or an empty-home stop for real worker-descendant drainage.
+Enablement/logout persistence, active worker cancellation, descendant closure, failure recovery and native execution remain untested here.
+The existing default concurrency of 8, maximum of 16 and deadline settings were not changed; their execution semantics were not qualified by this empty-home attempt.
+Real provider/Git task acceptance additionally needs the independent route guarantee, cleanup-capable GitHub authorization and the applicable credential/effect confinement boundaries.
+
+== Corrected fresh-build follow-up preparation
+
+This section supersedes the earlier next-step instructions where they concern the renderer fix and foreground conversation prerequisites, but does not change the historical results above.
+The parent reports that the scalar `WorkingDirectory` rendering fix and four real-systemd cases passed.
+The designated fresh Bestie lane is `/tmp/bestie-full-validation-20261129.axWhct/run-bestie.py`, building the isolated source tree `/tmp/yca-root-reactor-20261129T140035Z/source`.
+At the follow-up's initial readiness check, `/tmp/bestie-full-validation-20261129.axWhct/bestie.exit` contained `1`, not a successful build result.
+Consequently this follow-up performed preparation and offline script checks only: zero service mutations, zero foreground CLI invocations and zero live provider calls.
+It did not poll or sleep for an artifact, start another build, install dependencies, change authorization scopes, create a repository or commit changes.
+
+The corrected entry script replaces `/tmp/yca-work/bestie-live-service-20261129.sh` and uses `/tmp/yca-work/bestie-live-qualification-20261129.py` as private validation support.
+It accepts no artifact override and is pinned to the fresh lane's `coding-agent/extensions/bestie/target/coding-agent-bestie-1.0.0-SNAPSHOT-fatjar.jar`.
+Its gate requires exit zero, Maven success evidence, unchanged before/after source manifests matching the isolated source tree, a packaged artifact timestamp inside the successful build interval and the required Bestie classes.
+It hashes the artifact, refuses the old c6 hash recorded above, and verifies the copied JAR against that hash before installation.
+No fresh artifact hash or successful live journey is claimed by this preparation-only follow-up.
+
+The service phase uses a private empty base configuration and separate home/unit directory, the actual production installer and lifecycle commands, and an explicit user runtime directory plus user-bus address in both direct and production subprocess configuration.
+It refuses a preexisting loaded unit, unit fragment, runtime link, or Bestie unit/link found in either the running manager's authoritative search paths or the client's search paths.
+It never hand-edits a generated unit, creates a dummy service, enables persistence or overwrites an existing unit.
+After installation it exposes only that production unit through a runtime-only link, starts it, requires authenticated nondegraded readiness, explicitly stops/drains it and invokes production removal.
+It requires final `not-found`, `inactive`, empty fragment and zero main PID observations plus absent runtime link before proceeding to foreground.
+This empty-home stop is not evidence of active-worker or descendant drainage, and this revised script does not claim a reopen/restart test.
+
+The cleanup trap covers partial installation/linking, ordinary errors, interrupt and bounded termination.
+It removes only its proven runtime link and isolated state, rechecks manager-fragment ownership before destructive lifecycle cleanup, and retains service fixtures with an explicit failure if physical shutdown cannot be confirmed.
+An emergency manager stop of a proven owned fragment is cleanup only and never counts as successful Bestie drainage.
+Logs remain under the script's printed `/tmp/yca-work/bestie-live-corrected.*` evidence root with private permissions.
+Direct subprocesses have a 33-second TERM bound and 2-second forced-reap allowance; the complete journey has a 480-second bound and at most 180 additional seconds for cleanup.
+Production deadlines are unchanged.
+
+Only after successful service cleanup does the script privately select the existing global provider entry whose exact identity is `yupiik` and configured default literal model is `qwen3.8-27b`.
+It copies route/authentication/API/context fields without printing their values or the full configuration, does not infer a permissive API from `AUTO`, and refuses unreviewed provider payload overrides that could defeat the output cap.
+The isolated conversation reduces the provider output budget to at most 256 tokens, disables retries/continuations/compaction, permits one iteration, and exposes no tools, subagents, hooks, project history or existing knowledge.
+It uses a new empty workspace, isolated OS/storage/Bestie homes and scratch directory, with an ordinary trusted foreground-source/data-policy setup restricted to that workspace and exact route.
+Learning publication remains off; no learning approval, monetary qualification, worker qualifier or learner qualifier is installed.
+It then permits at most one production `bestie cli --send true` invocation with the benign prompt `Reply with exactly OK. Do not use tools.`
+A persistent claim at `/tmp/yca-work/bestie-foreground-one-send-20261129.claim` prevents accidental repeated sends by reruns, including after an admission failure; do not remove that claim to retry without renewed authorization.
+
+Foreground conversation does not require `WorkerRouteQualification`.
+The worker and learner hard-billing gates discussed above remain independent and must not be bypassed.
+If the production foreground admission rejects the selected route, the script retains the allowlisted actual admission reason and reports zero calls for that pre-dispatch rejection rather than substituting a qualifier or permissive shim.
+Arbitrary foreground stdout/stderr and private transcripts are not printed or retained after cleanup; a non-content summary records recognized admission reasons and transcript role/tool/expected-answer counters.
+Absent a recognized pre-dispatch rejection, the summary labels the physical provider-call count unverified rather than inferring billing or transport guarantees from CLI exit or an assistant response.
+Unexpected failures therefore need inspection, not automatic retries or a claim of full provider qualification.
+
+The helper's eight offline tests passed, covering failed/unfinished build refusal, private projection, literal route matching, API/dynamic-auth preservation, output/single-attempt limits, unsafe payload refusal, existing-link refusal and secret-free admission summaries.
+The shell syntax check passed.
+The tests create no service units and make no network calls.
+The test script is `/tmp/yca-work/bestie-live-qualification-20261129-test.py`, and the check log is `/tmp/yca-work/bestie-live-preparation-checks-20261129.log`.
+
+After the parent has repaired and successfully rerun the designated fresh build, invoke the prepared script once:
+
+[source,shell]
+----
+bash /tmp/yca-work/bestie-live-service-20261129.sh
+----
+
+If the gate is still missing, failed or stale, the script immediately refuses without waiting or touching systemd or the provider.
+The disposable GitHub repository `bestie-1-test` remains forbidden to create until the parent separately obtains cleanup permission.

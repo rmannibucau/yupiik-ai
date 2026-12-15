@@ -1,0 +1,96 @@
+= Single-attempt task transport boundary
+
+`ChatClient.forTask(TaskDispatchBudget)` uses `SingleAttemptTaskTransport` for its ordinary task POST on both JVM and native runtimes.
+Bestie uses the shared provider dialect independently of monetary policy; JSON and SSE are decoded only after a bounded response is buffered.
+OpenCode Free is the exception to the socket implementation: it uses the dedicated OpenCode TLS client with a bounded body, after the same exact-wire reservation.
+It does not send through the JDK HTTP client, even though the derived client still owns a JDK delegate for its existing lifecycle.
+No `jdk.httpclient.*` startup property or `org.graalvm.nativeimage.imagecode` marker establishes this transport guarantee.
+The transport consumes a single-use capability before connecting, calls socket connect once, and has no reconnect, address failover, redirect, authentication challenge, retry-after, repair or replay path.
+The HTTP request head and exact pinned body are written once on that connection.
+A failed connection can send zero requests; a successful exchange sends one request.
+TCP packet retransmission is not a second application request.
+
+WARNING: This is at-most-one application send per reserved operation, not exactly-once delivery, provider execution or billing.
+A lost reply or partial write remains ambiguous and retains the reservation.
+A later explicitly authorized operation requires its own durable reservation.
+
+== Supported boundary
+
+The socket transport accepts exact HTTP(S) endpoints without user-info, query or fragment, an ASCII/percent-encoded path, finalized ASCII headers, a buffered POST and an explicit bounded socket timeout.
+It uses a direct socket without an ambient proxy, connection pool, cookies or authenticator.
+HTTPS uses the default TLS trust configuration and mandatory HTTPS endpoint identification before writing the HTTP request.
+There is no plaintext downgrade on TLS failure.
+Transport-owned framing headers cannot be overridden by provider headers.
+The final authenticated request is pinned and shape-checked before reservation, and the exact body remains the one independently passed to `reserveWire`.
+
+Responses must have either a single Content-Length or bounded chunked framing, and no content encoding other than identity.
+Response headers are limited to 32 KiB and the buffered body to 8 MiB.
+Duplicate headers, ambiguous framing, chunk extensions or trailers, interim responses, and compressed, truncated, oversized or close-delimited responses fail closed without another send or reservation release.
+These intentionally restrictive limits are not a claim that arbitrary OpenAI-compatible provider responses are supported.
+Socket connect/read timeouts are not a hard overall DNS/write/task deadline or a complete native resource bound.
+Cancellation is checked before connection, before the HTTP write and after response receipt; this is not an independently scheduled cancellation mechanism for every blocking operation.
+
+== Qualification remains mandatory
+
+`TaskTransportQualification.endpointRejectionReason(URI)` is a transport shape preflight, not a route authorization or a token estimator.
+`TaskTransportQualification.requireSupported(HttpRequest)` checks the final request before reservation and is also enforced inside the single-use transport.
+Neither method qualifies a provider, model, credential, tokenizer, billable framing, output cap, price, consent or settlement report.
+Hard-accounting task and learning routes still require independent exact-route qualification over the pinned body and provider configuration.
+No production provider route is qualified by this change.
+No byte-to-token conversion or guessed token accounting is introduced.
+Missing, invalid or ambiguous usage still retains the existing reservation.
+
+The learner's native blanket transport rejection is removed because its derived task client now uses this no-replay transport.
+Its legacy JVM startup-flag guard is intentionally retained in this narrow change.
+The default learner still rejects for lack of exact tokenizer/framing and billable input/output qualification, including in native mode.
+A JVM subprocess setting a native-image marker tests only that rejection boundary; it is not native qualification evidence.
+
+== Worker-factory handoff
+
+The worker factory is intentionally not changed here.
+Its owner can replace the old native/JVM HTTP-client startup-flag rejection for the mandatory `forTask` path with `TaskTransportQualification.endpointRejectionReason(URI.create(provider.baseUrl()))`, rejecting any non-null reason.
+Core still enforces `requireSupported` on the final authenticated request before `reserveWire`.
+This handoff is valid only for the mandatory derived task client; ordinary, private, shared and dedicated clients have no such transport guarantee.
+Retain every independent exact provider/model/headers/credentials, tokenizer/framing, pricing, consent, reservation and settlement check, and retain the mandatory task ceiling.
+Do not interpret a null endpoint shape reason as provider-route qualification or native worker/resource qualification.
+The unchanged worker preflight may continue to reject native operation until its owner integrates this handoff.
+
+== Synthetic qualification and reproduction
+
+`SingleAttemptTransportFixture` is JDK-only and uses the same two production transport sources, not a simulation or replacement transport.
+It observes exact request bytes, one accepted connection, no second request on that connection, no pending second connection after completion, and rejection of transport instance reuse.
+HTTP and HTTPS cases cover success, accepted request with lost reply, truncated reply, redirect, authentication challenge, throttling, transient failure and unsupported response framing/encoding.
+The TLS cases additionally reject a trusted certificate with the wrong endpoint identity and a plaintext response on a TLS endpoint without reconnecting or downgrading.
+Cancellation before connect and refused-connect capability consumption are covered as well.
+All network activity is synthetic loopback traffic, with no model or provider calls.
+The fixture has failure timeouts but no sleeps or waits intended to prove absence; additional connections are checked nonblockingly after the operation has completed.
+
+An isolated fixture was built and executed on Linux with the cached GraalVM native-image 25.0.2 toolchain, a 2 GiB build heap and two build workers.
+This establishes actual native execution of this transport subset, not a full Bestie native application build, worker credential confinement, parent/child joining, native task resource qualification or production provider qualification.
+Rebuild and rerun for other toolchains/platforms and after transport changes.
+
+From the repository root, using a disposable directory (commands do not download anything):
+
+[source,bash]
+----
+work=/tmp/yca-work/task-transport
+mkdir -p "$work/classes"
+javac -Xlint:all -Werror -d "$work/classes" \
+  coding-agent/core/src/main/java/io/yupiik/ia/agent/core/llm/SingleAttemptTaskTransport.java \
+  coding-agent/core/src/main/java/io/yupiik/ia/agent/core/llm/TaskTransportQualification.java \
+  coding-agent/core/src/test/java/io/yupiik/ia/agent/core/llm/SingleAttemptTransportFixture.java
+keytool -genkeypair -alias synthetic -keyalg RSA -keysize 2048 -validity 2 \
+  -dname CN=localhost -ext SAN=ip:127.0.0.1,dns:localhost -storetype PKCS12 \
+  -keystore "$work/synthetic.p12" -storepass synthetic -keypass synthetic -noprompt
+java -cp "$work/classes" io.yupiik.ia.agent.core.llm.SingleAttemptTransportFixture "$work/synthetic.p12"
+# Set NATIVE_IMAGE to the cached native-image executable.
+"$NATIVE_IMAGE" -J-Xmx2g -J-XX:ActiveProcessorCount=2 --parallelism=2 \
+  -O1 --no-fallback -cp "$work/classes" -o "$work/transport-fixture" \
+  io.yupiik.ia.agent.core.llm.SingleAttemptTransportFixture
+env -u JAVA_TOOL_OPTIONS -u JDK_JAVA_OPTIONS -u _JAVA_OPTIONS \
+  "$work/transport-fixture" "$work/synthetic.p12"
+----
+
+The synthetic certificate is a fixture credential only, must include 127.0.0.1 but not 127.0.0.2, and is never installed into application or system trust.
+The fixture sets a default TLS context only in its isolated subprocess; the normal JUnit run uses HTTP and does not change JVM properties or TLS defaults.
+Delete or replace the fixture certificate before repeating key generation or after its short validity expires.

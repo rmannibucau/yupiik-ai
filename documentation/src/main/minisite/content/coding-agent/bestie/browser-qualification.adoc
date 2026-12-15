@@ -1,0 +1,125 @@
+= Focused real Firefox qualification
+
+== Scope and safety
+
+`FirefoxBrowserQualificationTest` is opt-in (`-Dbestie.browser=true`) and starts the actual `BestieManagementHttpServer`, `BestieReportViewer`, `ReportHttpService`, `ReportService`, sanitizer and capability authorities.
+`ArtifactTestSupport` supplies real generated codecs, a private journal and a controllable server clock without application startup listeners.
+The management port is deliberately read-only and counts attempted mutations; it is not a full controller/task execution fixture.
+The UI is the production frontend build, loaded with `BestieUiResources` from an explicit isolated resource directory, not a miniature replacement UI.
+The test uses JUnit directly, so no additional CLI main, Fusion Start listener or application launcher is installed.
+
+The Node harness uses only built-in modules and WebSocket to drive Firefox WebDriver BiDi.
+It always starts its own headless Firefox with a new mode-0700 temporary profile, no user-installed extensions or credentials, and preferences suppressing telemetry, update, discovery, prefetch and external startup services.
+It never attaches to an existing browser, opens an existing profile, or changes CSP, CORS, same-origin or sandbox enforcement preferences.
+All test HTTP listeners use ephemeral literal loopback addresses.
+Pairing credentials cross an anonymous pipe, access capabilities stay in test/browser memory, and protocol bodies/authorization headers are not logged.
+Cleanup terminates/reaps only the browser it spawned, closes its own listeners and deletes its temporary profile.
+The localhost attacker page is explicitly separate from the production UI and is used only to attempt foreign-origin requests.
+
+== Running in isolation
+
+Use Node with built-in `WebSocket`, Firefox with WebDriver BiDi, Java 25 or later, locally available Maven artifacts and already installed frontend dependencies.
+Do not install packages or build into another agent's targets.
+For example, from the repository root, copy sources into a fresh isolated workspace:
+
+[source,bash]
+----
+REPO="$PWD"
+WORK="$(mktemp -d /tmp/bestie-firefox-qualification.XXXXXX)"
+rsync -a --exclude=.git --exclude=target --exclude=node_modules "$REPO/" "$WORK/"
+ln -s "$REPO/coding-agent/extensions/bestie/src/main/frontend/node_modules" \
+  "$WORK/coding-agent/extensions/bestie/src/main/frontend/node_modules"
+ln -s "$REPO/coding-agent/web/src/main/frontend/node_modules" \
+  "$WORK/coding-agent/web/src/main/frontend/node_modules"
+npm --prefix "$WORK/coding-agent/extensions/bestie/src/main/frontend" run build
+(
+  cd "$WORK"
+  mvn -o -pl coding-agent/extensions/bestie -am test \
+    -Dmaven.compiler.fork=true -Dskip.frontend=true -Dspotless.skip=true \
+    -Dtest=FirefoxBrowserQualificationTest -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dbestie.browser=true \
+    -Dbestie.browser.ui="$WORK/coding-agent/extensions/bestie/target/bestie-ui"
+)
+----
+
+The frontend dependencies must already be installed in the source checkout; these links reuse them without network package installation.
+Do not use the bare `compiler:testCompile` goal: it bypasses the parent's `default-testCompile` execution configuration and can generate a test module that shadows the production Fusion module, hiding production codecs.
+Use the normal lifecycle above, or `compiler:testCompile@default-testCompile` when intentionally running that execution directly.
+
+Snap Firefox cannot see the host's `/tmp` profile directories.
+For Snap, explicitly set `BESTIE_FIREFOX=/snap/bin/firefox` and `BESTIE_FIREFOX_PROFILE_ROOT="$HOME/snap/firefox/common"` for the Maven command.
+Only a newly created, randomly named `bestie-firefox-private-*` temporary directory is used there and removed after the test.
+Calling `/snap/bin/firefox` directly also avoids the distro `/usr/bin/firefox` wrapper's desktop-setting migration logic.
+For a conventional Firefox installation, the default profile root is the fixture's private temporary directory.
+
+Results are printed through Surefire and written without credentials to the isolated module's `target/firefox-qualification-result.json`.
+The harness exits nonzero on missing prerequisites, bootstrap failure, assertion failure or deadline; there is no mocked browser fallback.
+
+== Intended assertions
+
+The harness proceeds in order and only prints `PASS` after completing a check.
+Later checks are not qualified if an earlier check fails.
+
+* Reject forged Host/Origin HTTP requests and actual browser requests from a second loopback origin, without reaching the mutation authority or consuming the owner pairing credential.
+* Pair through the real same-origin management form, verify no ordinary RPC/session/SSE endpoints even with an authenticated capability, and verify empty persistent web storage.
+* Pair the separate viewer through its real form, reject management capabilities there, publish hostile HTML through the real sanitizer, and render the resulting static content only in the real empty-sandbox `srcdoc` iframe.
+* Inspect the real Firefox child browsing context and verify parent DOM access raises `SecurityError`.
+* As an explicitly separate defense-in-depth challenge, use BiDi to replace only that existing iframe's `srcdoc` with hostile markup and a restrictive report CSP; verify inline scripts, parent reads, top navigation, forms, images and fetch cannot escape, with zero requests to the loopback sentinel.
+* Restore the actual report through production revalidation; use controlled server/browser clocks and application timers to check presence at advertised expiry minus one millisecond and removal at expiry, without waiting for wall-clock TTLs.
+* Purge a second real report through its owner-side service and advance one metadata monitor period to verify visible controlled content is removed without a focus event.
+* Verify reload loses authorization, protected reads return 401, and localStorage, sessionStorage, cookies, IndexedDB, CacheStorage and service worker registrations are empty.
+
+Short rendering/event-loop timers remain native; expiry and metadata-monitor timers are controllable.
+BiDi evaluation is privileged test instrumentation, not evidence that report scripts execute.
+The raw boundary challenge is not claimed to have survived sanitization or to be a server-published report.
+Page-network observation does not provide packet-level coverage of Firefox background processes.
+This is not whole A-F, native, platform, paid execution, systemd, forensic disk/swap erasure or external saved-copy qualification.
+
+== Actual execution: 2026-11-28
+
+The isolated production frontend build succeeded with Rsbuild 2.2.12 and no network package installation.
+The focused JUnit fixture actually launched Firefox 159.0.1 through WebDriver BiDi on Linux using a disposable Snap-accessible profile.
+After repairing two production issues exposed by earlier runs, the focused test result was *PASS*: one real-browser test, zero failures/errors/skips, and all eight ordered checks completed.
+The separate actual-server `BestieReportViewerTest` also passed all three tests, including the response media-type regression.
+
+[cols="1,3",options="header"]
+|===
+|Result |Observed outcome
+|PASS |Forged Host and foreign Origin pairing HTTP probes returned 403.
+|PASS |A real foreign-origin Firefox page's simple pairing and mutation requests returned 403 and were unreadable under CORS; the fixture mutation count remained zero.
+|PASS |Same-origin production management pairing succeeded; ordinary RPC/session/SSE routes remained absent with an authenticated capability.
+|PASS |Separate viewer pairing succeeded, management capabilities were rejected there, and the real sanitized report rendered only in an opaque sandboxed iframe.
+|PASS |The real Firefox child could not access the parent DOM (`SecurityError`).
+|PASS |The separate raw defense challenge blocked inline scripts, parent access, top navigation, forms, images and fetch, with zero sentinel requests.
+|PASS |Controlled content remained present at expiry minus one millisecond and was removed at expiry under controlled clocks/timers.
+|PASS |Owner purge removed visible controlled content at the next metadata monitor boundary.
+|PASS |Reload lost volatile authorization; protected reads returned 401 and all checked persistent web storage remained empty.
+|===
+
+Earlier runs exposed React #299 because inline classic scripts do not honor `defer` and ran before the root element existed.
+The production management and viewer bootstraps now wait for DOM readiness; the harness does not patch the served UI to conceal that failure.
+The next run exposed a report-shell `application/octet-stream` response: the Fusion JRE adapter checks the lowercase `content-type` key before applying its default.
+The production report response now supplies that key, with an actual-server media-type regression.
+The hostile-origin fixture declares a data-URL icon to avoid counting Firefox's unrelated automatic favicon request as an attack; all zero-sentinel-request assertions remain enabled.
+
+The execution workspace was `/tmp/bestie-firefox-qualification.vZhOHt`.
+The final passing browser run is recorded in `/tmp/bestie-firefox-favicon-fixture.log` and the module's `target/firefox-qualification-result.json`.
+The normal forked-compiler reactor run in `/tmp/bestie-firefox-content-type.log` passed the three actual-server regressions and reached the fixture favicon issue; the final browser-only rerun used those compiled classes and the corrected fixture.
+The harness's own browser processes/listeners exited, and no `bestie-firefox-private-*` profile was left behind.
+
+The same eight checks were subsequently rerun successfully against the discovery-enabled viewer and a freshly built production frontend in `/tmp/bestie-location-verified.CW3yUt`.
+That normal forked-compiler reactor run also passed the three actual-server viewer tests, with zero failures, errors or skips; see `/tmp/bestie-location-parent-firefox.log` and that module's `target/firefox-qualification-result.json`.
+The discovery and owner-management checks are documented separately in xref:viewer-location.adoc[viewer location discovery]; this browser fixture does not itself establish a separate-process discovery proof.
+
+After the injected-mapper migration, the same eight checks passed again against current Java sources in `/tmp/bestie-integrated-current.SKZaPx` and a fresh production frontend built in `/tmp/yca-work/profile-repair`.
+The normal forked-compiler reactor log is `/tmp/bestie-firefox-current38.log`, with one test, zero failures/errors/skips, and Firefox 159.0.1.
+The credential-free result is that module's `target/firefox-qualification-result.json`.
+The accompanying frontend run passed 52 tests, TypeScript checking and production compilation without installing packages; the logs are `/tmp/bestie-frontend-current37.log`, `/tmp/bestie-typescript-current37.log` and `/tmp/bestie-frontend-build37.log`.
+These reruns preserve the scope limits above and do not qualify production provider routes, native transports or systemd activation.
+
+The subsequent joined rerun passed all 14 tests across `ViewerLocationAuthorityTest`, `ViewerLocationManagementTest`, `BestieReportViewerTest`, `BestieReportPageTest`, `BestieManagementBootstrapTest` and the real Firefox fixture.
+It used the normal reactor lifecycle, current generated Java wiring, Firefox 159.0.1 and production assets rebuilt after synchronizing the current Bestie and shared frontend sources.
+The frontend again passed all 52 tests and TypeScript checking before production compilation.
+The final reactor log is `/tmp/bestie-integrated-current.SKZaPx/viewer-browser-current-rebuilt-assets.log`; frontend logs are `/tmp/yca-work/profile-repair/frontend-current-250turn-{tests,typescript,build}.log`.
+The first launch without a Snap-accessible profile failed before browser qualification; setting the documented private profile parent resolved that prerequisite without changing browser security settings or assertions.
+This verifies the report/location and browser boundaries listed above, not a complete controller execution journey or whole-product release readiness.

@@ -1,0 +1,14 @@
+{
+  "product": "Bestie",
+  "executable": "bestie",
+  "launcher": "io.yupiik.fusion.framework.api.main.CliLauncher",
+  "bootstrapVersion": 1,
+  "commands": ["bestie configuration", "bestie activity", "bestie config export", "bestie config import", "bestie config wizard", "bestie tasks list", "bestie automation preview", "bestie inbox list", "bestie inbox acknowledge", "bestie runs list"],
+  "foregroundRuntimeIntegrated": false,
+  "coordinatorIntegrated": false,
+  "canonicalPublicationIntegrated": false,
+  "authoritativeWorkerIntegrated": false,
+  "taskSandboxIntegrated": false,
+  "fullSchemaImplemented": false,
+  "serviceUnitAvailable": false
+}

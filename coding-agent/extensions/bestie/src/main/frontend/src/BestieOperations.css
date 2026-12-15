@@ -1,0 +1,52 @@
+.bestie-operations h1:focus-visible {
+  outline: 2px solid var(--yca-ring);
+  outline-offset: .2rem;
+}
+
+.bestie-operation-scope, .bestie-diagnostic-lookup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .5rem 1rem;
+}
+.bestie-operation-scope { margin-block: .75rem; }
+.bestie-diagnostic-lookup { align-items: end; padding-block: .5rem; }
+.bestie-operations .bestie-diagnostic-lookup label { flex: 1 1 12rem; min-width: 0; margin: 0; }
+.bestie-operations .bestie-diagnostic-lookup button { margin: 0; }
+
+.bestie-operation-facts, .bestie-activity-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: .65rem 1rem;
+  margin-block: .75rem;
+}
+.bestie-operation-facts dt, .bestie-activity-totals dt { color: var(--yca-muted); font-size: .85rem; }
+.bestie-operation-facts dd, .bestie-activity-totals dd { margin: 0; }
+.bestie-activity-totals > div, .bestie-diagnostic-detail {
+  background: var(--yca-panel-2);
+  border-radius: var(--yca-radius-sm);
+  padding: .5rem .75rem;
+}
+.bestie-activity-totals dt { text-transform: capitalize; }
+.bestie-activity-totals dd { font-size: 1.25rem; font-weight: 700; }
+.bestie-operation-markers { font-weight: 650; }
+.bestie-diagnostic-detail { white-space: pre-wrap; }
+
+.bestie-report-group, .bestie-activity-section {
+  border-top: 1px solid var(--yca-border);
+  margin-block-start: 1rem;
+  padding-block-start: .75rem;
+}
+.bestie-report-run { margin-block: .75rem; }
+.bestie-operations :is(h3, h4, h5) { font-weight: 650; }
+.bestie-activity-runs { list-style: none; padding: 0; }
+.bestie-activity-runs li + li { border-top: 1px solid var(--yca-border); margin-block-start: .75rem; padding-block-start: .75rem; }
+
+.bestie-operation-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.bestie-operation-table caption { color: var(--yca-muted); text-align: start; padding-block: .5rem; }
+.bestie-operation-table :is(th, td) { border-bottom: 1px solid var(--yca-border); padding: .5rem; text-align: start; vertical-align: top; }
+.bestie-operation-table thead th:first-child { width: 28%; }
+.bestie-operation-table .bestie-operation-facts { margin: 0; }
+@media (max-width: 36rem) {
+  .bestie-operation-table .bestie-operation-facts { grid-template-columns: 1fr; }
+}

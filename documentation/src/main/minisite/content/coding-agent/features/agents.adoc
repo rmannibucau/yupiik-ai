@@ -1,0 +1,402 @@
+= Custom agents
+:minisite-breadcrumb: Home[../index.html] > Features[../features.html] > Custom agents
+:minisite-nav-prev-link: hooks.html
+:minisite-nav-prev-label: Hooks & events
+:minisite-nav-next-link: todo-guidance.html
+:minisite-nav-next-label: Todo and plan guidance
+
+Define named agents under `yca.agents` to reuse instructions, restrict tools or select a specialist model.
+Agent instructions are added to the base system prompt; rules, tools, environment, project context, skills and memory remain in place.
+
+== Defining agents
+
+Each profile has a name and prompt.
+The prompt can be inline text or a path that expands to an existing regular file, such as `~/.yupiik/coding-agent/agents/reviewer.md`.
+
+* `description` supplies a short purpose and delegation hint for catalog discovery.
+Keep detailed instructions in `prompt`.
+* `tools` restricts the profile to named tools.
+Omitting it leaves normal session and permission restrictions in force.
+* `model` uses the background-model tuning object: `name` is a model id or `$provider/model` route, and other fields tune that agent's requests.
+Without it, the agent uses the current contextual model.
+
+.Example configuration.json
+[source,json]
+----
+{
+  "agents": [
+    {
+      "name": "reviewer",
+      "description": "Reviews changes for bugs and regressions without editing files.",
+      "prompt": "~/.yupiik/coding-agent/agents/reviewer.md",
+      "tools": [
+        "read",
+        "glob",
+        "grep"
+      ],
+      "model": {
+        "name": "$local/qwen3-coder",
+        "reasoningEffort": "high"
+      }
+    },
+    {
+      "name": "tester",
+      "prompt": "You are a meticulous test author. Prefer table-driven tests and always run them."
+    }
+  ]
+}
+----
+
+Select a profile with `run --agent <name>`, TUI `/agent <name>` (persistent until `/new`), or a per-turn `@<name> ` prompt prefix.
+
+== Sub-agent model routing
+
+By default, a child uses the effective same-provider `subagents.defaultModel` when configured, even when `allowModelOverride` is `false`; otherwise it inherits the main session's exact provider/model.
+The policy is evaluated for each call using that session's settings, so changing the main model changes the policy context for subsequent spawns without affecting another tab.
+A child already admitted, including one queued for execution, retains its approved provider/model and tuning.
+
+Global routing settings live under `yca.subagents`.
+Provider-specific routing settings live together under `yca.provider.providers[].subagents`; the *source* provider's settings determine the effective default and alternative authorization.
+Hard excludes from the global, source-provider and destination-provider settings are additive.
+
+[cols="1,3",options="header"]
+|===
+|Setting |Behavior
+|`allowModelOverride` |Global default is `false`; an omitted provider value inherits the global setting. Enables autonomous alternatives only with a nonempty effective `includes` list.
+|`includes` |Exact `$provider/model` references authorized as alternatives when overrides are enabled; empty means no additional autonomous routes, and an omitted provider list inherits the global list. Does not restrict catalog discovery.
+|`excludes` |Exact routed `$provider/model` hard denies; global, source-provider and destination-provider excludes add together, and neither interactive approval nor a session grant can bypass them.
+|`defaultModel` |Effective same-provider default, authorized independently of `allowModelOverride` and `includes`, but subject to hard denies and administrative restrictions. An omitted provider value inherits the global default, and blank inherits the main route. Cannot implicitly switch providers.
+|===
+
+Only the exact effective default route is automatically authorized as the default.
+When a different default is configured, the parent route has no automatic exemption: it needs alternative authorization or a dedicated route approval if explicitly requested.
+Matching is exact and case-sensitive, without wildcards or substring matching; excludes match routed names, not bare model names.
+Setting `includes` alone does not enable alternative routing, and enabling overrides with empty `includes` grants no additional autonomy.
+Discovery is not authorization.
+
+.Example configuration.json with a Codex provider and exact sub-agent policy
+[source,json]
+----
+{
+  "subagents": {
+    "allowModelOverride": false,
+    "excludes": [
+      "$external/restricted-model"
+    ]
+  },
+  "provider": {
+    "providers": [
+      {
+        "id": "codex",
+        "baseUrl": "https://chatgpt.com/backend-api/codex/responses",
+        "api": "codex",
+        "apiKey": "<chatgpt-oauth-access-token>",
+        "headers": {
+          "ChatGPT-Account-Id": "<chatgpt-account-id>",
+          "OpenAI-Beta": "responses=experimental",
+          "originator": "codex_cli_rs",
+          "accept": "text/event-stream"
+        },
+        "model": "gpt-6.1-sol",
+        "models": [
+          {
+            "model": "gpt-6-luna"
+          },
+          {
+            "model": "gpt-6.1-terra"
+          },
+          {
+            "model": "gpt-6.1-sol"
+          },
+          {
+            "model": "gpt-5.6-terra"
+          },
+          {
+            "model": "gpt-5.6-sol"
+          },
+          {
+            "model": "gpt-6-sol"
+          },
+          {
+            "model": "gpt-6-astra"
+          }
+        ],
+        "subagents": {
+          "maxConcurrent": 6,
+          "defaultModel": "$codex/gpt-6.1-sol",
+          "allowModelOverride": true,
+          "includes": [
+            "$codex/gpt-6-luna",
+            "$codex/gpt-6.1-terra",
+            "$codex/gpt-6.1-sol"
+          ],
+          "excludes": [
+            "$codex/gpt-5.6-terra",
+            "$codex/gpt-5.6-sol",
+            "$codex/gpt-6-sol",
+            "$codex/gpt-6-astra"
+          ]
+        }
+      }
+    ]
+  }
+}
+----
+
+Replace the authentication placeholders with your own credentials; model availability depends on the account.
+The provider's `subagents.maxConcurrent: 6` replaces the global sub-agent cap for root sessions on that provider; it does not change the provider's LLM request concurrency limit.
+The configured catalog does not authorize every listed model: the excluded models remain unavailable for discovery and spawning.
+For example, a parent running `$codex/gpt-6-sol` cannot spawn a child on that blacklisted route, even by inheritance.
+It can still spawn on the non-blacklisted, authorized default `$codex/gpt-6.1-sol`.
+Without such an authorized, non-blacklisted default or another authorized route, a blacklisted parent cannot spawn an inherited child; no approval can override the blacklist.
+
+A `spawn_subagent model=<reference>` request selects a candidate in this order, then checks its destination against the policy:
+
+. Explicit spawn `model`.
+. Selected profile's `model.name`.
+. Provider `subagents.defaultModel`, or the global `subagents.defaultModel`, even when overrides are disabled.
+. Inherited contextual model.
+
+`$<provider>/<model>` pins the provider explicitly.
+A bare model name is pinned to the active session's provider, even if another provider declares the same name.
+Inheritance of the main route is exact and does not re-resolve its bare model name against other providers.
+Profiles and defaults cannot implicitly cross providers; cross-provider selection requires an explicit `$other/model` route and the applicable authorization.
+Profiles do not bypass authorization or initiate approvals.
+An implicit profile/default that is not permitted is rejected rather than silently substituted or approved.
+Pass an optional `variant` to select a named variant for the child without changing the parent session, for example `{"task":"Review the change","model":"$codex/gpt-5.5","variant":"high"}`.
+If `variant` is omitted, the child inherits the parent's selected variant only when it uses the same provider and model; otherwise it uses the destination model's default.
+Pass `null` or a blank string to use the destination model's default even when the route is unchanged.
+
+
+=== Explicit destination approval
+
+When the user requests a specific alternative, the assistant can pass that explicit `model` to `spawn_subagent` even if it is outside autonomous authorization.
+For a known provider, a destination not automatically authorized triggers a dedicated route approval prompt *before* admitting or running the child, including in YOLO mode.
+The prompt identifies both provider/model routes and warns that the task and project context available to the child may be sent to the destination provider.
+The assistant claiming that the user requested the model does not count as consent.
+
+* *Deny* does not start a child.
+* *Allow once* permits only that invocation and grants no continuing authorization; it does not add an unlisted destination to the catalog.
+* *Allow for this session* remembers only the exact destination route, authorizing subsequent spawns in this session and making it discoverable within the selected provider scope.
+
+Session approvals are deterministic, in-memory permission state, not LLM-maintained memory or persistent configuration.
+They survive compaction, permission-mode changes and main-model switches, but are isolated between tabs and discarded when the session is disposed or the process restarts.
+They do not authorize another model on the same provider.
+Excludes and administrative tool allowlists are checked again on every spawn, including for previously approved destinations.
+Profiles and defaults cannot initiate this exception without an explicit spawn `model`.
+
+NOTE: Missing approval UI, cancellation and denied approval fail closed, including in headless runs with permissive tool modes.
+Generic `spawn_subagent` tool approval and `auto_edit`/`yolo` modes do not authorize a new destination; generic YOLO is never financial consent to use another route.
+Unattended runs must configure the routing policy explicitly.
+
+=== Migration
+
+Move provider `defaultSubagentModel` to the nested `subagents.defaultModel` property; the former flat property is no longer used.
+The effective same-provider default is authorized even with overrides disabled, but profiles and defaults remain subject to hard excludes and administrative restrictions.
+Empty `includes` formerly meant unrestricted alternatives; it now safely grants no additional autonomous routes.
+To retain automatic alternative routing, explicitly enable `subagents.allowModelOverride` globally or on the source provider *and* configure a nonempty exact `includes` list.
+Existing `yca.tools.spawnSubagent` allowlists remain additional administrative ceilings, not an opt-in to alternative routing.
+
+A profile's model also applies to a normal run using that profile.
+The selection is temporary to the run and does not replace the session's contextual model.
+When a model reference was requested, `/subagents` shows the resolved model in list rows and detail transcripts for running or recently completed children.
+
+== Watching concurrent sub-agents
+
+The web and TUI frontends show a rolling activity panel containing only active children.
+Each window shows up to four lines of recent activity in chronological order: assistant messages and compact tool calls, including the command for `bash`.
+Successful tool output stays in the detail view; failed tools add a short error excerpt within the same four-line budget.
+The reasoning visibility setting also applies to these previews.
+Windows use only the lines available, without blank padding; a child with no activity yet shows only its identity.
+Finished, failed and cancelled children leave the panel immediately; their normal completion reports and `/subagents <id|name>` detail views remain available.
+The activity panel is hidden when no children are active.
+
+The global maximum visible window count lives under `yca.subagents.activity.visibleAgents` and defaults to `4`.
+Set it to `0` to disable the activity panel, or to any positive count such as `1`, `2` or `10`.
+This is a presentation setting, not a concurrency limit; small screens can display fewer windows to preserve usable transcript and input space.
+Negative counts are rejected.
+
+.Example configuration.json fragment
+[source,json]
+----
+{
+  "subagents": {
+    "activity": {
+      "visibleAgents": 4
+    }
+  }
+}
+----
+
+When more children are active than fit on screen, pages rotate approximately every ten seconds in stable spawn order.
+Ordinary output updates do not reshuffle windows, and a finished child's slot can be filled from the hidden active children.
+The panel provides previous/next and pause/resume controls; interacting with it or opening a TUI modal pauses automatic rotation.
+The header distinguishes the total number of active children from the number currently shown, and rotation pauses distinguish manual controls from interaction.
+Only preview rotation pauses: children continue executing, and their displayed activity keeps updating.
+In the TUI, `/subagent-output previous|next|pause|resume` controls preview rotation.
+Use `/subagent-output separate` to hide the rolling panel for the current session, or `/subagent-output rolling` to restore it within the configured maximum.
+These session controls do not change the stored transcript, sub-agent execution or completion delivery.
+
+CLI and `run` never use rolling/redrawn terminal regions.
+They have independent command-specific `--subagent-output=separate|grouped` options instead of using the global visible-window count.
+`separate` keeps the existing output behavior; `grouped` emits attributed child feedback blocks without interleaving child token fragments.
+In `run`, child diagnostics stay on stderr and stdout remains the raw product output.
+The `/subagent-output` slash command is available only in the web and TUI frontends.
+
+== Discovering profiles and models
+
+Use `list_subagent_options` to search this session's profiles and configured model catalog on demand.
+It accepts `kind` (`agents`, `models`, or `all`), a substring `query`, provider filter, and `offset` / `limit` pagination.
+Without a provider filter, model discovery lists all configured models on the active session's provider, not just routes authorized for autonomous spawning.
+An explicit provider filter can inspect another configured provider's catalog; it does not authorize switching to that provider.
+The default page has 20 entries; the hard maximum is 50.
+Descriptions are capped at 300 characters, and profile prompts are never returned.
+
+The schema contains no embedded catalog.
+Model results come from configuration, not a live provider catalog; the current main route and session-approved destinations can also appear within the selected provider scope, subject to hard restrictions.
+Hard global, source-provider and destination-provider excludes, as well as administrative restrictions, filter discovery before pagination and totals.
+A blacklisted parent route is not exposed merely because it is current or inherited.
+Profiles whose effective destination is hard-denied or implicitly crosses providers are omitted; visible profiles do not themselves authorize their model.
+Discovery is not authorization: a visible model outside the effective default, enabled nonempty exact includes or exact session grants still requires dedicated route approval through an explicit spawn `model`.
+Each catalog entry reports three booleans to make that distinction explicit:
+
+[cols="1,3",options="header"]
+|===
+|Field |Meaning
+|`default` |This entry's destination is the exact effective default route.
+|`authorized` |The route passes hard restrictions and is authorized by the effective default, enabled exact includes or a session grant.
+|`requires_approval` |The visible route is not authorized; an explicit spawn `model` must obtain dedicated approval, even in YOLO.
+|===
+
+These fields do not grant permission, and selecting a profile never initiates approval on its own.
+No instance-wide catalog is exposed without an active session context.
+Additional administrative discovery and routing restrictions live under `yca.tools.spawnSubagent`:
+
+[source,json]
+----
+{
+  "tools": {
+    "spawnSubagent": {
+      "allowedAgents": [
+        "reviewer",
+        "tester"
+      ],
+      "allowedProviders": [
+        "default",
+        "local"
+      ],
+      "allowedModels": [
+        "$local/qwen3-coder",
+        "gpt-5-mini"
+      ]
+    }
+  }
+}
+----
+
+Empty or omitted administrative allowlists impose no additional restriction; they do not relax the session routing policy.
+Restrictions filter discovery results and are checked again on spawn.
+
+== Sub-agent run limits and tools
+
+`spawn_subagent` accepts an optional `agent` profile and `tools` allowlist.
+The optional `max_turns` argument is exposed only when the caller's effective `subagents.maxTurns` is positive.
+When both a requested tool list and profile list exist, their intersection is enforced in the child schema and again before execution.
+An explicitly empty requested `tools` list allows no tools.
+Unknown profiles or unavailable requested tools fail the child run.
+
+Children have separate permission grants, but their approval prompts appear in the parent session.
+Parent permission restrictions remain in force at every delegation level.
+Provider `subagents.maxDepth` defaults to `1` (main agent -> child only); set it to `2` to permit grandchildren, or a larger positive value for further levels.
+The main agent is depth `0`, and changing models never resets depth.
+First-level routing is unchanged; nested agents must stay on their parent's provider, including when an explicit model or profile is selected.
+The destination provider of the first child determines the subtree's depth limit, even when the main agent uses another provider.
+Models may change within that provider subject to effective includes/excludes, existing routing authorization, and the inherited parent authorization ceiling.
+Profiles, requested tools, approvals and defaults cannot widen the parent's effective access.
+Explicit model requests can still ask the inherited user approval gate for routes requiring consent, but user consent cannot bypass inherited hard exclusions or the provider boundary.
+Completion results return to the immediate spawning agent, and cancellation propagates through the tree.
+
+=== Initial allowance and hard caps
+
+Global `yca.subagents.maxTurns` and provider `yca.provider.providers[].subagents.maxTurns` both default to `-1`.
+A positive value on the *calling* provider wins; otherwise the global value applies, regardless of the child's destination provider/model.
+When that effective value is nonpositive, `max_turns` is absent from the tool schema and description, and any supplied argument is ignored at execution.
+When it is positive, omitting `max_turns` uses that configured default, an explicit positive value sets the initial allowance, and an explicit nonpositive value leaves only the hard caps in force.
+
+The allowance counts main model request attempts, including text-only responses.
+Internal retries are grouped under the same attempt; queued-input housekeeping does not consume an attempt.
+The initial invocation uses the lowest applicable positive limit from that allowance, `yca.subagents.maxIterations`, and the effective provider/model iteration cap.
+Disabling the argument does not disable these hard caps, and a positive child hard cap still applies when its model has an unbounded iteration window.
+
+.Example configuration.json fragment
+[source,json]
+----
+{
+  "subagents": {
+    "maxTurns": -1,
+    "maxIterations": 250,
+    "maxContinues": 2
+  },
+  "provider": {
+    "providers": [
+      {
+        "id": "local",
+        "subagents": {
+          "maxTurns": 20
+        }
+      }
+    ]
+  }
+}
+----
+
+In this fragment, callers on `local` expose `max_turns` with a default initial allowance of 20; other callers leave the argument disabled.
+The provider entry is a fragment to merge with the provider's connection and model settings.
+
+=== Budget exhaustion, continuation and parent takeover
+
+An exhausted child returns `status=budget_exhausted` with `completed=false`, its `invocation`, `resumable`, a partial summary and any available artifacts.
+This is unfinished work, not a failed task or a claim that the artifacts have been verified.
+Progress remains available for continuation or parent takeover; collecting the partial outcome does not resume the child or discard its continuation handle.
+
+Global `yca.subagents.maxContinues` defaults to `2` and bounds same-child continuations after exhaustion; a nonpositive value disables them.
+A continuation retains the same child id, task, conversation and approved execution context, but increments `invocation`.
+Each resumed invocation restores the configured child hard cap, still bounded by the effective provider/model cap, rather than reusing the initial `max_turns` allowance.
+Continuation must pass admission again and does not widen routing, tool or permission limits.
+
+Use `check_subagents action=poll` to inspect status, invocation and resumability, or `action=collect subagent_id=<id>` to wait for and retrieve an outcome.
+Use `check_subagents action=resume subagent_id=<id> expected_invocation=<n>` for an explicit continuation of an owned exhausted child.
+The invocation fence rejects stale resume requests, so an older partial result cannot restart a newer invocation.
+Omitting `expected_invocation` uses the child's current invocation.
+
+The parent also handles exhausted outcomes automatically at loop boundaries, even when no todos exist.
+Before accepting final text, it drains child outcomes and waits for active children in bounded intervals of up to 30 seconds, checking cancellation throughout.
+New outcomes cause another parent model request in the *same* iteration window, not another user prompt or a fresh parent budget.
+If continuation is unavailable, refused or at its limit, the parent receives the partial summary and artifacts with an instruction to take over and verify the remaining work, and a `taken_over` lifecycle event marks that handoff.
+The parent cannot manufacture more requests after its own cap has been exhausted; cancellation also ends the wait.
+
+These delivery and recovery rules live in shared core and apply to CLI, TUI, web and protocol frontends, rather than depending on a frontend-specific polling or prompt mechanism.
+Outcomes are deduplicated by child id and invocation, including delayed pushes after a drain; a later invocation can still deliver a new outcome to its immediate parent.
+
+=== Admission limits
+
+Two independent admission limits apply:
+
+* `yca.subagents.maxConcurrent` (default `4`) limits all descendants in flight for one root session, sharing one budget across the tree.
+The root-session provider's `yca.provider.providers[].subagents.maxConcurrent` overrides this cap: omitted/null or negative inherits the global value, `0` disables sub-agents, and a positive value replaces the global cap rather than taking the minimum.
+This provider scope belongs to the root session, not the child's destination provider; nested or cross-provider children share the same root-session budget.
+* The destination provider's `maxConcurrent`, falling back to global `yca.llm.maxConcurrent`, independently reserves one slot for foreground work.
+A bound of `1` permits no subagents on that provider; a bound of `N > 1` permits at most `N-1` concurrent children process-wide.
+For example, with global `yca.subagents.maxConcurrent=4` and root-provider `subagents.maxConcurrent=6`, the root session can have up to six descendants in flight.
+If the destination provider has LLM `maxConcurrent=3`, its independent `N-1` limit still permits only two concurrent children on that provider.
+Setting the root-provider override to `0` disables sub-agents even if the destination has capacity; setting it to `-1` or omitting it restores the global cap of four.
+
+Global `yca.subagents.enabled=false` always disables new spawns and continuations, regardless of provider overrides.
+A positive provider override can enable admission when the global concurrency cap is nonpositive, provided global sub-agents are enabled.
+
+Changing the root session's active provider updates its effective cap without replacing the shared budget or resetting running-child reservations.
+Lowering the cap lets existing children drain and refuses new admissions until the in-flight count is below the new cap; raising it makes additional slots available immediately.
+A cap of `0` does not cancel running children or prevent polling, collecting or cancelling them, but it does refuse new spawns and continuations.
+
+The shared xref:reliability.adoc[concurrency gates] also enforce that reservation with account-wide file leases when enabled.
+A refused spawn identifies whether the session cap or target provider cap was reached.

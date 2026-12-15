@@ -1,0 +1,35 @@
+= Same-artifact worker launch
+
+`BestieControllerProducer.workerCommand` selects the worker launcher only when an admitted launch explicitly requests it.
+Constructing the controller's `WorkerLauncher`, displaying help or inspecting configuration does not resolve an executable, start a worker or authorize a provider request.
+
+== JVM and native argv
+
+The JVM path retains the existing absolute `java.home/bin/java` executable, explicit HTTP retry-disabling startup properties, trusted home/configuration properties, classpath and Fusion `CliLauncher bestie worker` invocation.
+It does not forward arbitrary parent JVM options.
+
+When `org.graalvm.nativeimage.imagecode` is `runtime`, the native path resolves the current process command through `ProcessHandle` and checks its canonical executable against the kernel-owned Linux `/proc/self/exe` identity.
+The command must be absolute, resolve to an executable regular file, and match the running executable's non-null file identity and same-file check.
+The returned canonical executable is invoked directly with the explicit properties and `bestie worker`, without Java, a classpath, a second artifact, shell parsing or PATH lookup.
+Spaces in executable and profile locations remain within their individual argv elements.
+Image build-time or unknown image modes, missing process-command information, unavailable kernel evidence, deleted/replaced executables and identity mismatches fail closed with `unsupported-capability`.
+There is no native-to-JVM or host-execution fallback.
+Other platforms without this Linux evidence are unsupported by this resolver.
+Keep the executable and its containing directories trusted and stable while serving: validation is not an atomic executable-open-and-exec primitive and cannot prevent a privileged concurrent replacement after validation.
+
+Only trusted location properties and fixed launcher options appear in argv.
+The unchanged `WorkerLauncher` clears the child environment and writes its versioned authenticated launch packet through the private parent-to-worker input pipe.
+Credentials, boot/run/attempt identities, fences and the control socket address remain in that packet, not argv, environment, shell text or task-visible files.
+Worker registration and coordinator permission remain mandatory before execution.
+
+== Packaging and qualification boundary
+
+The existing Bestie native profile already uses Fusion `CliLauncher` and the same generated Bestie command graph as the JVM artifact.
+The resolver uses only JDK process/filesystem APIs; it adds no reflective GraalVM API lookup, service provider, classpath resource or native-image metadata requirement.
+No POM or resource-pattern change is required for this launcher slice.
+That source/configuration inspection is not a native-image build or packaged runtime qualification.
+
+Launcher support does not qualify worker execution or provider transport.
+Native transport remains unsupported until independently qualified; retaining HTTP retry-related properties in argv is not evidence that a native HTTP implementation honors JVM transport behavior.
+Focused tests validate exact JVM argv, simulated native-mode argv in isolated child JVMs, actual Linux kernel executable evidence and deterministic missing/mismatched/replaced-file fixtures.
+They do not launch a native worker, contact a provider, activate systemd, establish native transport retry/drainage semantics or prove descendant termination.

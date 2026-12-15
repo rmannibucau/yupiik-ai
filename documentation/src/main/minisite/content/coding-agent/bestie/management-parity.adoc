@@ -1,0 +1,68 @@
+= Bestie management parity join
+
+== Implemented user-facing joins
+
+The web application, full-screen TUI, `bestie status --json` and `bestie activity` read the same authenticated, immutable management projection.
+`bestie activity` emits JSON; `bestie status` provides terminal-safe text unless `--json` is selected.
+These reads do not attach a foreground runtime, dispatch a model or task, activate a controller, acknowledge an inbox item, or start a report listener.
+
+Activity refresh uses `bestie.monitoring.refreshInterval`, default `PT2S`, within the existing validated `PT1S` through `PT1M` range.
+Web and TUI schedule the next refresh only after the previous observation settles.
+Connection/read failure retains any previous observation with an explicit stale warning, not an idle or termination claim.
+Navigation/closure stops that page's refresh and fences late presentation updates without cancelling observed work.
+
+The TUI uses a transient management pane rather than appending every refresh to conversation content.
+Enter opens its actions/navigation picker; Esc leaves without changes.
+The pane offers refresh, bounded search, exact-record inspection, all management pages, referenced task/run navigation and run diagnostics.
+Activity includes separately revisioned, safe committed run records, grouped by stage in the browser, with invocation, claims, cancellation request, admission/deadline and next-eligible observations where recorded.
+Inspecting a run reaches the existing owner/revision-checked controls; Activity does not manufacture cancellation or reconciliation authority.
+Waiting and retained claims are shown independently of active worker capacity.
+
+Physical storage accounting retains its original category as-of times and is cached for one minute, so the two-second UI refresh does not repeatedly walk reusable repositories.
+The existing physical scan remains bounded by entry/depth/time limits, does not follow links, and does not inspect imported ordinary YCA stores.
+Filesystem available space is a separately timestamped cached local observation; unavailable space is null, not zero.
+Shared journal content is counted once under state rather than falsely attributed to logical knowledge/inbox references.
+Reclaimable/protected bytes and unmeasured categories remain explicitly unknown when their owning services have supplied no measurement.
+
+Reports have a browser task -> run -> report index, exact-record inspection and return-to-list navigation, with links from Tasks, Automations, Runs and Inbox.
+The TUI follows the same task/run references and offers the separately paired local viewer only for a published, unexpired report with a ready exact report URL.
+It re-reads current report authority after selection, so a picker left open across revocation cannot reuse its old location.
+The terminal frontend receives only a validated credential-free literal-loopback URL, with no userinfo, query or fragment.
+Alt+O can open that URL when browser auto-open is disabled; offering the URL does not assert that a browser was launched or authentication succeeded.
+Neither frontend interprets task HTML in the management origin or starts a listener through navigation.
+
+Paid and destructive actions still require explicit consent and the same revision/request identity as other management surfaces.
+Unknown responses do not automatically retry or create replacement work.
+Report deletion, privacy purge, delivery, learning and execution termination remain distinct outcomes.
+
+== Focused verification boundary
+
+The new isolated verification workspace is `/tmp/bestie-ui-parity.WS9AUv`.
+It uses current owned source files, the retained non-owned Bestie/TUI source checkpoint from `/tmp/bestie-production-verify.K0oAlP`, and existing installed dependencies.
+A temporary two-module aggregator builds only TUI and Bestie; this is not a root-reactor or latest-whole-worktree rebuild.
+Existing `node_modules` are reused through read-only symlinks, with Vitest cache disabled and all generated assets under the new workspace.
+No dependency/download, provider/VPN/systemd/publication action, shared target write or commit is part of this verification.
+Existing Java test class concurrency (default eight, maximum sixteen) and deadlines are unchanged.
+
+The evidence index is `RESULTS.md` in that workspace, with exact owned-source identities in `source-sha256.txt` and complete snapshot input identities in `verification-inputs-sha256.txt`.
+Frontend unit tests, TypeScript checking and production assets are verified independently of the Java focused suite.
+Real Firefox 159.0.1/WebDriver BiDi uses actual loopback management and isolated viewer servers, rebuilt production assets, controlled app clocks and a read-only local observation fixture.
+Its Activity refresh/navigation checks are browser transport/presentation qualification, not proof that real worker/learner telemetry is complete.
+The full-screen fixture exercises actual key events, management navigation and conversation restoration; separate deterministic tests control polling and late delivery without sleeps.
+
+== Remaining mandatory completion gates
+
+This join is not full E/F or A-F sign-off.
+The current Activity projection still does not satisfy the complete owning ActivitySnapshot contract.
+`BestieActivity.Work` supplies aggregate counts and `CoordinatorModels.RunView` supplies safe committed root-run records, but neither supplies a complete current foreground owner/turn, worker/subagent/learner inventory, safe stage/tool/route/limit information, heartbeat freshness or installed/enabled/active/ready service distinctions.
+Completion needs the corresponding bounded, revisioned read-only owner observations, without attaching a writable runtime, probing services on each refresh, or deriving authority from transcript/model text.
+A missed heartbeat must remain uncertainty, not termination evidence.
+
+Physical totals are not retention decisions.
+Completion also needs owning retention/accounting observations for effective byte/count ceilings, reclaimable versus protected bytes, pending cleanup and retained-beyond-history reasons, including scratch and logical journal-backed categories.
+Those fields cannot be inferred safely from file age or duplicated journal references.
+The existing seven-day routine-history ceiling and explicit exemptions remain visible, but no complete category-by-category retention inventory is claimed here.
+
+The TUI's consequential definition/settings inputs still use explicit JSON plus revisioned confirmation rather than the full trigger-specific structured editor required by the final specification.
+The focused tests do not qualify every management operation through both real frontends, complete worker/child/learner reconnection and cancellation/purge/recovery journeys, native artifacts, independent billing routes or the complete release matrix.
+These are unresolved required behavior/qualification, not successful skips or permission to reduce release scope.

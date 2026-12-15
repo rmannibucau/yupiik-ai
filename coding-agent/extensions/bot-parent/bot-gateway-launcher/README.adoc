@@ -1,0 +1,96 @@
+= Isolated gateway launcher
+
+This is the serving and readiness composition for Docker and Kubernetes service gateways, using the existing Fusion `Launcher` main and constructor-injected gateways.
+Never add this artifact to a dispatcher, CLI, web application or agent classpath.
+Its always-on `IsolatedGatewayModule` filters the host application's beans and listeners too.
+
+== Discovery and lifecycle
+
+Normal Fusion discovery supplies the managed gateways, typed budget configuration, JSON mapper and settings codecs.
+There is no generated-module reference, manual module enumeration or gateway producer; only settings have producers.
+The explicit allowlist retains only the gateway composition and its Start listener, excluding unrelated CLI awaiters, HTTP server listeners, provider startup and configuration-registration hooks.
+This is trusted application composition, not a sandbox for hostile module constructors or discovery implementations.
+
+Start validates settings, installs process-global JDK HTTP parser limits before resolving a serving gateway, then resolves only the selected managed gateway.
+The sole Awaiter waits for its bounded lifetime; container destruction closes the owned lookup, listener, exchanges and credentials.
+Use `-Dfusion.launcher.useHook=true` for serving so SIGTERM closes the container; the image and builders include this setting.
+Do not embed this lifecycle in an existing JVM: JDK parser settings are process-global and read once.
+
+`--check` reads settings and the TLS password, validates the keystore and performs the existing loopback TLS/SNI/hostname check with two-second connect and socket timeouts.
+It does not construct a serving gateway, bind a port, read provider/context credentials or make upstream requests.
+It exits quietly with status 0 on success or 1 on failure; settings validation and TLS initialization add to socket timeouts, so use an outer process deadline.
+Serving failures use fixed diagnostics without exception details, private input or secret values.
+Tokens, TLS password environment names, routes, numerical private targets, budgets and forwarding policy are unchanged.
+
+== JVM argv
+
+Use the dedicated fat JAR, never a bot fat JAR with its main class changed:
+
+[source,shell]
+----
+java -Dfusion.launcher.useHook=true -jar bot-gateway-launcher-1.0.0-SNAPSHOT-fatjar.jar provider --config /private/settings.json
+java -jar bot-gateway-launcher-1.0.0-SNAPSHOT-fatjar.jar provider --check /private/settings.json
+java -Dfusion.launcher.useHook=true -jar bot-gateway-launcher-1.0.0-SNAPSHOT-fatjar.jar restricted --config /private/settings.json
+java -jar bot-gateway-launcher-1.0.0-SNAPSHOT-fatjar.jar restricted --check /private/settings.json
+----
+
+The classpath entry point is `io.yupiik.fusion.framework.api.main.Launcher` with the same three application arguments.
+Keep TLS stores, settings and budget ledgers outside agent mounts and supply credentials through trusted Fusion configuration sources, not argv or request-controlled settings.
+
+== Deployment and images
+
+Docker uses `restricted` for GitHub and `provider` for Slack, for both serving and readiness.
+Kubernetes provider-services Pods use `provider` for both operations.
+Builders require the isolated Jib services image with JDK/JRE 25 and `/app/jib-classpath-file`, not a general bot or egress image.
+Compiler-dependent parser code is isolated behind its implementation so discovery does not require `jdk.compiler`.
+The old public static service-gateway mains and their production JSON bootstrap are removed.
+`EgressGateway`, the sandbox helper and `AgentBrokerSource` remain separate entry points with their own contracts.
+In particular, the Nono runtime's `lib/github-bot.jar` remains the GitHub helper fat JAR, not this launcher.
+
+Install reactor dependencies normally first, then select only this module:
+
+[source,shell]
+----
+mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pimage-services validate compile jib:dockerBuild \
+  -Dbot-gateway.services.base-image="$VETTED_SERVICES_BASE_WITH_DIGEST" \
+  -Dbot-gateway.services.image=yca-services:local -Djib.arch=amd64
+----
+
+`image-services` requires an operator-vetted `@sha256:` base reference.
+Use `jib:buildTar` for an archive or an explicitly authorized `jib:build` for a registry instead.
+This module also participates in a selected full-reactor `image-all` build (`bot-gateway.images.goal`, default `dockerBuild`).
+Do not use `-am -Pimage-all` just to build services: its GitHub dependency would select GitHub image executions too.
+Output metadata belongs to `bot-gateway-launcher/target/jib-services-image.{tar,digest,id}`; ordinary builds do not create images.
+Configure services with the resulting immutable image identity separately from egress.
+
+== Native executable
+
+The `native` profile follows Arthur 1.0.10/GraalVM 25 conventions: Fusion `Launcher` main, no fallback, output `target/yca-bot-gateway`.
+Preserve handwritten service descriptors, generated Fusion bindings/codecs and their native metadata in the packaged artifact.
+HTTP/HTTPS support is configured in Arthur; native service discovery relies on Native Image's ServiceLoader support and Fusion-generated metadata, not blanket service-resource inclusion.
+After normal dependency installation, the owning build can run:
+
+[source,shell]
+----
+mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pnative package arthur:native-image
+coding-agent/extensions/bot-parent/bot-gateway-launcher/target/yca-bot-gateway -Dfusion.launcher.useHook=true provider --config /private/settings.json
+coding-agent/extensions/bot-parent/bot-gateway-launcher/target/yca-bot-gateway provider --check /private/settings.json
+coding-agent/extensions/bot-parent/bot-gateway-launcher/target/yca-bot-gateway -Dfusion.launcher.useHook=true restricted --config /private/settings.json
+coding-agent/extensions/bot-parent/bot-gateway-launcher/target/yca-bot-gateway restricted --check /private/settings.json
+----
+
+The Linux native executable was built and passed the packaged process tests with GraalVM 25.0.4.1.1, including runtime properties, TLS readiness and SIGTERM cleanup.
+Docker/Kubernetes builders target the Jib JVM layout, not native containers; adapt and qualify native executable/readiness commands and filesystem layout separately before substitution.
+
+== Verification
+
+Focused Maven parser/discovery/process tests, packaged fat-JAR tests, native process tests and local JRE-based Jib image process tests passed.
+The image checks used UID/GID 10001, a read-only root, dropped capabilities, no-new-privileges and synthetic local TLS fixtures with the builders' Java/classpath entry point.
+No live provider inference or Kubernetes cluster deployment was performed.
+Run `ExecutionPolicyTest`, `DockerRestrictedServicesTest` and `KubernetesProviderServicesTest` in `bot-runtime`, plus `GatewayDiscoveryTest` and `GatewayProcessTest` here.
+Discovery tests reject unrelated startup beans/listeners and assert a single Awaiter.
+Process tests use local TLS and child processes to verify serving expiry, SIGTERM cleanup, quiet readiness without provider/context tokens and redacted invalid settings.
+JVM child processes exclude `jdk.compiler` to guard JRE-compatible discovery.
+Parser settings change only in child processes.
+Rerun `GatewayProcessTest` with `-Dgateway.test.jar=/absolute/path/to/bot-gateway-launcher-1.0.0-SNAPSHOT-fatjar.jar` or `-Dgateway.test.executable=/absolute/path/to/yca-bot-gateway` to qualify packaged artifacts.
+Legacy-main image acceptance evidence is not evidence for this new composition; qualify the exact deployed images before promotion.
