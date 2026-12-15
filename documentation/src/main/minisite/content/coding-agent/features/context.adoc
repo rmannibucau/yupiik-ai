@@ -268,12 +268,21 @@ This keeps large dumps out of terminal scrollback.
 |`transcript` |The persisted session rendered with the system prompt and one line per stored message; the default for `/context` and `/context out.txt`.
 |`llm-payload` |The exact last outbound request, including full message content, raw tool arguments and wire tool schemas.
 |`next-request` |A local reconstruction of the next request from the session and current system prompt.
+|`check` |A short report of system prompt truncation in the local preview: rendered size, effective cap and source, and characters kept and dropped.
+|`check dropped [path]` |Show only the text that was dropped, or write that exact text to a file relative to the session working directory.
 |`compact`, `prune` |Context operations rather than dumps; neither accepts a path.
 |===
 
 The `llm-payload` tools section reports aggregate and per-tool estimated schema token costs.
 If no request has been sent, this mode says so instead of guessing.
 Run a turn first or inspect `transcript`.
+
+`/context check` counts characters, not tokens, and does not dump the prompt or inspect conversation compaction.
+It shows each section's share of the rendered prompt and how many characters were dropped from that section.
+The breakdown separates built-in instructions, environment (including directory paths), `AGENTS.md`, other project files, and additional sections when present.
+Use `/context check dropped omitted.txt` for a long omission.
+The check uses current settings and workspace inputs, not the last provider request.
+It measures the capped system prompt itself, before any session snapshot or provider framing is added.
 
 The last payload is a snapshot, while `next-request` is a reconstruction.
 Volatile session state depends on live values such as usage and nudges, so a reconstruction need not match the previous wire request.

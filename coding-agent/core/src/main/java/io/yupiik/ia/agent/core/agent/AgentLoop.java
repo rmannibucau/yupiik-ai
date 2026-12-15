@@ -1085,6 +1085,11 @@ public class AgentLoop {
         static final AuxiliaryUsage ZERO = new AuxiliaryUsage(0, 0, 0, 0, 0);
     }
 
+    /** Inspect the capped system prompt using the same inputs as the local request preview. */
+    public SystemPromptBuilder.PromptCheck checkSystemPrompt(final String sessionId, final boolean includeDroppedText) {
+        return systemPromptBuilder.check(lastUserPrompt(sessionStore.load(sessionId)), includeDroppedText);
+    }
+
     /**
      * Rebuilds - without calling the provider - the request the next round would carry right now:
      * the same system prefix {@code doRun} assembles, the persisted transcript and a freshly

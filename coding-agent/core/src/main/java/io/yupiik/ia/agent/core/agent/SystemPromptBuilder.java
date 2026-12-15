@@ -437,14 +437,44 @@ public class SystemPromptBuilder {
 
     /** Build system-level instructions, preserving required defaults in append mode. */
     public String build(final String prompt, final AgentConfiguration agent) {
+        return render(prompt, agent, false).text();
+    }
+
+    public record PromptCheck(
+            int promptChars,
+            int cap,
+            String capSource,
+            String scope,
+            int keptChars,
+            int droppedChars,
+            String droppedText,
+            List<PromptSection> sections) {}
+
+    public record PromptSection(String name, int keptChars, int droppedChars) {}
+
+    private record SectionEnd(String name, int offset) {}
+
+    private record RenderedPrompt(String text, PromptCheck check) {}
+
+    private record PromptCap(int chars, String source) {}
+
+    /** Inspect the same cap and cut used by an ordinary prompt build. */
+    public PromptCheck check(final String prompt, final boolean includeDroppedText) {
+        return render(prompt, null, includeDroppedText).check();
+    }
+
+    private RenderedPrompt render(
+            final String prompt, final AgentConfiguration agent, final boolean includeDroppedText) {
         knowledgeSelection.checkActive();
         final var selection = settings;
         validateChatSettings(selection);
-        final var cap = resolvedSystemPromptCap(selection);
+        final var cap = resolvePromptCap(selection);
         final var mode = permissionService == null ? AgentMode.BUILD : permissionService.mode();
         // Override replaces only default prose, not environment/AGENTS/skills/mode policy.
         final var defaults = keepDefaultInstructions ? defaultInstructions(selection, mode) : "";
         final var sb = new StringBuilder(defaults);
+        final var sections = new ArrayList<SectionEnd>();
+        sections.add(new SectionEnd("Built-in instructions", sb.length()));
         sb.append("Environment:\n");
         sb.append("- Working directory: ").append(workdir).append('\n');
         sb.append("- Project directory (<project-dir>): ").append(workdir).append('\n');
@@ -460,10 +490,8 @@ public class SystemPromptBuilder {
                 .append('\n');
         sb.append("- Java: ").append(System.getProperty("java.version")).append('\n');
         final var environmentEnd = sb.length();
-        final var project = projectContext(workdir);
-        if (!project.isBlank()) {
-            sb.append('\n').append(project).append('\n');
-        }
+        sections.add(new SectionEnd("Environment", environmentEnd));
+        appendProjectContext(sb, sections, workdir);
         if (configuration.skills() != null && configuration.skills().enabled()) {
             if (cachedSkillsCatalog == null) {
                 cachedSkillsCatalog = SkillLocator.availableSkillsCatalog(configuration, workdir, knowledgeSelection);
@@ -482,6 +510,7 @@ public class SystemPromptBuilder {
                 }
             }
         }
+        sections.add(new SectionEnd("Skills and Maven knowledge", sb.length()));
         if (agent != null && agentProvider != null) {
             final var agentPrompt = agentProvider.resolvePrompt(agent);
             if (agentPrompt != null && !agentPrompt.isBlank()) {
@@ -491,6 +520,7 @@ public class SystemPromptBuilder {
                         .append(agentPrompt)
                         .append("\n</agent>\n");
             }
+            sections.add(new SectionEnd("Agent prompt", sb.length()));
         }
         // durable memory lives in the stable prefix (message[0]) as a session-frozen snapshot built
         // once on the first build and reused verbatim on every turn. The current session never
@@ -503,32 +533,92 @@ public class SystemPromptBuilder {
         if (memory != null && !memory.isBlank()) {
             sb.append('\n').append(memory).append('\n');
         }
+        sections.add(new SectionEnd("Memory", sb.length()));
         final var modeTail = mode == AgentMode.PLAN ? planPolicy(taskImpliesChanges(prompt)) : "";
+        sections.add(new SectionEnd("Session-supplied context", sb.length() + retainedContext.length()));
+        sections.add(new SectionEnd("PLAN policy", sb.length() + retainedContext.length() + modeTail.length()));
         if (retainedContext.isEmpty()) {
             // Large discovered instructions must not evict the agent rules or its session roots.
             // Explicitly tiny caps can still be smaller than the required prefix itself.
-            final var workspaceBudget = cap - environmentEnd - modeTail.length();
+            final var workspaceBudget = cap.chars() - environmentEnd - modeTail.length();
             if (workspaceBudget < WORKSPACE_ELISION.length()) {
-                return capSystemPrompt(sb.append(modeTail).toString(), cap);
+                return renderCapped("", sb.append(modeTail).toString(), "", cap, false, includeDroppedText, sections);
             }
-            return sb.substring(0, environmentEnd)
-                    + capWorkspace(sb.substring(environmentEnd), workspaceBudget)
-                    + modeTail;
+            return renderCapped(
+                    sb.substring(0, environmentEnd),
+                    sb.substring(environmentEnd),
+                    modeTail,
+                    cap,
+                    true,
+                    includeDroppedText,
+                    sections);
         }
         // Only workspace content is tail-capped; accepted client text, defaults and mode policy survive intact.
-        final var workspaceBudget = cap - defaults.length() - retainedContext.length() - modeTail.length();
-        return defaults + capWorkspace(sb.substring(defaults.length()), workspaceBudget) + retainedContext + modeTail;
+        return renderCapped(
+                defaults,
+                sb.substring(defaults.length()),
+                retainedContext + modeTail,
+                cap,
+                true,
+                includeDroppedText,
+                sections);
     }
 
-    private String capWorkspace(final String workspace, final int maxChars) {
-        if (maxChars < WORKSPACE_ELISION.length()) {
+    private RenderedPrompt renderCapped(
+            final String prefix,
+            final String body,
+            final String suffix,
+            final PromptCap cap,
+            final boolean workspaceOnly,
+            final boolean includeDroppedText,
+            final List<SectionEnd> sections) {
+        final var budget = cap.chars() - prefix.length() - suffix.length();
+        if (workspaceOnly && budget < WORKSPACE_ELISION.length()) {
             throw new IllegalArgumentException("Session context exceeds system prompt budget");
         }
-        if (workspace.length() <= maxChars) {
-            return workspace;
+        var cut = 0;
+        var marker = "";
+        if (body.length() > budget) {
+            cut = body.length() - budget + (workspaceOnly ? WORKSPACE_ELISION.length() : 0);
+            // Both halves must remain valid Unicode so the omitted prefix can be exported as UTF-8.
+            if (cut < body.length() && Character.isSurrogatePair(body.charAt(cut - 1), body.charAt(cut))) {
+                cut++;
+            }
+            marker = workspaceOnly
+                    ? WORKSPACE_ELISION
+                    : "[...system prompt exceeded the " + budget + " char budget; " + cut
+                            + " leading chars elided...]\n";
         }
-        final var tailSize = maxChars - WORKSPACE_ELISION.length();
-        return WORKSPACE_ELISION + workspace.substring(workspace.length() - tailSize);
+        final var text = prefix + marker + body.substring(cut) + suffix;
+        return new RenderedPrompt(
+                text,
+                new PromptCheck(
+                        text.length(),
+                        cap.chars(),
+                        cap.source(),
+                        workspaceOnly ? "Workspace context" : "System prompt body",
+                        body.length() - cut,
+                        cut,
+                        includeDroppedText ? body.substring(0, cut) : "",
+                        sectionSizes(sections, prefix.length(), prefix.length() + cut, marker.length())));
+    }
+
+    private static List<PromptSection> sectionSizes(
+            final List<SectionEnd> sections, final int cutStart, final int cutEnd, final int markerSize) {
+        final var sizes = new ArrayList<PromptSection>();
+        var start = 0;
+        for (final var section : sections) {
+            final var size = section.offset() - start;
+            if (size > 0) {
+                final var dropped = Math.max(0, Math.min(section.offset(), cutEnd) - Math.max(start, cutStart));
+                sizes.add(new PromptSection(section.name(), size - dropped, dropped));
+            }
+            start = section.offset();
+        }
+        if (markerSize > 0) {
+            sizes.add(new PromptSection("Elision marker", markerSize, 0));
+        }
+        return List.copyOf(sizes);
     }
 
     private String planPolicy(final boolean changes) {
@@ -731,6 +821,10 @@ public class SystemPromptBuilder {
     }
 
     private int resolvedSystemPromptCap(final ChatSettings settings) {
+        return resolvePromptCap(settings).chars();
+    }
+
+    private PromptCap resolvePromptCap(final ChatSettings settings) {
         final var provider = providerManager == null ? null : provider(settings);
         final var model = provider == null
                 ? null
@@ -739,23 +833,23 @@ public class SystemPromptBuilder {
                                 && !settings.model().isBlank()
                         ? settings.model()
                         : provider.model());
-        final var perModel =
-                provider == null || model == null ? 0 : providerManager.systemPromptMaxChars(provider, model);
-        if (perModel > 0) {
-            return perModel;
+        final var override =
+                provider == null || model == null ? null : providerManager.systemPromptCapOverride(provider, model);
+        if (override != null) {
+            return new PromptCap(override.chars(), override.source());
         }
         final var global = configuration == null || configuration.llm() == null
                 ? 0
                 : configuration.llm().systemPromptMaxChars();
         if (global > 0) {
-            return global;
+            return new PromptCap(global, "yca.llm.systemPromptMaxChars");
         }
         // effective window: per-model override first, then provider value (both explicit); 0 = unknown
         final var window = provider == null
                 ? 0
                 : model == null ? provider.contextWindow() : providerManager.contextWindowOverride(provider, model);
         if (window <= 0) {
-            return SYSTEM_PROMPT_CAP;
+            return new PromptCap(SYSTEM_PROMPT_CAP, "default");
         }
         // mirror UsageTracker.usableWindow(): reserve the declared output cap (per-model then provider), else
         // min(20k, window / 4); detected values are not consulted here since the prompt is built before the
@@ -771,21 +865,8 @@ public class SystemPromptBuilder {
                                 declaredOutput, true, ModelsResponse.SourceType.CONFIGURED, "provider-config")
                         : null);
         // budget roughly half of the usable input for the system prompt, ~4 chars per token, clamped to the hard cap
-        return Math.max(2_000, Math.min(SYSTEM_PROMPT_CAP, (usable / 2) * 4));
-    }
-
-    /**
-     * Keeps the assembled system prompt within {@code maxChars} characters, trimming the
-     * front (the generic preamble) and keeping the tail (environment, project context, skills,
-     * agent instructions and the PLAN mode tail) which carries the most load-bearing durable instructions.
-     */
-    private static String capSystemPrompt(final String prompt, final int maxChars) {
-        if (prompt.length() <= maxChars) {
-            return prompt;
-        }
-        return "[...system prompt exceeded the " + maxChars
-                + " char budget; " + (prompt.length() - maxChars) + " leading chars elided...]\n"
-                + prompt.substring(prompt.length() - maxChars);
+        return new PromptCap(
+                (int) Math.max(2_000, Math.min(SYSTEM_PROMPT_CAP, (usable / 2L) * 4)), "configured context window");
     }
 
     /** The global {@code yca.todos.guidance}, or {@code auto} when unset. */
@@ -812,7 +893,7 @@ public class SystemPromptBuilder {
         }
     }
 
-    private String projectContext(final Path base) {
+    private void appendProjectContext(final StringBuilder prompt, final List<SectionEnd> sections, final Path base) {
         final var sb = new StringBuilder();
         for (final var path : agentsFiles(base)) {
             if (path == null) {
@@ -820,13 +901,26 @@ public class SystemPromptBuilder {
             }
             append(sb, "AGENTS.md", path);
         }
+        final var agentsEnd = sb.length();
         for (final var name : SIBLING_CONTEXT_FILES) {
             final var path = base.resolve(name);
             if (Files.isRegularFile(path)) {
                 append(sb, name, path);
             }
         }
-        return sb.toString();
+        if (!sb.isEmpty()) {
+            prompt.append('\n');
+            final var start = prompt.length();
+            prompt.append(sb).append('\n');
+            if (agentsEnd == sb.length()) {
+                sections.add(new SectionEnd("AGENTS.md", prompt.length()));
+            } else {
+                if (agentsEnd > 0) {
+                    sections.add(new SectionEnd("AGENTS.md", start + agentsEnd));
+                }
+                sections.add(new SectionEnd("Other project files", prompt.length()));
+            }
+        }
     }
 
     private void append(final StringBuilder sb, final String label, final Path path) {

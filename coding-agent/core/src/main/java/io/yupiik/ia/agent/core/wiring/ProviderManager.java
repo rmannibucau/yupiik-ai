@@ -737,17 +737,24 @@ public class ProviderManager {
      * "override" from "default".
      */
     public int systemPromptMaxChars(final ProviderConfiguration provider, final String model) {
+        final var override = systemPromptCapOverride(provider, model);
+        return override == null ? 0 : override.chars();
+    }
+
+    public record SystemPromptCapOverride(int chars, String source) {}
+
+    public SystemPromptCapOverride systemPromptCapOverride(final ProviderConfiguration provider, final String model) {
         final var entry = matchModel(provider, model);
         if (entry != null && entry.behavior() != null && entry.behavior().systemPromptMaxChars() != null) {
             final var chars = entry.behavior().systemPromptMaxChars();
             if (chars > 0) {
-                return chars;
+                return new SystemPromptCapOverride(chars, "model behavior.systemPromptMaxChars");
             }
         }
         final var tuning = providerTuning(provider);
         return tuning != null && tuning.systemPromptMaxChars() != null && tuning.systemPromptMaxChars() > 0
-                ? tuning.systemPromptMaxChars()
-                : 0;
+                ? new SystemPromptCapOverride(tuning.systemPromptMaxChars(), "provider tuning.systemPromptMaxChars")
+                : null;
     }
 
     /**
