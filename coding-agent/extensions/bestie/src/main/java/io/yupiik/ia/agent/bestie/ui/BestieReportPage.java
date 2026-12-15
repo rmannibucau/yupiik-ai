@@ -12,6 +12,7 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
+import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.net.URI;
 import java.security.MessageDigest;
@@ -25,7 +26,7 @@ import java.util.Set;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
 
-/** Owner-only report management. No HTML, pairing credentials, runtime or listener authority. */
+/** Owner-only report management. Preview content is isolated from the management projection. */
 public final class BestieReportPage implements BestieManagement.Port {
     private final BestieManagement.Owner owner;
     private final BestieJournal journal;
@@ -46,14 +47,26 @@ public final class BestieReportPage implements BestieManagement.Port {
         this.locations = Objects.requireNonNull(locations);
     }
 
+    Map<String, Object> preview(final BestieManagement.Owner caller, final String id, final boolean includeContent) {
+        authorize(caller);
+        if (includeContent) {
+            final var content = reports.readContent(id);
+            return Map.of("html", StaticReportSanitizer.forDelivery(content.html()), "expiresAt", content.expiresAt());
+        }
+        final var status = reports.status(id);
+        if (!"published".equals(status.status())) {
+            throw new BestieJournal.JournalException("expired", "Report content is no longer available");
+        }
+        return Map.of("status", status.status(), "expiresAt", status.expiresAt());
+    }
+
     @Override
     public CompletionStage<BestieManagement.View> read(final BestieManagement.Owner caller, final String target) {
         authorize(caller);
         // Listing enforces access-time expiry and can commit expiry exclusions. Capture revision afterwards.
-        final var references = reports.list();
+        final var references = reports.listByRunStart(target);
         final var state = journal.snapshot();
         final var rows = references.stream()
-                .filter(item -> target.isEmpty() || item.reportId().equals(target))
                 .map(item -> {
                     final var entry = publication(state, item.reportId());
                     final var fields = new LinkedHashMap<String, Object>();

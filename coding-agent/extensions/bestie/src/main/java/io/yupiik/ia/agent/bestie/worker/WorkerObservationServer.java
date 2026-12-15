@@ -6,10 +6,13 @@
  */
 package io.yupiik.ia.agent.bestie.worker;
 
+import static io.yupiik.ia.agent.bestie.worker.WorkerObservationJournal.Transport.*;
+
 import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.ia.agent.bestie.service.DiagnosticService;
+import io.yupiik.ia.agent.bestie.service.DiagnosticService.WorkerFailure;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
-import java.io.EOFException;
 import java.io.IOException;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
@@ -32,11 +35,13 @@ import java.util.function.Function;
 /** Separate bounded observation transport: no control request, acknowledgment, revision or lease. */
 public final class WorkerObservationServer implements AutoCloseable {
     private final Emitter emitter;
-    private final Function<WorkerObservations.Auth, WorkerObservations.Correlation> authorize;
+    private final Function<WorkerObservations.Auth, Authorized> authorize;
+    private final DiagnosticService diagnostics;
     private final ServerSocketChannel server;
     private final Set<SocketChannel> connections = ConcurrentHashMap.newKeySet();
     private final Semaphore capacity = new Semaphore(128);
     private final ObservationQueue<WorkerObservations.Received> queue = new ObservationQueue<>();
+    private final WorkerObservationJournal journal = new WorkerObservationJournal();
     private final ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService deadlines =
             Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
@@ -49,21 +54,51 @@ public final class WorkerObservationServer implements AutoCloseable {
             final Emitter emitter,
             final Function<WorkerObservations.Auth, WorkerObservations.Correlation> authorize)
             throws IOException {
+        this(
+                socket,
+                emitter,
+                auth -> {
+                    final var correlation = authorize.apply(auth);
+                    return correlation == null ? null : new Authorized(correlation, null, null, null);
+                },
+                null);
+    }
+
+    WorkerObservationServer(
+            final Path socket,
+            final Emitter emitter,
+            final Function<WorkerObservations.Auth, Authorized> authorize,
+            final DiagnosticService diagnostics)
+            throws IOException {
         this.emitter = emitter;
         this.authorize = authorize;
-        Files.deleteIfExists(socket);
-        server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+        this.diagnostics = diagnostics;
         try {
-            server.bind(UnixDomainSocketAddress.of(socket));
-            Files.setPosixFilePermissions(socket, PosixFilePermissions.fromString("rw-------"));
+            server = bind(socket);
         } catch (final IOException | RuntimeException failure) {
-            server.close();
             io.shutdownNow();
             deadlines.shutdownNow();
+            journal.transport(LISTENER_UNAVAILABLE);
             throw failure;
         }
         dispatch = Thread.ofVirtual().name("bestie-observation-delivery").start(this::deliver);
         io.submit(this::accept);
+    }
+
+    /** Controller-owned values from the authenticated ticket, never from an observation frame. */
+    record Authorized(WorkerObservations.Correlation correlation, String runId, String attempt, String taskRevision) {}
+
+    private static ServerSocketChannel bind(final Path socket) throws IOException {
+        Files.deleteIfExists(socket);
+        final var channel = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+        try {
+            channel.bind(UnixDomainSocketAddress.of(socket));
+            Files.setPosixFilePermissions(socket, PosixFilePermissions.fromString("rw-------"));
+            return channel;
+        } catch (final IOException | RuntimeException failure) {
+            channel.close();
+            throw failure;
+        }
     }
 
     private void accept() {
@@ -98,15 +133,20 @@ public final class WorkerObservationServer implements AutoCloseable {
             Thread.currentThread().interrupt();
         } catch (final IOException | RuntimeException ignored) {
             // Failure disables observation only, never the control listener.
+            if (!closing) {
+                journal.transport(LISTENER_STOPPED);
+            }
         }
     }
 
     private void receive(final SocketChannel channel) {
+        boolean authenticated = false;
         try (channel;
                 final var input = new DataInputStream(Channels.newInputStream(channel))) {
             final WorkerObservations.Auth auth;
-            try (final var frame = new DataInputStream(new ByteArrayInputStream(read(channel, input, false)))) {
+            try (final var frame = new DataInputStream(new ByteArrayInputStream(read(channel, input, -1)))) {
                 if (frame.readUnsignedByte() != 1) {
+                    journal.transport(AUTH_REJECTED);
                     return;
                 }
                 auth = new WorkerObservations.Auth(
@@ -121,40 +161,71 @@ public final class WorkerObservationServer implements AutoCloseable {
                         || auth.boot().length() > 128
                         || auth.credential().length() != 64
                         || auth.processStart().length() > 64) {
+                    journal.transport(AUTH_REJECTED);
                     return;
                 }
             }
-            final var correlation = authorize.apply(auth);
-            if (correlation == null) {
+            final var owner = authorize.apply(auth);
+            if (owner == null) {
+                journal.transport(AUTH_REJECTED);
                 return;
             }
-            final var receiver = new WorkerObservationReceiver(correlation, queue::offer);
+            authenticated = true;
+            final var correlation = owner.correlation();
+            final var projectFailure = diagnostics == null || owner.taskRevision() == null
+                    ? null
+                    : journal.runFailures(diagnostics, owner.runId(), owner.attempt(), owner.taskRevision());
+            boolean opened = false;
+            final var receiver = new WorkerObservationReceiver(correlation, item -> {
+                if (!queue.offer(item)) {
+                    journal.transport(QUEUE_DROPPED);
+                }
+                if (projectFailure != null) {
+                    projectFailure.accept(item);
+                }
+            });
             while (!closing) {
-                final var item = WorkerObservations.decode(read(channel, input, true));
+                // Idle connections only hold one bounded slot. Start the deadline once a frame begins.
+                final var firstByte = input.read();
+                if (firstByte < 0) {
+                    if (!closing && !opened) {
+                        journal.noSession(correlation);
+                        if (projectFailure != null) {
+                            journal.workerFailure(
+                                    diagnostics,
+                                    owner.runId(),
+                                    owner.attempt(),
+                                    owner.taskRevision(),
+                                    WorkerFailure.SESSION_NOT_OBSERVED);
+                        }
+                    }
+                    return;
+                }
+                final var item = WorkerObservations.decode(read(channel, input, firstByte));
                 // A rate violation closes this observation connection. A lineage drop is harmless.
-                if (!receiver.accept(item, System.nanoTime()) && receiver.rateExceeded()) {
+                if (receiver.accept(item, System.nanoTime())) {
+                    opened |= item.kind() == WorkerObservations.Kind.OPENED;
+                } else if (receiver.rateExceeded()) {
+                    journal.transport(RATE_EXCEEDED);
                     return;
                 }
             }
         } catch (final IOException | RuntimeException ignored) {
             // No raw packet, exception, protocol secret or path may enter diagnostics.
+            if (!closing) {
+                journal.transport(authenticated ? FRAME_REJECTED : AUTH_REJECTED);
+            }
         } finally {
             connections.remove(channel);
             capacity.release();
         }
     }
 
-    private byte[] read(final SocketChannel channel, final DataInputStream input, final boolean authenticated)
+    private byte[] read(final SocketChannel channel, final DataInputStream input, final int firstByte)
             throws IOException {
-        // Authenticated idle connections consume only one of the fixed 128 slots. Do not lose a
-        // provider completion just because the actual request takes longer than an idle timeout.
-        final var firstByte = authenticated ? input.read() : -1;
-        if (authenticated && firstByte < 0) {
-            throw new EOFException("Observation channel closed");
-        }
-        final var timeout = deadlines.schedule(() -> closeChannel(channel), authenticated ? 1 : 5, TimeUnit.SECONDS);
+        final var timeout = deadlines.schedule(() -> closeChannel(channel), firstByte < 0 ? 5 : 1, TimeUnit.SECONDS);
         try {
-            return authenticated ? WorkerObservations.readFrame(input, firstByte) : WorkerObservations.readFrame(input);
+            return firstByte < 0 ? WorkerObservations.readFrame(input) : WorkerObservations.readFrame(input, firstByte);
         } finally {
             timeout.cancel(false);
         }
@@ -167,19 +238,24 @@ public final class WorkerObservationServer implements AutoCloseable {
                 if (item == null) {
                     Thread.sleep(10);
                 } else {
-                    WorkerObservationReceiver.emit(emitter, item);
+                    deliver(item);
                 }
             }
             final var until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
             WorkerObservations.Received item;
             while (System.nanoTime() < until && (item = queue.poll()) != null) {
-                WorkerObservationReceiver.emit(emitter, item);
+                deliver(item);
             }
         } catch (final InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } finally {
             queue.clear();
         }
+    }
+
+    private void deliver(final WorkerObservations.Received item) {
+        journal.received(item);
+        WorkerObservationReceiver.emit(emitter, item);
     }
 
     public long dropped() {

@@ -10,6 +10,9 @@ let container: HTMLDivElement;
 let root: Root;
 let calls: string[];
 let configurationCapability: string | undefined;
+const catalogs = [
+  ['agents', 'Agents'], ['projects', 'Projects'], ['execution-policies', 'Execution policies'],
+] as const;
 beforeEach(() => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   calls = [];
@@ -31,6 +34,7 @@ beforeEach(() => {
       expect(request.method).toBe('POST'); return Response.json({});
     }
     expect(request.method).toBe('GET');
+    if (path === '/api/bestie/management-chat') { return Response.json({ available: true, model: 'bestie-model' }); }
     if (path === '/api/bestie/foreground/projects') {
       expect(request.cache).toBe('no-store');
       return Response.json({ mode: 'legacy' });
@@ -51,6 +55,7 @@ const pairExplicitly = async (path: string) => {
   expect(calls).toEqual([]);
   expect(container.querySelector('nav')).toBeNull();
   expect(container.querySelector('.bestie-brand img')?.getAttribute('alt')).toBe('');
+  expect(container.textContent).toContain('bestie management --allow-configuration true');
   await act(async () => {
     const input = container.querySelector<HTMLInputElement>('[aria-label="Pairing credential"]')!;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'explicit-local-credential');
@@ -65,9 +70,52 @@ it('pairs into Bestie-only navigation without ordinary RPC, session creation or 
   expect(container.textContent).toContain('Observed');
   const chat = [...container.querySelectorAll('a')].find(link => link.textContent === 'Conversation')!;
   await act(async () => { chat.click(); });
-  expect(container.textContent).toContain('Foreground conversation');
-  expect(calls).toEqual(['/api/pair', '/api/bestie/activity', '/api/bestie/foreground/projects']);
+  expect(container.textContent).toContain('Management chat');
+  expect(calls).toEqual(['/api/pair', '/api/bestie/activity', '/api/bestie/management-chat']);
+  expect(container.querySelector('[aria-label="Message Bestie management"]')).not.toBeNull();
+  expect(container.querySelector('[aria-label="Prompt"]')).toBeNull();
+  await act(async () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Project')!.click());
+  expect(calls.at(-1)).toBe('/api/bestie/foreground/projects');
   expect(container.querySelector('[aria-label="Prompt"]')).not.toBeNull();
+});
+
+it('uses the vault bearer for chat without exposing Project or management pages to a report account', async () => {
+  document.documentElement.dataset.bestieReportAuth = 'session';
+  const token = 'b'.repeat(43);
+  sessionStorage.setItem('bestie.session', token);
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (input === '/api/bestie-session') {
+      expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${token}`);
+      requests.push('session');
+      return Response.json({ management: false });
+    }
+    const request = input as Request;
+    expect(new URL(request.url).pathname).toBe('/api/bestie/management-chat');
+    expect(request.headers.get('authorization')).toBe(`Bearer ${token}`);
+    requests.push(request.method);
+    if (request.method === 'POST') {
+      expect(await request.json()).toEqual({ message: 'Find my report' });
+      return Response.json({ conversationId: 'conversation', text: 'Here it is.' });
+    }
+    return Response.json({ available: true });
+  }));
+  try {
+    await act(async () => root.render(<MemoryRouter initialEntries={['/chat']}><BestieApp /></MemoryRouter>));
+    expect(requests).toEqual(['session', 'GET']);
+    expect(container.querySelector('.bestie-sidebar, [aria-label="Chat mode"]')).toBeNull();
+    const draft = container.querySelector<HTMLTextAreaElement>('[aria-label="Message Bestie management"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Find my report');
+      draft.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => draft.form!.requestSubmit());
+    expect(requests).toEqual(['session', 'GET', 'POST']);
+    expect(container.textContent).toContain('Here it is.');
+  } finally {
+    delete document.documentElement.dataset.bestieReportAuth;
+    sessionStorage.removeItem('bestie.session');
+  }
 });
 
 it('groups every destination once and keeps contextual navigation, active state and logout in the shell', async () => {
@@ -76,7 +124,9 @@ it('groups every destination once and keeps contextual navigation, active state 
   const nav = container.querySelector('nav')!;
   expect(container.querySelectorAll('nav')).toHaveLength(1);
   expect([...nav.querySelectorAll('h2')].map(heading => heading.textContent)).toEqual(['Workspace', 'Operations', 'Configuration']);
-  expect([...nav.querySelectorAll('a')].map(link => link.getAttribute('href')).sort()).toEqual(['/chat', ...pages.map(page => `/manage/${page}`)].sort());
+  expect([...nav.querySelectorAll('a')].map(link => link.getAttribute('href')).sort()).toEqual([
+    '/chat', ...pages.map(page => `/manage/${page}`), ...catalogs.map(([path]) => `/manage/${path}`),
+  ].sort());
   const active = () => nav.querySelector('[aria-current="page"]')?.textContent;
   expect(active()).toBe('Runs');
   const menu = container.querySelector<HTMLButtonElement>('[aria-controls="bestie-navigation"]')!;
@@ -105,6 +155,29 @@ it('does not request the configuration draft with a management-only capability',
   expect(calls).toEqual(['/api/pair']);
   expect(container.querySelector('[aria-current="page"]')?.textContent).toBe('Configuration');
   expect(container.textContent).toContain('Owner configuration access is unavailable');
+  expect(container.textContent).toContain('separate, single-use Configuration pairing credential');
+  expect(container.querySelector('[aria-label="Create a definition"]')).toBeNull();
+});
+
+it.each(catalogs)('opens /manage/%s directly without reading configuration for management-only access', async (path, title) => {
+  await pairExplicitly(`/manage/${path}`);
+  const active = container.querySelector('nav [aria-current="page"]');
+  expect(active?.textContent).toBe(title);
+  expect(active?.closest('section')?.querySelector('h2')?.textContent).toBe('Configuration');
+  expect(container.querySelector('h1')?.textContent).toBe(title);
+  expect(container.textContent).toContain('Owner configuration access is unavailable');
+  expect(container.querySelector('main form')).toBeNull();
+  expect(calls).toEqual(['/api/pair']);
+});
+
+it('uses the owner capability on a catalog and does not retry if access is lost', async () => {
+  configurationCapability = 'b'.repeat(43);
+  await pairExplicitly('/manage/agents');
+  expect(calls).toEqual(['/api/pair', '/api/bestie/configuration']);
+  expect(container.textContent).toContain('Owner configuration access is unavailable');
+  await act(async () => container.querySelector<HTMLAnchorElement>('a[href="/manage/projects"]')!.click());
+  expect(container.querySelector('h1')?.textContent).toBe('Projects');
+  expect(calls).toEqual(['/api/pair', '/api/bestie/configuration']);
 });
 
 it('uses the owner capability for configuration and keeps management paired when it expires', async () => {

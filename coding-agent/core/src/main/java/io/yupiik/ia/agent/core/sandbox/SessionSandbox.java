@@ -39,6 +39,9 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class SessionSandbox implements Sandbox {
     private final boolean enabled;
     private final TaskSandboxPolicy task;
+    private final List<SandboxCredentialGrant> controllerCredentials;
+    private final SandboxCredentialResolver controllerCredentialResolver;
+    private boolean controllerCommandAttempted;
     private final SandboxConfiguration configuration;
     private final Set<SessionSandbox> children = ConcurrentHashMap.newKeySet();
     private volatile Set<SessionSandbox> ownerChildren;
@@ -139,9 +142,68 @@ public final class SessionSandbox implements Sandbox {
             final Path tempDir,
             final TaskSandboxPolicy task,
             final boolean ownedScratch) {
+        this(
+                configuration,
+                workdir,
+                projectDir,
+                permissions,
+                tempDir,
+                task,
+                ownedScratch,
+                List.of(),
+                SandboxCredentialResolver.DENY);
+    }
+
+    /** A single controller launch, not a credential-bearing worker policy. Takes ownership of fresh scope scratch. */
+    public static SessionSandbox forControllerCommand(
+            final SandboxConfiguration root,
+            final PermissionService permissions,
+            final TaskSandboxPolicy task,
+            final List<SandboxCredentialGrant> credentials,
+            final SandboxCredentialResolver resolver) {
+        final var grants = List.copyOf(credentials);
+        if (!"Linux".equals(System.getProperty("os.name"))
+                || !root.enabled()
+                || task.mode() != io.yupiik.ia.agent.core.configuration.AgentMode.BUILD
+                || !task.tools().isEmpty()
+                || !task.credentials().isEmpty()
+                || task.git() != null
+                || task.repositoryControl()
+                || grants.isEmpty()
+                || grants.size() > 32
+                || grants.stream().anyMatch(grant -> grant.exactArgv() == null)
+                || grants.stream().map(grant -> grant.exactArgv()).distinct().count() != 1
+                || grants.stream().map(grant -> grant.reference()).distinct().count() != grants.size()
+                || grants.stream().map(grant -> grant.environment()).distinct().count() != grants.size()) {
+            throw new SecurityException("Controller command requires an exact Linux credential binding");
+        }
+        return new SessionSandbox(
+                new SandboxPolicyResolver().resolve(root, task),
+                task.taskDirectory(),
+                task.workspace(),
+                permissions,
+                task.scratch(),
+                task,
+                true,
+                grants,
+                Objects.requireNonNull(resolver));
+    }
+
+    private SessionSandbox(
+            final SandboxConfiguration configuration,
+            final Path workdir,
+            final Path projectDir,
+            final PermissionService permissions,
+            final Path tempDir,
+            final TaskSandboxPolicy task,
+            final boolean ownedScratch,
+            final List<SandboxCredentialGrant> controllerCredentials,
+            final SandboxCredentialResolver controllerCredentialResolver) {
         Objects.requireNonNull(configuration, "sandbox configuration");
         this.configuration = configuration;
         this.task = task;
+        this.controllerCredentials = controllerCredentials;
+        this.controllerCredentialResolver = controllerCredentialResolver;
         this.ownedScratch = ownedScratch;
         if (task != null) {
             validateRepository();
@@ -485,6 +547,13 @@ public final class SessionSandbox implements Sandbox {
         return launch(builder, permissions);
     }
 
+    public Command launchControllerCommand(final ProcessBuilder builder) throws IOException {
+        if (controllerCredentials.isEmpty()) {
+            throw new SecurityException("Missing controller command scope");
+        }
+        return launch(builder, permissions);
+    }
+
     private Command launch(final ProcessBuilder builder, final PermissionService approvalPermissions)
             throws IOException {
         final long requestedGeneration;
@@ -513,7 +582,25 @@ public final class SessionSandbox implements Sandbox {
                 return launchUnconfined(builder);
             }
             final var snapshot = snapshot();
-            commandEgressAttempted |= !snapshot.domains().isEmpty();
+            final var controller = !controllerCredentials.isEmpty();
+            final var exact = controller
+                    ? controllerCredentials.getFirst().exactArgv()
+                    : task == null ? null : task.credentialCommand();
+            if (exact != null) {
+                final var executable = Path.of(exact.getFirst());
+                if (!exact.equals(builder.command())
+                        || !task.workspace().equals(builder.directory().toPath())
+                        || !executable.startsWith(task.workspace())
+                        || !SandboxPaths.canonical(executable).equals(executable)
+                        || (controller
+                                && (!Files.isRegularFile(executable, LinkOption.NOFOLLOW_LINKS)
+                                        || !Files.isExecutable(executable)
+                                        || !paths.allowed(executable, false)))
+                        || snapshot.write().stream().anyMatch(path -> !path.startsWith(task.scratch()))) {
+                    throw new SecurityException(
+                            "Credential command requires the exact configured argv and read-only workspace");
+                }
+            }
             final var reference = new AtomicReference<Command>();
             final Runnable released = () -> {
                 final var current = reference.get();
@@ -523,20 +610,33 @@ public final class SessionSandbox implements Sandbox {
             };
             final Command handle;
             final var os = System.getProperty("os.name");
+            if (controller) {
+                if (!"Linux".equals(os)
+                        || controllerCommandAttempted
+                        || !builder.environment().isEmpty()) {
+                    throw new SecurityException("Controller command is Linux-only, input-free and single-use");
+                }
+                controllerCommandAttempted = true;
+            }
             if ("Linux".equals(os)) {
                 if (linux == null) {
                     linux = new LinuxSandbox(control, helperExecutable);
                 }
-                handle = linux.launch(
-                        builder,
-                        snapshot,
-                        scratch,
-                        released,
-                        commandEnvironment(),
-                        socketBridges,
-                        task != null,
-                        task,
-                        task == null ? null : task.git());
+                try {
+                    handle = linux.launch(
+                            builder,
+                            snapshot,
+                            scratch,
+                            released,
+                            commandEnvironment(),
+                            socketBridges,
+                            task != null,
+                            task,
+                            task == null ? null : task.git());
+                } catch (final IOException | RuntimeException failure) {
+                    commandEgressAttempted |= !snapshot.domains().isEmpty();
+                    throw failure;
+                }
             } else if (List.of("Mac OS X", "Darwin").contains(os)) {
                 if (!experimentalMacOs) {
                     throw new IOException("Native macOS sandbox requires explicit sandbox.macOs.experimental=true; "
@@ -757,6 +857,13 @@ public final class SessionSandbox implements Sandbox {
     }
 
     private SandboxEnvironmentConfiguration commandEnvironment() {
+        if (!controllerCredentials.isEmpty()) {
+            final var values = new java.util.HashMap<String, String>();
+            for (final var grant : controllerCredentials) {
+                values.put(grant.environment(), controllerCredentialResolver.resolve(grant));
+            }
+            return new SandboxEnvironmentConfiguration(List.of(), values);
+        }
         if (task == null || (task.credentials().isEmpty() && task.git() == null)) {
             return environment;
         }
@@ -1072,6 +1179,11 @@ public final class SessionSandbox implements Sandbox {
         @Override
         public boolean enabled() {
             return SessionSandbox.this.enabled(approvalPermissions);
+        }
+
+        @Override
+        public TaskSandboxPolicy taskPolicy() {
+            return task;
         }
 
         @Override

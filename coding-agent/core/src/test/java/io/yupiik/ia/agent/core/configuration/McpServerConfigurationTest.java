@@ -15,12 +15,14 @@
 package io.yupiik.ia.agent.core.configuration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.security.YcaConfigSecretValuesContributor;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +32,73 @@ import org.junit.jupiter.api.extension.ExtendWith;
 
 @ExtendWith(TestJsonMapper.class)
 class McpServerConfigurationTest {
+    @Nested
+    @FusionSupport(modules = OAuthModule.class)
+    class OAuth {
+        @Test
+        void flatConfigurationBindsOAuthServers(@Fusion final CodingAgentConfiguration configuration) {
+            final var server = configuration.mcp().oauthServers().getFirst();
+            assertEquals("trusted", server.name());
+            assertEquals("https://mcp.example/mcp", server.url());
+            assertEquals("registered-client", server.clientId());
+            assertEquals("inline confidential secret", server.clientSecret());
+            assertEquals("https://auth.example/oauth", server.issuer());
+            assertEquals("http://localhost:8765/callback", server.redirectUri());
+            assertFalse(server.toString().contains(server.clientSecret()));
+            assertFalse(configuration.mcp().toString().contains(server.clientSecret()));
+            assertTrue(new YcaConfigSecretValuesContributor(configuration, null, null)
+                    .values()
+                    .contains(server.clientSecret()));
+            assertEquals(List.of("read", "write"), server.scopes());
+            assertTrue(server.enabled());
+            assertTrue(configuration.mcp().servers().isEmpty());
+        }
+    }
+
+    public static class OAuthModule extends ConfigurationTestModule {
+        public OAuthModule() {
+            super(Map.of(
+                    "yca.mcp.oauthServers.length",
+                    "1",
+                    "yca.mcp.oauthServers.0.name",
+                    "trusted",
+                    "yca.mcp.oauthServers.0.url",
+                    "https://mcp.example/mcp",
+                    "yca.mcp.oauthServers.0.clientId",
+                    "registered-client",
+                    "yca.mcp.oauthServers.0.clientSecret",
+                    "inline confidential secret",
+                    "yca.mcp.oauthServers.0.issuer",
+                    "https://auth.example/oauth",
+                    "yca.mcp.oauthServers.0.redirectUri",
+                    "http://localhost:8765/callback",
+                    "yca.mcp.oauthServers.0.scopes",
+                    "read,write"));
+        }
+
+        @Nested
+        @FusionSupport(modules = OAuthMetadataDocumentModule.class)
+        class OAuthMetadataDocument {
+            @Test
+            void flatConfigurationBindsDocumentUrl(@Fusion final CodingAgentConfiguration configuration) {
+                final var server = configuration.mcp().oauthServers().getFirst();
+                assertEquals("https://clients.example.com/yca.json", server.clientMetadataDocument());
+                assertEquals("http://127.0.0.1:53682/callback", server.redirectUri());
+            }
+        }
+
+        public static class OAuthMetadataDocumentModule extends ConfigurationTestModule {
+            public OAuthMetadataDocumentModule() {
+                super(Map.of(
+                        "yca.mcp.oauthServers.length", "1",
+                        "yca.mcp.oauthServers.0.name", "example",
+                        "yca.mcp.oauthServers.0.url", "https://mcp.example.com/mcp",
+                        "yca.mcp.oauthServers.0.clientMetadataDocument", "https://clients.example.com/yca.json",
+                        "yca.mcp.oauthServers.0.redirectUri", "http://127.0.0.1:53682/callback"));
+            }
+        }
+    }
+
     @Nested
     @FusionSupport(modules = ServerModule.class)
     class Defaults {

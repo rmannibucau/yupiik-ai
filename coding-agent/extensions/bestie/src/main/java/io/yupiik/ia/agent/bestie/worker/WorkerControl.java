@@ -273,6 +273,33 @@ public final class WorkerControl implements AutoCloseable {
         }
     }
 
+    /** One reserved status operation on the existing authenticated channel; polls never dispatch. */
+    public String managedHttpsStatus(final String connection, final String operation) {
+        if (connection == null
+                || operation == null
+                || !connection.matches("[a-z][a-z0-9-]{0,63}")
+                || !operation.matches("[a-z][a-z0-9-]{0,63}")) {
+            throw new IllegalArgumentException("Invalid managed HTTPS operation name");
+        }
+        final var reservation = toolReservation.get();
+        toolReservation.remove();
+        checkCustomPollingAuthority();
+        if (reservation == null) {
+            throw new IllegalStateException("Managed HTTPS reservation unavailable");
+        }
+        var reply = exchange(
+                WorkerProtocol.Operation.MANAGED_HTTPS_INVOKE,
+                reservation + ':' + connection + ':' + operation,
+                0,
+                0,
+                null);
+        while ("managed-https-running".equals(reply.code())) {
+            pauseCustomPoll();
+            reply = exchange(WorkerProtocol.Operation.MANAGED_HTTPS_POLL, null, 0, 0, null);
+        }
+        return reply.code();
+    }
+
     private void checkCustomPollingAuthority() {
         if (Thread.currentThread().isInterrupted()) {
             revokeExecution();

@@ -17,16 +17,22 @@ package io.yupiik.ai.mcp.client;
 
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.mcp.model.ResultType;
+import io.yupiik.fusion.mcp.protocol.MCPProtocol;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 /** Streamable HTTP MCP, consuming SSE incrementally rather than buffering until EOF. */
 public class HttpMcpClient extends RemoteMcpClient {
+    private static final String DISCOVER = "server/discover";
+    private static final long DISCOVERY_ID = 0; // Separate from the normal request sequence (which starts at 1).
+
     public HttpMcpClient(
             final String name,
             final String url,
@@ -38,23 +44,83 @@ public class HttpMcpClient extends RemoteMcpClient {
         super(name, url, apiKey, headers, timeoutSeconds, mapper, client);
     }
 
+    /** OAuth must use a redirect-disabled transport with no credential-logging listeners. */
+    public HttpMcpClient(
+            final String name,
+            final String url,
+            final String apiKey,
+            final List<String> headers,
+            final long timeoutSeconds,
+            final JsonMapper mapper,
+            final ExtendedHttpClient client,
+            final McpOAuth oauth) {
+        super(name, url, apiKey, headers, timeoutSeconds, mapper, client, oauth);
+    }
+
     @Override
     protected URI postUri() {
         return uri;
     }
 
     @Override
+    protected boolean discoverStateless(final Operation op) throws IOException, InterruptedException {
+        final var version = MCPProtocol.STATELESS_VERSIONS.getFirst();
+        final Object advertisement;
+        try {
+            advertisement = exchange(op, message(DISCOVERY_ID, DISCOVER, Map.of()), DISCOVERY_ID, false, version);
+        } catch (final McpHttpException failure) {
+            // Older endpoints reject either the version header (400) or the discovery method (404).
+            if (failure.statusCode() == 400 || failure.statusCode() == 404) {
+                return false;
+            }
+            throw failure;
+        } catch (final RpcException failure) {
+            if (failure.code == -32601 || failure.code == MCPProtocol.UNSUPPORTED_PROTOCOL_VERSION) {
+                return false;
+            }
+            throw failure;
+        }
+        if (!(advertisement instanceof Map<?, ?> result)
+                || !ResultType.complete.equals(result.get("resultType"))
+                || !(result.get("supportedVersions") instanceof List<?> supported)
+                || !supported.contains(version)) {
+            throw new IOException("MCP " + name + ": invalid stateless discovery result");
+        }
+        op.check();
+        sessionId = null;
+        protocolVersion = version;
+        return true;
+    }
+
+    @Override
     protected Object exchange(
             final Operation op, final Map<String, Object> message, final Long id, final boolean initialize)
             throws IOException, InterruptedException {
+        return exchange(op, message, id, initialize, isStateless() ? protocolVersion : null);
+    }
+
+    private Object exchange(
+            final Operation op,
+            final Map<String, Object> message,
+            final Long id,
+            final boolean initialize,
+            final String statelessVersion)
+            throws IOException, InterruptedException {
+        final var method = (String) message.get("method");
+        final var builder = builder(uri, op, statelessVersion).header("content-type", "application/json");
+        if (statelessVersion != null) {
+            statelessRequest(builder, message, method, statelessVersion);
+        }
         final var response = send(
                 op,
-                builder(uri, op)
-                        .header("content-type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofByteArray(mapper.toBytes(message)))
-                        .build());
+                builder.POST(HttpRequest.BodyPublishers.ofByteArray(mapper.toBytes(message)))
+                        .build(),
+                DISCOVER.equals(method)
+                        || initialize
+                        || "tools/list".equals(method)
+                        || "notifications/initialized".equals(method));
         try {
-            if (initialize) {
+            if (initialize && statelessVersion == null) {
                 op.check();
                 final var session = response.headers().firstValue("mcp-session-id");
                 if (session.isPresent()) {
@@ -83,7 +149,7 @@ public class HttpMcpClient extends RemoteMcpClient {
                         continue;
                     }
                     final var incoming = decode(event.data());
-                    if (!serverMessage(op, incoming)) {
+                    if (!(statelessVersion != null ? statelessNotification(incoming) : serverMessage(op, incoming))) {
                         // This POST stream belongs to this request, not to other concurrent POSTs.
                         if (sameId(incoming.get("id"), id)) {
                             return result(incoming, id);
@@ -104,6 +170,51 @@ public class HttpMcpClient extends RemoteMcpClient {
         } finally {
             op.release(response.body());
         }
+    }
+
+    private void statelessRequest(
+            final HttpRequest.Builder builder,
+            final Map<String, Object> message,
+            final String method,
+            final String version)
+            throws IOException {
+        final var params = new LinkedHashMap<>();
+        if (message.get("params") instanceof Map<?, ?> supplied) {
+            params.putAll(supplied);
+        }
+        final var meta = new LinkedHashMap<>();
+        final var suppliedMeta = params.get("_meta");
+        if (suppliedMeta instanceof Map<?, ?> entries) {
+            meta.putAll(entries);
+        } else if (params.containsKey("_meta")) {
+            throw new IOException("MCP " + name + ": expected object for request _meta");
+        }
+        meta.put(MCPProtocol.PROTOCOL_VERSION_META, version);
+        meta.put(MCPProtocol.CLIENT_INFO_META, CLIENT_INFO);
+        meta.put(MCPProtocol.CLIENT_CAPABILITIES_META, Map.of());
+        params.put("_meta", meta);
+        message.put("params", params);
+        final var route =
+                switch (method) {
+                    case "tools/call", "prompts/get" -> params.get("name");
+                    case "resources/read" -> params.get("uri");
+                    case "tasks/get", "tasks/update", "tasks/cancel" -> params.get("taskId");
+                    default -> null;
+                };
+        builder.setHeader(MCPProtocol.METHOD_HEADER, method);
+        if (route instanceof String value && !value.isBlank()) {
+            builder.setHeader(MCPProtocol.NAME_HEADER, value);
+        }
+    }
+
+    private boolean statelessNotification(final Map<?, ?> incoming) throws IOException {
+        if (!incoming.containsKey("method")) {
+            return false;
+        }
+        if (incoming.containsKey("id")) {
+            throw new IOException("MCP " + name + ": unexpected server request on stateless response stream");
+        }
+        return true;
     }
 
     @Override

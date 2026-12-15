@@ -8,6 +8,9 @@ package io.yupiik.ia.agent.bestie.task;
 
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -60,7 +63,9 @@ public record TaskDefinition(
                         "Knowledge scopes, explicit references, and provider exceptions requested by this task.")
         Knowledge knowledge,
 
-        @Property(documentation = "Time, usage, and output ceilings for the run and its invocations.")
+        @Property(
+                documentation =
+                        "Time, usage, and output ceilings for the run and its invocations. Omitted limits use finite defaults.")
         Limits limits,
 
         @Property(documentation = "Optional policy for continuing the same run in later invocations.")
@@ -78,7 +83,109 @@ public record TaskDefinition(
         @Property(
                 documentation =
                         "Opt in to workspace-local structural graph or pre-generated Maven knowledge lookups. Both are off when omitted.")
-        Enrichment enrichment) {
+        Enrichment enrichment,
+
+        @Property(
+                documentation =
+                        "Exact $providerId/model reference for compaction. Omitted or blank uses the task model.")
+        String compactionModelRef,
+
+        @Property(
+                documentation =
+                        "Permit independent future runs after verified local closure even if remote effects remain unknown. Requires a managed workspace and no continuation, Git grants or explicit conflict keys.")
+        Boolean independentRuns) {
+    public TaskDefinition(
+            final String name,
+            final String agent,
+            final List<String> skills,
+            final List<String> instructions,
+            final String project,
+            final Workspace workspace,
+            final String prompt,
+            final String executionPolicy,
+            final String mode,
+            final Map<String, Input> inputs,
+            final Restrictions restrictions,
+            final String modelRef,
+            final List<String> fallbackModelRefs,
+            final Knowledge knowledge,
+            final Limits limits,
+            final Continuation continuation,
+            final Reports reports,
+            final List<String> conflicts,
+            final Delivery delivery,
+            final Enrichment enrichment,
+            final String compactionModelRef) {
+        this(
+                name,
+                agent,
+                skills,
+                instructions,
+                project,
+                workspace,
+                prompt,
+                executionPolicy,
+                mode,
+                inputs,
+                restrictions,
+                modelRef,
+                fallbackModelRefs,
+                knowledge,
+                limits,
+                continuation,
+                reports,
+                conflicts,
+                delivery,
+                enrichment,
+                compactionModelRef,
+                null);
+    }
+
+    public TaskDefinition(
+            final String name,
+            final String agent,
+            final List<String> skills,
+            final List<String> instructions,
+            final String project,
+            final Workspace workspace,
+            final String prompt,
+            final String executionPolicy,
+            final String mode,
+            final Map<String, Input> inputs,
+            final Restrictions restrictions,
+            final String modelRef,
+            final List<String> fallbackModelRefs,
+            final Knowledge knowledge,
+            final Limits limits,
+            final Continuation continuation,
+            final Reports reports,
+            final List<String> conflicts,
+            final Delivery delivery,
+            final Enrichment enrichment) {
+        this(
+                name,
+                agent,
+                skills,
+                instructions,
+                project,
+                workspace,
+                prompt,
+                executionPolicy,
+                mode,
+                inputs,
+                restrictions,
+                modelRef,
+                fallbackModelRefs,
+                knowledge,
+                limits,
+                continuation,
+                reports,
+                conflicts,
+                delivery,
+                enrichment,
+                null);
+    }
+
     public TaskDefinition(
             final String name,
             final String agent,
@@ -158,6 +265,46 @@ public record TaskDefinition(
         inputs = inputs == null ? null : Map.copyOf(inputs);
         fallbackModelRefs = fallbackModelRefs == null ? null : List.copyOf(fallbackModelRefs);
         conflicts = conflicts == null ? null : List.copyOf(conflicts);
+    }
+
+    /** Resolve defaults for new work without rewriting a previously pinned run specification. */
+    public TaskDefinition withDefaultLimits() {
+        final var effective = Limits.forTask(limits);
+        return effective == limits
+                ? this
+                : new TaskDefinition(
+                        name,
+                        agent,
+                        skills,
+                        instructions,
+                        project,
+                        workspace,
+                        prompt,
+                        executionPolicy,
+                        mode,
+                        inputs,
+                        restrictions,
+                        modelRef,
+                        fallbackModelRefs,
+                        knowledge,
+                        effective,
+                        continuation,
+                        reports,
+                        conflicts,
+                        delivery,
+                        enrichment,
+                        compactionModelRef,
+                        independentRuns);
+    }
+
+    public boolean permitsIndependentRuns() {
+        return Boolean.TRUE.equals(independentRuns)
+                && workspace == null
+                && continuation == null
+                && (conflicts == null || conflicts.isEmpty())
+                && (restrictions == null
+                        || restrictions.gitGrants() == null
+                        || restrictions.gitGrants().isEmpty());
     }
 
     @JsonModel
@@ -328,6 +475,12 @@ public record TaskDefinition(
         }
     }
 
+    private static final String DEFAULT_INVOCATION_DURATION = "PT15M";
+    private static final long DEFAULT_INVOCATION_ROUNDS = 24L;
+    private static final long DEFAULT_TOOL_CALLS = 80L;
+    private static final long DEFAULT_RESULT_BYTES = 1_048_576L;
+    private static final long DEFAULT_ARTIFACT_BYTES = 16_777_216L;
+
     @JsonModel
     public record Limits(
             @Property(
@@ -337,11 +490,13 @@ public record TaskDefinition(
             String maxDuration,
 
             @Property(
-                    documentation =
-                            "Maximum duration of one invocation, no greater than the run lifetime, as an ISO-8601 duration.")
+                    documentation = "Maximum duration of one invocation as an ISO-8601 duration. Defaults to "
+                            + DEFAULT_INVOCATION_DURATION + " or the run lifetime, whichever is shorter.")
             String maxInvocationDuration,
 
-            @Property(documentation = "Maximum number of model rounds in one invocation.")
+            @Property(
+                    defaultValue = DEFAULT_INVOCATION_ROUNDS + "L",
+                    documentation = "Maximum number of model rounds in one invocation.")
             Long maxModelRoundsPerInvocation,
 
             @Property(defaultValue = "48L", documentation = "Maximum number of model requests across the run.")
@@ -359,19 +514,59 @@ public record TaskDefinition(
                             + " to opt out of hard token enforcement.")
             Long maxOutputTokens,
 
-            @Property(documentation = "Maximum number of tool calls across the run.")
+            @Property(
+                    defaultValue = DEFAULT_TOOL_CALLS + "L",
+                    documentation = "Maximum number of tool calls across the run.")
             Long maxToolCalls,
 
-            @Property(documentation = "Maximum size in bytes of the task result.")
+            @Property(
+                    defaultValue = DEFAULT_RESULT_BYTES + "L",
+                    documentation = "Maximum size in bytes of the task result.")
             Long maxResultBytes,
 
-            @Property(documentation = "Maximum artifact bytes allowed for the run.")
+            @Property(
+                    defaultValue = DEFAULT_ARTIFACT_BYTES + "L",
+                    documentation = "Maximum artifact bytes allowed for the run.")
             Long maxArtifactBytes) {
         public Limits {
             maxDuration = maxDuration == null ? "PT1H" : maxDuration;
             maxRequests = maxRequests == null ? 48L : maxRequests;
             maxInputTokens = maxInputTokens == null ? 50_000_000L : maxInputTokens;
             maxOutputTokens = maxOutputTokens == null ? 1_000_000L : maxOutputTokens;
+        }
+
+        static Limits forTask(final Limits declared) {
+            final var limits =
+                    declared == null ? new Limits(null, null, null, null, null, null, null, null, null) : declared;
+            if (limits.maxInvocationDuration != null
+                    && limits.maxModelRoundsPerInvocation != null
+                    && limits.maxToolCalls != null
+                    && limits.maxResultBytes != null
+                    && limits.maxArtifactBytes != null) {
+                return limits;
+            }
+            return new Limits(
+                    limits.maxDuration,
+                    limits.maxInvocationDuration == null
+                            ? defaultInvocationDuration(limits.maxDuration)
+                            : limits.maxInvocationDuration,
+                    limits.maxModelRoundsPerInvocation == null
+                            ? DEFAULT_INVOCATION_ROUNDS
+                            : limits.maxModelRoundsPerInvocation,
+                    limits.maxRequests,
+                    limits.maxInputTokens,
+                    limits.maxOutputTokens,
+                    limits.maxToolCalls == null ? DEFAULT_TOOL_CALLS : limits.maxToolCalls,
+                    limits.maxResultBytes == null ? DEFAULT_RESULT_BYTES : limits.maxResultBytes,
+                    limits.maxArtifactBytes == null ? DEFAULT_ARTIFACT_BYTES : limits.maxArtifactBytes);
+        }
+
+        private static String defaultInvocationDuration(final String lifetime) {
+            return TaskValidationService.duration(lifetime, "maxDuration")
+                                    .compareTo(Duration.parse(DEFAULT_INVOCATION_DURATION))
+                            < 0
+                    ? lifetime
+                    : DEFAULT_INVOCATION_DURATION;
         }
     }
 
@@ -407,5 +602,25 @@ public record TaskDefinition(
             @Property(
                     documentation =
                             "How long to retain the report, as an ISO-8601 duration within the owner retention ceiling.")
-            String retention) {}
+            String retention,
+
+            @Property(documentation = "Up to eight approved local stylesheet copies, keyed by exact resource URL.")
+            Map<String, Stylesheet> stylesheets) {
+        public Reports(
+                final Boolean enabled, final Boolean required, final Long maxReportBytes, final String retention) {
+            this(enabled, required, maxReportBytes, retention, null);
+        }
+
+        public Reports {
+            stylesheets = stylesheets == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(stylesheets));
+        }
+
+        @JsonModel
+        public record Stylesheet(
+                @Property(documentation = "Local inline CSS, up to 4096 characters. The URL is never fetched.")
+                String css,
+
+                @Property(documentation = "Apply automatically when the exact URL is used. Defaults to false.")
+                Boolean auto) {}
+    }
 }

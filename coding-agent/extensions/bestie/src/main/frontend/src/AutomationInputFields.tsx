@@ -18,7 +18,7 @@ export function AutomationInputFields({ value, declarations, change, invalidate 
   const entries = Object.entries(declarations);
   return <fieldset><legend>Scheduled task inputs</legend>
     <p>{entries.length ? 'Omitted inputs use task defaults where configured.' : 'This task declares no inputs.'}</p>
-    <div className="bestie-management-fields">{entries.map(([name, declaration]) => {
+    <div className="bestie-form-fields">{entries.map(([name, declaration]) => {
       if (!isObject(declaration) || !isType(declaration.type)) {
         return <p key={name}>{name}: unsupported declaration; use Advanced automation fields.</p>;
       }

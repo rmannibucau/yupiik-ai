@@ -164,6 +164,11 @@ public class QuotaSnapshotStore {
      * synchronously (legacy blocking semantics).
      */
     public void attach(final String sessionId, final ChatSettings settings) {
+        attach(sessionId, settings, true);
+    }
+
+    /** Optionally skips the listener for an initial synchronous refresh; background refreshes always notify. */
+    public void attach(final String sessionId, final ChatSettings settings, final boolean notifySynchronousListener) {
         if (sessionId == null || sessionId.isBlank()) {
             // no session id yet (eg. a provider switch before the first turn): nothing to track
             return;
@@ -186,7 +191,7 @@ public class QuotaSnapshotStore {
             armTimer(sessionId, quota);
         }
         if (refresh) {
-            refreshIfEnabled(sessionId, quota);
+            refreshIfEnabled(sessionId, quota, notifySynchronousListener);
         }
     }
 
@@ -309,11 +314,11 @@ public class QuotaSnapshotStore {
                 if (async) {
                     awaitFresh(sessionId, quota);
                 } else {
-                    refreshSynchronously(sessionId, quota, provider, quota.providerGeneration);
+                    refreshSynchronously(sessionId, quota, provider, quota.providerGeneration, true);
                 }
             } else if (quota.stale(clock.millis())) {
                 // inference-path read: never block; schedule a background refresh when stale
-                refreshIfEnabled(sessionId, quota);
+                refreshIfEnabled(sessionId, quota, true);
             }
         }
         return new QuotaView(enabled, supported, quota.snapshot == null ? CodexUsageSnapshot.empty() : quota.snapshot);
@@ -361,7 +366,8 @@ public class QuotaSnapshotStore {
      * when an executor is wired, else the historical synchronous blocking refresh. The caller decides when
      * a refresh is warranted (stale read, forced {@code /usage}); this method only executes it.
      */
-    private void refreshIfEnabled(final String sessionId, final SessionQuota quota) {
+    private void refreshIfEnabled(
+            final String sessionId, final SessionQuota quota, final boolean notifySynchronousListener) {
         if (!usageEnabled(quota.provider) || !isCodexProvider(quota.provider)) {
             return;
         }
@@ -370,7 +376,7 @@ public class QuotaSnapshotStore {
             return;
         }
         if (!async) {
-            refreshSynchronously(sessionId, quota, quota.provider, quota.providerGeneration);
+            refreshSynchronously(sessionId, quota, quota.provider, quota.providerGeneration, notifySynchronousListener);
             return;
         }
         scheduleAsync(sessionId, quota);
@@ -417,7 +423,7 @@ public class QuotaSnapshotStore {
             final long generation) {
         try {
             final CodexUsageSnapshot fresh = client.fetch(codexRoot(provider), providerId(provider));
-            publishIfCurrent(sessionId, quota, provider, generation, fresh);
+            publishIfCurrent(sessionId, quota, provider, generation, fresh, true);
             task.complete(fresh);
         } catch (final Throwable e) {
             final Throwable cause = unwrap(e);
@@ -464,10 +470,11 @@ public class QuotaSnapshotStore {
             final String sessionId,
             final SessionQuota quota,
             final ProviderConfiguration provider,
-            final long generation) {
+            final long generation,
+            final boolean notifyListener) {
         try {
             final CodexUsageSnapshot fresh = client.fetch(codexRoot(provider), providerId(provider));
-            publishIfCurrent(sessionId, quota, provider, generation, fresh);
+            publishIfCurrent(sessionId, quota, provider, generation, fresh, notifyListener);
         } catch (final CodexUsageClient.NeedsLoginException e) {
             LOGGER.log(Level.FINE, () -> "Codex usage not refreshed for session " + sessionId + ": " + e.getMessage());
             backOffIfCurrent(sessionId, quota, provider, generation);
@@ -485,7 +492,8 @@ public class QuotaSnapshotStore {
             final SessionQuota quota,
             final ProviderConfiguration provider,
             final long generation,
-            final CodexUsageSnapshot fresh) {
+            final CodexUsageSnapshot fresh,
+            final boolean notifyListener) {
         final Runnable listener;
         synchronized (quota) {
             if (sessions.get(sessionId) != quota
@@ -496,7 +504,7 @@ public class QuotaSnapshotStore {
             quota.snapshot = fresh;
             quota.lastFetchMillis = clock.millis();
             armTimer(sessionId, quota);
-            listener = quota.listener;
+            listener = notifyListener ? quota.listener : null;
         }
         if (listener != null) {
             try {

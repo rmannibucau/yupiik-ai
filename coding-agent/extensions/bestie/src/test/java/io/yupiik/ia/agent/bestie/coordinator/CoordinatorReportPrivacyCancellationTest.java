@@ -36,6 +36,7 @@ import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.runtime.BestieConfigurationFingerprint;
 import io.yupiik.ia.agent.bestie.runtime.BestieOwnedSessionPurge;
+import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
@@ -43,6 +44,8 @@ import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Kind;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import java.io.IOException;
@@ -61,6 +64,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -306,8 +310,22 @@ class CoordinatorReportPrivacyCancellationTest {
     void realPurgeJoinAfterNormalCompletionKeepsStagingCompleteAcrossRestart() {
         try (final var h = new LiveHarness(directory)) {
             h.submit();
+            final var diagnostics = new DiagnosticService(
+                    h.journal,
+                    h.support.mapper(),
+                    h.support.clock(),
+                    h.support.scanner(),
+                    Duration.ofDays(1),
+                    8192,
+                    16384);
+            diagnostics.providerFailure(
+                    h.run.id(), h.run.attempt(), h.run.spec().taskRevision(), Kind.MAIN, Failure.TRANSPORT);
             assertTrue(h.exchange(WorkerProtocol.Operation.COMPLETE).allowed());
             final var snapshot = h.support.journal().snapshot();
+            final var diagnostic = snapshot.entries().stream()
+                    .filter(e -> e.kind().equals("diagnostic"))
+                    .findFirst()
+                    .orElseThrow();
             final var reportId = h.reports.list().getFirst().reportId();
             final var publication = snapshot.entries().stream()
                     .filter(entry ->
@@ -316,6 +334,8 @@ class CoordinatorReportPrivacyCancellationTest {
                     .orElseThrow();
             final var first =
                     h.privacy().purge("owner", "purge", reportId, snapshot.revision(), publication.sequence());
+            assertEquals("complete", first.participants().get("dependentProjections"));
+            assertTrue(h.journal.snapshot().exclusions().containsAll(diagnostic.digests()));
             assertEquals("complete", first.participants().get("staging"));
             assertEquals("requested", first.participants().get("cancellation"));
             h.coordinator.close();
@@ -1155,7 +1175,9 @@ class CoordinatorReportPrivacyCancellationTest {
         }
 
         @Override
-        public void start(final Function<WorkerProtocol.Request, WorkerProtocol.Reply> callback) {
+        public void start(
+                final Function<WorkerProtocol.Request, WorkerProtocol.Reply> callback,
+                final Consumer<String> disconnected) {
             handler = callback;
         }
 

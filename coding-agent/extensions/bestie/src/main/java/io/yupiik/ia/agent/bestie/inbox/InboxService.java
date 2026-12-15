@@ -14,6 +14,7 @@ import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
 import io.yupiik.ia.agent.bestie.storage.RetentionAccounting;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
+import io.yupiik.ia.agent.bestie.task.TaskFailure;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -449,6 +450,11 @@ public final class InboxService {
         return now < stored.createdAt();
     }
 
+    /** Time-based availability hint only; never use it in place of an expiry fence check. */
+    public Instant expiryHint(final Stored stored) {
+        return Instant.ofEpochMilli(expiry(stored));
+    }
+
     private long expiry(final Stored stored) {
         final var maximum = new RetentionRules(retention.get()).effectiveAge(null);
         return Math.min(stored.expiresAt(), Math.addExact(stored.createdAt(), maximum.toMillis()));
@@ -481,7 +487,18 @@ public final class InboxService {
             String outcome,
             boolean needsAttention,
             List<String> reportIds,
-            List<String> diagnosticIds) {
+            List<String> diagnosticIds,
+            TaskFailure failure) {
+        public Content(
+                final String runId,
+                final String summary,
+                final String outcome,
+                final boolean needsAttention,
+                final List<String> reportIds,
+                final List<String> diagnosticIds) {
+            this(runId, summary, outcome, needsAttention, reportIds, diagnosticIds, null);
+        }
+
         public Content {
             reportIds = List.copyOf(reportIds);
             diagnosticIds = List.copyOf(diagnosticIds);

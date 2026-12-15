@@ -38,7 +38,9 @@ class WorkerOperationTest {
                 "git_open",
                 "git_close",
                 "custom_invoke",
-                "custom_poll");
+                "custom_poll",
+                "managed_https_invoke",
+                "managed_https_poll");
         assertEquals(
                 wireNames,
                 Arrays.stream(WorkerProtocol.Operation.values())

@@ -79,12 +79,13 @@ public final class ModelRoundProcessor {
             final Observer observer)
             throws IOException, InterruptedException {
         return ProviderObservations.call(
-                TurnObservation.emitter(),
+                null,
                 request,
                 request.settings() == null ? null : request.settings().providerId(),
                 ProviderRequestObservation.Kind.MAIN,
                 cancelled,
-                () -> streamObserved(request, usage, cancelled, pauseListener, onDelta, observer));
+                observation ->
+                        streamObserved(request, usage, cancelled, pauseListener, onDelta, observer, observation));
     }
 
     private Message streamObserved(
@@ -93,19 +94,21 @@ public final class ModelRoundProcessor {
             final BooleanSupplier cancelled,
             final Consumer<PauseEvent> pauseListener,
             final Consumer<LlmStreamEvent> onDelta,
-            final Observer observer)
+            final Observer observer,
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
         final var maxAttempts = 1 + Math.max(0, configuration.llm().streamRetriesMaxAttempts());
         Exception last = null;
         var currentRequest = request;
         var pairingRepaired = false;
+        final var observedPauses = ProviderObservations.carrying(observation, pauseListener);
         observer.begin();
         for (var attempt = 1; attempt <= maxAttempts; attempt++) {
             if (cancelled.getAsBoolean()) {
                 throw new IOException("Cancelled");
             }
             try {
-                final var result = chatClient.modelRound(currentRequest, pauseListener, onDelta, cancelled);
+                final var result = chatClient.modelRound(currentRequest, observedPauses, onDelta, cancelled);
                 if (result.usage() != null) {
                     usage[0] = result.usage();
                 }
@@ -191,7 +194,7 @@ public final class ModelRoundProcessor {
                                 + "; retrying (" + attempt + '/' + maxAttempts + ").",
                         e);
                 final var backoffMs = streamRetryBackoffMs(attempt);
-                ProviderObservations.waitRequested(backoffMs);
+                observation.waitRequested(backoffMs);
                 observer.paused(backoffMs);
                 final var waitStarted = System.nanoTime();
                 try {
@@ -199,7 +202,7 @@ public final class ModelRoundProcessor {
                         throw new IOException("Cancelled");
                     }
                 } finally {
-                    ProviderObservations.waited(waitStarted);
+                    observation.waited(waitStarted);
                 }
             }
         }

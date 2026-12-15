@@ -30,4 +30,19 @@ public record FixConfiguration(
                 defaultValue = "\"\"",
                 documentation =
                         "Comma-separated exact canonical head repository names allowed for fixes; empty denies all. No wildcards. Independent of context code grants.")
-        String repositories) {}
+        String repositories,
+
+        @Property(
+                defaultValue = "false",
+                documentation = "Explicitly enable history replay on configured bot-managed pull request heads.")
+        boolean replayEnabled,
+
+        @Property(
+                defaultValue = "\"\"",
+                documentation =
+                        "Comma-separated exact canonical bot-managed head refs in owner/repository:refs/heads/branch form; empty denies all. No wildcards.")
+        String replayHeadRefs) {
+    public FixConfiguration(final boolean enabled, final String repositories) {
+        this(enabled, repositories, false, "");
+    }
+}

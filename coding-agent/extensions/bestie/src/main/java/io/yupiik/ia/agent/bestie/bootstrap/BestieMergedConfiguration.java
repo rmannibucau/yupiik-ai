@@ -25,6 +25,7 @@ public class BestieMergedConfiguration {
     private final JsonMapper mapper;
     private final BestieRuntimeConstraintConfigurationSource constraints;
     private ConfigurationSource source;
+    private Map<String, Object> document;
 
     public BestieMergedConfiguration(
             final JsonMapper mapper, final BestieRuntimeConstraintConfigurationSource constraints) {
@@ -72,8 +73,22 @@ public class BestieMergedConfiguration {
                     }
                     return value;
                 };
+                document = merged;
             }
             return source.get(key);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** The same immutable document already used by the configuration source for this invocation. */
+    public Map<String, Object> loadedDocument() {
+        lock.lock();
+        try {
+            if (document == null) {
+                throw new IllegalStateException("Bestie configuration has not been loaded");
+            }
+            return document;
         } finally {
             lock.unlock();
         }

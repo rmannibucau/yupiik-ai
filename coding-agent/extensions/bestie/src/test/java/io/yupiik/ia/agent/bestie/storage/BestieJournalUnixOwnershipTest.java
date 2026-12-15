@@ -101,7 +101,7 @@ class BestieJournalUnixOwnershipTest {
             channel.write(ByteBuffer.wrap(new byte[] {1}));
             assertEquals(
                     "reconciliation-required",
-                    assertThrows(BestieJournal.JournalException.class, journal::snapshot)
+                    assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("memory"))
                             .code());
             channel.truncate(1);
         }
@@ -129,7 +129,7 @@ class BestieJournalUnixOwnershipTest {
     private void assertNotReady(final BestieJournal journal) {
         assertEquals(
                 "not-ready",
-                assertThrows(BestieJournal.JournalException.class, journal::snapshot)
+                assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("memory"))
                         .code());
     }
 }

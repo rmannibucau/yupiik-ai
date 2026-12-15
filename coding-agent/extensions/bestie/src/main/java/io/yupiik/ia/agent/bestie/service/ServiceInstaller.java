@@ -134,9 +134,16 @@ public final class ServiceInstaller {
             throw new JournalException(
                     "not-ready", "Encrypted vault credential must be an existing private owner file");
         }
+        final var source = path.toString();
+        // This directive takes a literal ID:path, not a quoted word. Trailing spaces are
+        // stripped by the unit parser, and a final backslash can continue the line.
+        if (source.endsWith(" ") || source.endsWith("\\")) {
+            throw new JournalException(
+                    "invalid-definition", "Encrypted vault credential path cannot end in a space or backslash");
+        }
         // Only systemd decrypts/authenticates the owner-supplied blob. Never read or embed its contents.
         // The fixed %d is a trusted systemd specifier, unlike percent signs in owner-supplied paths.
-        return "LoadCredentialEncrypted=" + quote("bestie-vault:" + path, false) + "\n"
+        return "LoadCredentialEncrypted=" + "bestie-vault:" + source.replace("%", "%%") + "\n"
                 + "Environment=\"YCA_BESTIE_VAULT_CREDENTIALFILE=%d/bestie-vault\"\n";
     }
 

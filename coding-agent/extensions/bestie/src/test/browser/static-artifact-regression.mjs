@@ -33,7 +33,7 @@ export async function regression(jar, root, temporary) {
   }
   await fs.writeFile(path, Buffer.concat([raw, Buffer.from(' ')]));
   await assert.rejects(loadBinding(path, pin, root));
-  for (const change of [m => { m.extra = true; }, m => { delete m.members[MEMBERS[1]]; },
+  for (const change of [m => { m.extra = true; }, m => { delete m.members[MEMBERS[0]]; },
     m => { m.members[MEMBERS[0]].scripts[0].sha256 = 'bad'; },
     m => { m.members[MEMBERS[0]].scripts[0].extra = true; },
     m => { m.members[MEMBERS[0]].htmlSha256 = 'bad'; },

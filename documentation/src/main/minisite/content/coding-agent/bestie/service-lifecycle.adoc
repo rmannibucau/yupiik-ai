@@ -93,7 +93,8 @@ export YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY="${XDG_RUNTIME_DIR:?Use a systemd use
 export YCA_BESTIE_SERVICE_BUSADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
 mkdir -p -- "${YCA_BESTIE_HOME%/*}"
-mkdir -- "$YCA_BESTIE_HOME" # Stop if the home already exists.
+mkdir -m 0700 -- "$YCA_BESTIE_HOME" # Stop if the home already exists.
+mkdir -m 0700 -- "$YCA_BESTIE_HOME/tasks"
 if [ ! -e "$YCA_CONFIGURATION_JSON" ]; then
     (set -C; printf '{}\n' > "$YCA_CONFIGURATION_JSON")
 fi
@@ -106,6 +107,7 @@ bestie service install --home "$YCA_BESTIE_HOME" \
 Check that the preview names the intended executable, home and base configuration before applying it.
 The example uses a dedicated base file rather than altering the global YCA configuration.
 To inherit existing YCA settings instead, point to a compatible file using canonical nested properties and check it with `bestie configuration` before installation.
+After configuring a model and before enabling and starting the service, run `bestie config validate` with the same environment to check model routes and directory permissions.
 
 [source,shell]
 ----
@@ -131,6 +133,8 @@ Keep the same owner, unit directory, Bestie home, and inherited configuration, a
 Stage the verified new release at a different absolute path; keep the old release intact rather than overwriting its files.
 Do not run uninstall or recreate the home or its configuration overlay.
 If the existing unit uses `--vault-credential-encrypted`, supply the same reviewed path on both install commands below.
+When a deployment script invokes the installer without that option, set `BESTIE_SERVICE_INSTALL_VAULT_CREDENTIAL_ENCRYPTED` to the same absolute encrypted-blob path for that invocation.
+This variable holds only the path, not credential contents.
 
 . Using the currently installed binary, run `bestie service control --action status` and then `bestie service control --action stop --apply true`.
   If stop is refused, leave the old unit and state in place and retry only after resolving the cause; do not use a raw restart or forced stop.

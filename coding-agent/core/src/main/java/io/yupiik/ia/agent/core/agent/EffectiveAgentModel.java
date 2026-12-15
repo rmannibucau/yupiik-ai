@@ -25,4 +25,8 @@ import io.yupiik.ia.agent.core.wiring.ProviderManager;
  * {@code $provider/model} string the provider layer sees.
  */
 public record EffectiveAgentModel(
-        ProviderManager.ResolvedModel resolved, ChatSettings settings, String reference, String routedReference) {}
+        ProviderManager.ResolvedModel resolved, ChatSettings settings, String reference, String routedReference) {
+    public EffectiveAgentModel withVariant(final String variant) {
+        return new EffectiveAgentModel(resolved, settings.withVariant(variant), reference, routedReference);
+    }
+}

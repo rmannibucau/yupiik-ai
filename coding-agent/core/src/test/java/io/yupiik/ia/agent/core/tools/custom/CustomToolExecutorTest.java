@@ -552,6 +552,19 @@ class CustomToolExecutorTest {
     }
 
     @Test
+    void snapSignatureIsOnlyAHintForANonzeroExitAndNeverExposesStderr(final JsonMapper mapper) {
+        final var executor = new CustomToolExecutor(mapper, new ProcessService());
+        final var stderr =
+                "printf '%s\\n' 'cannot set privileged capabilities: Operation not permitted' '" + PRIVATE + "' >&2; ";
+        final var failure = assertFailure(
+                "SNAP_CONFINEMENT", () -> executor.execute(shell(stderr + "exit 27", 4096, 4096), Map.of(), context()));
+        assertEquals("SNAP_CONFINEMENT: process exited with status 27", failure.getMessage());
+        assertTrue(executor.execute(shell(stderr + "printf '{}'", 4096, 4096), Map.of(), context())
+                .success());
+        assertFailure("OUTPUT_LIMIT", () -> executor.execute(shell(stderr + "exit 27", 4096, 64), Map.of(), context()));
+    }
+
+    @Test
     void startFailureHasNoPathArgvEnvironmentOrCause(final JsonMapper mapper) {
         final var config = new CustomToolConfiguration(
                 "probe",

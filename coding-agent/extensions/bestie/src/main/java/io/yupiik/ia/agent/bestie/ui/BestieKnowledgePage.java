@@ -8,6 +8,9 @@ package io.yupiik.ia.agent.bestie.ui;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords.require;
+import static java.util.stream.Collectors.groupingBy;
+import static java.util.stream.Collectors.mapping;
+import static java.util.stream.Collectors.toList;
 import static java.util.stream.Collectors.toSet;
 
 import io.yupiik.ia.agent.bestie.bootstrap.BestieRememberAuthority;
@@ -195,8 +198,8 @@ public final class BestieKnowledgePage implements BestieUiComposition.Knowledge 
         final var entries = knowledge.current().values().stream()
                 .filter(document -> document.state() == BestieKnowledgeService.State.ACTIVE)
                 .filter(document -> now.isBefore(document.policy().retainUntil()))
-                .map(BestieKnowledgeService.Document::id)
-                .toList();
+                .collect(groupingBy(
+                        BestieKnowledgeService.Document::kind, mapping(BestieKnowledgeService.Document::id, toList())));
         final var revoked = management == null
                 ? Set.<String>of()
                 : records.entries("learning-source-revocation").stream()
@@ -212,7 +215,7 @@ public final class BestieKnowledgePage implements BestieUiComposition.Knowledge 
         // Never offer a mix of metadata across an intervening forget or source revocation.
         return records.revision() == revision
                 ? new BestieTaskChoices.KnowledgeChoices(entries, sourceIds)
-                : new BestieTaskChoices.KnowledgeChoices(List.of(), List.of());
+                : BestieTaskChoices.KnowledgeChoices.EMPTY;
     }
 
     private Map<String, LearningSources.Registration> sources() {

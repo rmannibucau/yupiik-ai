@@ -28,7 +28,7 @@ export function RunInputForm({ text, setText, draft, declarations }: {
       {!entries ? <p>Input declarations are unavailable. Use Advanced JSON if you know the expected inputs.</p>
         : !entries.length ? <p>This task declares no inputs.</p>
         : <><p>Omitted inputs use task defaults where configured.</p>
-          <div className="bestie-management-fields">{entries.map(([name, declaration]) => {
+          <div className="bestie-form-fields">{entries.map(([name, declaration]) => {
             if (!isObject(declaration) || !isInputType(declaration.type)) {
               return <p key={name}>{name}: unsupported declaration; use Advanced JSON.</p>;
             }

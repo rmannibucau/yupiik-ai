@@ -48,21 +48,20 @@ class ProviderObservationsTest {
         assertSame(
                 expected,
                 ProviderObservations.call(
-                        events::add, REQUEST, "provider", ProviderRequestObservation.Kind.MAIN, () -> false, () -> {
-                            final var listener = ProviderObservations.listener(null);
+                        events::add,
+                        REQUEST,
+                        "provider",
+                        ProviderRequestObservation.Kind.MAIN,
+                        () -> false,
+                        observation -> {
+                            final var listener = observation.listener(null);
                             CompletableFuture.runAsync(() -> {
                                         LlmRequestObserver.attempt(listener);
                                         listener.accept(new PauseEvent(1, "private raw error", 42));
                                         LlmRequestObserver.attempt(listener);
                                     })
                                     .join();
-                            return ProviderObservations.call(
-                                    events::add,
-                                    REQUEST,
-                                    "provider",
-                                    ProviderRequestObservation.Kind.AUXILIARY,
-                                    () -> false,
-                                    () -> expected);
+                            return expected;
                         }));
         assertEquals(2, events.size());
         final var started = (ProviderRequestObservation) events.getFirst();
@@ -79,13 +78,18 @@ class ProviderObservationsTest {
     @Test
     void auxiliaryFragmentedUsageIsReplacedNotSummedAndCorrelatedToChildTurn() {
         final var events = new ArrayList<Object>();
-        TurnObservation.run(events::add, "session", "child", false, () -> {
+        TurnObservation.run(events::add, "session", "child", false, turnOwner -> {
             try {
                 ProviderObservations.call(
-                        null, REQUEST, "provider", ProviderRequestObservation.Kind.AUXILIARY, () -> false, () -> {
-                            ProviderObservations.resolved("resolved-provider", "resolved-model");
-                            ProviderObservations.usage(new Usage(3, 2, 5));
-                            ProviderObservations.usage(new Usage(3, 2, 5));
+                        null,
+                        REQUEST.withContext(new ChatCompletionRequest.Context(turnOwner.correlation(), null)),
+                        "provider",
+                        ProviderRequestObservation.Kind.AUXILIARY,
+                        () -> false,
+                        observation -> {
+                            observation.resolved("resolved-provider", "resolved-model");
+                            observation.usage(new Usage(3, 2, 5));
+                            observation.usage(new Usage(3, 2, 5));
                             return Message.assistant("private answer", null);
                         });
                 return null;
@@ -119,7 +123,7 @@ class ProviderObservationsTest {
                                 "provider",
                                 ProviderRequestObservation.Kind.AUXILIARY,
                                 () -> true,
-                                () -> {
+                                observation -> {
                                     throw cancellation;
                                 })));
         final var cancelled = (ProviderRequestObservation) events.getLast();
@@ -133,7 +137,7 @@ class ProviderObservationsTest {
                         "provider",
                         ProviderRequestObservation.Kind.AUXILIARY,
                         () -> false,
-                        () -> {
+                        observation -> {
                             throw failure;
                         }));
         final var failed = (ProviderRequestObservation) events.getLast();
@@ -158,7 +162,7 @@ class ProviderObservationsTest {
                         "provider",
                         ProviderRequestObservation.Kind.AUXILIARY,
                         () -> false,
-                        () -> response));
+                        observation -> response));
     }
 
     @Test
@@ -166,16 +170,17 @@ class ProviderObservationsTest {
         final var events = new ArrayList<Object>();
         final var response = new ChatResult(Message.assistant("reply", null), new Usage(3, 2, 5));
         ProviderObservations.call(
-                events::add, REQUEST, "provider", ProviderRequestObservation.Kind.MAIN, () -> false, () -> {
-                    TurnObservation.run(events::add, "session", "child", false, () -> {
+                events::add, REQUEST, "provider", ProviderRequestObservation.Kind.MAIN, () -> false, observation -> {
+                    TurnObservation.run(events::add, "session", "child", false, turnOwner -> {
                         try {
                             ProviderObservations.call(
                                     events::add,
-                                    REQUEST,
+                                    REQUEST.withContext(
+                                            new ChatCompletionRequest.Context(turnOwner.correlation(), null)),
                                     "provider",
                                     ProviderRequestObservation.Kind.AUXILIARY,
                                     () -> false,
-                                    () -> response);
+                                    child -> response);
                             return null;
                         } catch (final IOException | InterruptedException e) {
                             throw new IllegalStateException(e);
@@ -200,9 +205,14 @@ class ProviderObservationsTest {
     void executorStreamCallbacksRetainUsageFirstOutputAndMeasuredWaits() throws Exception {
         final var events = new ArrayList<Object>();
         ProviderObservations.call(
-                events::add, REQUEST, "provider", ProviderRequestObservation.Kind.AUXILIARY, () -> false, () -> {
-                    final var stream = ProviderObservations.streamListener(null);
-                    final var listener = (LlmRequestObserver) ProviderObservations.listener(null);
+                events::add,
+                REQUEST,
+                "provider",
+                ProviderRequestObservation.Kind.AUXILIARY,
+                () -> false,
+                observation -> {
+                    final var stream = observation.streamListener(null);
+                    final var listener = (LlmRequestObserver) observation.listener(null);
                     CompletableFuture.runAsync(() -> {
                                 stream.accept(new Start("private-id", "model", null));
                                 listener.onWait(LlmRequestObserver.WaitKind.RETRY, 123_456);

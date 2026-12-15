@@ -150,6 +150,7 @@
                 <customOption>-Dfile.encoding=UTF-8</customOption>
                 <customOption>--enable-native-access=ALL-UNNAMED</customOption>
                 <customOption>-H:+UnlockExperimentalVMOptions</customOption>
+                <customOption>-H:+AddAllCharsets</customOption>
                 <customOption>-H:+SharedArenaSupport</customOption>
                 <customOption>-H:ExcludeResources='${native.exclude.resources}'</customOption>
                 <customOption>--initialize-at-build-time=io.yupiik.logging.jul.YupiikLogManager</customOption>
@@ -216,7 +217,13 @@
                   <pattern>io/yupiik/ia/agent/core/codegraph/helper/.*\.class</pattern>
                 </resource>
                 <resource>
-                  <pattern>io/yupiik/ia/agent/core/io/(StandardStreamsProducer|Stdout|Stderr)\.class</pattern>
+                  <pattern>io/yupiik/ia/agent/core/io/StandardStreamsProducer\.class</pattern>
+                </resource>
+                <resource>
+                  <pattern>io/yupiik/ia/agent/core/io/Stdout\.class</pattern>
+                </resource>
+                <resource>
+                  <pattern>io/yupiik/ia/agent/core/io/Stderr\.class</pattern>
                 </resource>
                 <resource>
                   <pattern>io/yupiik/codegraph/index/.*\.class</pattern>

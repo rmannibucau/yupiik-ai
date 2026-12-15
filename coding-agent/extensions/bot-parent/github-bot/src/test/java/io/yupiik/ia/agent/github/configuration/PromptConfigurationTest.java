@@ -74,6 +74,10 @@ class PromptConfigurationTest {
                             assertEquals(
                                     kind.equals("solve"), output.contains("Implement and test the requested change"));
                             assertEquals(kind.equals("fix"), output.contains("FIX ONLY:"));
+                            final boolean brokeredFix = kind.equals("fix") && mode == SourceMode.broker;
+                            assertEquals(brokeredFix, output.contains("list_upstream_branches"));
+                            assertEquals(brokeredFix, output.contains("fetch-upstream SNAPSHOT_ID"));
+                            assertEquals(brokeredFix, output.contains("replay:{version:1"));
                         }
                     }
                 }

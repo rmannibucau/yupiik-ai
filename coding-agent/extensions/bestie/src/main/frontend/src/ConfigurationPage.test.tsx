@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ConfigurationPage } from './ConfigurationPage';
+import { definitionCatalogs, type DefinitionCatalog } from './ConfigurationDefinitions';
 import type { ConfigurationDraft } from './configuration';
 
 const capability = 'b'.repeat(43);
@@ -28,7 +29,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render(backend: (path: string) => Response) {
+async function render(backend: (path: string) => Response, catalog?: DefinitionCatalog) {
   vi.stubGlobal('fetch', vi.fn(async (url: URL, init: RequestInit) => {
     expect(url.origin).toBe(window.location.origin);
     expect(url.search + url.hash).toBe('');
@@ -40,7 +41,7 @@ async function render(backend: (path: string) => Response) {
     calls.push({ path, method: init.method!, body: init.body ? JSON.parse(String(init.body)) : undefined });
     return backend(path);
   }));
-  await act(async () => root.render(<ConfigurationPage capability={capability} onAccessLost={vi.fn()} />));
+  await act(async () => root.render(<ConfigurationPage capability={capability} onAccessLost={vi.fn()} catalog={catalog} />));
 }
 
 const button = (text: string) => [...container.querySelectorAll('button')].find(item => item.textContent === text)!;
@@ -226,7 +227,26 @@ const definitionForm = (section: string) => [...container.querySelectorAll('deta
   .find(item => item.firstElementChild?.textContent === section)?.querySelector('form');
 
 async function applyDefinition(section: string, values: Record<string, string | boolean>) {
-  const form = definitionForm(section)!;
+  await submitDefinition(definitionForm(section)!, values);
+}
+
+const creationForm = (kind: string) => container.querySelector<HTMLFormElement>(`section[aria-label="Create ${kind}"] form`);
+
+async function searchReference(form: HTMLFormElement, label: string, value: string) {
+  const field = form.querySelector<HTMLInputElement>(`[role="combobox"][aria-label="${label}"]`)!;
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  return [...form.querySelectorAll<HTMLElement>('[role="option"]')];
+}
+
+async function clickIn(form: HTMLFormElement, label: string) {
+  await act(async () => [...form.querySelectorAll('button')].find(item => item.textContent === label)!.click());
+}
+
+async function submitDefinition(form: HTMLFormElement, values: Record<string, string | boolean>) {
   for (const [name, value] of Object.entries(values)) {
     const field = form.elements.namedItem(name) as HTMLInputElement;
     if (typeof value === 'boolean') { field.checked = value; } else { field.value = value; }
@@ -234,20 +254,46 @@ async function applyDefinition(section: string, values: Record<string, string | 
   await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
 }
 
-it('stages agent, project, and policy forms in the same revisioned JSON draft', async () => {
+it('offers explicit creation in Guided and stages agent, project, and policy forms in the same revisioned JSON draft', async () => {
   const overlay = { ...initial.overlay, agents: [{ name: 'reviewer', prompt: 'Review the proposed changes.', description: 'Reviews changes' }],
     bestie: { ...initial.overlay.bestie as object, projects: { work: { path: '/private/work', foreground: true } },
       executionPolicies: { limited: { tools: ['read', 'search'] } }, dataPolicies: { local: { allowedModelRefs: ['$local/model'] } } } };
   const redactedOverlay = { ...overlay, agents: '<redacted>', bestie: { ...overlay.bestie,
     projects: { work: { path: '<redacted>', foreground: true } } } };
   await render(path => Response.json(path === '/configuration' ? initial : { ...initial, overlay: redactedOverlay }));
-  await applyDefinition('Agents', { id: 'reviewer', prompt: 'Review the proposed changes.', description: 'Reviews changes' });
-  await applyDefinition('Projects', { id: 'work', path: '/private/work', foreground: true });
-  await applyDefinition('Execution policies', { id: 'limited', items: 'read\nsearch\nread' });
-  await applyDefinition('Data policies', { id: 'local', items: 'not-an-exact-route' });
+  for (const kind of ['agent', 'project', 'execution policy', 'data policy']) {
+    expect(button(`Create ${kind}`).closest('details')).toBeNull();
+  }
+  await click('Create project');
+  await click('Cancel creation');
+  expect(creationForm('project')).toBeNull();
+  expect(document.activeElement).toBe(button('Create project'));
+
+  await click('Preview changes');
+  await click('Create agent');
+  await submitDefinition(creationForm('agent')!, { id: 'reviewer', prompt: 'Review the proposed changes.', description: 'Reviews changes' });
+  expect(button('Confirm and save configuration')).toBeUndefined();
+  await click('Create project');
+  await submitDefinition(creationForm('project')!, { id: 'work', path: '/private/work', foreground: true });
+  await click('Create execution policy');
+  const policy = creationForm('execution policy')!;
+  for (const id of ['read', 'search']) {
+    await searchReference(policy, 'Allowed tool IDs', id);
+    await clickIn(policy, 'Add exact value');
+  }
+  await submitDefinition(policy, { id: 'limited' });
+  await click('Create data policy');
+  const data = creationForm('data policy')!;
+  await searchReference(data, 'Allowed model destinations', 'not-an-exact-route');
+  await clickIn(data, 'Add exact value');
+  await submitDefinition(data, { id: 'local' });
   expect(container.querySelector('[role="alert"]')?.textContent).toContain('exact $provider/model');
-  await applyDefinition('Data policies', { id: 'local', items: '$local/model' });
-  expect(calls).toHaveLength(1);
+  await clickIn(data, 'Remove');
+  await searchReference(data, 'Allowed model destinations', '$local/model');
+  await clickIn(data, 'Add exact value');
+  await submitDefinition(data, { id: 'local' });
+  expect(container.textContent).toContain('Staged data policy local in Bestie settings');
+  expect(calls.map(call => call.path)).toEqual(['/configuration', '/configuration/preview']);
   await click('JSON');
   expect(JSON.parse(textarea().value)).toEqual(overlay);
   await click('Guided');
@@ -264,6 +310,69 @@ it('stages agent, project, and policy forms in the same revisioned JSON draft', 
   expect(calls.at(-1)).toMatchObject({ path: '/configuration/save', body: { ...change, confirm: true } });
 });
 
+it('requires an explicit switch before appending an inherited agent in writable shared defaults', async () => {
+  const stored = { ...initial, base: { ...initial.base, agents: [{ name: 'shared', prompt: 'Keep me' }] } };
+  await render(() => Response.json(stored));
+  await click('Create agent');
+  expect(creationForm('agent')).toBeNull();
+  await click('Create in shared defaults instead');
+  await submitDefinition(creationForm('agent')!, { id: 'shared', prompt: 'Do not replace' });
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain('already exists');
+  await submitDefinition(creationForm('agent')!, { id: 'new-agent', prompt: 'New instructions' });
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toEqual({ revision: 'r1', base: {
+    ...stored.base, agents: [...stored.base.agents, { name: 'new-agent', prompt: 'New instructions' }],
+  }, overlay: stored.overlay });
+});
+
+it('suggests the report tool without granting it and stages each list independently', async () => {
+  const agents = [{ name: 'reviewer', prompt: 'Review changes', tools: ['read', 'site_tool'] }];
+  const bestie = { executionPolicies: { review: { tools: ['glob'] } } };
+  const stored = { ...initial, overlay: { agents, bestie } };
+  await render(() => Response.json(stored));
+  await choose('Agent to configure', 'reviewer');
+  await choose('Execution policies in this file', 'review');
+  const [agentOption, ...otherAgentOptions] = await searchReference(definitionForm('Agents')!, 'Configured tools', 'ARTIFACT');
+  expect(agentOption.textContent).toBe('artifact_output');
+  expect(otherAgentOptions).toHaveLength(0);
+  expect((await searchReference(definitionForm('Execution policies')!, 'Allowed tool IDs', 'ARTIFACT'))
+    .map(option => option.textContent)).toEqual(['artifact_output']);
+  await applyDefinition('Agents', {});
+  await applyDefinition('Execution policies', {});
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toMatchObject({ overlay: stored.overlay });
+
+  const [explicitAgentOption] = await searchReference(definitionForm('Agents')!, 'Configured tools', 'output');
+  await act(async () => explicitAgentOption.click());
+  await applyDefinition('Agents', {});
+  await click('Preview changes');
+  const updatedAgents = [{ ...agents[0], tools: ['read', 'site_tool', 'artifact_output'] }];
+  expect(calls.at(-1)?.body).toMatchObject({ overlay: { agents: updatedAgents, bestie } });
+
+  const [policyOption] = await searchReference(definitionForm('Execution policies')!, 'Allowed tool IDs', 'artifact');
+  await act(async () => policyOption.click());
+  await applyDefinition('Execution policies', {});
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toMatchObject({ overlay: { agents: updatedAgents,
+    bestie: { executionPolicies: { review: { tools: ['glob', 'artifact_output'] } } } } });
+  expect(calls.some(call => call.path.endsWith('/save'))).toBe(false);
+});
+
+it('searches model destinations from shared provider settings without losing existing exact values', async () => {
+  const base = { provider: { providers: [{ id: 'local', model: 'writer', models: [{ model: 'reviewer' }, { model: '<redacted>' }] }] } };
+  const overlay = { bestie: { dataPolicies: { internal: { allowedModelRefs: ['$legacy/model'] } } } };
+  await render(() => Response.json({ ...initial, base, overlay }));
+  await choose('Data policies in this file', 'internal');
+  const [option] = await searchReference(definitionForm('Data policies')!, 'Allowed model destinations', 'VIEWER');
+  expect(option.textContent).toBe('$local/reviewer');
+  await act(async () => option.click());
+  await applyDefinition('Data policies', {});
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toMatchObject({ overlay: { bestie: {
+    dataPolicies: { internal: { allowedModelRefs: ['$legacy/model', '$local/reviewer'] } },
+  } } });
+});
+
 it('keeps hidden values in place, protects inherited agents, and invalidates preview when a definition is applied', async () => {
   const stored = { ...initial, baseWritable: false, base: { ...initial.base, agents: '<redacted>' },
     overlay: { bestie: { projects: { work: { path: '<redacted>' } },
@@ -271,6 +380,10 @@ it('keeps hidden values in place, protects inherited agents, and invalidates pre
   await render(() => Response.json(stored));
   expect(definitionForm('Agents')).toBeNull();
   expect(container.textContent).toContain('inherits an agent list');
+  await click('Create agent');
+  expect(creationForm('agent')).toBeNull();
+  expect(button('Create in shared defaults instead')).toBeUndefined();
+  await click('Cancel creation');
   await choose('Document', 'base');
   expect(definitionForm('Projects')?.closest('fieldset')?.disabled).toBe(true);
   expect(container.textContent).toContain('stored agent list is hidden');
@@ -280,10 +393,99 @@ it('keeps hidden values in place, protects inherited agents, and invalidates pre
   await applyDefinition('Projects', { foreground: true });
   expect(button('Confirm and save configuration')).toBeUndefined();
   await choose('Execution policies in this file', 'limited');
-  await applyDefinition('Execution policies', { items: '', clear: true });
+  await clickIn(definitionForm('Execution policies')!, 'Set allowed tool ids to empty');
+  await applyDefinition('Execution policies', {});
   await click('Preview changes');
   expect(calls.at(-1)?.body).toEqual({ revision: 'r1', base: stored.base, overlay: { bestie: {
     projects: { work: { path: '<redacted>', foreground: true } },
     executionPolicies: { limited: { tools: [], requestPolicy: { model: '<redacted>' } } },
   } } });
+});
+
+const catalogForm = (label: string) => container.querySelector<HTMLFormElement>(`section[aria-label="${label}"] form`)!;
+const entryButton = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+
+it('filters projects per file and previews only the inline edit before confirming the exact request', async () => {
+  const project = { path: '<redacted>', futureField: 'keep' };
+  const base = { bestie: { projects: { shared: { path: '<redacted>' } } } };
+  const overlay = { ...initial.overlay, bestie: { projects: { work: project, home: { path: '<redacted>' } } } };
+  const stored = { ...initial, base, overlay };
+  const updated = { ...overlay, bestie: { projects: { ...overlay.bestie.projects, work: { ...project, foreground: true } } } };
+  await render(path => Response.json(path === '/configuration' ? stored : { ...stored, overlay: updated,
+    ...(path.endsWith('/save') ? { revision: 'r2', restartNotice: 'Restart to apply.' } : {}) }), definitionCatalogs[1]);
+
+  expect(container.querySelector('h1')?.textContent).toBe('Projects');
+  expect(container.querySelector('[aria-label="Configuration draft"]')).toBeNull();
+  expect(container.querySelector('form')).toBeNull();
+  expect(entryButton('Edit work')).not.toBeNull();
+  expect(entryButton('Edit shared')).toBeNull();
+  await choose('Configuration layer', 'base');
+  expect(entryButton('Edit work')).toBeNull();
+  expect(entryButton('Edit shared')).not.toBeNull();
+  await choose('Configuration layer', 'overlay');
+  const search = container.querySelector<HTMLInputElement>('input[type=search]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'WOR');
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(entryButton('Edit home')).toBeNull();
+  await act(async () => entryButton('Edit work').click());
+  const form = catalogForm('Edit project');
+  expect(form.elements.namedItem('id')).toBeNull();
+  expect(document.activeElement?.textContent).toBe('Edit project');
+  await submitDefinition(form, { foreground: true });
+  const change = { revision: 'r1', base, overlay: updated };
+  expect(calls.map(call => call.path)).toEqual(['/configuration', '/configuration/preview']);
+  expect(calls[1].body).toEqual(change);
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Configuration preview');
+  expect(container.querySelector('[aria-label="Configuration preview"]')?.textContent).toContain('Bestie settings: Projects');
+  await click('Cancel preview');
+  expect(document.activeElement?.textContent).toBe('Edit project');
+  expect((form.elements.namedItem('foreground') as HTMLInputElement).checked).toBe(true);
+  expect(button('Confirm and save configuration')).toBeUndefined();
+  await click('Cancel edit');
+  expect(document.activeElement).toBe(entryButton('Edit work'));
+  await act(async () => entryButton('Edit work').click());
+  await submitDefinition(catalogForm('Edit project'), { foreground: true });
+  await click('Confirm and save configuration');
+  expect(calls.at(-1)).toMatchObject({ path: '/configuration/save', body: { ...change, confirm: true } });
+  expect(container.querySelector('form')).toBeNull();
+  expect(container.textContent).toContain('Configuration saved. Restart to apply.');
+});
+
+it.each([true, false])('uses the defining layer for inherited agents (baseWritable=%s)', async baseWritable => {
+  const base = { ...initial.base, agents: [{ name: 'reviewer', prompt: 'Review the draft', tools: ['read'] }] };
+  const stored = { ...initial, base, baseWritable };
+  await render(() => Response.json(stored), definitionCatalogs[0]);
+  expect(container.textContent).toContain('inherits its agent list');
+  expect(button('New agent')).toBeUndefined();
+  await click('View shared defaults');
+  expect(select('Configuration layer').value).toBe('base');
+  expect(button('New agent').disabled).toBe(!baseWritable);
+  const edit = baseWritable ? 'Edit' : 'View';
+  await act(async () => entryButton(`${edit} reviewer`).click());
+  const form = catalogForm(`${edit} agent`);
+  expect((form.elements.namedItem('prompt') as HTMLTextAreaElement).value).toBe('Review the draft');
+  expect(form.closest('fieldset')?.disabled).toBe(!baseWritable);
+  await submitDefinition(form, { prompt: 'Review the updated draft' });
+  if (!baseWritable) { expect(calls).toHaveLength(1); return; }
+  expect(calls.at(-1)?.body).toEqual({ revision: 'r1', overlay: stored.overlay,
+    base: { ...base, agents: [{ ...base.agents[0], prompt: 'Review the updated draft' }] } });
+});
+
+it('creates an execution policy using the shared tool picker and requires a reload after a stale preview', async () => {
+  await render(path => path.endsWith('/preview') ? new Response(null, { status: 409 }) : Response.json(initial), definitionCatalogs[2]);
+  await click('New execution policy');
+  const form = catalogForm('Create execution policy');
+  const [option] = await searchReference(form, 'Allowed tool IDs', 'glob');
+  await act(async () => option.click());
+  await submitDefinition(form, { id: 'limited' });
+  expect(calls.at(-1)).toMatchObject({ path: '/configuration/preview', body: { revision: 'r1', base: initial.base,
+    overlay: { ...initial.overlay, bestie: { ...initial.overlay.bestie as object, executionPolicies: { limited: { tools: ['glob'] } } } } } });
+  expect(container.textContent).toContain('Configuration changed on disk');
+  expect(form.closest('fieldset')?.disabled).toBe(true);
+  expect(button('Confirm and save configuration')).toBeUndefined();
+  await click('Reload and discard draft');
+  expect(container.querySelector('form')).toBeNull();
+  expect(calls.map(call => call.path)).toEqual(['/configuration', '/configuration/preview', '/configuration']);
 });

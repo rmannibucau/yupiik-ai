@@ -150,12 +150,13 @@ class ServiceAdmissionGateCoherentReadTest {
     }
 
     @Test
-    void unselectedLiveCorruptionStillFailsNormalRecovery() throws Exception {
+    void admissionStateIgnoresUnselectedLiveCorruption() throws Exception {
         put("service-control", "live\nfalse\n\nfalse");
         final var unrelated = put("unselected", "original");
         assertEquals("live", gate.state().generation());
         Files.write(blob(unrelated), bytes("corrupted"));
-        assertThrows(BestieJournal.JournalException.class, gate::state);
+        assertEquals("live", gate.state().generation());
+        assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
     }
 
     @Test

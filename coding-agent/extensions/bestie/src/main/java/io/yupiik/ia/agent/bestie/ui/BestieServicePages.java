@@ -11,7 +11,9 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.configuration.BestieTaskEdit;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Observation;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.management.BestieActivity;
 import io.yupiik.ia.agent.bestie.management.BestieDefinitions;
@@ -20,6 +22,7 @@ import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.task.TaskFailure;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 /** Adapts existing controller-owned services; never owns their lifetime or activates work. */
 public final class BestieServicePages {
@@ -40,33 +44,46 @@ public final class BestieServicePages {
 
     /** Persisted observations are not a live coordinator connection or evidence of termination. */
     public BestieManagement.Port runs(final BestieRuns service) {
-        return port(
-                (owner, target) -> {
-                    final var snapshot = service.snapshot();
-                    final var revision = Long.toString(snapshot.revision());
-                    final var rows = snapshot.runs().stream()
-                            .filter(run -> target.isEmpty() || target.equals(run.id()))
-                            .limit(1000)
-                            .map(run -> new BestieManagement.Row(
-                                    run.id(),
-                                    revision,
-                                    run.taskId() == null ? run.id() : run.taskId(),
-                                    data(run),
-                                    List.of()))
-                            .toList();
-                    return new BestieManagement.View(
-                            "runs",
-                            revision,
-                            snapshot.recorded() ? "last-recorded" : "unavailable",
-                            "Last committed observations only (maximum 1000). No controller liveness or worker"
-                                    + " termination evidence. Missing state is unknown, not idle. Runtime actions require"
-                                    + " the authenticated coordinator owner.",
-                            rows,
-                            List.of());
-                },
-                (owner, command) -> {
-                    throw new BestieManagement.UnavailableException();
-                });
+        return new BestieManagement.Port() {
+            @Override
+            public CompletionStage<BestieManagement.View> read(
+                    final BestieManagement.Owner owner, final String target) {
+                return completedFuture(runView(service.recentRuns(target, 1000)));
+            }
+
+            @Override
+            public CompletionStage<BestieManagement.View> latestRunForTask(
+                    final BestieManagement.Owner owner, final String taskId) {
+                return completedFuture(runView(service.latestRunForTask(taskId)));
+            }
+
+            @Override
+            public CompletionStage<BestieManagement.Result> mutate(
+                    final BestieManagement.Owner owner, final BestieManagement.Command command) {
+                throw new BestieManagement.UnavailableException();
+            }
+        };
+    }
+
+    private BestieManagement.View runView(final Observation snapshot) {
+        final var revision = Long.toString(snapshot.revision());
+        final var rows = snapshot.runs().stream()
+                .map(run -> new BestieManagement.Row(
+                        run.id(),
+                        revision,
+                        run.taskId() == null ? run.id() : run.taskId(),
+                        withFailure(data(run), run.failure()),
+                        List.of()))
+                .toList();
+        return new BestieManagement.View(
+                "runs",
+                revision,
+                snapshot.recorded() ? "last-recorded" : "unavailable",
+                "Last committed observations only (maximum 1000). No controller liveness or worker"
+                        + " termination evidence. Missing state is unknown, not idle. Runtime actions require"
+                        + " the authenticated coordinator owner.",
+                rows,
+                List.of());
     }
 
     /** Uses the shared safe DTOs, not raw task prompts, inputs, workspace paths or bindings. */
@@ -148,7 +165,7 @@ public final class BestieServicePages {
                                     item.id(),
                                     Long.toString(item.contentRevision()),
                                     item.content().summary(),
-                                    data(item),
+                                    withFailure(data(item), item.content().failure()),
                                     List.of(BestieManagement.Action.ACKNOWLEDGE, BestieManagement.Action.PURGE)))
                             .toList();
                     return view(
@@ -178,8 +195,7 @@ public final class BestieServicePages {
     public BestieManagement.Port reports(final ReportService service, final ReportHttpService viewer) {
         return port(
                 (owner, target) -> {
-                    final var rows = service.list().stream()
-                            .filter(item -> target.isEmpty() || item.reportId().equals(target))
+                    final var rows = service.listByRunStart(target).stream()
                             .map(item -> {
                                 final var fields = new LinkedHashMap<>(data(item));
                                 fields.put("format", "sanitized-static-html-restricted-css-raster");
@@ -213,24 +229,54 @@ public final class BestieServicePages {
     }
 
     public BestieManagement.Port diagnostics(final DiagnosticService service) {
+        final var runs = new BestieRuns(journal, mapper);
         return port(
                 (owner, run) -> {
-                    final var rows = run.isEmpty()
-                            ? List.<BestieManagement.Row>of()
-                            : service.list(run, 1000).stream()
+                    final var rows = new ArrayList<BestieManagement.Row>();
+                    if (!run.isEmpty()) {
+                        final var snapshot = runs.recentRuns(run, 1);
+                        snapshot.runs().stream()
+                                .filter(item -> item.failure() != null)
+                                .forEach(item -> rows.add(new BestieManagement.Row(
+                                        item.id(),
+                                        Long.toString(snapshot.revision()),
+                                        "Recorded failure cause",
+                                        withFailure(
+                                                Map.of(
+                                                        "runId",
+                                                        item.id(),
+                                                        "phase",
+                                                        item.failure().phase(),
+                                                        "outcome",
+                                                        item.status().toJsonString(),
+                                                        "definitionRevision",
+                                                        item.taskRevision()),
+                                                item.failure()),
+                                        List.of())));
+                    }
+                    var message =
+                            "Select a run identity to inspect sanitized events (maximum 1000). This is not a raw host"
+                                    + " log or learning evidence.";
+                    if (!run.isEmpty()) {
+                        try {
+                            service.list(run, 1000 - rows.size()).stream()
                                     .map(event -> new BestieManagement.Row(
                                             event.eventId(),
                                             Long.toString(event.createdAt()),
                                             event.reasonCode(),
                                             data(event),
                                             List.of(BestieManagement.Action.PURGE)))
-                                    .toList();
-                    return view(
-                            "diagnostics",
-                            "Select a run identity to inspect sanitized events (maximum 1000). This is not a raw host"
-                                    + " log or learning evidence.",
-                            rows,
-                            List.of());
+                                    .forEach(rows::add);
+                        } catch (final BestieJournal.JournalException unavailable) {
+                            if (rows.isEmpty()) {
+                                throw unavailable;
+                            }
+                            message =
+                                    "Stored diagnostic events are unavailable; showing the committed run's failure cause.";
+                        }
+                    }
+
+                    return view("diagnostics", message, rows, List.of());
                 },
                 (owner, command) -> {
                     if (command.action() != BestieManagement.Action.PURGE) {
@@ -239,6 +285,16 @@ public final class BestieServicePages {
                     service.purge(command.requestId(), revision(command), command.target());
                     return done("Controlled diagnostic body purged; independent safety receipts remain.");
                 });
+    }
+
+    static Map<String, Object> withFailure(final Map<String, Object> fields, final TaskFailure failure) {
+        if (failure == null) {
+            return fields;
+        }
+        final var result = new LinkedHashMap<>(fields);
+        result.put(
+                "failureCause", Map.of("code", failure.name(), "phase", failure.phase(), "detail", failure.detail()));
+        return result;
     }
 
     /** Journal references are logical observations, not physical disk usage or report readiness. */
@@ -318,7 +374,9 @@ public final class BestieServicePages {
                         if (!catalog.revision().equals(snapshot.revision())) {
                             throw new BestieJournal.JournalException("stale-revision", "Configuration changed");
                         }
-                        final var bestie = object(snapshot.effective().getOrDefault("bestie", Map.of()));
+                        final var taskPage = page.equals("tasks");
+                        final var effective = taskPage ? resolved.effective() : snapshot.effective();
+                        final var bestie = object(effective.getOrDefault("bestie", Map.of()));
                         object(bestie.getOrDefault(page, Map.of())).forEach((id, definition) -> {
                             if (target.isEmpty() || target.equals(id)) {
                                 rows.add(new BestieManagement.Row(
@@ -327,7 +385,9 @@ public final class BestieServicePages {
                                                 ? catalog.tasks().get(id).revision()
                                                 : catalog.automations().get(id).revision(),
                                         id,
-                                        object(definition),
+                                        taskPage
+                                                ? BestieTaskEdit.project(effective, object(definition))
+                                                : object(definition),
                                         List.of(
                                                 BestieManagement.Action.SAVE,
                                                 BestieManagement.Action.DELETE,
@@ -370,6 +430,39 @@ public final class BestieServicePages {
                             List.of(BestieManagement.Action.SAVE));
                 },
                 (owner, command) -> {
+                    if (page.equals("automations")
+                            && command.action() == BestieManagement.Action.SAVE
+                            && command.input().equals(Map.of("pauseOnly", true))) {
+                        if (!command.consent() || command.target().isEmpty()) {
+                            throw new SecurityException("Explicit automation pause consent required");
+                        }
+                        final var saved = configurationWrite(() -> service.pauseAutomation(
+                                command.requestId(), command.expectedRevision(), command.target()));
+                        return new BestieManagement.Result(
+                                "applied", "Automation definition paused.", Map.of("revision", saved.revision()));
+                    }
+                    if (command.action() == BestieManagement.Action.SAVE
+                            && command.input().containsKey("preserveHidden")) {
+                        final var key = page.equals("settings") ? "overlay" : "definition";
+                        if (!command.input().keySet().equals(Set.of(key, "preserveHidden"))
+                                || !Boolean.TRUE.equals(command.input().get("preserveHidden"))) {
+                            throw new IllegalArgumentException("Protected edit requires an editor draft");
+                        }
+                        final var draft = object(command.input().get(key));
+                        final var saved = configurationWrite(() -> {
+                            if (page.equals("tasks")) {
+                                rejectRedaction(draft);
+                                return service.editTask(
+                                        command.requestId(), command.expectedRevision(), command.target(), draft);
+                            }
+                            return service.saveManagementDraft(
+                                    command.requestId(), command.expectedRevision(), page, command.target(), draft);
+                        });
+                        return new BestieManagement.Result(
+                                "applied",
+                                "Draft saved. No run or activation requested.",
+                                Map.of("revision", saved.revision()));
+                    }
                     rejectRedaction(command.input());
                     if (page.equals("settings")) {
                         if (command.action() != BestieManagement.Action.SAVE
@@ -445,8 +538,13 @@ public final class BestieServicePages {
             final String requestId,
             final String expectedRevision,
             final String candidate) {
+        return configurationWrite(() -> service.importOverlay(requestId, expectedRevision, candidate));
+    }
+
+    private BestieConfigurationService.Snapshot configurationWrite(
+            final Supplier<BestieConfigurationService.Snapshot> write) {
         try {
-            return service.importOverlay(requestId, expectedRevision, candidate);
+            return write.get();
         } catch (final IllegalStateException failure) {
             // The existing file service predates typed conflict errors. Translate only its known
             // pre-commit conflicts; never label an I/O/unknown commit outcome as a safe rejection.

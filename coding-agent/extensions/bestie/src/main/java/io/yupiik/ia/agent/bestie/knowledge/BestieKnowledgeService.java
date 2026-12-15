@@ -742,6 +742,26 @@ public final class BestieKnowledgeService {
             final Instant now,
             final KnowledgeRecords.ReadView view) {
         require(pin.destination().equals(destination), "Pin destination changed; refresh explicitly");
+        return usableDocuments(pin, destination, now, view);
+    }
+
+    /** Disclosure check only: does not grant alternate access to the selected documents. */
+    boolean permitsCompaction(
+            final Pin pin,
+            final KnowledgePolicy.Destination destination,
+            final Instant now,
+            final KnowledgePolicy runtimePolicy) {
+        final var view = records.readView(ACCESS_KINDS);
+        return permits(runtimePolicy, destination, KnowledgePolicy.Use.REUSE, now, true, view)
+                && usableDocuments(pin, destination, now, view).size()
+                        == pin.documents().size();
+    }
+
+    private List<Document> usableDocuments(
+            final Pin pin,
+            final KnowledgePolicy.Destination destination,
+            final Instant now,
+            final KnowledgeRecords.ReadView view) {
         // A pin is the durable selection, not a caller-supplied substitute with a valid identity.
         // Loading also fences a purged pin retained in memory.
         final var entry = view.entries(PIN).reversed().stream()

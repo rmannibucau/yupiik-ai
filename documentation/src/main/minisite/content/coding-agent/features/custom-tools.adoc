@@ -243,3 +243,15 @@ Failed calls, including `success: false`, still require the existing owner recon
 
 NOTE: Executable tools are owner-trusted host integrations, and worker configuration masking is not a new operating-system isolation boundary for a malicious worker process.
 Process-tree cleanup is best effort for descendants that detach before the runtime observes them; programs must not daemonize or leave background processes holding stdout/stderr open.
+
+=== Exact controller command with credentials
+
+A Linux BUILD task that selects exact command credentials without selecting `bash` can bind them to one admitted read-only custom executable.
+The trusted definition must match the credential's literal argv, including a canonical executable in the task workspace, and must not set or inherit environment variables.
+The call takes an empty arguments object and runs in a read-only workspace under the Linux task sandbox, with its separate task network ceiling.
+The worker receives neither the controller's credential grant nor a command launcher for this route.
+The controller requires positive local sandbox drainage before accepting a successful result.
+
+This is for reviewed integrations, not an HTTP authorization filter: `readonly` does not enforce any upstream method or repository permission.
+Use a dedicated issuer-side read-only credential and review the actual executable and its dependencies before admitting the task.
+An acceptance receipt records qualified local completion; it does not prove complete upstream coverage or exactly-once delivery.

@@ -65,6 +65,10 @@ public class SessionTitleGenerator implements AutoCloseable {
         if (closed.get() || providers == null || executor == null || client == null || sessions == null) {
             return;
         }
+        // Optional titles can select a different model and must not consume a pinned task's request budget.
+        if (client.isTaskScoped()) {
+            return;
+        }
         final var model = providers.resolvedTitle(settings);
         if (model == null || model.isBlank() || !sessions.title(id).isBlank()) {
             return;

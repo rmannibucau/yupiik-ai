@@ -281,6 +281,15 @@ public class ConfigurationJsonSchemaGenerator implements Runnable {
                 null,
                 SchemaTarget.BESTIE);
         merge(map(bestie.get("properties")), map(declarations.get("properties")));
+        // Fusion metadata cannot represent a scalar union; preserve the generated field description.
+        final var chat = map(map(bestieDefs.get(BESTIE_MODELS + "BestieConfigurationDeclarations.ManagementChat"))
+                .get("properties"));
+        final var enabled = map(chat.get("enabled"));
+        enabled.remove("type");
+        enabled.put("enum", List.of("AUTO", true, false));
+        enabled.put("default", "AUTO");
+        map(chat.get("modelRef"))
+                .put("pattern", "^\\$[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/[A-Za-z0-9][A-Za-z0-9_.:/@+~-]{0,191}$");
         bestie.put("description", "Set up Bestie projects, tasks, schedules, and the limits on what Bestie may do.");
 
         final var rootProperties = new LinkedHashMap<>(map(coreSchema.get("properties")));

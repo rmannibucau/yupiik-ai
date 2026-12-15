@@ -171,6 +171,8 @@ class BestieSettingsValidationTest {
                 "{\"reports\":{\"http\":{\"host\":\"0.0.0.0\"}}}",
                 "{\"reports\":{\"http\":{\"port\":-1}}}",
                 "{\"reports\":{\"http\":{\"port\":65536}}}",
+                "{\"reports\":{\"http\":{\"maxFailedAuthChecksPerMinute\":0}}}",
+                "{\"reports\":{\"http\":{\"maxConcurrentAuthChecks\":-1}}}",
                 "{\"learning\":{\"modelRef\":\" \"}}",
                 "{\"learning\":{\"fallbackModelRefs\":[\"a\",\"a\"]}}",
                 "{\"learning\":{\"idleGrace\":\"-PT1S\"}}",

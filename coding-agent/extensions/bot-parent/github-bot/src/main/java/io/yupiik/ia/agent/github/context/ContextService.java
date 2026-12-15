@@ -15,6 +15,8 @@
  */
 package io.yupiik.ia.agent.github.context;
 
+import io.yupiik.fusion.framework.api.container.Types;
+import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.github.client.GitHubClient;
 import io.yupiik.ia.agent.github.client.RestResponses;
@@ -22,6 +24,8 @@ import io.yupiik.ia.agent.github.configuration.ContextConfiguration;
 import io.yupiik.ia.agent.github.configuration.WorkerOptions;
 import io.yupiik.ia.agent.github.model.TaskDocument;
 import io.yupiik.ia.agent.github.model.TaskKind;
+import io.yupiik.ia.agent.github.service.FixRequestAuthority;
+import io.yupiik.ia.agent.github.store.TaskStore;
 import io.yupiik.ia.agent.gitproxy.GitReadPolicy;
 import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
 import java.io.IOException;
@@ -52,6 +56,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -61,6 +66,9 @@ import java.util.regex.Pattern;
 public final class ContextService implements AutoCloseable {
     private static final Pattern REPOSITORY_NAME = Pattern.compile("[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*");
     private static final Pattern COMMIT_SHA = Pattern.compile("[0-9a-f]{40}");
+    private static final int MAX_UPSTREAM_PAGES = 10;
+    private static final int UPSTREAM_PAGE_SIZE = 50;
+    private static final int MAX_SNAPSHOTS = 32;
 
     private static final Set<String> REQUEST_FIELDS = Set.of(
             "operation",
@@ -72,7 +80,10 @@ public final class ContextService implements AutoCloseable {
             "operationId",
             "revision",
             "parentId",
-            "waitMillis");
+            "waitMillis",
+            "prefix",
+            "branch",
+            "snapshotId");
     private static final Set<String> DISCUSSIONS = Set.of(
             "pull",
             "files",
@@ -103,6 +114,10 @@ public final class ContextService implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final String primary;
     private final AssessmentBase assessment;
+    private final FixRequestAuthority.RequestBinding fix;
+    private final Consumer<UpstreamSnapshot> journal;
+    private final Map<String, UpstreamSnapshot> snapshots = new HashMap<>();
+    private final Map<String, UpstreamSnapshot> latestSnapshots = new HashMap<>();
 
     public ContextService(
             final GitHubClient github,
@@ -114,6 +129,20 @@ public final class ContextService implements AutoCloseable {
             final ContextConfiguration conf,
             final WorkerOptions.Source source,
             final TrustedGitStore git) {
+        this(github, json, task, clock, deadline, budget, conf, source, git, null);
+    }
+
+    ContextService(
+            final GitHubClient github,
+            final JsonMapper json,
+            final TaskDocument task,
+            final Clock clock,
+            final Instant deadline,
+            final ContextBudget budget,
+            final ContextConfiguration conf,
+            final WorkerOptions.Source source,
+            final TrustedGitStore git,
+            final TaskStore store) {
         this.github = github;
         this.json = json;
         this.task = task;
@@ -124,6 +153,8 @@ public final class ContextService implements AutoCloseable {
         this.source = source;
         this.git = git;
         this.discussions = new TaskDiscussionContext(github, task);
+        this.fix = FixRequestAuthority.binding(task);
+        this.journal = store == null ? snapshot -> {} : snapshot -> snapshot.journal(store, task);
         final var upstream = repository(task.repository());
         assessment = AssessmentBase.isAssessment(task) ? AssessmentBase.pin(github, task) : null;
         if (task.kind() == TaskKind.solve) {
@@ -141,6 +172,10 @@ public final class ContextService implements AutoCloseable {
             }
             final var pull = github.get(
                     "/repos/" + task.repository() + "/pulls/" + number(task.number()), RestResponses.Pull.class);
+            if (fix != null) {
+                fix.verifyPull(pull);
+                verifyUpstream(upstream);
+            }
             final var base = pull.base();
             final var head = pull.head();
             final var baseRepo = base.repo();
@@ -222,6 +257,31 @@ public final class ContextService implements AutoCloseable {
         if (assessment != null) {
             metadata.put("baseBranch", assessment.branch());
         }
+        if (fix != null) {
+            metadata.put(
+                    "fixRequest",
+                    Map.of(
+                            "requesterId",
+                            fix.requesterId(),
+                            "pullRequestId",
+                            fix.pullRequestId(),
+                            "number",
+                            fix.number(),
+                            "url",
+                            fix.url(),
+                            "headRepositoryId",
+                            fix.headRepositoryId(),
+                            "headRef",
+                            fix.headRef(),
+                            "headSha",
+                            fix.headSha(),
+                            "upstreamRepositoryId",
+                            fix.upstreamRepositoryId(),
+                            "upstreamRepository",
+                            fix.upstreamRepository(),
+                            "upstreamRef",
+                            fix.upstreamRef()));
+        }
         return Collections.unmodifiableMap(metadata);
     }
 
@@ -239,6 +299,10 @@ public final class ContextService implements AutoCloseable {
                     case "git" -> Set.of("operation", "repository", "argv");
                     case "prepare_source" ->
                         Set.of("operation", "repository", "depth", "tags", "revision", "waitMillis");
+                    case "list_upstream_branches" -> Set.of("operation", "page", "prefix");
+                    case "resolve_upstream" -> Set.of("operation", "branch");
+                    case "refresh_upstream" -> Set.of("operation", "snapshotId");
+                    case "prepare_upstream" -> Set.of("operation", "snapshotId", "depth", "waitMillis");
                     case "operation_status" -> Set.of("operation", "operationId", "waitMillis");
                     case "cancel" -> Set.of("operation", "operationId");
                     case "pull",
@@ -273,6 +337,15 @@ public final class ContextService implements AutoCloseable {
                 case "summary" -> metadata();
                 case "repositories" -> repositories();
                 case "request_repository" -> requestRepository(repo);
+                case "list_upstream_branches" ->
+                    listUpstreamBranches(integer(request.get("page"), 1), optionalText(request.get("prefix")));
+                case "resolve_upstream" -> resolveUpstream(text(request.get("branch"), "branch"), null);
+                case "refresh_upstream" -> resolveUpstream(null, text(request.get("snapshotId"), "snapshotId"));
+                case "prepare_upstream" ->
+                    prepareUpstream(
+                            text(request.get("snapshotId"), "snapshotId"),
+                            integer(request.get("depth"), 1),
+                            waitMillis(request.get("waitMillis")));
                 case "prepare_source" ->
                     emptySource(repo)
                             ? Map.of("status", "EMPTY_REPOSITORY", "sourceAvailable", false)
@@ -305,12 +378,16 @@ public final class ContextService implements AutoCloseable {
     }
 
     private Object read(final Grant grant, final List<String> argv) {
-        readPolicy.validate(argv);
+        final var canonical = readPolicy.validate(argv);
+        final boolean comparison = "diff".equals(canonical.getFirst())
+                && canonical.stream().takeWhile(it -> !"--".equals(it)).anyMatch("refs/heads/base...HEAD"::equals);
         final Prepared prepared;
         lock.lock();
         try {
             prepared = generations.values().stream()
-                    .filter(it -> it.repository().equals(grant.repository())
+                    .filter(it -> ((comparison && "BASE...HEAD".equals(it.revision()))
+                                    || ((!comparison || fix == null) && "HEAD".equals(it.revision())))
+                            && it.repository().equals(grant.repository())
                             && it.view().headSha().equals(grant.sha()))
                     .max(Comparator.comparingInt(it -> it.view().depth()))
                     .orElse(null);
@@ -322,7 +399,9 @@ public final class ContextService implements AutoCloseable {
                     "status",
                     "SOURCE_REQUIRED",
                     "hint",
-                    "Call github_context prepare_source, then operation_status until complete.");
+                    comparison && fix != null
+                            ? "Call github_context prepare_source with revision BASE...HEAD, then operation_status until complete."
+                            : "Call github_context prepare_source, then operation_status until complete.");
         }
         try {
             // The store revalidates the original immutable argv immediately before execution.
@@ -356,8 +435,115 @@ public final class ContextService implements AutoCloseable {
         }
     }
 
+    private Object listUpstreamBranches(final int pageNumber, final String prefix) {
+        requireUpstreamGrant();
+        if (pageNumber > MAX_UPSTREAM_PAGES
+                || (prefix != null
+                        && (prefix.length() > 255 || prefix.codePoints().anyMatch(Character::isISOControl)))) {
+            throw new IllegalArgumentException("INVALID_UPSTREAM_BRANCH_QUERY");
+        }
+        verifyUpstream(repository(fix.upstreamRepository()));
+        final var page = github.<List<UpstreamBranch>>page(
+                "/repos/" + fix.upstreamRepository() + "/branches?per_page=" + UPSTREAM_PAGE_SIZE + "&page="
+                        + pageNumber,
+                new Types.ParameterizedTypeImpl(List.class, UpstreamBranch.class));
+        verifyUpstream(repository(fix.upstreamRepository()));
+        if (page.body().size() > UPSTREAM_PAGE_SIZE) {
+            throw new IllegalStateException("UPSTREAM_BRANCH_PAGE_TOO_LARGE");
+        }
+        final var result = new LinkedHashMap<String, Object>();
+        result.put(
+                "entries",
+                page.body().stream()
+                        .filter(it -> prefix == null || it.name().startsWith(prefix))
+                        .map(it -> Map.of("branch", it.name(), "ref", FixRequestAuthority.fullBranchRef(it.name())))
+                        .toList());
+        result.put("page", pageNumber);
+        if (page.next() != null) {
+            if (pageNumber < MAX_UPSTREAM_PAGES) {
+                result.put("nextPage", pageNumber + 1);
+            } else {
+                result.put("truncated", true);
+            }
+        }
+        return result;
+    }
+
+    private synchronized Map<String, Object> resolveUpstream(final String branch, final String refreshId) {
+        requireUpstreamGrant();
+        final var ref = refreshId == null
+                ? FixRequestAuthority.fullBranchRef(branch)
+                : upstreamSnapshot(refreshId).ref();
+        final var previous = latestSnapshots.get(ref);
+        if (refreshId == null && previous != null) {
+            return previous.metadata();
+        }
+        verifyUpstream(repository(fix.upstreamRepository()));
+        final var branchPath = URLEncoder.encode(ref.substring("refs/heads/".length()), StandardCharsets.UTF_8)
+                .replace("+", "%20");
+        final var response = github.get(
+                "/repos/" + fix.upstreamRepository() + "/git/ref/heads/" + branchPath, RestResponses.Ref.class);
+        if (!ref.equals(response.ref())) {
+            throw new IllegalArgumentException("UPSTREAM_REF_IDENTITY_CHANGED");
+        }
+        final var sha = sha(response.object().sha());
+        verifyUpstream(repository(fix.upstreamRepository()));
+        if (previous != null && previous.sha().equals(sha)) {
+            return previous.metadata();
+        }
+        if (snapshots.size() >= MAX_SNAPSHOTS) {
+            throw new IllegalStateException("UPSTREAM_SNAPSHOT_LIMIT");
+        }
+        final var snapshot = new UpstreamSnapshot(
+                UUID.randomUUID().toString(), fix.upstreamRepositoryId(), fix.upstreamRepository(), ref, sha);
+        snapshots.put(snapshot.id(), snapshot);
+        latestSnapshots.put(ref, snapshot);
+        return snapshot.metadata();
+    }
+
+    private void requireUpstreamGrant() {
+        if (fix == null) {
+            throw new IllegalArgumentException("UPSTREAM_DISCOVERY_SCOPE_DENIED");
+        }
+    }
+
+    private void verifyUpstream(final RestResponses.Repository repo) {
+        if (!fix.upstreamRepositoryId().equals(repo.node_id())
+                || !fix.upstreamRepository().equals(repo.full_name())
+                || Boolean.TRUE.equals(repo.disabled())) {
+            throw new IllegalStateException("UPSTREAM_REPOSITORY_IDENTITY_CHANGED");
+        }
+    }
+
+    private synchronized UpstreamSnapshot upstreamSnapshot(final String snapshotId) {
+        final var snapshot = snapshots.get(snapshotId);
+        if (snapshot == null) {
+            throw new IllegalArgumentException("UNKNOWN_UPSTREAM_SNAPSHOT");
+        }
+        return snapshot;
+    }
+
+    @JsonModel
+    public record UpstreamBranch(String name) {}
+
+    private Object prepareUpstream(final String snapshotId, final int depth, final int waitMillis) {
+        requireUpstreamGrant();
+        final var snapshot = upstreamSnapshot(snapshotId);
+        return prepare(grant(snapshot.repository()), depth, false, "UPSTREAM", waitMillis, snapshot);
+    }
+
     private Object prepare(
             final Grant grant, final int depth, final boolean tags, final String revision, final int waitMillis) {
+        return prepare(grant, depth, tags, revision, waitMillis, null);
+    }
+
+    private Object prepare(
+            final Grant grant,
+            final int depth,
+            final boolean tags,
+            final String revision,
+            final int waitMillis,
+            final UpstreamSnapshot snapshot) {
         if (depth < 1 || depth > source.maxDepth()) {
             throw new IllegalArgumentException("SOURCE_DEPTH_OUT_OF_BOUNDS");
         }
@@ -377,33 +563,41 @@ public final class ContextService implements AutoCloseable {
                                     "BASE".equals(revision) ? grant.baseRepository() : grant.repository();
                             final var expected = grant(grant.repository());
                             final var baseGrant = grant(grant.baseRepository());
-                            final var separateBase = !expected.repository().equalsIgnoreCase(baseGrant.repository());
-                            if (!expected.id().equals(id(repository(expected.repository())))) {
-                                throw new IllegalStateException("REPOSITORY_IDENTITY_CHANGED");
-                            }
-                            if (separateBase && !baseGrant.id().equals(id(repository(baseGrant.repository())))) {
-                                throw new IllegalStateException("REPOSITORY_IDENTITY_CHANGED");
+                            // Bound fixes start with HEAD only. Acquire the pinned base alongside HEAD
+                            // only when the caller explicitly requests a comparison generation.
+                            final var includeBase =
+                                    "BASE...HEAD".equals(revision) || (fix == null && "HEAD".equals(revision));
+                            final var separateBase = (includeBase || "BASE".equals(revision))
+                                    && !expected.repository().equalsIgnoreCase(baseGrant.repository());
+                            verifyIdentity(expected);
+                            if (separateBase) {
+                                verifyIdentity(baseGrant);
                             }
                             final var view = git.prepare(
                                     "https://github.com/" + fetchRepository + ".git",
-                                    "BASE".equals(revision) ? grant.baseSha() : grant.sha(),
+                                    snapshot != null
+                                            ? snapshot.sha()
+                                            : "BASE".equals(revision) ? grant.baseSha() : grant.sha(),
                                     depth,
                                     tags,
-                                    "BASE".equals(revision) ? null : grant.baseSha(),
+                                    includeBase ? grant.baseSha() : null,
                                     "https://github.com/" + baseGrant.repository() + ".git");
-                            if (!expected.id().equals(id(repository(expected.repository())))) {
-                                throw new IllegalStateException("REPOSITORY_IDENTITY_CHANGED");
-                            }
-                            if (separateBase && !baseGrant.id().equals(id(repository(baseGrant.repository())))) {
-                                throw new IllegalStateException("REPOSITORY_IDENTITY_CHANGED");
+                            verifyIdentity(expected);
+                            if (separateBase) {
+                                verifyIdentity(baseGrant);
                             }
                             check();
                             lock.lock();
                             try {
                                 if (!op.cancelled) {
-                                    final var result = new Prepared(grant.repository(), view);
+                                    final var response = new LinkedHashMap<String, Object>();
+                                    if (snapshot != null) {
+                                        journal.accept(snapshot);
+                                        response.putAll(snapshot.metadata());
+                                    }
+                                    final var result = new Prepared(grant.repository(), view, revision);
                                     generations.put(view.id(), result);
-                                    op.result = Map.of(
+                                    response.putAll(Map.of(
                                             "repository",
                                             grant.repository(),
                                             "headSha",
@@ -415,8 +609,10 @@ public final class ContextService implements AutoCloseable {
                                             "gitPath",
                                             "git/" + view.id() + ".git",
                                             "revision",
-                                            revision);
+                                            revision));
+                                    op.result = response;
                                 }
+
                             } finally {
                                 lock.unlock();
                             }
@@ -438,6 +634,21 @@ public final class ContextService implements AutoCloseable {
         final var result = new LinkedHashMap<>(operation(id, waitMillis));
         result.put("operationId", id);
         return result;
+    }
+
+    private void verifyIdentity(final Grant expected) {
+        final var repo = repository(expected.repository());
+        if (!expected.id().equals(id(repo))) {
+            throw new IllegalStateException("REPOSITORY_IDENTITY_CHANGED");
+        }
+        if (fix != null && fix.upstreamRepository().equals(expected.repository())) {
+            verifyUpstream(repo);
+        }
+        if (fix != null
+                && fix.headRepository().equals(expected.repository())
+                && (!fix.headRepositoryId().equals(repo.node_id()) || Boolean.TRUE.equals(repo.disabled()))) {
+            throw new IllegalStateException("REPOSITORY_IDENTITY_CHANGED");
+        }
     }
 
     private Map<String, Object> operation(final String id, final int waitMillis) {
@@ -734,8 +945,8 @@ public final class ContextService implements AutoCloseable {
 
     private static String revision(final Object value) {
         final var revision = value == null ? "HEAD" : text(value, "revision");
-        if (!Set.of("HEAD", "BASE").contains(revision)) {
-            throw new IllegalArgumentException("Only host-pinned HEAD or BASE revisions are allowed");
+        if (!Set.of("HEAD", "BASE", "BASE...HEAD").contains(revision)) {
+            throw new IllegalArgumentException("Only host-pinned HEAD, BASE or BASE...HEAD revisions are allowed");
         }
         return revision;
     }
@@ -804,7 +1015,7 @@ public final class ContextService implements AutoCloseable {
 
     private record Grant(String id, String repository, String sha, String baseSha, String baseRepository) {}
 
-    private record Prepared(String repository, TrustedGitStore.View view) {}
+    private record Prepared(String repository, TrustedGitStore.View view, String revision) {}
 
     private static final class Operation {
         private volatile CompletableFuture<Void> future;

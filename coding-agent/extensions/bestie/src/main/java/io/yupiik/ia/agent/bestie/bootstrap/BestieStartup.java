@@ -21,7 +21,7 @@ import io.yupiik.ia.agent.core.wiring.StdIoControl;
 @ApplicationScoped
 public class BestieStartup {
     public void start(
-            @OnEvent @Order(Integer.MIN_VALUE) final Start event,
+            @OnEvent @Order(Integer.MIN_VALUE + 1) final Start event,
             final Configuration configuration,
             final StdIoControl stdio,
             final CodingAgentConfiguration typed,

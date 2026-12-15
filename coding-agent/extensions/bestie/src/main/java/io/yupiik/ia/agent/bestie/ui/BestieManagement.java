@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.ui;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -105,18 +106,23 @@ public final class BestieManagement {
     public interface Port {
         CompletionStage<View> read(Owner owner, String target);
 
+        default CompletionStage<View> latestRunForTask(final Owner owner, final String taskId) {
+            throw new UnavailableException();
+        }
+
         CompletionStage<Result> mutate(Owner owner, Command command);
     }
 
     public enum Action {
         SAVE(false, true, true),
+        CHANGE_ROLE(false, true, true),
         DELETE(false, true, false),
         RESET(false, true, false),
         PREVIEW(false, false, false),
         RUN(true, false, true),
         CANCEL(false, false, false),
         RESUME(true, false, false),
-        RECONCILE(false, true, true),
+        RECONCILE(false, true, false),
         ACKNOWLEDGE(false, false, false),
         PURGE(false, true, false),
         REMEMBER(false, false, true),
@@ -281,20 +287,33 @@ public final class BestieManagement {
         });
     }
 
-    /** Optional agent narrowing is specific to the read-only task choice projection. */
+    Map<String, Object> reportPreview(final Owner owner, final String target, final boolean includeContent) {
+        identifier(target);
+        if (!(ports.get(Page.REPORTS.id()) instanceof BestieReportPage page)) {
+            throw new BestieJournal.JournalException("not-found", "Report preview is unavailable");
+        }
+        return page.preview(owner, target, includeContent);
+    }
+
+    /** Optional agent and model selection are specific to the read-only task choice projection. */
     public CompletionStage<View> readTaskChoices(final Owner owner, final String policy, final String agent) {
+        return readTaskChoices(owner, policy, agent, "");
+    }
+
+    public CompletionStage<View> readTaskChoices(
+            final Owner owner, final String policy, final String agent, final String modelRef) {
         Objects.requireNonNull(owner);
         if (!agent.isEmpty()) {
             identifier(agent);
         }
-        if (agent.isEmpty() || !ports.containsKey(BestieTaskChoices.PAGE)) {
+        if ((agent.isEmpty() && modelRef.isEmpty()) || !ports.containsKey(BestieTaskChoices.PAGE)) {
             return read(owner, BestieTaskChoices.PAGE, policy);
         }
         if (!policy.isEmpty()) {
             identifier(policy);
         }
         if (ports.get(BestieTaskChoices.PAGE) instanceof BestieTaskChoices choices) {
-            return choices.read(owner, policy, agent);
+            return choices.read(owner, policy, agent, modelRef);
         }
         throw new UnavailableException();
     }
@@ -306,6 +325,16 @@ public final class BestieManagement {
             throw new UnavailableException();
         }
         return port.mutate(owner, command);
+    }
+
+    public CompletionStage<View> latestRunForTask(final Owner owner, final String taskId) {
+        Objects.requireNonNull(owner);
+        identifier(taskId);
+        final var port = ports.get(Page.RUNS.id());
+        if (port == null) {
+            throw new UnavailableException();
+        }
+        return port.latestRunForTask(owner, taskId);
     }
 
     public static Set<Action> allowed(final String page) {
@@ -331,7 +360,7 @@ public final class BestieManagement {
                         Action.REVERT);
             case SETTINGS -> Set.of(Action.SAVE, Action.RESET);
             case SECRETS -> Set.of(Action.SAVE, Action.DELETE, Action.UNLOCK, Action.LOCK);
-            case REPORT_USERS -> Set.of(Action.SAVE, Action.DELETE);
+            case REPORT_USERS -> Set.of(Action.SAVE, Action.DELETE, Action.CHANGE_ROLE);
             case REPORTS -> Set.of(Action.DELETE, Action.PURGE);
             case DIAGNOSTICS -> Set.of(Action.PURGE);
             case ACTIVITY, CUSTOM_TOOLS, TASK_CHOICES -> Set.of();

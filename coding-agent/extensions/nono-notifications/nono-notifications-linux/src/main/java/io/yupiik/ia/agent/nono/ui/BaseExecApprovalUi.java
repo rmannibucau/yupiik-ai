@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -44,7 +45,7 @@ abstract class BaseExecApprovalUi implements ApprovalUi {
     private final ResultPolicy resultPolicy;
     private final LongSupplier nanoTime;
     private final ExecutorService executor;
-    private final ScopedValue<Boolean> inWorker = ScopedValue.newInstance();
+    private final Set<Thread> workers = ConcurrentHashMap.newKeySet();
     private final ReentrantLock lock = new ReentrantLock();
     private final Set<Handle> active = new HashSet<>();
     private boolean closed;
@@ -102,10 +103,20 @@ abstract class BaseExecApprovalUi implements ApprovalUi {
             }
             final var handle = new Handle(process, started, budget);
             active.add(handle);
-            executor.execute(() -> ScopedValue.where(inWorker, true).run(handle::await));
+            executor.execute(() -> awaitOnWorker(handle));
             return handle;
         } finally {
             lock.unlock();
+        }
+    }
+
+    private void awaitOnWorker(final Handle handle) {
+        final var worker = Thread.currentThread();
+        workers.add(worker);
+        try {
+            handle.await();
+        } finally {
+            workers.remove(worker);
         }
     }
 
@@ -124,7 +135,7 @@ abstract class BaseExecApprovalUi implements ApprovalUi {
         }
         executor.shutdown();
         // Completion callbacks can close the UI on its own worker. Never join oneself.
-        if (!inWorker.isBound()) {
+        if (!workers.contains(Thread.currentThread())) {
             executor.close();
         }
     }

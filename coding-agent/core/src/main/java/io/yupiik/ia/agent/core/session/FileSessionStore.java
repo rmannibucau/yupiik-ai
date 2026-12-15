@@ -447,6 +447,103 @@ public class FileSessionStore implements SessionStore {
         }
     }
 
+    /** Losslessly gzip a caller-proven closed session under the caller's cross-process exclusion. */
+    public void compressClosedSession(final String id, final String directoryKey) throws IOException {
+        fileLock.lock();
+        try {
+            if (!SessionStorageLayout.isGeneratedSessionId(id) || directoryKey == null) {
+                throw new IOException("Unqualified transcript compression");
+            }
+            final var folder = sessionDir(id).toAbsolutePath().normalize();
+            requireRedactionPath(folder, true);
+            if (!directoryKey.equals(attributes(folder).fileKey().toString())) {
+                throw new IOException("Session directory identity changed");
+            }
+            for (final var root : List.of(folder, dir())) {
+                try (final var entries = Files.list(root)) {
+                    if (entries.limit(1001).count() > 1000) {
+                        throw new IOException("Transcript compression directory ceiling");
+                    }
+                }
+            }
+            final var plain = folder.resolve(id + JSONL_SUFFIX);
+            final var gzip = folder.resolve(id + GZ_SUFFIX);
+            final var copies = redactionCopies(id, folder);
+            if (!copies.contains(plain)) {
+                return;
+            }
+            final var stagingPrefix = gzip.getFileName() + ".redact-";
+            for (final var copy : copies) {
+                final var name = copy.getFileName().toString();
+                if (!copy.getParent().equals(folder)
+                        || !(copy.equals(plain)
+                                || copy.equals(gzip)
+                                || name.endsWith(".bak")
+                                || name.startsWith(stagingPrefix))) {
+                    throw new IOException("Unreconciled transcript copy");
+                }
+            }
+            final byte[] original;
+            try (final var in = Files.newInputStream(plain, LinkOption.NOFOLLOW_LINKS)) {
+                original = in.readNBytes(REDACTION_LIMIT + 1);
+            }
+            if (original.length > REDACTION_LIMIT) {
+                throw new IOException("Transcript compression size limit");
+            }
+            boolean alreadyPublished = false;
+            if (copies.contains(gzip)) {
+                try (final var in = new GZIPInputStream(Files.newInputStream(gzip, LinkOption.NOFOLLOW_LINKS))) {
+                    final var previous = in.readNBytes(original.length + 1);
+                    // A resumed append preserves the old gzip as an exact prefix. Never overwrite
+                    // a divergent representation, which may contain unique history.
+                    if (previous.length > original.length
+                            || !java.util.Arrays.equals(previous, 0, previous.length, original, 0, previous.length)) {
+                        throw new IOException("Divergent compressed transcript");
+                    }
+                    alreadyPublished = previous.length == original.length;
+                }
+            }
+            // Use the existing discardable staging namespace, which purge/expiry also removes.
+            for (final var copy : copies) {
+                if (copy.getFileName().toString().startsWith(stagingPrefix)) {
+                    Files.delete(copy);
+                }
+            }
+            if (!alreadyPublished) {
+                final var encoded = new ByteArrayOutputStream();
+                try (final var out = new GZIPOutputStream(encoded)) {
+                    out.write(original);
+                }
+                if (encoded.size() >= original.length) {
+                    return;
+                }
+                final var stage = folder.resolve(stagingPrefix + UUID.randomUUID());
+                try {
+                    try (final var channel = FileChannel.open(
+                            stage,
+                            Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),
+                            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")))) {
+                        final var bytes = java.nio.ByteBuffer.wrap(encoded.toByteArray());
+                        while (bytes.hasRemaining()) {
+                            channel.write(bytes);
+                        }
+                        Files.setLastModifiedTime(stage, Files.getLastModifiedTime(plain, LinkOption.NOFOLLOW_LINKS));
+                        channel.force(true);
+                    }
+                    Files.move(stage, gzip, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    Files.deleteIfExists(stage);
+                }
+            }
+            forceRedactionDirectory(folder);
+            Files.delete(plain);
+            forceRedactionDirectory(folder);
+        } finally {
+            fileLock.unlock();
+        }
+    }
+
     private List<Path> redactionCopies(final String id, final Path folder) throws IOException {
         final var copies = new ArrayList<Path>();
         for (final var directory : List.of(folder.getParent(), folder)) {
@@ -467,6 +564,15 @@ public class FileSessionStore implements SessionStore {
                         if (Files.size(child) > 65536
                                 || mapper.fromString(SessionMetadata.class, Files.readString(child)) == null) {
                             throw new IOException("Invalid preset representation");
+                        }
+                        continue;
+                    }
+                    if (directory.equals(folder)
+                            && (name.equals("title.txt")
+                                    || TITLE_STAGING_FILE.matcher(name).matches())) {
+                        // Bounded display metadata (or its atomic-write staging file), not transcript evidence.
+                        if (Files.size(child) > 65536) {
+                            throw new IOException("Invalid title representation");
                         }
                         continue;
                     }
@@ -725,6 +831,7 @@ public class FileSessionStore implements SessionStore {
 
     private static final int REDACTION_LIMIT = 8 * 1024 * 1024;
     private static final Pattern REDACTION_DIGEST = Pattern.compile("[0-9a-f]{64}");
+    private static final Pattern TITLE_STAGING_FILE = Pattern.compile("title-[0-9]+\\.tmp");
     private static final Pattern REDACTION_COPY =
             Pattern.compile("\\.jsonl(?:\\.gz)?(?:\\.bak|\\.tmp--?[0-9]+|\\.redact-[0-9a-f-]{36})?");
 

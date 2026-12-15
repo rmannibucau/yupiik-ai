@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -156,7 +157,7 @@ class SessionUsageReporterTest {
         }
 
         @Override
-        public void attach(final String id, final ChatSettings settings) {
+        public void attach(final String id, final ChatSettings settings, final boolean notifySynchronousListener) {
             assertTrue(completion != null, "subscribe before starting the initial fetch");
         }
 
@@ -178,7 +179,7 @@ class SessionUsageReporterTest {
     }
 
     @Test
-    void attachSuppressesOnlyInlineCompletionAndRestoresScopeAfterFailure() throws Exception {
+    void attachRequestsNoInlineNotificationAndStillPublishesBackgroundCompletion() throws Exception {
         final var events = new CopyOnWriteArrayList<AgentEvent.UsageUpdated>();
         final var listener = new AtomicReference<Runnable>();
         final var fail = new AtomicBoolean();
@@ -189,9 +190,8 @@ class SessionUsageReporterTest {
             }
 
             @Override
-            public void attach(final String id, final ChatSettings settings) {
-                listener.get().run();
-                assertTrue(events.isEmpty(), "inline completion must be suppressed");
+            public void attach(final String id, final ChatSettings settings, final boolean notifySynchronousListener) {
+                assertFalse(notifySynchronousListener, "caller already publishes the synchronous result");
                 if (fail.get()) {
                     throw new IllegalStateException("attach failed");
                 }
@@ -226,7 +226,7 @@ class SessionUsageReporterTest {
         Assertions.assertThrows(IllegalStateException.class, () -> reporter.attachQuota(ChatSettings.EMPTY));
         assertTrue(events.isEmpty());
         listener.get().run();
-        assertEquals(1, events.size(), "exceptional attach must restore the unbound scope");
+        assertEquals(1, events.size(), "failed attach must not mute later notifications");
         reporter.close();
     }
 

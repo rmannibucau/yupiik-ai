@@ -29,7 +29,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Model-free owner of bounded terminal summary/checkpoint retention metadata.
@@ -56,6 +58,10 @@ import java.util.function.Predicate;
  * Byte counts are actual unlinked blob sizes after namespace synchronization, not redaction estimates.
  */
 public final class BestieRunRetention {
+    private static final Set<String> HOLD_KINDS = Set.of("inbox-content", RunBudgetLedger.stateKind());
+    private static final Set<String> RETENTION_KINDS = Set.of("run-retention");
+    private static final Set<String> MAINTENANCE_KINDS =
+            Set.of("run-retention", "inbox-content", RunBudgetLedger.stateKind());
     private final BestieJournal journal;
     private final JsonMapper mapper;
     private final CoordinatorRecords records;
@@ -87,10 +93,8 @@ public final class BestieRunRetention {
             final RetentionRules rules,
             final Duration shorterAge) {
         Objects.requireNonNull(committedTerminalAt);
-        final var snapshot = journal.snapshot();
-        require(snapshot.revision() == expectedRevision, "stale-revision", "Reload before recording retention");
-        final var loaded = records.read();
-        require(loaded.revision() == expectedRevision, "stale-revision", "Coordinator changed");
+        final var observation = observe(RETENTION_KINDS, expectedRevision);
+        final var loaded = observation.loaded();
         final var run = loaded.state().runs().get(runId);
         require(
                 safe(run) && run.generation() == generation,
@@ -111,7 +115,7 @@ public final class BestieRunRetention {
                 "Invalid committed terminal time");
         final var expiry = expiry(rules, committedTerminalAt, shorterAge);
         final var next = new ContentRetention(generation, committedTerminalAt.toString(), expiry, false);
-        final var metadata = new HashMap<>(records.retention(snapshot));
+        final var metadata = retention(observation.snapshot(), observation::read);
         final var previous = metadata.get(runId);
         if (previous != null) {
             require(
@@ -130,10 +134,9 @@ public final class BestieRunRetention {
     public Result maintain(final RetentionRules rules, final int maxRuns) {
         Objects.requireNonNull(rules);
         require(maxRuns > 0 && maxRuns <= 128, "invalid-definition", "Invalid retention batch bound");
-        final var snapshot = journal.snapshot();
-        final var loaded = records.read();
-        require(loaded.revision() == snapshot.revision(), "stale-revision", "Coordinator changed");
-        final var metadata = new HashMap<>(records.retention(snapshot));
+        final var initial = observe(MAINTENANCE_KINDS, -1);
+        final var loaded = initial.loaded();
+        final var metadata = retention(initial.snapshot(), initial::read);
         boolean changed = false;
         for (final var entry : loaded.terminals().entrySet()) {
             final var run = loaded.state().runs().get(entry.getKey());
@@ -155,69 +158,86 @@ public final class BestieRunRetention {
                     entry.getKey(), new ContentRetention(terminal.generation(), terminal.terminalAt(), expiry, false));
             changed = true;
         }
-        if (changed) {
-            write(snapshot.revision(), metadata);
-        }
-        final var holds = currentHolds();
-        return retain(rules, holds, maxRuns);
+        // A metadata import changes the revision; do not rebase onto an intervening writer.
+        final var current =
+                changed ? observe(MAINTENANCE_KINDS, write(initial.snapshot().revision(), metadata)) : initial;
+        return retain(rules, holds(current).runs()::contains, maxRuns, true, current);
     }
 
     /** No status-only safety: claims, unsettled accounting, references and delivery debt remain held. */
     public Holds currentHolds() {
-        final var snapshot = journal.snapshot();
-        final var loaded = records.read();
-        require(loaded.revision() == snapshot.revision(), "stale-revision", "Coordinator changed");
-        final var held = new HashSet<String>();
-        final var ledger = new RunBudgetLedger(journal, clock);
+        return holds(observe(HOLD_KINDS, -1));
+    }
+
+    private Holds holds(final Observation observation) {
+        final var snapshot = observation.snapshot();
+        final var loaded = observation.loaded();
+        final var index = holdIndex(snapshot, loaded.state().runs());
+        final var held = new HashSet<>(index.journalHolds());
+        final var usage = new RunBudgetLedger(journal, clock).projectStates(snapshot, observation::read);
         for (final var run : loaded.state().runs().values()) {
-            final var outcome = run.outcome();
-            final var usage = ledger.state(run.id());
+            final var accounting = usage.apply(run.id());
             if (!safe(run)
                     || !loaded.terminals().containsKey(run.id())
-                    || usage != null && usage.requests().values().stream().anyMatch(value -> !value.settled())
-                    || outcome != null
-                            && (!outcome.artifacts().isEmpty()
-                                    || !outcome.evidence().isEmpty()
-                                    || outcome.checkpoint() != null)
-                    || !delivered(snapshot, run)) {
+                    || unsettled(accounting)
+                    || hasReferences(run)
+                    || index.pins().contains(run.id())
+                    || !delivered(
+                            snapshot,
+                            index,
+                            observation::read,
+                            run,
+                            () -> run.outcome() == null ? null : run.outcome().summary())) {
                 held.add(run.id());
             }
-            // Admitted policy/content pins themselves are preserved, not disposable checkpoint bytes.
-            // Cross-run pins are conservative content dependencies with no implicit release by age.
-            loaded.state().runs().values().stream()
-                    .filter(other -> other.spec().pins().containsValue(run.id()))
-                    .findAny()
-                    .ifPresent(other -> held.add(run.id()));
         }
-        snapshot.entries().stream()
-                .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
-                        && (entry.kind().contains("hold")
-                                || entry.kind().contains("pin")
-                                || entry.kind().contains("effect")))
-                .forEach(entry -> held.add(entry.entityId()));
-        require(journal.snapshot().revision() == snapshot.revision(), "stale-revision", "Holds changed");
         return new Holds(snapshot.revision(), held);
     }
 
-    private boolean delivered(final BestieJournal.Snapshot snapshot, final Run run) {
-        final var id = PrivateArtifacts.transactionKey("run-inbox", run.id());
-        final var entry = snapshot.entries().reversed().stream()
-                .filter(value -> value.operation() == BestieJournal.Operation.PUT
-                        && value.kind().equals("inbox-content")
-                        && value.entityId().equals(id))
-                .findFirst()
-                .orElse(null);
-        if (entry == null || snapshot.exclusions().contains(entry.digests().getFirst())) {
+    private boolean delivered(
+            final BestieJournal.Snapshot snapshot,
+            final HoldIndex index,
+            final Function<BestieJournal.Entry, byte[]> read,
+            final Run run,
+            final Supplier<String> summaryLookup) {
+        final var entry = index.deliveries().get(PrivateArtifacts.transactionKey("run-inbox", run.id()));
+        if (index.privacy().contains(run.id())
+                || entry == null
+                || snapshot.exclusions().contains(entry.digests().getFirst())) {
             return false; // Unknown/purged delivery versions cannot assert a terminal delivery receipt.
         }
-        final var content = mapper.fromBytes(
-                        InboxService.Stored.class,
-                        journal.readBlob(entry.digests().getFirst()))
-                .content();
-        final var summary = run.outcome() == null ? null : run.outcome().summary();
-        return content.runId().equals(run.id())
-                && content.outcome().equals(run.status().toJsonString())
+        final var content =
+                mapper.fromBytes(InboxService.Stored.class, read.apply(entry)).content();
+        final var summary = summaryLookup.get();
+        return run.id().equals(content.runId())
+                && run.status().toJsonString().equals(content.outcome())
                 && (summary == null || summary.equals(content.summary()));
+    }
+
+    private HoldIndex holdIndex(final BestieJournal.Snapshot snapshot, final Map<String, Run> runs) {
+        final var deliveries = new HashMap<String, BestieJournal.Entry>();
+        final var journalHolds = new HashSet<String>();
+        final var privacy = new HashSet<String>();
+        for (final var entry : snapshot.entries()) {
+            if (entry.operation() != BestieJournal.Operation.PUT) {
+                continue;
+            }
+            final var kind = entry.kind();
+            if (kind.equals("inbox-content")) {
+                // Index before applying exclusions: a revoked latest receipt never revives an older one.
+                deliveries.put(entry.entityId(), entry);
+            }
+            if (kind.contains("hold") || kind.contains("pin") || kind.contains("effect")) {
+                journalHolds.add(entry.entityId());
+            }
+            if (kind.equals("run-privacy-fence")) {
+                privacy.add(entry.entityId());
+            }
+        }
+        // Cross-run pins conservatively hold content, even after delivery or expiry.
+        final var pins = new HashSet<String>();
+        runs.values().forEach(run -> pins.addAll(run.spec().pins().values()));
+        return new HoldIndex(deliveries, journalHolds, privacy, pins);
     }
 
     /**
@@ -239,11 +259,21 @@ public final class BestieRunRetention {
         Objects.requireNonNull(rules);
         Objects.requireNonNull(held);
         require(maxRuns > 0 && maxRuns <= 128, "invalid-definition", "Invalid retention batch bound");
-        final var snapshot = journal.snapshot();
-        require(holdsRevision < 0 || snapshot.revision() == holdsRevision, "stale-revision", "Holds changed");
-        final var loaded = records.read();
-        require(loaded.revision() == snapshot.revision(), "stale-revision", "Coordinator changed");
-        final var metadata = new HashMap<>(records.retention(snapshot));
+        final var revisionBound = holdsRevision >= 0;
+        final var observation = observe(revisionBound ? MAINTENANCE_KINDS : RETENTION_KINDS, holdsRevision);
+        final var current = revisionBound ? holds(observation).runs() : Set.<String>of();
+        return retain(rules, id -> held.test(id) || current.contains(id), maxRuns, revisionBound, observation);
+    }
+
+    private Result retain(
+            final RetentionRules rules,
+            final Predicate<String> held,
+            final int maxRuns,
+            final boolean revisionBound,
+            final Observation observation) {
+        final var snapshot = observation.snapshot();
+        final var loaded = observation.loaded();
+        final var metadata = retention(snapshot, observation::read);
         final var now = clock.instant();
         int fenced = 0;
         int blocked = 0;
@@ -264,15 +294,17 @@ public final class BestieRunRetention {
                 changed = true;
             }
         }
+        final var liveContentOwners = new HashSet<String>();
+        if (!revisionBound) {
+            for (final var entry : snapshot.entries()) {
+                if (livePut(snapshot, entry) && entry.kind().equals("run-content")) {
+                    liveContentOwners.add(entry.entityId());
+                }
+            }
+        }
         final var candidates = metadata.entrySet().stream()
-                .filter(entry -> holdsRevision >= 0
-                        || !entry.getValue().redacted()
-                        || snapshot.entries().stream()
-                                .anyMatch(content -> content.operation() == BestieJournal.Operation.PUT
-                                        && content.kind().equals("run-content")
-                                        && content.entityId().equals(entry.getKey())
-                                        && !snapshot.exclusions()
-                                                .contains(content.digests().getFirst())))
+                .filter(entry ->
+                        revisionBound || !entry.getValue().redacted() || liveContentOwners.contains(entry.getKey()))
                 .sorted(Comparator.<Map.Entry<String, ContentRetention>, Instant>comparing(
                                 item -> Instant.parse(item.getValue().terminalAt()))
                         .thenComparing(Map.Entry::getKey))
@@ -294,10 +326,10 @@ public final class BestieRunRetention {
                 blocked++;
                 continue;
             }
-            if (holdsRevision >= 0 && loaded.isolatedRuns().contains(entry.getKey())) {
+            if (revisionBound && loaded.isolatedRuns().contains(entry.getKey())) {
                 reclaimable.add(entry.getKey());
             }
-            if (holdsRevision >= 0) {
+            if (revisionBound) {
                 qualified.add(entry.getKey());
             }
             if (!value.redacted()) {
@@ -309,7 +341,7 @@ public final class BestieRunRetention {
             }
         }
         final var revision = changed ? write(snapshot.revision(), metadata) : snapshot.revision();
-        if (holdsRevision >= 0) {
+        if (!qualified.isEmpty()) {
             // Even our own fence write invalidates the old revision-bound hold check.
             final var fresh = currentHolds();
             require(fresh.revision() == revision, "stale-revision", "Holds changed after fencing");
@@ -322,15 +354,16 @@ public final class BestieRunRetention {
                     id -> currentTime.isBefore(Instant.parse(metadata.get(id).expiresAt())));
         }
         selectionOffset.set(offset + scanned - fenced);
+        final var content = new ArrayList<BestieJournal.Entry>();
         final var targets = new ArrayList<BestieJournal.RetentionTarget>();
         for (final var entry : snapshot.entries()) {
-            if (entry.operation() != BestieJournal.Operation.PUT
+            if (!livePut(snapshot, entry)
                     || !(entry.kind().equals("run-content") && reclaimable.contains(entry.entityId())
                             || entry.kind().equals("coordinator-retention-content")
-                                    && qualified.contains(entry.entityId()))
-                    || snapshot.exclusions().contains(entry.digests().getFirst())) {
+                                    && qualified.contains(entry.entityId()))) {
                 continue;
             }
+            content.add(entry);
             final var value = metadata.get(entry.entityId());
             // All generations and orphan preparations are disposable only after the owning run
             // has a trusted terminal identity and current revision-bound holds have been checked.
@@ -356,13 +389,8 @@ public final class BestieRunRetention {
         // are forced before unlink, and completion follows durable blob-directory synchronization.
         final var cleanup =
                 journal.retain(UUID.randomUUID().toString(), revision, rules, clock.instant(), targets, 256);
-        final var remainingRuns = snapshot.entries().stream()
-                .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
-                        && (entry.kind().equals("run-content") && reclaimable.contains(entry.entityId())
-                                || entry.kind().equals("coordinator-retention-content")
-                                        && qualified.contains(entry.entityId()))
-                        && !snapshot.exclusions().contains(entry.digests().getFirst())
-                        && !cleanup.deleted().contains(entry.digests().getFirst()))
+        final var remainingRuns = content.stream()
+                .filter(entry -> !cleanup.deleted().contains(entry.digests().getFirst()))
                 .map(BestieJournal.Entry::entityId)
                 .distinct()
                 .count();
@@ -383,14 +411,11 @@ public final class BestieRunRetention {
         if (selected.isEmpty() || maxBlobs == 0) {
             return result;
         }
-        final var holds = currentHolds();
-        require(holds.revision() == result.revision(), "stale-revision", "Holds changed before migration");
+        final var observation = observe(MAINTENANCE_KINDS, result.revision());
         final var eligible = new HashSet<>(selected);
-        eligible.removeAll(holds.runs());
-        final var snapshot = journal.snapshot();
-        require(snapshot.revision() == holds.revision(), "stale-revision", "Migration source changed");
-        final var current = records.read();
-        require(current.revision() == snapshot.revision(), "stale-revision", "Migration ownership changed");
+        eligible.removeAll(holds(observation).runs());
+        final var snapshot = observation.snapshot();
+        final var current = observation.loaded();
         // Migration never certifies that all historical copies of a legacy run were isolated.
         // Report these runs as still physically held even when one qualified inline source is removed.
         final var legacyHeld = Math.toIntExact(selected.stream()
@@ -402,7 +427,7 @@ public final class BestieRunRetention {
                 result.heldRuns() + legacyHeld,
                 result.reclaimedBytes(),
                 result.storageStatus());
-        final var metadata = records.retention(snapshot);
+        final var metadata = retention(snapshot, observation::read);
         final var now = clock.instant();
         eligible.removeIf(id -> metadata.get(id) == null
                 || !metadata.get(id).redacted()
@@ -496,97 +521,27 @@ public final class BestieRunRetention {
                 false,
                 null,
                 "protected-safety-authority"));
-        final var metadata = new HashMap<String, ContentRetention>();
-        for (final var entry : snapshot.entries()) {
-            if (entry.operation() == BestieJournal.Operation.PUT && entry.kind().equals("run-retention")) {
-                mapper.fromBytes(
-                                ContentRetentions.class,
-                                inspection.readBlob(entry.digests().getFirst()))
-                        .runs()
-                        .forEach((id, value) -> metadata.merge(id, value, (a, b) -> {
-                            require(
-                                    a.generation() == b.generation()
-                                            && a.terminalAt().equals(b.terminalAt()),
-                                    "reconciliation-required",
-                                    "Retention identity changed");
-                            return new ContentRetention(
-                                    a.generation(),
-                                    a.terminalAt(),
-                                    Instant.parse(a.expiresAt()).isBefore(Instant.parse(b.expiresAt()))
-                                            ? a.expiresAt()
-                                            : b.expiresAt(),
-                                    a.redacted() || b.redacted());
-                        }));
-            }
-        }
-        final var ledger = new RunBudgetLedger(journal, clock);
+        final Function<BestieJournal.Entry, byte[]> read =
+                entry -> inspection.readBlob(entry.digests().getFirst());
+        final var metadata = retention(snapshot, read);
+        final var usage = new RunBudgetLedger(journal, clock).projectStates(snapshot, read);
+        final var index = holdIndex(snapshot, state.runs());
+        final var runPlans = new HashMap<String, RunPlan>();
         for (final var entry : snapshot.entries()) {
             if (entry.operation() != BestieJournal.Operation.PUT
                     || !(entry.kind().equals("run-content") || entry.kind().equals("coordinator-retention-content"))
                     || snapshot.exclusions().contains(entry.digests().getFirst())) {
                 continue;
             }
-            final var run = state.runs().get(entry.entityId());
-            final var terminal = state.terminals().get(entry.entityId());
-            var value = metadata.get(entry.entityId());
-            if (value == null && terminal != null) {
-                final var time = Instant.parse(terminal.terminalAt());
-                value = new ContentRetention(
-                        terminal.generation(), terminal.terminalAt(), expiry(rules, time, null), false);
-            }
-            if (value == null
-                    || terminal == null
-                    || run == null
-                    || value.generation() != run.generation()
-                    || terminal.generation() != value.generation()
-                    || !terminal.terminalAt().equals(value.terminalAt())) {
+            final var plan = runPlans.computeIfAbsent(
+                    entry.entityId(), id -> planRun(inspection, rules, state, metadata, usage, index, read, id));
+            if (plan.deadline() == null) {
                 continue;
             }
-            final var current = Instant.parse(expiry(rules, Instant.parse(value.terminalAt()), null));
-            final var admitted = Instant.parse(value.expiresAt());
-            final var deadline = current.isBefore(admitted) ? current : admitted;
-            final var expired = !asOf.isBefore(deadline);
-            final var usage = ledger.inspectState(inspection, run.id());
-            final var outcome = run.outcome();
-            final var delivery = snapshot.entries().reversed().stream()
-                    .filter(e -> e.operation() == BestieJournal.Operation.PUT
-                            && e.kind().equals("inbox-content")
-                            && e.entityId().equals(PrivateArtifacts.transactionKey("run-inbox", run.id())))
-                    .findFirst()
-                    .orElse(null);
-            boolean delivered = false;
-            if (delivery != null
-                    && !snapshot.exclusions().contains(delivery.digests().getFirst())) {
-                final var content = mapper.fromBytes(
-                                InboxService.Stored.class,
-                                inspection.readBlob(delivery.digests().getFirst()))
-                        .content();
-                final var digest = state.contents().get(run.id());
-                final var summary = digest == null || snapshot.exclusions().contains(digest) || value.redacted()
-                        ? null
-                        : mapper.fromBytes(CoordinatorRecords.RunContent.class, inspection.readBlob(digest))
-                                .summary();
-                delivered = run.id().equals(content.runId())
-                        && run.status().toJsonString().equals(content.outcome())
-                        && (summary == null || summary.equals(content.summary()));
-            }
-            final var held = !safe(run)
-                    || !delivered
-                    || usage != null && usage.requests().values().stream().anyMatch(r -> !r.settled())
-                    || outcome != null
-                            && (!outcome.artifacts().isEmpty()
-                                    || !outcome.evidence().isEmpty()
-                                    || outcome.checkpoint() != null)
-                    || state.runs().values().stream()
-                            .anyMatch(r -> r.spec().pins().containsValue(run.id()))
-                    || snapshot.entries().stream()
-                            .anyMatch(e -> e.operation() == BestieJournal.Operation.PUT
-                                    && (e.kind().contains("hold")
-                                            || e.kind().contains("pin")
-                                            || e.kind().contains("effect"))
-                                    && e.entityId().equals(run.id()));
+            final var expired = !asOf.isBefore(plan.deadline());
+            final var held = plan.held();
             final var isolated = entry.kind().equals("coordinator-retention-content")
-                    || state.isolatedRuns().contains(run.id());
+                    || state.isolatedRuns().contains(entry.entityId());
             final var disposition = !isolated
                     ? RetentionAccounting.Disposition.UNKNOWN
                     : held || !expired
@@ -596,12 +551,142 @@ public final class BestieRunRetention {
                     entry.transactionId(),
                     disposition,
                     expired,
-                    deadline.toString(),
+                    plan.deadline().toString(),
                     !isolated
                             ? "legacy-isolation-held"
                             : held ? "run-safety-pin-delivery-held" : expired ? "run-expired" : "run-retained"));
         }
         return List.copyOf(result);
+    }
+
+    private RunPlan planRun(
+            final BestieJournal.Inspection inspection,
+            final RetentionRules rules,
+            final CoordinatorRecords.SeparatedCommit state,
+            final Map<String, ContentRetention> metadata,
+            final Function<String, RunBudgetLedger.State> usage,
+            final HoldIndex index,
+            final Function<BestieJournal.Entry, byte[]> read,
+            final String id) {
+        final var run = state.runs().get(id);
+        final var terminal = state.terminals().get(id);
+        var value = metadata.get(id);
+        if (value == null && terminal != null) {
+            value = new ContentRetention(
+                    terminal.generation(),
+                    terminal.terminalAt(),
+                    expiry(rules, Instant.parse(terminal.terminalAt()), null),
+                    false);
+        }
+        if (value == null
+                || terminal == null
+                || run == null
+                || !id.equals(run.id())
+                || value.generation() != run.generation()
+                || terminal.generation() != value.generation()
+                || !terminal.terminalAt().equals(value.terminalAt())) {
+            return new RunPlan(null, true);
+        }
+        final var current = Instant.parse(expiry(rules, Instant.parse(value.terminalAt()), null));
+        final var admitted = Instant.parse(value.expiresAt());
+        final var snapshot = inspection.snapshot();
+        final var digest = state.contents().get(run.id());
+        final var compareSummary =
+                !value.redacted() && digest != null && !snapshot.exclusions().contains(digest);
+        final var accounting = usage.apply(run.id());
+        final var held = !safe(run)
+                || unsettled(accounting)
+                || hasReferences(run)
+                || index.pins().contains(run.id())
+                || index.journalHolds().contains(run.id())
+                || !delivered(
+                        snapshot,
+                        index,
+                        read,
+                        run,
+                        () -> compareSummary
+                                ? mapper.fromBytes(CoordinatorRecords.RunContent.class, inspection.readBlob(digest))
+                                        .summary()
+                                : null);
+        return new RunPlan(current.isBefore(admitted) ? current : admitted, held);
+    }
+
+    private boolean unsettled(final RunBudgetLedger.State usage) {
+        return usage != null && usage.requests().values().stream().anyMatch(value -> !value.settled());
+    }
+
+    private boolean hasReferences(final Run run) {
+        final var outcome = run.outcome();
+        return outcome != null
+                && (!outcome.artifacts().isEmpty() || !outcome.evidence().isEmpty() || outcome.checkpoint() != null);
+    }
+
+    private boolean livePut(final BestieJournal.Snapshot snapshot, final BestieJournal.Entry entry) {
+        return entry.operation() == BestieJournal.Operation.PUT
+                && !snapshot.exclusions().contains(entry.digests().getFirst());
+    }
+
+    private Observation observe(final Set<String> kinds, final long expectedRevision) {
+        // Use the ordinary validating/recovering read path, not the non-repairing accounting inspection.
+        final var view = journal.readView(kinds);
+        final var snapshot = view.snapshot();
+        require(
+                expectedRevision < 0 || snapshot.revision() == expectedRevision,
+                "stale-revision",
+                "Retention inputs changed");
+        final var loaded = records.read();
+        require(loaded.revision() == snapshot.revision(), "stale-revision", "Coordinator changed");
+        return new Observation(snapshot, loaded, view.content());
+    }
+
+    private Map<String, ContentRetention> retention(
+            final BestieJournal.Snapshot snapshot, final Function<BestieJournal.Entry, byte[]> read) {
+        final var metadata = new HashMap<String, ContentRetention>();
+        for (final var entry : snapshot.entries()) {
+            if (entry.operation() == BestieJournal.Operation.PUT && entry.kind().equals("run-retention")) {
+                mapper.fromBytes(ContentRetentions.class, read.apply(entry))
+                        .runs()
+                        .forEach((id, value) -> metadata.merge(id, value, (previous, next) -> {
+                            require(
+                                    previous.generation() == next.generation()
+                                            && previous.terminalAt().equals(next.terminalAt()),
+                                    "reconciliation-required",
+                                    "Retention identity changed");
+                            return new ContentRetention(
+                                    previous.generation(),
+                                    previous.terminalAt(),
+                                    Instant.parse(previous.expiresAt()).isBefore(Instant.parse(next.expiresAt()))
+                                            ? previous.expiresAt()
+                                            : next.expiresAt(),
+                                    previous.redacted() || next.redacted());
+                        }));
+            }
+        }
+        return metadata;
+    }
+
+    private record RunPlan(Instant deadline, boolean held) {}
+
+    private record HoldIndex(
+            Map<String, BestieJournal.Entry> deliveries,
+            Set<String> journalHolds,
+            Set<String> privacy,
+            Set<String> pins) {}
+
+    private record Observation(
+            BestieJournal.Snapshot snapshot,
+            CoordinatorRecords.Loaded loaded,
+            Map<BestieJournal.Entry, byte[]> content) {
+        private byte[] read(final BestieJournal.Entry entry) {
+            if (snapshot.exclusions().contains(entry.digests().getFirst())) {
+                throw new BestieJournal.JournalException("revoked", "Retention input was purged");
+            }
+            final var bytes = content.get(entry);
+            if (bytes == null) {
+                throw new BestieJournal.JournalException("not-ready", "Retention input is unavailable");
+            }
+            return bytes;
+        }
     }
 
     private String expiry(final RetentionRules rules, final Instant terminalAt, final Duration shorterAge) {

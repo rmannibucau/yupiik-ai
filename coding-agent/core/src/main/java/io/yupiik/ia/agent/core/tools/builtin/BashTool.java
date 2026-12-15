@@ -22,9 +22,9 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.Schemas;
-import io.yupiik.ia.agent.core.tools.TaskToolEvidence;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
@@ -43,6 +43,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 @ApplicationScoped
@@ -133,6 +134,12 @@ public class BashTool implements EmbeddedTool {
 
     @Override
     public ToolResult execute(final Map<String, Object> args, final ToolContext context) {
+        return executeWithCompletion(args, context, null);
+    }
+
+    /** Reports only the handle this call successfully drained and closed. */
+    public ToolResult executeWithCompletion(
+            final Map<String, Object> args, final ToolContext context, final Consumer<Sandbox.Command> onCompletion) {
         final var command = arg(args, "command");
         if (command == null || command.isBlank()) {
             return ToolResult.error("command is required");
@@ -143,9 +150,21 @@ public class BashTool implements EmbeddedTool {
         // bash-isms (PIPESTATUS, ${VAR:-x}, [[ ]], =~ ...) that a minimal /bin/sh (dash on Debian/Ubuntu) would
         // reject with 'Bad substitution'. When bash is absent (alpine, Windows without Git Bash/WSL) or when the
         // user pinned an unavailable shell, it falls back to /bin/sh and the deviation is surfaced in the output.
-        final var shell = shellResolver.resolve();
-        final var pbNotice = new StringBuilder(shell.notice());
-        final var pb = new ProcessBuilder(shell.binary().toString(), "-c", command);
+        final var policy = context.sandbox().taskPolicy();
+        final var exact = policy == null ? null : policy.credentialCommand();
+        final StringBuilder pbNotice;
+        final ProcessBuilder pb;
+        if (exact != null) {
+            if (!String.join(" ", exact).equals(command) || !context.sandbox().enabled()) {
+                return ToolResult.error("Credential command requires the exact configured argv and mandatory sandbox");
+            }
+            pbNotice = new StringBuilder();
+            pb = new ProcessBuilder(exact);
+        } else {
+            final var shell = shellResolver.resolve();
+            pbNotice = new StringBuilder(shell.notice());
+            pb = new ProcessBuilder(shell.binary().toString(), "-c", command);
+        }
         pb.redirectErrorStream(true);
         final var workdirNotice = new StringBuilder();
         final var dir = workdir == null || workdir.isBlank()
@@ -167,7 +186,7 @@ public class BashTool implements EmbeddedTool {
                 return ToolResult.ok(withNotice(joinNotices(pbNotice, workdirNotice), output));
             }
         }
-        final io.yupiik.ia.agent.core.sandbox.Sandbox.Command handle;
+        final Sandbox.Command handle;
         try {
             handle = context.sandbox().launch(pb);
         } catch (final IOException | SecurityException e) {
@@ -264,7 +283,9 @@ public class BashTool implements EmbeddedTool {
                     && !context.isCancelled()
                     && !context.isCallCancelled()) {
                 handle.close();
-                TaskToolEvidence.recordBashCompletion(context, handle);
+                if (onCompletion != null) {
+                    onCompletion.accept(handle);
+                }
             }
             return ToolResult.ok(withNotice(joinNotices(pbNotice, workdirNotice), snapshot(out, maxOutputChars))
                     + "\nExit code: " + code);

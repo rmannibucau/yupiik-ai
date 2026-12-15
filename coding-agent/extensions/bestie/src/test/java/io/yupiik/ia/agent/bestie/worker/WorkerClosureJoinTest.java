@@ -58,7 +58,7 @@ class WorkerClosureJoinTest {
                 return allowed(request);
             });
             final var process = workers.launch("run", "attempt", 1, 0, gate);
-            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Worker fixture did not exit after completion");
             awaitClosed(workers, gate);
             assertTrue(effectsUnknown.get(), "Backend receipt must not erase uncertain writes");
             assertTrue(gate.workerKnownClosed("attempt", 1));

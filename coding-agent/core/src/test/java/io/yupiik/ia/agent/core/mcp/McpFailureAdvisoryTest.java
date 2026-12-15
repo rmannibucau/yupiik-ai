@@ -130,6 +130,7 @@ class McpFailureAdvisoryTest {
         try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
             final var request = RemoteMcpTestServer.request(mapper, exchange);
             switch (String.valueOf(request.get("method"))) {
+                case "server/discover" -> RemoteMcpTestServer.empty(exchange, 404);
                 case "initialize" ->
                     RemoteMcpTestServer.result(
                             mapper,

@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -37,14 +38,16 @@ class ServiceInstallerEncryptedCredentialTest {
     void bothLaunchersAndLearningUseOnlyEncryptedLoading(final boolean nativeLauncher) throws Exception {
         final var credential = blob("vault %d $ quote\" backslash\\ encrypted");
         final var bundle = new ServiceInstaller().generate(request(nativeLauncher, credential));
-        final var escaped = credential
-                .toString()
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("%", "%%");
+        final var directive = "LoadCredentialEncrypted=" + "bestie-vault:"
+                + directory.toString().replace("%", "%%") + "/vault %%d $ quote\" backslash\\ encrypted";
         for (final var name : List.of("bestie.service", "bestie-learn.service")) {
             final var unit = bundle.files().get(name);
-            assertTrue(unit.contains("\nLoadCredentialEncrypted=\"bestie-vault:" + escaped + "\"\n"), unit);
+            assertEquals(
+                    List.of(directive),
+                    unit.lines()
+                            .filter(line -> line.startsWith("LoadCredentialEncrypted="))
+                            .toList(),
+                    unit);
             assertTrue(unit.contains("\nEnvironment=\"YCA_BESTIE_VAULT_CREDENTIALFILE=%d/bestie-vault\"\n"), unit);
             assertFalse(unit.contains("CREDENTIALFILE=%%d/"));
             assertTrue(unit.contains("\"--interactive\" \"false\""));
@@ -100,6 +103,14 @@ class ServiceInstallerEncryptedCredentialTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"trailing space ", "trailing backslash\\"})
+    void rejectsPathsThatUnitFileParsingWouldChange(final String name) throws Exception {
+        final var request = request(true, blob(name));
+        final var failure = assertThrows(JournalException.class, () -> new ServiceInstaller().generate(request));
+        assertEquals("invalid-definition", failure.code());
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void realSystemdParserAcceptsEncryptedDirectiveAndControlledSpecifier(final boolean nativeLauncher)
             throws Exception {
@@ -131,7 +142,7 @@ class ServiceInstallerEncryptedCredentialTest {
             assertEquals(0, process.exitValue(), diagnostic);
             assertFalse(diagnostic.contains("Failed"), diagnostic);
             assertFalse(diagnostic.contains("Unknown"), diagnostic);
-            assertFalse(diagnostic.contains("Ignoring"), diagnostic);
+            assertFalse(diagnostic.toLowerCase(Locale.ROOT).contains("ignoring"), diagnostic);
         } finally {
             if (process.isAlive()) {
                 process.destroyForcibly();

@@ -39,6 +39,34 @@ class WorkerReportSubmissionTest {
     private Path directory;
 
     @Test
+    void publicationDiagnosticsKeepKnownCodesButDoNotEchoUnknownValues() {
+        final var rejected = WorkerReportProtocol.rejection("unsafe-report");
+        assertEquals(WorkerReportProtocol.Status.REJECTED, rejected.status());
+        assertEquals("unsafe-report", rejected.failureCode());
+        final var unknown = WorkerReportProtocol.rejection("private report payload");
+        assertEquals(WorkerReportProtocol.Status.FAILED, unknown.status());
+        assertEquals("report-publication-failed", unknown.failureCode());
+        assertNull(unknown.report());
+    }
+
+    @Test
+    void requestedRetentionIsCappedAtTheFixedAdmissionDeadline() {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var fixture = new Fixture(support, 100000);
+            try (final var adapter = fixture.adapter(Set.of(), fixture::revision)) {
+                support.clock().set(1001);
+                final var submission = submission("result", "<p>Result</p>", 1000L);
+                final var published = adapter.submit(fixture.request(submission));
+                assertEquals(WorkerReportProtocol.Status.COMMITTED, published.status());
+                assertEquals(2000L, published.report().expiresAt());
+                assertEquals(
+                        published.report(),
+                        adapter.submit(fixture.request(submission)).report());
+            }
+        }
+    }
+
+    @Test
     void typedFramesAndLostResponseRecoverOneImmutableReceiptWithoutPaidWork() throws Exception {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var fixture = new Fixture(support, 100000);
@@ -91,12 +119,17 @@ class WorkerReportSubmissionTest {
                         fixture.envelope("wrong", "attempt", 1),
                         fixture.envelope("credential", "old-attempt", 1),
                         fixture.envelope("credential", "attempt", 2))) {
-                    assertEquals(
-                            WorkerReportProtocol.Status.UNAVAILABLE,
-                            adapter.submit(new WorkerReportProtocol.Request(bad, submission))
-                                    .status());
+                    final var denial = adapter.submit(new WorkerReportProtocol.Request(bad, submission));
+                    assertEquals(WorkerReportProtocol.Status.UNAVAILABLE, denial.status());
+                    assertEquals(ReportRevocation.Reason.CONTROL_BINDING_MISMATCH, denial.revocationReason());
+                    final var workerReply =
+                            WorkerProtocol.ReportResult.of(denial).result();
+                    assertEquals("revoked", workerReply.failureCode());
+                    assertNull(workerReply.revocationReason());
+                    assertNull(workerReply.report());
                 }
                 assertEquals(0, fixture.charges());
+                assertTrue(fixture.reports.list().isEmpty());
                 fixture.authenticatedPeer.set(false);
                 assertEquals(
                         WorkerReportProtocol.Status.UNAVAILABLE,
@@ -177,9 +210,9 @@ class WorkerReportSubmissionTest {
                 assertThrows(
                         BestieJournal.JournalException.class,
                         () -> fixture.reports.content(result.report().reportId()));
-                assertEquals(
-                        WorkerReportProtocol.Status.UNAVAILABLE,
-                        adapter.submit(request).status());
+                final var denied = adapter.submit(request);
+                assertEquals(WorkerReportProtocol.Status.UNAVAILABLE, denied.status());
+                assertEquals(ReportRevocation.Reason.INPUT_PURGED, denied.revocationReason());
                 assertEquals(2, fixture.charges());
                 assertEquals(RunStatus.RUNNING, fixture.run().status());
             }

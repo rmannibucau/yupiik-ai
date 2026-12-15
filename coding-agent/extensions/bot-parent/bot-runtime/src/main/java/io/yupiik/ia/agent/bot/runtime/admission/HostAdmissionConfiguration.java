@@ -34,8 +34,9 @@ public record HostAdmissionConfiguration(
 
         @Property(
                 defaultValue = "\"\"",
-                documentation = "Explicit trusted controller group for a pre-provisioned setgid root; "
-                        + "blank requires private current-user ownership.")
+                documentation =
+                        "Explicit trusted controller group name or numeric GID for a pre-provisioned setgid root; "
+                                + "blank requires private current-user ownership.")
         String trustedGroup) {
     public HostAdmissionConfiguration {
         if (root == null || trustedGroup == null || slots < 1 || slots > 1024) {

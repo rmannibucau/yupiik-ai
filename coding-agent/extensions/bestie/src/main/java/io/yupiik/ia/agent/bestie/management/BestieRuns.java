@@ -28,6 +28,14 @@ public class BestieRuns {
         this.records = new CoordinatorRecords(journal, mapper);
     }
 
+    public Observation recentRuns(final String target, final int limit) {
+        return records.observeRuns(target, limit);
+    }
+
+    public Observation latestRunForTask(final String taskId) {
+        return records.latestRunForTask(taskId);
+    }
+
     public Observation snapshot() {
         return records.observe();
     }

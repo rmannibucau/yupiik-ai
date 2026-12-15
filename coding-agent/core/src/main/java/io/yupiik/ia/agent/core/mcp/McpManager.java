@@ -19,13 +19,17 @@ import static java.util.stream.Collectors.toList;
 
 import io.yupiik.ai.mcp.client.HttpMcpClient;
 import io.yupiik.ai.mcp.client.McpClient;
+import io.yupiik.ai.mcp.client.McpOAuth;
 import io.yupiik.ai.mcp.client.SseMcpClient;
 import io.yupiik.ai.mcp.client.StdioMcpClient;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
+import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
+import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.configuration.McpOAuthServerConfiguration;
 import io.yupiik.ia.agent.core.configuration.McpServerConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
@@ -39,9 +43,11 @@ import io.yupiik.maven.knowledge.process.ProcessService;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -57,6 +63,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -78,6 +85,11 @@ public class McpManager implements AutoCloseable {
                     .toList();
 
     private final CodingAgentConfiguration configuration;
+    private final List<McpServerConfiguration> configuredServers;
+    private final Map<String, OAuthServer> oauthServers;
+    private final Set<String> loginRequired = ConcurrentHashMap.newKeySet();
+    private final ReentrantLock oauthCommandLock = new ReentrantLock();
+    private ExtendedHttpClient oauthTransport;
     private final Map<String, List<Pattern>> avoidOnErrorPatterns;
     private final JsonMapper mapper;
     private final List<EmbeddedTool> localTools;
@@ -113,13 +125,46 @@ public class McpManager implements AutoCloseable {
             final ExecutorService executor) {
         this.configuration = configuration;
         final var patterns = new LinkedHashMap<String, List<Pattern>>();
-        if (configuration != null
-                && configuration.mcp() != null
-                && configuration.mcp().servers() != null) {
-            for (final var server : configuration.mcp().servers()) {
-                patterns.put(server.name(), compileAvoidOnErrorPatterns(server.name(), server.avoidOnErrorPatterns()));
+        final var servers = new ArrayList<McpServerConfiguration>();
+        final var oauth = new LinkedHashMap<String, OAuthServer>();
+        if (configuration != null && configuration.mcp() != null) {
+            final var mcp = configuration.mcp();
+            if (mcp.servers() != null) {
+                servers.addAll(mcp.servers());
+            }
+            if (mcp.oauthServers() != null) {
+                final var names = new HashSet<String>();
+                names.add("yca");
+                servers.forEach(server -> names.add(server.name()));
+                for (final var server : mcp.oauthServers()) {
+                    final var uri = oauthEndpoint(server, names);
+                    final var issuer = oauthIssuer(server);
+                    final var redirect =
+                            server.redirectUri() == null ? null : McpOAuthLoopback.fixedRedirect(server.redirectUri());
+                    final var metadataDocument = oauthMetadataDocument(server, redirect);
+                    final var transport = server.transportConfiguration();
+                    final var store =
+                            new McpOAuthFileStore(Path.of(configuration.resolveStorageHome()), server, mapper);
+                    oauth.put(
+                            server.name(),
+                            new OAuthServer(
+                                    server,
+                                    uri,
+                                    issuer,
+                                    redirect,
+                                    metadataDocument,
+                                    transport,
+                                    store,
+                                    new McpOAuth.ScopeChallenge()));
+                    servers.add(transport);
+                }
             }
         }
+        for (final var server : servers) {
+            patterns.put(server.name(), compileAvoidOnErrorPatterns(server.name(), server.avoidOnErrorPatterns()));
+        }
+        this.configuredServers = List.copyOf(servers);
+        this.oauthServers = Map.copyOf(oauth);
         this.avoidOnErrorPatterns = Map.copyOf(patterns);
         this.mapper = mapper;
         this.localTools = localTools;
@@ -152,6 +197,8 @@ public class McpManager implements AutoCloseable {
 
     protected McpManager() {
         this.avoidOnErrorPatterns = Map.of();
+        this.configuredServers = List.of();
+        this.oauthServers = Map.of();
         this.configuration = null;
         this.mapper = null;
         this.localTools = null;
@@ -374,8 +421,8 @@ public class McpManager implements AutoCloseable {
             if (configuration.tools().builtin().enabled()) {
                 startLocal(); // in-process only: no I/O, stays synchronous
             }
-            for (final var server : configuration.mcp().servers()) {
-                if (server.enabled()) {
+            for (final var server : configuredServers) {
+                if (isEnabled(server)) {
                     if (async) {
                         startServerAsync(server);
                     } else {
@@ -406,8 +453,8 @@ public class McpManager implements AutoCloseable {
             if (configuration.tools().builtin().enabled()) {
                 startLocal();
             }
-            for (final var server : configuration.mcp().servers()) {
-                if (server.enabled()) {
+            for (final var server : configuredServers) {
+                if (isEnabled(server)) {
                     startServer(server);
                 }
             }
@@ -437,18 +484,205 @@ public class McpManager implements AutoCloseable {
                 startLocal();
                 return;
             }
-            final var server = configuration.mcp().servers().stream()
+            final var server = configuredServers.stream()
                     .filter(candidate -> name.equals(candidate.name()))
                     .findFirst()
                     .orElseThrow(() ->
                             new IllegalArgumentException("unable to reset MCP server '" + name + "': no such server"));
-            if (!server.enabled()) {
+            if (!isEnabled(server)) {
                 throw new IllegalArgumentException("MCP server '" + name + "' is disabled");
             }
+
             startServer(server);
         } finally {
             lifecycleLock.unlock();
         }
+    }
+
+    private record OAuthServer(
+            McpOAuthServerConfiguration config,
+            URI endpoint,
+            URI issuer,
+            URI redirect,
+            URI metadataDocument,
+            McpServerConfiguration transport,
+            McpOAuthFileStore store,
+            McpOAuth.ScopeChallenge scopeChallenge) {}
+
+    private static URI oauthEndpoint(final McpOAuthServerConfiguration server, final Set<String> names) {
+        if (server.name() == null
+                || server.name().isBlank()
+                || UNSAFE_SERVER_NAME.matcher(server.name()).find()
+                || !names.add(server.name())) {
+            throw new IllegalArgumentException("Invalid or duplicate MCP OAuth server name");
+        }
+        final URI uri;
+        try {
+            uri = URI.create(server.url() == null ? "" : server.url());
+        } catch (final IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid MCP OAuth URL for '" + server.name() + "'");
+        }
+        if (!McpOAuthLoopback.isSecureEndpoint(uri)) {
+            throw new IllegalArgumentException(
+                    "MCP OAuth server '" + server.name() + "' requires HTTPS or literal loopback HTTP");
+        }
+        return uri;
+    }
+
+    private static URI oauthIssuer(final McpOAuthServerConfiguration server) {
+        if (server.clientSecret() == null && server.issuer() == null) {
+            return null;
+        }
+        if (server.clientSecret() != null
+                && (server.clientSecret().isBlank()
+                        || server.clientId() == null
+                        || server.clientId().isBlank()
+                        || server.issuer() == null)) {
+            throw new IllegalArgumentException(
+                    "MCP OAuth confidential clients require a client ID, client secret and pinned HTTPS issuer");
+        }
+        if (server.clientSecret() == null
+                && (server.clientId() == null || server.clientId().isBlank())) {
+            throw new IllegalArgumentException("MCP OAuth issuer requires a pre-registered client ID");
+        }
+        final var message = "MCP OAuth issuer must be an exact HTTPS issuer URL without a query or fragment";
+        final URI issuer;
+        try {
+            issuer = URI.create(server.issuer());
+        } catch (final IllegalArgumentException e) {
+            throw new IllegalArgumentException(message);
+        }
+        if (!"https".equalsIgnoreCase(issuer.getScheme())
+                || !McpOAuthLoopback.isSecureEndpoint(issuer)
+                || issuer.getPort() == 0
+                || issuer.getRawQuery() != null
+                || !issuer.normalize().equals(issuer)) {
+            throw new IllegalArgumentException(message);
+        }
+        return issuer;
+    }
+
+    private static URI oauthMetadataDocument(final McpOAuthServerConfiguration server, final URI redirect) {
+        if (server.clientMetadataDocument() == null) {
+            return null;
+        }
+        if (server.clientId() != null || server.clientSecret() != null || redirect == null) {
+            throw new IllegalArgumentException(
+                    "MCP OAuth clientMetadataDocument requires redirectUri and cannot be combined with clientId or clientSecret");
+        }
+        final URI document;
+        try {
+            document = URI.create(server.clientMetadataDocument());
+        } catch (final IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid MCP OAuth clientMetadataDocument URL");
+        }
+        // Validate against the same rules as publication, without fetching or publishing anything.
+        McpOAuth.clientMetadataDocument(document, server.name(), List.of(redirect));
+        return document;
+    }
+
+    private boolean isEnabled(final McpServerConfiguration server) {
+        return server.enabled()
+                && (!oauthServers.containsKey(server.name())
+                        || configuration.mcp().enabled());
+    }
+
+    private OAuthServer oauthServer(final String name) {
+        final var server = name == null ? null : oauthServers.get(name);
+        if (server == null) {
+            throw new IllegalArgumentException("Select an MCP OAuth server from trusted configuration");
+        }
+        return server;
+    }
+
+    private McpOAuth oauth(final OAuthServer server, final McpOAuth.Store store) {
+        final var mcp = configuration.mcp();
+        final var options = new McpOAuth.Configuration()
+                .setResource(
+                        server.config().resource() == null
+                                ? null
+                                : URI.create(server.config().resource()))
+                .setTrustedOrigins(server.config().trustedOrigins().stream()
+                        .map(URI::create)
+                        .toList())
+                .setScopeChallenge(server.scopeChallenge());
+        if (server.config().clientSecret() != null) {
+            options.setClientSecret(server.config().clientSecret(), server.issuer());
+        } else if (server.issuer() != null) {
+            options.setClientIssuer(server.issuer());
+        }
+        if (server.metadataDocument() != null) {
+            options.setClientMetadataDocument(server.metadataDocument());
+        }
+        return new McpOAuth(
+                server.endpoint(),
+                mapper,
+                server.config().clientId(),
+                server.config().scopes(),
+                store,
+                Duration.ofSeconds(mcp.oauthHttpTimeoutSeconds()),
+                mcp.oauthMaxResponseBytes(),
+                options);
+    }
+
+    /** Starts authorization only on explicit request. Returns whether the server reconnected. */
+    public boolean login(final String name, final Consumer<URI> openBrowser) throws IOException, InterruptedException {
+        final var server = oauthServer(name);
+        if (!isEnabled(server.transport())) {
+            throw new IllegalArgumentException("MCP OAuth server '" + name + "' is disabled");
+        }
+        beginOAuthCommand();
+        try {
+            // Report local storage problems before contacting the server or opening the browser.
+            server.store().load();
+            try (final var browser = new McpOAuthLoopback(openBrowser, server.redirect())) {
+                oauth(server, server.store()).login(browser.redirect(), browser);
+            }
+            reset(name);
+            return clients.containsKey(name);
+        } finally {
+            oauthCommandLock.unlock();
+        }
+    }
+
+    /** Removes local credentials and disconnects the server. Does not revoke upstream tokens. */
+    public boolean logout(final String name) throws IOException {
+        final var server = oauthServer(name);
+        beginOAuthCommand();
+        try {
+            lifecycleLock.lock();
+            try {
+                awaitPending(name);
+                final var removed = server.store().clear();
+                server.scopeChallenge().clear();
+                close(name);
+                toolsByServer.remove(name);
+                loginRequired.add(name);
+                return removed;
+            } finally {
+                lifecycleLock.unlock();
+            }
+        } finally {
+            oauthCommandLock.unlock();
+        }
+    }
+
+    private void beginOAuthCommand() {
+        if (!oauthCommandLock.tryLock()) {
+            throw new IllegalArgumentException("Another MCP OAuth command is in progress");
+        }
+    }
+
+    private synchronized ExtendedHttpClient oauthTransport() {
+        if (oauthTransport == null) {
+            // Do not share global headers, cookie state, custom TLS settings, redirect policy or raw HTTP debug logs.
+            oauthTransport = new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
+                    .setDelegate(HttpClient.newBuilder()
+                            .connectTimeout(Duration.ofSeconds(30))
+                            .followRedirects(HttpClient.Redirect.NEVER)
+                            .build()));
+        }
+        return oauthTransport;
     }
 
     private void startLocal() {
@@ -492,21 +726,47 @@ public class McpManager implements AutoCloseable {
     private void startServer(final McpServerConfiguration server) {
         closePreviousClient(server.name());
         toolsByServer.remove(server.name());
+        loginRequired.remove(server.name());
+        final var secured = oauthServers.get(server.name());
+        McpClient client = null;
         try {
-            final var client = buildClient(server);
+            if (secured != null) {
+                final var credentials = secured.store().load();
+                if (credentials == null) {
+                    loginRequired.add(server.name());
+                    return;
+                }
+                client = new HttpMcpClient(
+                        server.name(),
+                        server.url(),
+                        null,
+                        server.headers(),
+                        configuration.mcp().callTimeoutSeconds(),
+                        mapper,
+                        oauthTransport(),
+                        oauth(secured, secured.store().forClient(credentials)));
+            } else {
+                client = buildClient(server);
+            }
             client.initialize();
-            clients.put(server.name(), client);
             final var imported = new ArrayList<EmbeddedTool>();
             for (final var tool : client.listTools()) {
                 imported.add(new McpEmbeddedTool(this, server.name(), tool));
             }
+            clients.put(server.name(), client);
             toolsByServer.put(server.name(), imported);
             logger.info("MCP server " + server.name() + " ready, " + imported.size() + " tool(s)");
         } catch (final IOException | InterruptedException | RuntimeException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            logger.warning("MCP server " + server.name() + " failed: " + e.getMessage());
+            if (client != null) {
+                quietClose(client);
+            }
+            logger.warning("MCP server " + server.name() + " failed: "
+                    + (secured == null
+                            ? e.getMessage()
+                            : "OAuth connection failed; check configuration or sign in again"));
         }
     }
 
@@ -582,10 +842,7 @@ public class McpManager implements AutoCloseable {
     }
 
     public boolean isReadOnly(final String serverName, final String toolName) {
-        if (configuration.mcp() == null || configuration.mcp().servers() == null) {
-            return false;
-        }
-        return configuration.mcp().servers().stream()
+        return configuredServers.stream()
                 .filter(server -> serverName.equals(server.name()))
                 .findFirst()
                 .map(server -> server.isReadOnly(toolName))
@@ -599,6 +856,7 @@ public class McpManager implements AutoCloseable {
         // the handshake is still in flight (start() fired it asynchronously); it will transition to
         // ENABLED or FAILED as soon as it completes. Status reads never join or start a handshake.
         PENDING,
+        LOGIN_REQUIRED,
         FAILED
     }
 
@@ -606,24 +864,23 @@ public class McpManager implements AutoCloseable {
 
     public List<ServerStatus> serverStatuses() {
         final var out = new ArrayList<ServerStatus>();
-        final var mcp = configuration.mcp();
         if (configuration.tools().builtin().enabled()) {
             out.add(new ServerStatus(
                     "yca", toolsByServer.containsKey("yca") ? ServerState.ENABLED : ServerState.NOT_STARTED));
         }
-        if (mcp != null && mcp.servers() != null) {
-            for (final var server : mcp.servers()) {
-                if (!server.enabled()) {
-                    out.add(new ServerStatus(server.name(), ServerState.DISABLED));
-                } else {
-                    out.add(new ServerStatus(
-                            server.name(),
-                            clients.containsKey(server.name())
-                                    ? ServerState.ENABLED
-                                    : pending.containsKey(server.name())
-                                            ? ServerState.PENDING
-                                            : started ? ServerState.FAILED : ServerState.NOT_STARTED));
-                }
+        for (final var server : configuredServers) {
+            if (!isEnabled(server)) {
+                out.add(new ServerStatus(server.name(), ServerState.DISABLED));
+            } else {
+                out.add(new ServerStatus(
+                        server.name(),
+                        clients.containsKey(server.name())
+                                ? ServerState.ENABLED
+                                : pending.containsKey(server.name())
+                                        ? ServerState.PENDING
+                                        : loginRequired.contains(server.name())
+                                                ? ServerState.LOGIN_REQUIRED
+                                                : started ? ServerState.FAILED : ServerState.NOT_STARTED));
             }
         }
         return out;
@@ -698,6 +955,13 @@ public class McpManager implements AutoCloseable {
             clients.values().forEach(this::quietClose);
             clients.clear();
             toolsByServer.clear();
+            synchronized (this) {
+                if (oauthTransport != null) {
+                    oauthTransport.shutdownNow();
+                    oauthTransport.close();
+                    oauthTransport = null;
+                }
+            }
             if (logger.isLoggable(Level.FINE)) {
                 logger.fine(() -> "[yca-shutdown] McpManager.close: MCP clients closed in "
                         + (System.nanoTime() - start) / 1_000_000L + " ms");

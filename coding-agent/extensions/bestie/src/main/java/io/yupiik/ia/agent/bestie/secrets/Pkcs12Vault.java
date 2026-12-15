@@ -32,6 +32,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
+import javax.crypto.Mac;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -44,10 +45,10 @@ import javax.crypto.spec.SecretKeySpec;
  * The single PKCS12 SecretKeyEntry uses the SUN provider's HmacSHA256 encoding as a bounded binary
  * carrier, never as an AES key or to perform HMAC. PKCS12 encrypts that entry and authenticates the
  * entire file. Exact names and UTF-8 values live inside it, avoiding PKCS12 alias case folding.
- * In memory only the unlocked KeyStore and value-free revisions are retained. The KeyStore is
- * reprotected with an empty in-memory entry password; that empty password is NEVER used for a disk
- * keystore. Provider copies cannot be erased reliably. Persistence reacquires a nonempty password
- * and verifies the previous file with it.
+ * Unlocked state retains the KeyStore, value-free revisions and bounded, process-keyed tags of
+ * successful report credential checks. The KeyStore is reprotected with an empty in-memory entry
+ * password; that empty password is NEVER used for a disk keystore. Provider copies cannot be erased
+ * reliably. Persistence reacquires a nonempty password and verifies the previous file with it.
  * Management/use methods block for input: invoke off the UI event thread. Callbacks must not
  * reenter the vault. The unlock backend is configuration, not a closure over a submitted password.
  * Failed writes have an uncertain commit outcome: reload metadata before retrying; never report
@@ -61,6 +62,7 @@ public final class Pkcs12Vault implements AutoCloseable {
     public static final int MAX_REPORT_PASSWORD_CHARS = 1024;
     private static final Pattern REPORT_USERNAME = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}");
     private static final int REPORT_ITERATIONS = 600_000;
+    private static final int MAX_REPORT_PROOFS = 32;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
     private static final String ALIAS = "bestie-catalog-v1";
@@ -109,7 +111,29 @@ public final class Pkcs12Vault implements AutoCloseable {
      * An unchanged unlocked vault needs no password; a fresh unlock needs the configured backend.
      */
     public List<String> reportUsers() {
-        return readReportUsers(data -> List.copyOf(data.reportUsers.keySet()));
+        return List.copyOf(reportUserRoles().keySet());
+    }
+
+    public enum ReportRole {
+        VIEWER,
+        ADMIN
+    }
+
+    public Map<String, ReportRole> reportUserRoles() {
+        final var roles = new LinkedHashMap<String, ReportRole>();
+        reportIdentities().forEach(identity -> roles.put(identity.username(), identity.role()));
+        return java.util.Collections.unmodifiableMap(roles);
+    }
+
+    public List<ReportIdentity> reportIdentities() {
+        return readReportState(state -> {
+            try (final var data = extract(state.store, new char[0])) {
+                return data.reportUsers.entrySet().stream()
+                        .map(entry ->
+                                new ReportIdentity(entry.getKey(), entry.getValue().role, entry.getValue().revision))
+                        .toList();
+            }
+        });
     }
 
     /**
@@ -120,11 +144,15 @@ public final class Pkcs12Vault implements AutoCloseable {
      * String inputs cannot be wiped; callers must not retain or log passwords.
      */
     public void createReportUser(final String username, final String password) {
+        createReportUser(username, password, ReportRole.VIEWER);
+    }
+
+    public void createReportUser(final String username, final String password, final ReportRole role) {
         validReportUsername(username);
         validReportPassword(password);
         ownerAuthority.run();
-        try (final var account = ReportAccount.create(password)) {
-            mutateReportUser(username, account);
+        try (final var account = ReportAccount.create(password, java.util.Objects.requireNonNull(role))) {
+            mutateReportUser(username, account, null, null);
         } catch (final Exception failure) {
             throw unavailable();
         }
@@ -133,42 +161,86 @@ public final class Pkcs12Vault implements AutoCloseable {
     /** Owner-only, durable, idempotent removal from the latest disk state; reacquires the vault password. */
     public void removeReportUser(final String username) {
         validReportUsername(username);
-        mutateReportUser(username, null);
+        mutateReportUser(username, null, null, null);
+    }
+
+    public void changeReportUserRole(final String username, final ReportRole role, final UUID revision) {
+        validReportUsername(username);
+        mutateReportUser(
+                username, null, java.util.Objects.requireNonNull(role), java.util.Objects.requireNonNull(revision));
     }
 
     /**
-     * Fresh, file-locked verification, never a cached authentication decision. Invalid credentials
-     * return false; locked/unavailable/corrupt storage fails with SecurityException, never succeeds.
+     * Fresh authority and vault identity checks under the file lock are required even when reusing
+     * a successful credential proof from the exact current unlocked state; the authentication
+     * decision is always fresh. Invalid credentials return false; unavailable or corrupt storage
+     * fails with SecurityException, never succeeds.
      * Requires trusted host authority, not management authentication supplied by a report user.
      * Unlock policy is unchanged: noninteractive services need a configured credential backend,
      * including to reload after cross-process changes; there is no password or prompt fallback here.
      */
     public boolean verifyReportUser(final String username, final String password) {
-        try {
-            validReportUsername(username);
-            validReportPassword(password);
-        } catch (final IllegalArgumentException invalid) {
-            return false;
-        }
-        return readReportUsers(data -> {
-            final var account = data.reportUsers.get(username);
-            // Spend the same KDF work for an unknown valid username.
-            final var salt = account == null ? new byte[16] : account.salt;
-            final var actual = ReportAccount.hash(password, salt);
-            try {
-                return MessageDigest.isEqual(account == null ? new byte[32] : account.hash, actual) && account != null;
-            } finally {
-                Arrays.fill(actual, (byte) 0);
+        return authenticateReportUser(username, password) != null;
+    }
+
+    public record ReportIdentity(String username, ReportRole role, UUID revision) {}
+
+    public boolean currentReportIdentity(final ReportIdentity identity) {
+        return readReportState(state -> {
+            try (final var data = extract(state.store, new char[0])) {
+                final var account = data.reportUsers.get(identity.username());
+                return account != null
+                        && account.role == identity.role()
+                        && account.revision.equals(identity.revision());
             }
         });
     }
 
-    @FunctionalInterface
-    private interface ReportRead<T> {
-        T read(Data data) throws Exception;
+    public ReportIdentity authenticateReportUser(final String username, final String password) {
+        try {
+            validReportUsername(username);
+            validReportPassword(password);
+        } catch (final IllegalArgumentException invalid) {
+            return null;
+        }
+        return readReportState(state -> {
+            final var tag = ReportProofKey.tag(username, password);
+            try {
+                try (final var data = extract(state.store, new char[0])) {
+                    final var account = data.reportUsers.get(username);
+                    if (state.reportProofs.stream().noneMatch(proof -> MessageDigest.isEqual(tag, proof))) {
+                        if (!verifyReportPassword(account, password)) {
+                            return null;
+                        }
+                        if (state.reportProofs.size() == MAX_REPORT_PROOFS) {
+                            Arrays.fill(state.reportProofs.removeFirst(), (byte) 0);
+                        }
+                        state.reportProofs.add(tag.clone());
+                    }
+                    return new ReportIdentity(username, account.role, account.revision);
+                }
+            } finally {
+                Arrays.fill(tag, (byte) 0);
+            }
+        });
     }
 
-    private <T> T readReportUsers(final ReportRead<T> reader) {
+    private static boolean verifyReportPassword(final ReportAccount account, final String password) throws Exception {
+        // Spend the same KDF work for an unknown valid username.
+        final var actual = ReportAccount.hash(password, account == null ? new byte[16] : account.salt);
+        try {
+            return MessageDigest.isEqual(account == null ? new byte[32] : account.hash, actual) && account != null;
+        } finally {
+            Arrays.fill(actual, (byte) 0);
+        }
+    }
+
+    @FunctionalInterface
+    private interface ReportRead<T> {
+        T read(UnlockedState state) throws Exception;
+    }
+
+    private <T> T readReportState(final ReportRead<T> reader) {
         ownerAuthority.run();
         try {
             ensureUnlocked().toCompletableFuture().join();
@@ -180,19 +252,26 @@ public final class Pkcs12Vault implements AutoCloseable {
             final var result = new ArrayList<T>(1);
             files.writeLocked(() -> {
                 ownerAuthority.run();
-                try (final var data = current()) {
-                    result.add(reader.read(data));
+                if (!isUnlocked()) {
+                    throw unavailable();
                 }
+                result.add(reader.read(unlocked));
             });
             return result.getFirst();
         } catch (final Exception failure) {
+            // In particular, a failed post-action fence check must not leave a new proof behind.
+            if (unlocked != null) {
+                unlocked.reportProofs.forEach(proof -> Arrays.fill(proof, (byte) 0));
+                unlocked.reportProofs.clear();
+            }
             throw unavailable();
         } finally {
             mutex.unlock();
         }
     }
 
-    private void mutateReportUser(final String username, final ReportAccount account) {
+    private void mutateReportUser(
+            final String username, final ReportAccount account, final ReportRole role, final UUID revision) {
         ownerAuthority.run();
         final long generation;
         mutex.lock();
@@ -227,7 +306,18 @@ public final class Pkcs12Vault implements AutoCloseable {
                         if (data.reportUsers.containsKey(username) || data.reportUsers.size() >= MAX_REPORT_USERS) {
                             throw unavailable();
                         }
-                        data.reportUsers.put(username, new ReportAccount(account.salt.clone(), account.hash.clone()));
+                        data.reportUsers.put(
+                                username,
+                                new ReportAccount(
+                                        account.salt.clone(), account.hash.clone(), account.role, account.revision));
+                    } else if (role != null) {
+                        final var previous = data.reportUsers.get(username);
+                        if (previous == null || !previous.revision.equals(revision)) {
+                            throw unavailable();
+                        }
+                        // Rotate the account revision even if the owner reapplies the same role.
+                        data.reportUsers.put(
+                                username, new ReportAccount(previous.salt, previous.hash, role, UUID.randomUUID()));
                     } else {
                         final var removed = data.reportUsers.remove(username);
                         if (removed != null) {
@@ -608,7 +698,41 @@ public final class Pkcs12Vault implements AutoCloseable {
         return new Revisions(data.revision, entries);
     }
 
-    private record UnlockedState(KeyStore store, Object identity, Revisions revisions) {}
+    // Guarded by mutex; proof storage is never transferred to a replacement state.
+    private record UnlockedState(KeyStore store, Object identity, Revisions revisions, List<byte[]> reportProofs) {
+        private UnlockedState(final KeyStore store, final Object identity, final Revisions revisions) {
+            this(store, identity, revisions, new ArrayList<>());
+        }
+    }
+
+    private static final class ReportProofKey {
+        private static final String ALGORITHM = "HmacSHA256";
+        private static final SecretKeySpec KEY = newKey();
+
+        private static SecretKeySpec newKey() {
+            final var bytes = new byte[32];
+            RANDOM.nextBytes(bytes);
+            try {
+                return new SecretKeySpec(bytes, ALGORITHM);
+            } finally {
+                Arrays.fill(bytes, (byte) 0);
+            }
+        }
+
+        private static byte[] tag(final String username, final String password) throws Exception {
+            final var mac = Mac.getInstance(ALGORITHM);
+            mac.init(KEY);
+            // Validated ASCII usernames cannot contain the delimiter; UTF-8 is exact for valid passwords.
+            mac.update(username.getBytes(StandardCharsets.US_ASCII));
+            mac.update((byte) 0);
+            final var bytes = password.getBytes(StandardCharsets.UTF_8);
+            try {
+                return mac.doFinal(bytes);
+            } finally {
+                Arrays.fill(bytes, (byte) 0);
+            }
+        }
+    }
 
     private static KeyStore memory(final Data data) throws Exception {
         final var store = KeyStore.getInstance("PKCS12", "SUN");
@@ -673,7 +797,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         // Wipe the backing buffer as well as its returned copy.
         try (final var output = new WipingOutput();
                 final var stream = new DataOutputStream(output)) {
-            stream.writeInt(2);
+            stream.writeInt(3);
             stream.writeUTF(data.revision);
             stream.writeInt(data.entries.size());
             for (final var entry : data.entries.entrySet()) {
@@ -688,6 +812,8 @@ public final class Pkcs12Vault implements AutoCloseable {
                 stream.writeInt(REPORT_ITERATIONS);
                 stream.write(entry.getValue().salt);
                 stream.write(entry.getValue().hash);
+                stream.writeUTF(entry.getValue().role.name());
+                stream.writeUTF(entry.getValue().revision.toString());
             }
             stream.flush();
             return output.toByteArray();
@@ -698,7 +824,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         final var data = new Data("", new LinkedHashMap<>());
         try (final var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
             final var version = input.readInt();
-            if (version != 1 && version != 2) {
+            if (version != 1 && version != 2 && version != 3) {
                 throw unavailable();
             }
             data.revision = input.readUTF();
@@ -726,7 +852,7 @@ public final class Pkcs12Vault implements AutoCloseable {
                 final var chars = decode(value);
                 Arrays.fill(chars, '\0');
             }
-            if (version == 2) {
+            if (version >= 2) {
                 final var count = input.readInt();
                 if (count < 0 || count > MAX_REPORT_USERS) {
                     throw unavailable();
@@ -737,7 +863,12 @@ public final class Pkcs12Vault implements AutoCloseable {
                     if (data.reportUsers.containsKey(username) || input.readInt() != REPORT_ITERATIONS) {
                         throw unavailable();
                     }
-                    final var account = new ReportAccount(input.readNBytes(16), input.readNBytes(32));
+                    final var salt = input.readNBytes(16);
+                    final var account = new ReportAccount(
+                            salt,
+                            input.readNBytes(32),
+                            version == 2 ? ReportRole.VIEWER : ReportRole.valueOf(input.readUTF()),
+                            version == 2 ? UUID.nameUUIDFromBytes(salt) : UUID.fromString(input.readUTF()));
                     data.reportUsers.put(username, account);
                     if (account.salt.length != 16 || account.hash.length != 32) {
                         throw unavailable();
@@ -900,12 +1031,12 @@ public final class Pkcs12Vault implements AutoCloseable {
         }
     }
 
-    private record ReportAccount(byte[] salt, byte[] hash) implements AutoCloseable {
-        private static ReportAccount create(final String password) throws Exception {
+    private record ReportAccount(byte[] salt, byte[] hash, ReportRole role, UUID revision) implements AutoCloseable {
+        private static ReportAccount create(final String password, final ReportRole role) throws Exception {
             final var salt = new byte[16];
             RANDOM.nextBytes(salt);
             try {
-                return new ReportAccount(salt, hash(password, salt));
+                return new ReportAccount(salt, hash(password, salt), role, UUID.randomUUID());
             } catch (final Exception failure) {
                 Arrays.fill(salt, (byte) 0);
                 throw failure;

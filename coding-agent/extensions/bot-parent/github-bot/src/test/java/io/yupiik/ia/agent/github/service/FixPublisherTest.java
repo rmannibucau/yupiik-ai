@@ -48,13 +48,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class FixPublisherTest {
-    private static final String BASE = "a".repeat(40);
+    private static final String BASE = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     private static final String ROOT = "b".repeat(40);
     private static final String DIR = "c".repeat(40);
     private static final String BLOB = "d".repeat(40);
     private static final String TREE = "e".repeat(40);
     private static final String COMMIT = "f".repeat(40);
     private static final String MOVED = "1".repeat(40);
+    private static final String UPSTREAM = "2222222222222222222222222222222222222222";
+    private static final String ORIGINAL_PARENT = "3333333333333333333333333333333333333333";
+    private static final String MERGE_BASE = "4".repeat(40);
+    private static final String FIRST_REPLAY = "5".repeat(40);
+    private static final String FIRST_TREE = "6666666666666666666666666666666666666666";
+    private static final String SNAPSHOT = "01234567-0123-0123-0123-0123456789ab";
     private static final String URL = "https://github.com/up/repo/pull/42";
 
     @TempDir
@@ -593,6 +599,260 @@ class FixPublisherTest {
                 path, Base64.getEncoder().encodeToString(content.getBytes(StandardCharsets.UTF_8)), false, null);
     }
 
+    @Test
+    void publishesOrderedReplayOntoActualTargetWithExactLeaseAndReconcilesAmbiguousResponse() throws Exception {
+        try (final var f = new Fixture()) {
+            f.prepareReplay();
+            f.fail = "cas";
+            f.acceptUncertainCas = true;
+            f.moveUpstreamOnCas = true;
+            assertEquals(URL, f.publishReplay());
+            assertEquals(COMMIT, f.head);
+            assertEquals(
+                    List.of(
+                            "replay-0-blob-0",
+                            "replay-0-tree",
+                            "replay-0-commit",
+                            "replay-1-blob-0",
+                            "replay-1-tree",
+                            "commit",
+                            "cas"),
+                    f.writes);
+            assertEquals(List.of(UPSTREAM), f.request("replay-0-commit").get("parents"));
+            assertEquals(List.of(FIRST_REPLAY), f.request("commit").get("parents"));
+            assertEquals(ROOT, f.request("replay-0-tree").get("base_tree"));
+            assertEquals(FIRST_TREE, f.request("replay-1-tree").get("base_tree"));
+            final var input = TaskStore.map(
+                    TaskStore.map(f.request("cas").get("variables")).get("input"));
+            assertEquals("HEAD_ID", input.get("repositoryId"));
+            assertEquals(
+                    List.of(Map.of("name", "refs/heads/topic", "beforeOid", BASE, "afterOid", COMMIT, "force", true)),
+                    input.get("refUpdates"));
+            assertEquals(true, f.journal().get("upstreamAdvanced"));
+            assertEquals(MOVED, f.journal().get("observedUpstream"));
+            assertEquals(f.result, f.task().result());
+            // Once it has a ref intent, reconcile using host evidence, not the result or fresh write authorization.
+            assertEquals(URL, f.restart().publish(f.task(), null));
+            assertEquals(7, f.writes.size());
+        }
+    }
+
+    @Test
+    void claimedReplayKeepsExactHeadProofWhenUpstreamObservationFails() throws Exception {
+        try (final var f = new Fixture()) {
+            f.prepareReplay();
+            f.changeAfterCas = "upstreamReadUnavailable";
+            assertThrows(RuntimeException.class, f::publishReplay);
+            assertEquals(COMMIT, f.journal().get("observedHead"));
+            assertFalse(f.journal().containsKey("observedUpstream"));
+
+            f.invalid = "closed";
+            f.head = MOVED; // The exact candidate was already observed before the later update.
+            assertEquals(URL, f.publisher(new FixConfiguration(false, "")).publish(f.task(), null));
+            assertEquals(UPSTREAM, f.journal().get("observedUpstream"));
+            assertEquals(1, f.writes.stream().filter("cas"::equals).count());
+        }
+    }
+
+    @Test
+    void replayRejectsUnauthorizedHeadsStaleTargetsAndUnusableForkBaseBeforeMutation() throws Exception {
+        for (final var scenario : List.of(
+                "disabled",
+                "wildcard",
+                "wrongHeadRef",
+                "unauthorized",
+                "foreignSnapshot",
+                "otherAttempt",
+                "wrongTarget",
+                "upstreamMoved",
+                "baseMissing",
+                "retargeted",
+                "closed",
+                "staleHead")) {
+            try (final var f = new Fixture()) {
+                f.prepareReplay();
+                FixPublisher publisher = f.replayPublisher();
+                switch (scenario) {
+                    case "disabled" -> publisher = f.restart();
+                    case "wildcard" ->
+                        publisher =
+                                f.publisher(new FixConfiguration(true, "fork/repo", true, "fork/repo:refs/heads/*"));
+                    case "wrongHeadRef" ->
+                        publisher = f.publisher(
+                                new FixConfiguration(true, "fork/repo", true, "fork/repo:refs/heads/other"));
+                    case "foreignSnapshot" ->
+                        f.setReplay(
+                                UUID.randomUUID().toString(), f.result.replay().commits());
+                    case "otherAttempt" ->
+                        f.store.transaction(state -> {
+                            state.task(f.id).runtimeId("different");
+                            return null;
+                        });
+                    case "wrongTarget" -> f.pinSnapshot("main");
+                    case "upstreamMoved" -> f.upstreamTip = MOVED;
+                    case "baseMissing" -> f.baseMissing = true;
+                    case "retargeted" -> f.targetBranch = "main";
+                    case "closed" -> f.invalid = "closed";
+                    case "staleHead" -> f.head = MOVED;
+                    default -> {}
+                }
+                final var tested = publisher;
+                assertThrows(
+                        FixPublisher.InvalidResult.class,
+                        () -> tested.publish(f.task(), f.result, () -> !"unauthorized".equals(scenario)),
+                        scenario);
+                assertTrue(f.writes.isEmpty(), scenario);
+            }
+        }
+    }
+
+    @Test
+    void acceptsReplayWithoutReportedChecks() throws Exception {
+        try (final var f = new Fixture()) {
+            f.prepareReplay();
+            f.result = TaskFixtures.result(Map.of(
+                    "taskId",
+                    f.id,
+                    "replay",
+                    Map.of(
+                            "version",
+                            1,
+                            "originalHead",
+                            BASE,
+                            "snapshot",
+                            SNAPSHOT,
+                            "commits",
+                            f.result.replay().commits())));
+            assertEquals(List.of(), f.result.replay().tests());
+            assertEquals(URL, f.publishReplay());
+        }
+    }
+
+    @Test
+    void preservesExplicitEmptyCommitWithoutWritingAnotherTree() throws Exception {
+        try (final var f = new Fixture()) {
+            f.prepareReplay();
+            final var first = f.result.replay().commits().getFirst();
+            f.setReplay(
+                    SNAPSHOT,
+                    List.of(first, new AgentResult.ReplayCommit(BASE, "Second subject", FIRST_TREE, List.of())));
+            assertEquals(URL, f.publishReplay());
+            assertEquals(List.of("replay-0-blob-0", "replay-0-tree", "replay-0-commit", "commit", "cas"), f.writes);
+            assertEquals(FIRST_TREE, f.request("commit").get("tree"));
+            assertEquals(List.of(FIRST_REPLAY), f.request("commit").get("parents"));
+        }
+    }
+
+    @Test
+    void validatesEveryOriginalCommitAndReconstructedTreeBeforeClaimingRef() throws Exception {
+        for (final var scenario : List.of(
+                "omitted",
+                "reordered",
+                "duplicate",
+                "merge",
+                "wrongTree",
+                "emptyTree",
+                "falseEmpty",
+                "missingChanges",
+                "unsupportedMode")) {
+            try (final var f = new Fixture()) {
+                f.prepareReplay();
+                final var entries = f.result.replay().commits();
+                final var first = entries.getFirst();
+                switch (scenario) {
+                    case "omitted" -> f.setReplay(SNAPSHOT, List.of(entries.getLast()));
+                    case "reordered" -> f.setReplay(SNAPSHOT, entries.reversed());
+                    case "duplicate" -> f.setReplay(SNAPSHOT, List.of(first, first));
+                    case "merge" -> f.merge = true;
+                    case "falseEmpty", "missingChanges" ->
+                        f.setReplay(
+                                SNAPSHOT,
+                                List.of(
+                                        first,
+                                        new AgentResult.ReplayCommit(
+                                                BASE,
+                                                "Second subject",
+                                                TREE,
+                                                "falseEmpty".equals(scenario) ? List.of() : null)));
+                    case "wrongTree", "emptyTree" ->
+                        f.setReplay(
+                                SNAPSHOT,
+                                List.of(
+                                        new AgentResult.ReplayCommit(
+                                                first.original(),
+                                                first.title(),
+                                                "emptyTree".equals(scenario) ? ROOT : TREE,
+                                                first.changes()),
+                                        entries.getLast()));
+                    case "unsupportedMode" -> f.mode = "120000";
+                    default -> fail(scenario);
+                }
+                assertThrows(FixPublisher.InvalidResult.class, f::publishReplay, scenario);
+                assertFalse(f.writes.contains("cas"), scenario);
+                assertFalse(f.writes.contains("commit"), scenario);
+                assertEquals(BASE, f.head);
+            }
+        }
+    }
+
+    @Test
+    void upstreamMovementOrRequesterRevocationAtFinalCheckPreventsLease() throws Exception {
+        try (final var f = new Fixture()) {
+            f.prepareReplay();
+            f.moveUpstreamOnCommit = true;
+            assertThrows(FixPublisher.InvalidResult.class, f::publishReplay);
+            assertTrue(f.writes.contains("commit"));
+            assertFalse(f.writes.contains("cas"));
+        }
+        try (final var f = new Fixture()) {
+            f.prepareReplay();
+            assertThrows(
+                    FixPublisher.InvalidResult.class,
+                    () -> f.replayPublisher().publish(f.task(), f.result, () -> !f.writes.contains("commit")));
+            assertTrue(f.writes.contains("commit"));
+            assertFalse(f.writes.contains("cas"));
+        }
+    }
+
+    @Test
+    void rejectedReplayLeaseAndUnexpectedHeadNeverRetryOrAcceptAncestry() throws Exception {
+        for (final var scenario : List.of("leaseRace", "unchanged", "descendant", "unsupported")) {
+            try (final var f = new Fixture()) {
+                f.prepareReplay();
+                f.race = "leaseRace".equals(scenario);
+                f.suppressCas = "unchanged".equals(scenario) || "unsupported".equals(scenario);
+                f.incorporated = "descendant".equals(scenario);
+                f.rejectReplayCas = "unsupported".equals(scenario);
+                assertThrows(IllegalStateException.class, f::publishReplay, scenario);
+                assertThrows(IllegalStateException.class, f::publishReplay, scenario);
+                assertEquals(1, f.writes.stream().filter("cas"::equals).count());
+                assertFalse(f.reads.stream().anyMatch(path -> path.contains("/compare/" + COMMIT)), scenario);
+                assertFalse(f.journal().containsKey("url"));
+            }
+        }
+    }
+
+    @Test
+    void atomicallyRechecksDurableAttemptWhenClaimingReplayLease() throws Exception {
+        try (final var f = new Fixture()) {
+            f.prepareReplay();
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> f.replayPublisher().publish(f.task(), f.result, () -> {
+                        if (f.writes.contains("commit")) {
+                            f.store.transaction(state -> {
+                                state.task(f.id).runtimeId("different-attempt");
+                                return null;
+                            });
+                        }
+                        return true;
+                    }));
+            assertTrue(f.writes.contains("commit"));
+            assertFalse(f.journal().containsKey("cas"));
+            assertEquals(BASE, f.head);
+        }
+    }
+
     private final class Fixture implements AutoCloseable {
         private final JsonMapper rawJson = BotJsonMapper.create(ignored -> Optional.empty());
         private final JsonMapper json = rawJson.as(JsonMapper.Configuring.class)
@@ -622,6 +882,14 @@ class FixPublisherTest {
         private String changeAfterCas;
         private boolean suppressCas;
         private boolean lagPullAfterCas;
+        private boolean replay;
+        private boolean merge;
+        private boolean baseMissing;
+        private boolean moveUpstreamOnCommit;
+        private boolean moveUpstreamOnCas;
+        private boolean rejectReplayCas;
+        private volatile String upstreamTip = UPSTREAM;
+        private String targetBranch = "release/2.x";
 
         private Fixture() throws IOException {
             final var task = TaskFixtures.task(Map.of(
@@ -686,6 +954,97 @@ class FixPublisherTest {
             return restart().publish(task(), result);
         }
 
+        private void prepareReplay() {
+            replay = true;
+            store.transaction(state -> {
+                final var mutable = state.task(id);
+                mutable.actorId("123");
+                mutable.attempts(1);
+                mutable.runtimeId("attempt-1");
+                return null;
+            });
+            final var bindings =
+                    new FixRequestAuthority(github, new FixConfiguration(true, "fork/repo")).pinBindings(task());
+            store.transaction(state -> {
+                state.task(id).recovery(bindings);
+                return null;
+            });
+            pinSnapshot(targetBranch);
+            setReplay(
+                    SNAPSHOT,
+                    List.of(
+                            new AgentResult.ReplayCommit(
+                                    ORIGINAL_PARENT,
+                                    "First subject",
+                                    FIRST_TREE,
+                                    List.of(new AgentResult.Change("src/run.sh", "eA==", false, null))),
+                            new AgentResult.ReplayCommit(
+                                    BASE,
+                                    "Second subject",
+                                    TREE,
+                                    List.of(new AgentResult.Change("src/run.sh", "eQ==", false, null)))));
+        }
+
+        private void pinSnapshot(final String branch) {
+            store.transaction(state -> {
+                final var mutable = state.task(id);
+                final var recovery = new LinkedHashMap<>(mutable.recovery());
+                recovery.put(
+                        "fixUpstreamSnapshots",
+                        Map.of(
+                                "version",
+                                "1",
+                                "task",
+                                id,
+                                "attempt",
+                                "1",
+                                "runtime",
+                                "attempt-1",
+                                "entries",
+                                Map.of(
+                                        SNAPSHOT,
+                                        Map.of(
+                                                "snapshotId",
+                                                SNAPSHOT,
+                                                "repositoryId",
+                                                "UP_ID",
+                                                "repository",
+                                                "up/repo",
+                                                "ref",
+                                                "refs/heads/" + branch,
+                                                "sha",
+                                                UPSTREAM))));
+                mutable.recovery(recovery);
+                return null;
+            });
+        }
+
+        private void setReplay(final String snapshot, final List<AgentResult.ReplayCommit> commits) {
+            result = TaskFixtures.result(Map.of(
+                    "taskId",
+                    id,
+                    "replay",
+                    new AgentResult.Replay(
+                            1,
+                            BASE,
+                            snapshot,
+                            commits,
+                            List.of(new AgentResult.ReviewCheck(
+                                    "Tests", "mvn test", ".", "passed", "Tests passed", null)))));
+        }
+
+        private FixPublisher replayPublisher() {
+            return publisher(new FixConfiguration(true, "fork/repo", true, "fork/repo:refs/heads/topic"));
+        }
+
+        private String publishReplay() {
+            return replayPublisher().publish(task(), result, () -> true);
+        }
+
+        private Map<String, Object> request(final String stage) {
+            return TaskStore.map(TaskStore.map(journal().get(stage)).get("request"));
+        }
+
         private TaskDocument task() {
             return store.transaction(state -> state.task(id).document());
         }
@@ -741,7 +1100,7 @@ class FixPublisherTest {
                                     "branch".equals(invalid) ? "other" : "topic",
                                     "repo",
                                     repo(false)));
-            pr.put("base", Map.of("ref", "main", "repo", repo(true)));
+            pr.put("base", Map.of("ref", replay ? targetBranch : "main", "repo", repo(true)));
             return pr;
         }
 
@@ -763,14 +1122,58 @@ class FixPublisherTest {
                         case "/repos/up/repo" -> repo(true);
                         case "/repos/fork/repo/git/ref/heads/topic" ->
                             Map.of("ref", "refs/heads/topic", "object", Map.of("sha", head));
+                        case "/repos/up/repo/git/ref/heads/release%2F2.x" -> {
+                            if ("upstreamReadUnavailable".equals(invalid)) {
+                                status = 503;
+                            }
+                            yield Map.of("ref", "refs/heads/release/2.x", "object", Map.of("sha", upstreamTip));
+                        }
                         case "/repos/fork/repo/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ->
-                            Map.of("sha", "commitId".equals(malformed) ? MOVED : BASE, "tree", Map.of("sha", ROOT));
+                            Map.of(
+                                    "sha",
+                                    "commitId".equals(malformed) ? MOVED : BASE,
+                                    "tree",
+                                    Map.of("sha", ROOT),
+                                    "parents",
+                                    merge
+                                            ? List.of(Map.of("sha", ORIGINAL_PARENT), Map.of("sha", UPSTREAM))
+                                            : List.of(Map.of("sha", ORIGINAL_PARENT)));
+                        case "/repos/fork/repo/git/commits/" + ORIGINAL_PARENT ->
+                            Map.of(
+                                    "sha",
+                                    ORIGINAL_PARENT,
+                                    "tree",
+                                    Map.of("sha", ROOT),
+                                    "parents",
+                                    List.of(Map.of("sha", MERGE_BASE)));
+                        case "/repos/fork/repo/git/commits/" + UPSTREAM, "/repos/up/repo/git/commits/" + UPSTREAM -> {
+                            if (baseMissing && path.startsWith("/repos/fork/")) {
+                                status = 404;
+                            }
+                            yield Map.of("sha", UPSTREAM, "tree", Map.of("sha", ROOT));
+                        }
+                        case "/repos/fork/repo/compare/" + UPSTREAM + "..." + BASE + "?per_page=1" ->
+                            Map.of(
+                                    "status",
+                                    "diverged",
+                                    "base_commit",
+                                    Map.of("sha", UPSTREAM),
+                                    "merge_base_commit",
+                                    Map.of("sha", MERGE_BASE));
                         case "/repos/fork/repo/git/trees/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ->
                             Map.of(
                                     "sha",
                                     ROOT,
                                     "truncated",
                                     truncated,
+                                    "tree",
+                                    List.of(Map.of("path", "src", "mode", "040000", "type", "tree", "sha", DIR)));
+                        case "/repos/fork/repo/git/trees/" + FIRST_TREE ->
+                            Map.of(
+                                    "sha",
+                                    FIRST_TREE,
+                                    "truncated",
+                                    false,
                                     "tree",
                                     List.of(Map.of("path", "src", "mode", "040000", "type", "tree", "sha", DIR)));
                         case "/repos/fork/repo/git/trees/cccccccccccccccccccccccccccccccccccccccc" ->
@@ -810,7 +1213,7 @@ class FixPublisherTest {
                     final var body = TaskStore.map(json.fromString(
                             Object.class,
                             new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
-                    final var stage =
+                    final var plainStage =
                             switch (path) {
                                 case "/repos/fork/repo/git/blobs" -> "blob-0";
                                 case "/repos/fork/repo/git/trees" -> "tree";
@@ -818,6 +1221,11 @@ class FixPublisherTest {
                                 case "/graphql" -> "cas";
                                 default -> "unexpected";
                             };
+                    final var stage = !replay
+                                    || plainStage.equals("cas")
+                                    || (plainStage.equals("commit") && writes.contains("replay-0-commit"))
+                            ? plainStage
+                            : "replay-" + (writes.contains("replay-0-commit") ? "1-" : "0-") + plainStage;
                     final var intent = TaskStore.map(journal().get(stage));
                     if (!Boolean.TRUE.equals(intent.get("intent"))
                             || !body.equals(intent.get("request"))
@@ -833,7 +1241,9 @@ class FixPublisherTest {
                         if (race) {
                             head = MOVED; // Models a concurrent force push after all client-side reads.
                         }
-                        if (!head.equals(update.get("beforeOid")) || !Boolean.FALSE.equals(update.get("force"))) {
+                        if (!head.equals(update.get("beforeOid"))
+                                || !Boolean.valueOf(replay).equals(update.get("force"))
+                                || rejectReplayCas) {
                             status = 422;
                         } else if (!suppressCas && (!stage.equals(fail) || acceptUncertainCas)) {
                             head = incorporated ? MOVED : (String) update.get("afterOid");
@@ -855,14 +1265,24 @@ class FixPublisherTest {
                         if (changeAfterCas != null) {
                             invalid = changeAfterCas;
                         }
+                        if (moveUpstreamOnCas) {
+                            upstreamTip = MOVED;
+                        }
                     } else {
                         response = Map.of(
                                 "sha",
                                 stage.equals(malformed)
                                         ? "invalid"
-                                        : stage.equals("blob-0") ? BLOB : stage.equals("tree") ? TREE : COMMIT);
+                                        : switch (plainStage) {
+                                            case "blob-0" -> BLOB;
+                                            case "tree" -> stage.equals("replay-0-tree") ? FIRST_TREE : TREE;
+                                            default -> stage.equals("replay-0-commit") ? FIRST_REPLAY : COMMIT;
+                                        });
                         if (stage.equals("commit") && moveOnCommit) {
                             head = MOVED;
+                        }
+                        if (stage.equals("commit") && moveUpstreamOnCommit) {
+                            upstreamTip = MOVED;
                         }
                     }
                     if (stage.equals(fail)) {

@@ -176,9 +176,13 @@ class QuotaSnapshotStoreTest {
         @Test
         void ttlAndForcedRefresh(final JsonMapper mapper) {
             final var store = store(mapper);
+            final var notifications = new AtomicInteger();
+            store.listen("s1", notifications::incrementAndGet);
             final ChatSettings settings = ChatSettings.EMPTY.withProviderId("codex");
-            store.attach("s1", settings);
+            store.attach("s1", settings, false);
             assertEquals(1, fetches.get(), "attach must fetch on provider init");
+            assertNotNull(store.cachedSnapshot("s1").primaryWindow());
+            assertEquals(0, notifications.get(), "inline attach must not notify its caller twice");
 
             // within the TTL, a non-forced snapshot must NOT refetch
             store.snapshot("s1", false);
@@ -188,6 +192,7 @@ class QuotaSnapshotStoreTest {
             usedPercent.set(55);
             final var fresh = store.snapshot("s1", true);
             assertEquals(2, fetches.get(), "forced refresh must fetch");
+            assertEquals(1, notifications.get(), "subsequent refreshes must still notify");
             assertEquals(55.0, fresh.primaryWindow().usedPercent(), 0.001);
         }
     }
@@ -378,7 +383,7 @@ class QuotaSnapshotStoreTest {
                         new QuotaSnapshotStore(mapper, httpClient, auth, providerManager, clock, worker, scheduler);
                 final var notifications = new AtomicInteger();
                 store.listen("s1", notifications::incrementAndGet); // registration before attach is retained
-                store.attach("s1", ChatSettings.EMPTY.withProviderId("codex"));
+                store.attach("s1", ChatSettings.EMPTY.withProviderId("codex"), false);
                 worker.drain();
                 assertEquals(1, notifications.get());
                 assertEquals(0, scheduler.pending(), "attach alone must not poll");

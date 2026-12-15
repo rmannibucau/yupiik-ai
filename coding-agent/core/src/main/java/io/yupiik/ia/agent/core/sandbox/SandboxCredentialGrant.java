@@ -7,17 +7,21 @@
 package io.yupiik.ia.agent.core.sandbox;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
 /** Reference-only authority. The fingerprint binds owner metadata, never a hash of a secret. */
 @JsonModel
-public record SandboxCredentialGrant(String reference, String revision, String fingerprint, String environment) {
+public record SandboxCredentialGrant(
+        String reference, String revision, String fingerprint, String environment, List<String> exactArgv) {
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
     private static final Pattern NAME = Pattern.compile("[A-Z_][A-Z0-9_]{0,127}");
     private static final Pattern CREDENTIAL_NAME =
             Pattern.compile("(?:[A-Z][A-Z0-9_]*_)?(?:TOKEN|PASSWORD|SECRET|API_KEY|ACCESS_KEY)");
     private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
+    private static final Pattern LITERAL_ARGUMENT = Pattern.compile("[A-Za-z0-9_./:=,+@%-]+");
     private static final Set<String> RESERVED = Set.of(
             "PATH",
             "HOME",
@@ -48,7 +52,13 @@ public record SandboxCredentialGrant(String reference, String revision, String f
             "ALL_PROXY",
             "NO_PROXY");
 
+    public SandboxCredentialGrant(
+            final String reference, final String revision, final String fingerprint, final String environment) {
+        this(reference, revision, fingerprint, environment, null);
+    }
+
     public SandboxCredentialGrant {
+        exactArgv = validateExactArgv(exactArgv);
         if (reference == null
                 || !ID.matcher(reference).matches()
                 || revision == null
@@ -64,5 +74,25 @@ public record SandboxCredentialGrant(String reference, String revision, String f
                 || environment.startsWith("GIT_CONFIG_")) {
             throw new IllegalArgumentException("Invalid or launcher-owned credential binding");
         }
+    }
+
+    /** A literal vector with a single unambiguous representation in the Bash tool. */
+    public static List<String> validateExactArgv(final List<String> argv) {
+        if (argv == null) {
+            return null;
+        }
+        final var copy = List.copyOf(argv);
+        if (copy.isEmpty()
+                || copy.size() > 32
+                || copy.stream()
+                        .anyMatch(arg -> arg.length() > 1024
+                                || !LITERAL_ARGUMENT.matcher(arg).matches())) {
+            throw new IllegalArgumentException("Invalid literal credential command");
+        }
+        final var executable = Path.of(copy.getFirst());
+        if (!executable.isAbsolute() || !executable.equals(executable.normalize())) {
+            throw new IllegalArgumentException("Credential command requires an absolute normalized executable");
+        }
+        return copy;
     }
 }

@@ -531,6 +531,8 @@ public sealed interface AgentEvent {
 
     record Status(String message, String sessionId, String subagentId, String subagentName, Path workdir)
             implements AgentEvent {
+        public static final String WAITING_FOR_SUBAGENTS = "Waiting for subagents";
+
         public Status {
             Objects.requireNonNull(workdir, "workdir");
             if (!workdir.isAbsolute() || !workdir.equals(workdir.normalize())) {

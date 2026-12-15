@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configureWebTransport, webFetch } from '@shared/api/transport';
-import { authenticatedTransport, mutate, read, reportLink } from './management';
+import { authenticatedTransport, mutate, read, readTaskChoices, reportLink } from './management';
 
 afterEach(() => { configureWebTransport(); vi.restoreAllMocks(); });
 describe('authenticated transport and actual management API shape', () => {
@@ -28,6 +28,26 @@ describe('authenticated transport and actual management API shape', () => {
     expect(sent).toHaveLength(2); expect(lost).not.toHaveBeenCalled();
   });
 
+  it('allows only the task choices GET query through the authenticated transport', async () => {
+    const sent: Request[] = [];
+    const backend = vi.fn(async (input: RequestInfo | URL) => {
+      sent.push(input as Request); return new Response('{}');
+    }) as unknown as typeof fetch;
+    const transport = authenticatedTransport('secret', vi.fn(), backend);
+    configureWebTransport(transport);
+    await readTaskChoices('audit', 'reviewer', '$owner/family/model+variant');
+    expect(sent[0].method).toBe('GET');
+    expect(sent[0].headers.get('authorization')).toBe('Bearer secret');
+    expect(sent[0].url).toBe(`${window.location.origin}/api/bestie/task-choices/audit?agent=reviewer&modelRef=%24owner%2Ffamily%2Fmodel%2Bvariant`);
+    for (const url of ['/api/bestie/task-choices?token=secret', '/api/bestie/task-choices?agent=a&agent=b',
+      '/api/bestie/task-choices?modelRef=', '/api/bestie/task-choices/audit/actions/SAVE?agent=a',
+      '/api/bestie/tasks?modelRef=test']) {
+      await expect(transport(url)).rejects.toThrow();
+    }
+    await expect(transport('/api/bestie/task-choices?agent=a', { method: 'POST' })).rejects.toThrow();
+    expect(sent).toHaveLength(1);
+  });
+
   it('invalidates authentication and does not automatically retry a mutation', async () => {
     const lost = vi.fn();
     const backend = vi.fn(async () => new Response('{}', { status: 401 })) as unknown as typeof fetch;
@@ -36,6 +56,21 @@ describe('authenticated transport and actual management API shape', () => {
       target: 'task', expectedRevision: 'config1', targetRevision: 'task1', requestId: 'stable-request', consent: true, input: {},
     })).rejects.toThrow('status unknown');
     expect(lost).toHaveBeenCalledTimes(1); expect(backend).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not sign out on a chat policy denial or an older vault listener’s admin gate', async () => {
+    const lost = vi.fn();
+    const backend: typeof fetch = async input => {
+      const path = new URL((input as Request).url).pathname;
+      return path.endsWith('/confirm') ? Response.json({ error: 'management-chat-unavailable' }, { status: 403 })
+        : Response.json({ error: 'management-authentication-required' }, { status: 401 });
+    };
+    const transport = authenticatedTransport('secret', lost, backend);
+    expect(await (await transport('/api/bestie/management-chat')).json()).toEqual({ error: 'management-authentication-required' });
+    expect(await (await transport('/api/bestie/management-chat/confirm', { method: 'POST' })).json()).toEqual({ error: 'management-chat-unavailable' });
+    expect(lost).not.toHaveBeenCalled();
+    await transport('/api/bestie/runs');
+    expect(lost).toHaveBeenCalledTimes(1);
   });
 
   it('binds actions to expected revisions, target and idempotency identity', async () => {

@@ -41,7 +41,9 @@ public final class WorkerProtocol {
         GIT_OPEN("git_open"),
         GIT_CLOSE("git_close"),
         CUSTOM_INVOKE("custom_invoke"),
-        CUSTOM_POLL("custom_poll");
+        CUSTOM_POLL("custom_poll"),
+        MANAGED_HTTPS_INVOKE("managed_https_invoke"),
+        MANAGED_HTTPS_POLL("managed_https_poll");
 
         private final String wireName;
 

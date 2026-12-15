@@ -24,13 +24,23 @@ public final class BestieActivityPage implements BestieManagement.Port {
             "admittedAt",
             "expiresAt",
             "nextEligible",
-            "reason");
+            "reason",
+            "budgetDenial");
     private final BestieManagement.Port observations;
     private final BestieManagement.Port runs;
+    private final io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory history;
 
     public BestieActivityPage(final BestieManagement.Port observations, final BestieManagement.Port runs) {
+        this(observations, runs, null);
+    }
+
+    public BestieActivityPage(
+            final BestieManagement.Port observations,
+            final BestieManagement.Port runs,
+            final io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory history) {
         this.observations = observations;
         this.runs = runs;
+        this.history = history;
     }
 
     @Override
@@ -47,12 +57,17 @@ public final class BestieActivityPage implements BestieManagement.Port {
     }
 
     private BestieManagement.View join(final BestieManagement.View view, final BestieManagement.View work) {
+        final var denials = history == null ? null : history.recent();
         final var rows = view.rows().stream()
                 .map(row -> {
                     if (!row.id().equals("activity")) {
                         return row;
                     }
                     final var fields = new LinkedHashMap<>(row.fields());
+                    if (denials != null) {
+                        fields.put("budgetDenialsStatus", denials.status());
+                        fields.put("budgetDenials", denials.receipts());
+                    }
                     fields.put("runRecordsStatus", work == null ? "unavailable" : work.status());
                     fields.put("runRecordsRevision", work == null ? null : work.revision());
                     fields.put(

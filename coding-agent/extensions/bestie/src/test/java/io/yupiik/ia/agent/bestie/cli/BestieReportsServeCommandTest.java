@@ -141,6 +141,7 @@ class BestieReportsServeCommandTest {
                         }),
                         support.clock(),
                         new ViewerLocationAuthority(profile.home()),
+                        null,
                         null),
                 stdout);
     }

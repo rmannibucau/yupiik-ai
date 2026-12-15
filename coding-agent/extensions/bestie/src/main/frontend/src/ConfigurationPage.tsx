@@ -4,19 +4,28 @@ import { ConfigurationError, configurationRequest, isConfigurationDocument,
 import { GuidedConfiguration } from './GuidedConfiguration';
 import { ConfigurationFieldReference } from './ConfigurationFieldReference';
 import { GuidedDraftFields, LearningDiagnostic, guidedDisplay, samePath } from './GuidedDraftFields';
-import { ConfigurationDefinitions, CreateConfigurationDefinition, DefinitionReview, definitionLabels, type DefinitionKind } from './ConfigurationDefinitions';
+import { ConfigurationDefinitionCatalog, ConfigurationDefinitions, CreateConfigurationDefinition, DefinitionReview,
+  definitionLabels, inheritsAgentList, type DefinitionCatalog, type DefinitionKind } from './ConfigurationDefinitions';
 
 type Layer = 'base' | 'overlay';
 type Operation = 'read' | 'preview' | 'save';
 const json = (document: ConfigurationDocument) => JSON.stringify(document, null, 2);
+const definitionKinds = Object.keys(definitionLabels) as DefinitionKind[];
 
-export function ConfigurationPage({ capability, onAccessLost }: { capability?: string; onAccessLost: () => void }) {
+export function ConfigurationPairingInstructions() {
+  return <>Start local management with <code>bestie management --allow-configuration true</code> and pair with the separate,
+    single-use Configuration pairing credential printed in the terminal. The ordinary pairing credential does not grant Configuration access.</>;
+}
+
+export function ConfigurationPage({ capability, onAccessLost, catalog }: {
+  capability?: string; onAccessLost: () => void; catalog?: DefinitionCatalog;
+}) {
   return <main className="bestie-page bestie-management">
-    <h1>Configuration</h1>
-    <p>Set up AI services, agents, projects, and policies. Nothing changes on disk until you review and save.</p>
-    {capability ? <ConfigurationEditor capability={capability} onAccessLost={onAccessLost} />
-      : <p role="status">Owner configuration access is unavailable or expired. Log out and pair again using the
-        single-use Configuration pairing credential issued by local management control.</p>}
+    {catalog ? <header className="bestie-management-header"><div><h1>{catalog.title}</h1><p>{catalog.help}</p></div></header>
+      : <><h1>Configuration</h1>
+        <p>Set up AI services, agents, projects, and policies. Nothing changes on disk until you review and save.</p></>}
+    {capability ? <ConfigurationEditor key={catalog?.path} capability={capability} onAccessLost={onAccessLost} catalog={catalog} />
+      : <p role="status">Owner configuration access is unavailable or expired. Log out before pairing again. <ConfigurationPairingInstructions /></p>}
   </main>;
 }
 
@@ -29,12 +38,14 @@ export function ConfigurationPickerEditor({ capability, onAccessLost, creation }
     <h2>Create {definitionLabels[creation.kind]}</h2>
     <p>Your parent draft is kept separately. Saving this definition does not save the parent.</p>
     {capability ? <ConfigurationEditor capability={capability} onAccessLost={onAccessLost} creation={creation} />
-      : <><p role="alert">Owner configuration access is unavailable or expired.</p>
+      : <><p role="alert">Owner configuration access is unavailable or expired. Return to your parent draft before logging out. <ConfigurationPairingInstructions /></p>
         <button type="button" onClick={creation.onCancel}>Back to parent draft</button></>}
   </section>;
 }
 
-function ConfigurationEditor({ capability, onAccessLost, creation }: { capability: string; onAccessLost: () => void; creation?: Creation }) {
+function ConfigurationEditor({ capability, onAccessLost, creation, catalog }: {
+  capability: string; onAccessLost: () => void; creation?: Creation; catalog?: DefinitionCatalog;
+}) {
   const [draft, setDraft] = useState<ConfigurationDraft>();
   const [loadCount, setLoadCount] = useState(0);
   const [documents, setDocuments] = useState<Record<Layer, string>>({ base: '', overlay: '' });
@@ -47,6 +58,8 @@ function ConfigurationEditor({ capability, onAccessLost, creation }: { capabilit
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [createdId, setCreatedId] = useState('');
+  const [newDefinition, setNewDefinition] = useState<DefinitionKind>();
+  const creationTrigger = useRef<HTMLButtonElement>(null);
   const request = useRef<AbortController>(null);
 
   function applyDraft(value: ConfigurationDraft) {
@@ -55,6 +68,7 @@ function ConfigurationEditor({ capability, onAccessLost, creation }: { capabilit
     setDocuments({ base: json(value.base), overlay: json(value.overlay) });
     setEdits([]);
     setCreatedId('');
+    setNewDefinition(undefined);
     setReloadRequired(false);
   }
 
@@ -123,12 +137,13 @@ function ConfigurationEditor({ capability, onAccessLost, creation }: { capabilit
     setError('');
   }
 
-  function previewDraft() {
-    if (!draft || reloadRequired) { return; }
+  function previewDraft(definition?: ConfigurationDocument) {
+    if (!draft || reloadRequired || (definition && readOnly)) { return; }
     try {
-      const base = draft.baseWritable ? parseDocument(documents.base, 'Base') : draft.base;
-      const overlay = parseDocument(documents.overlay, 'Overlay');
-      const unchanged = documents.base === json(draft.base) && documents.overlay === json(draft.overlay);
+      const base = !draft.baseWritable ? draft.base
+        : layer === 'base' && definition ? definition : parseDocument(documents.base, 'Base');
+      const overlay = layer === 'overlay' && definition ? definition : parseDocument(documents.overlay, 'Overlay');
+      const unchanged = !definition && documents.base === json(draft.base) && documents.overlay === json(draft.overlay);
       const ordered = [...edits.filter(edit => edit.op !== 'configure'), ...edits.filter(edit => edit.op === 'configure')];
       void send('preview', edits.length && unchanged ? { revision: draft.revision, edits: ordered }
         : { revision: draft.revision, base, overlay, ...(edits.length ? { edits: ordered } : {}) });
@@ -141,9 +156,10 @@ function ConfigurationEditor({ capability, onAccessLost, creation }: { capabilit
   let other: ConfigurationDocument | undefined;
   try { selected = parseDocument(documents[layer], selectedLabel); } catch { /* Leave invalid JSON in the draft. */ }
   try { other = parseDocument(documents[layer === 'base' ? 'overlay' : 'base'], 'Other'); } catch { /* Preview checks both files. */ }
-  const inheritsAgents = creation?.kind === 'agent' && draft?.overlay.agents === undefined && draft?.base.agents !== undefined
-    && (!Array.isArray(draft.base.agents) || draft.base.agents.length > 0);
+  const inheritsAgents = creation?.kind === 'agent' && draft && inheritsAgentList(draft.overlay, draft.base);
   const creationLayer = inheritsAgents ? 'base' : 'overlay';
+  const layerLabel = layer === 'base' ? 'Shared defaults' : 'Bestie settings';
+  const closeCreation = () => { setNewDefinition(undefined); creationTrigger.current?.focus(); };
 
   return <>
     {busy && <p role="status">{busy === 'read' ? 'Loading configuration...' : busy === 'preview' ? 'Previewing configuration...' : 'Saving configuration...'}</p>}
@@ -161,9 +177,41 @@ function ConfigurationEditor({ capability, onAccessLost, creation }: { capabilit
             }} />
           {createdId && <p>Staged {definitionLabels[creation.kind]} <strong>{createdId}</strong>. Apply any further form edits before previewing.</p>}</>}
     </fieldset>}
-    {draft && !creation && <section className="bestie-management-editor" aria-label="Configuration draft">
+    {draft && catalog && selected && other && <ConfigurationDefinitionCatalog key={loadCount} catalog={catalog}
+      document={selected} other={other} layer={layer} baseWritable={draft.baseWritable}
+      locked={!!busy || reloadRequired || !!preview} onLayer={setLayer} onPreview={previewDraft} />}
+    {draft && !creation && !catalog && <section className="bestie-management-editor" aria-label="Configuration draft">
       <fieldset disabled={!!busy}>
         <legend>Set up Bestie</legend>
+        {mode === 'guided' && <section aria-label="Create a definition">
+          <h2>Create a definition</h2>
+          <p>New definitions are staged in {layerLabel}. Preview and confirm to save; this does not start a chat or task.</p>
+          <div className="bestie-actions">
+            {definitionKinds.map(kind => <button key={kind} type="button" aria-expanded={newDefinition === kind}
+              disabled={reloadRequired} onClick={event => {
+                creationTrigger.current = event.currentTarget;
+                setNewDefinition(newDefinition === kind ? undefined : kind);
+              }}>Create {definitionLabels[kind]}</button>)}
+          </div>
+          {newDefinition && <section key={`${newDefinition}:${layer}`} aria-label={`Create ${definitionLabels[newDefinition]}`}>
+            <h3>Create {definitionLabels[newDefinition]} in {layerLabel}</h3>
+            {readOnly ? <p>Shared defaults are read only. <button type="button" onClick={() => setLayer('overlay')}>Create in Bestie settings instead</button></p>
+              : !selected || !other ? <p>Fix the invalid configuration document in JSON mode before creating a definition.</p>
+              : newDefinition === 'agent' && layer === 'overlay' && inheritsAgentList(selected, other)
+                ? <p>Bestie inherits its agent list from shared defaults. Create the agent there rather than replacing that list here.{' '}
+                  {draft.baseWritable ? <button type="button" onClick={() => setLayer('base')}>Create in shared defaults instead</button>
+                    : 'Shared defaults cannot be changed here.'}</p>
+                : <>{layer === 'base' && <p>Changes to shared defaults may also affect other tools.</p>}
+                  <CreateConfigurationDefinition kind={newDefinition} layer={layer} document={selected} other={other}
+                    onChange={(value, id) => {
+                      if (busy || reloadRequired) { return; }
+                      edit(json(value));
+                      setNotice(`Staged ${definitionLabels[newDefinition]} ${id} in ${layerLabel}. Preview and confirm to save.`);
+                      closeCreation();
+                    }} /></>}
+            <button type="button" onClick={closeCreation}>Cancel creation</button>
+          </section>}
+        </section>}
         <details>
           <summary>Advanced: shared defaults and file editor</summary>
           <p>Use Bestie settings for changes that should apply only here. Shared defaults may also be used by other tools.</p>
@@ -203,14 +251,15 @@ function ConfigurationEditor({ capability, onAccessLost, creation }: { capabilit
     </section>}
     <div className="bestie-actions">
       <button type="button" disabled={!!busy} onClick={() => void send('read')}>{draft ? 'Reload and discard draft' : 'Reload configuration'}</button>
-      {draft && <button type="button" className="bestie-primary" disabled={!!busy || reloadRequired || (!!creation && !createdId)} onClick={previewDraft}>Preview changes</button>}
+      {draft && !catalog && <button type="button" className="bestie-primary" disabled={!!busy || reloadRequired || (!!creation && !createdId)} onClick={() => previewDraft()}>Preview changes</button>}
       {creation && <button type="button" disabled={!!busy} onClick={creation.onCancel}>Back to parent draft</button>}
     </div>
     {preview && <section ref={element => element?.focus()} tabIndex={-1} className="bestie-management-editor" aria-label="Configuration preview">
       <h2>Review configuration before saving</h2>
       <p>Nothing has been saved yet. Saving keeps your choices for the next time Bestie starts. It will not restart Bestie.</p>
       {preview.result.restartNotice && <p>{preview.result.restartNotice}</p>}
-      {draft && preview.result.guided && <GuidedReview initial={draft} proposed={preview.result} change={preview.change} />}
+      {catalog && <p>Review the definition shown above. Cancel the preview to make further edits.</p>}
+      {draft && !catalog && preview.result.guided && <GuidedReview initial={draft} proposed={preview.result} change={preview.change} />}
       {draft && <DefinitionReview initial={draft} change={preview.change} />}
       <details open={mode === 'json' && layer === 'base'}><summary>Preview base JSON</summary><pre>{json(preview.result.base)}</pre></details>
       <details open={mode === 'json' && layer === 'overlay'}><summary>Preview overlay JSON</summary><pre>{json(preview.result.overlay)}</pre></details>

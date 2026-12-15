@@ -65,11 +65,12 @@ class ModelRoundObservationTest {
                     ModelRoundProcessor.Observer.class.getClassLoader(),
                     new Class<?>[] {ModelRoundProcessor.Observer.class},
                     (proxy, method, arguments) -> null);
-            TurnObservation.run(events::add, "session", "child", true, () -> {
+            TurnObservation.run(events::add, "session", "child", true, turnOwner -> {
                 try {
                     processor.stream(
                             new ChatCompletionRequest("m", List.of(), null, null, null, null, null, null, null, null)
-                                    .withSessionId("session"),
+                                    .withSessionId("session")
+                                    .withContext(new ChatCompletionRequest.Context(turnOwner.correlation(), null)),
                             new Usage[] {Usage.EMPTY},
                             () -> false,
                             pause -> {},

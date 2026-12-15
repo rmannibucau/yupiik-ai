@@ -64,7 +64,7 @@ public final class SubagentRoutingPolicy {
             final var id = source.id() == null || source.id().isBlank() ? "default" : source.id();
             reference = "$" + id + "/" + (model == null ? "" : model);
         }
-        parent = resolve(reference);
+        parent = resolvePinned(reference);
         global = configuration.subagents();
         provider = parent.resolved().provider().subagents();
     }
@@ -139,6 +139,12 @@ public final class SubagentRoutingPolicy {
         // Bare sub-agent names never search another provider's catalog.
         final var pinned =
                 reference.startsWith("$") ? reference : "$" + parent.settings().providerId() + "/" + reference;
+        final var effective = resolvePinned(pinned);
+        // A selected variant belongs to the parent's concrete model, not to another route.
+        return parent.routedReference().equals(effective.routedReference()) ? effective : effective.withVariant(null);
+    }
+
+    private EffectiveAgentModel resolvePinned(final String pinned) {
         final var effective = resolver.resolve(context.settings(), null, pinned, null);
         if (effective.resolved() == null
                 || effective.resolved().provider() == null

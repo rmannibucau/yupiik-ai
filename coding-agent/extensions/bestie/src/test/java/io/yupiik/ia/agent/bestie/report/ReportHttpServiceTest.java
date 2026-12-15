@@ -143,6 +143,71 @@ class ReportHttpServiceTest {
     }
 
     @Test
+    void perReportReadsIgnoreUnrelatedReportBlobs(@TempDir final Path directory) throws Exception {
+        try (final var support = new ArtifactTestSupport(directory);
+                final var client = HttpClient.newHttpClient()) {
+            final var journal = support.journal();
+            final var reports = support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget());
+            final var ref = reports.publish(
+                    "target",
+                    0,
+                    new ReportService.Context("task", "run", "inv", "attempt", "v1"),
+                    "Target title",
+                    "Target summary",
+                    null,
+                    "<p>Target HTML</p>".getBytes(StandardCharsets.UTF_8));
+            try (final var serving = new ReportHttpService(
+                    new ReportHttpService.Configuration(true, "127.0.0.1", 0, null, "http://127.0.0.1:6061"),
+                    reports,
+                    support.mapper(),
+                    access,
+                    viewer)) {
+                serving.start();
+                // A valid journal receipt with an invalid report envelope, after startup recovery.
+                // The aggregate endpoint cannot decode it, but a different report is still readable.
+                final var unrelated =
+                        journal.commit("unrelated", journal.snapshot().revision(), "report", "unrelated", new byte[4]);
+                final var origin = serving.probeOrigin();
+                assertEquals(
+                        503,
+                        get(client, origin.resolve("/api/reports"), true, null).statusCode());
+                final var content =
+                        get(client, origin.resolve("/api/reports/" + ref.reportId() + "/content"), true, null);
+                assertEquals(200, content.statusCode());
+                assertTrue(content.body().contains("Target HTML"));
+                final var statusUri = origin.resolve("/api/reports/" + ref.reportId() + "/status");
+                final var status = get(client, statusUri, true, null);
+                assertEquals(200, status.statusCode());
+                assertEquals(ref, support.mapper().fromString(ReportService.Reference.class, status.body()));
+                assertEquals(
+                        404,
+                        get(client, origin.resolve("/api/reports/unknown/status"), true, null)
+                                .statusCode());
+                assertEquals(
+                        404,
+                        get(client, origin.resolve("/api/reports/unknown/content"), true, null)
+                                .statusCode());
+
+                support.clock().set(ref.expiresAt());
+                final var expired = get(client, statusUri, true, null);
+                assertEquals(410, expired.statusCode());
+                assertTrue(expired.body().contains("Target title")); // Standalone first expiry keeps the old shape.
+                support.clock().set(ref.publishedAt());
+                final var tombstone = get(client, statusUri, true, null);
+                assertEquals(410, tombstone.statusCode());
+                final var redacted = support.mapper().fromString(ReportService.Reference.class, tombstone.body());
+                assertEquals("expired", redacted.status());
+                assertNull(redacted.context());
+                assertNull(redacted.title());
+                assertEquals(0, redacted.expiresAt());
+                assertFalse(journal.snapshot()
+                        .exclusions()
+                        .contains(unrelated.digests().getFirst()));
+            }
+        }
+    }
+
+    @Test
     void disabledNeverBindsAndInvalidOriginsAreRejected(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var reports = support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget());

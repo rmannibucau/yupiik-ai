@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
@@ -37,6 +38,8 @@ public final class RunBudgetLedger {
     private static final String KIND = "run-budget";
     private static final String DAILY_KIND = "run-budget-daily";
     private static final String MONEY_KIND = "run-budget-money";
+    private static final String RUN_INPUT_TOKEN_LIMIT = "run-input-token-limit";
+    private static final String RUN_OUTPUT_TOKEN_LIMIT = "run-output-token-limit";
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
     private static final Pattern CURRENCY = Pattern.compile("[A-Z]{3}");
     private final BestieJournal journal;
@@ -204,11 +207,14 @@ public final class RunBudgetLedger {
     public State beginInvocation(final String requestId, final String runId) {
         return update(requestId, runId, "invocation", current -> {
             available(current);
-            if (current.limits().costBudgetDisabled() && !current.tokenBudgetRemaining()) {
-                throw failure("budget-exhausted", "Observed usage reached a cumulative token target");
-            }
+            enforceObservedTargets(current);
             if (current.invocations() >= current.limits().maxInvocations()) {
-                throw failure("budget-exhausted", "No invocation slots remain");
+                throw new BudgetDenied(
+                        "run-invocation-limit",
+                        (long) current.invocations(),
+                        current.limits().maxInvocations(),
+                        1L,
+                        "No invocation slots remain");
             }
             return new State(
                     runId, current.limits(), current.invocations() + 1, current.toolCalls(), current.requests());
@@ -228,9 +234,7 @@ public final class RunBudgetLedger {
         }
         return update(requestId, runId, "request|" + operationId + "|" + inputTokens + "|" + outputTokens, current -> {
             available(current);
-            if (current.limits().costBudgetDisabled() && !current.tokenBudgetRemaining()) {
-                throw failure("budget-exhausted", "Observed usage reached a cumulative token target");
-            }
+            enforceObservedTargets(current);
             if (current.invocations() == 0) {
                 throw failure("not-ready", "Reserve an invocation before provider work");
             }
@@ -238,27 +242,33 @@ public final class RunBudgetLedger {
                 throw failure("invalid-definition", "Provider operation identity is already reserved");
             }
             if (current.requests().size() >= current.limits().maxRequests()) {
-                throw failure("budget-exhausted", "Request limit exhausted");
+                throw new BudgetDenied(
+                        "run-request-limit",
+                        (long) current.requests().size(),
+                        current.limits().maxRequests(),
+                        1L,
+                        "Request limit exhausted");
             }
-            if (current.limits().costBudgetDisabled() && (inputTokens != 0 || outputTokens != 0)) {
-                throw failure("invalid-definition", "Observed mode reserves request slots only");
-            }
-            long input = inputTokens;
-            long output = outputTokens;
-            try {
-                if (!current.limits().costBudgetDisabled()) {
-                    for (final var reservation : current.requests().values()) {
-                        input = Math.addExact(input, reservation.inputTokens());
-                        output = Math.addExact(output, reservation.outputTokens());
-                    }
+            if (current.limits().costBudgetDisabled()) {
+                if (inputTokens != 0 || outputTokens != 0) {
+                    throw failure("invalid-definition", "Observed mode reserves request slots only");
                 }
-            } catch (final ArithmeticException overflow) {
-                throw failure("budget-exhausted", "Token envelope exceeds supported limits");
-            }
-            if (!current.limits().costBudgetDisabled()
-                    && (input > current.limits().maxInputTokens()
-                            || output > current.limits().maxOutputTokens())) {
-                throw failure("budget-exhausted", "Cumulative token budget exhausted");
+            } else {
+                final var used = tokenUsage(current);
+                enforceLimit(
+                        RUN_INPUT_TOKEN_LIMIT,
+                        used.input(),
+                        current.limits().maxInputTokens(),
+                        inputTokens,
+                        "Cumulative token budget exhausted",
+                        "Token envelope exceeds supported limits");
+                enforceLimit(
+                        RUN_OUTPUT_TOKEN_LIMIT,
+                        used.output(),
+                        current.limits().maxOutputTokens(),
+                        outputTokens,
+                        "Cumulative token budget exhausted",
+                        "Token envelope exceeds supported limits");
             }
             final var reservations = new LinkedHashMap<>(current.requests());
             reservations.put(operationId, new Reservation(inputTokens, outputTokens, false));
@@ -311,7 +321,12 @@ public final class RunBudgetLedger {
                 throw failure("not-ready", "Reserve an invocation before tool work");
             }
             if (current.toolCalls() >= current.limits().maxToolCalls()) {
-                throw failure("budget-exhausted", "Tool-call budget exhausted");
+                throw new BudgetDenied(
+                        "run-tool-call-limit",
+                        current.toolCalls(),
+                        current.limits().maxToolCalls(),
+                        1L,
+                        "Tool-call budget exhausted");
             }
             return new State(
                     runId, current.limits(), current.invocations(), current.toolCalls() + 1, current.requests());
@@ -333,6 +348,32 @@ public final class RunBudgetLedger {
                 .findFirst()
                 .map(e -> decode(inspection.readBlob(e.digests().getFirst())))
                 .orElse(null);
+    }
+
+    public static String stateKind() {
+        return KIND;
+    }
+
+    /** Latest state by run within one observation. An excluded latest PUT never falls back to history. */
+    public Function<String, State> projectStates(
+            final BestieJournal.Snapshot snapshot, final Function<BestieJournal.Entry, byte[]> content) {
+        final var latest = new LinkedHashMap<String, BestieJournal.Entry>();
+        for (final var entry : snapshot.entries()) {
+            if (entry.operation() == BestieJournal.Operation.PUT && entry.kind().equals(KIND)) {
+                latest.put(entry.entityId(), entry);
+            }
+        }
+        return runId -> {
+            id(runId);
+            final var entry = latest.get(runId);
+            if (entry == null) {
+                return null;
+            }
+            if (snapshot.exclusions().contains(entry.digests().getFirst())) {
+                throw failure("revoked", "Accounting content has been purged");
+            }
+            return decode(content.apply(entry));
+        };
     }
 
     private State update(
@@ -378,17 +419,16 @@ public final class RunBudgetLedger {
                         day = run.day(); // Clock rollback never reopens a previous allowance.
                     }
                 }
-                boolean added = false;
-                for (final var key : next.requests().keySet()) {
-                    if (current == null || !current.requests().containsKey(key)) {
-                        dates.put(key, day);
-                        added = true;
+                Reservation added = null;
+                for (final var entry : next.requests().entrySet()) {
+                    if (current == null || !current.requests().containsKey(entry.getKey())) {
+                        dates.put(entry.getKey(), day);
+                        added = entry.getValue();
                     }
                 }
-                if (added) {
-                    runs.put(runId, new Stored(next, dates, day, now));
-                    enforceDaily(policy, runs, day);
-                    enforceMoney(snapshot, runs, day, runId);
+                if (added != null) {
+                    enforceDaily(policy, runs, day, added, next.limits().costBudgetDisabled());
+                    enforceMoney(snapshot, runs, day, runId, added);
                     if (observedAt != null && now.isBefore(observedAt)) {
                         throw failure("not-ready", "Accounting clock moved backwards; no new dispatch permitted");
                     }
@@ -440,37 +480,53 @@ public final class RunBudgetLedger {
         return runs;
     }
 
-    private void enforceDaily(final DailyLimits limits, final Map<String, Stored> runs, final LocalDate day) {
-        long requests = 0;
-        long input = 0;
-        long output = 0;
-        try {
-            for (final var run : runs.values()) {
-                for (final var entry : run.state().requests().entrySet()) {
-                    final var reservation = entry.getValue();
-                    final var date = run.dates().get(entry.getKey());
-                    if (date == null || date.equals(day) || !reservation.settled()) {
-                        requests = Math.addExact(requests, 1);
-                        if (!run.state().limits().costBudgetDisabled()) {
-                            input = Math.addExact(input, reservation.inputTokens());
-                            output = Math.addExact(output, reservation.outputTokens());
-                        }
+    private void enforceDaily(
+            final DailyLimits limits,
+            final Map<String, Stored> runs,
+            final LocalDate day,
+            final Reservation requested,
+            final boolean costBudgetDisabled) {
+        Long requests = 0L;
+        Long input = 0L;
+        Long output = 0L;
+        for (final var run : runs.values()) {
+            for (final var entry : run.state().requests().entrySet()) {
+                final var reservation = entry.getValue();
+                final var date = run.dates().get(entry.getKey());
+                if (date == null || date.equals(day) || !reservation.settled()) {
+                    requests = add(requests, 1L);
+                    if (!run.state().limits().costBudgetDisabled()) {
+                        input = add(input, reservation.inputTokens());
+                        output = add(output, reservation.outputTokens());
                     }
                 }
             }
-        } catch (final ArithmeticException overflow) {
-            throw failure("budget-exhausted", "Daily token envelope exceeds supported limits");
         }
-        if (requests > limits.maxRequests() || input > limits.maxInputTokens() || output > limits.maxOutputTokens()) {
-            throw failure("budget-exhausted", "Cross-run daily request/token budget exhausted");
-        }
+        final var exhausted = "Cross-run daily request/token budget exhausted";
+        final var overflow = "Daily token envelope exceeds supported limits";
+        enforceLimit("daily-request-limit", requests, limits.maxRequests(), 1L, exhausted, overflow);
+        enforceLimit(
+                "daily-input-token-limit",
+                input,
+                limits.maxInputTokens(),
+                costBudgetDisabled ? 0L : requested.inputTokens(),
+                exhausted,
+                overflow);
+        enforceLimit(
+                "daily-output-token-limit",
+                output,
+                limits.maxOutputTokens(),
+                costBudgetDisabled ? 0L : requested.outputTokens(),
+                exhausted,
+                overflow);
     }
 
     private void enforceMoney(
             final BestieJournal.Snapshot snapshot,
             final Map<String, Stored> runs,
             final LocalDate day,
-            final String dispatchRun) {
+            final String dispatchRun,
+            final Reservation requested) {
         if (runs.get(dispatchRun).state().limits().costBudgetDisabled()) {
             return;
         }
@@ -482,40 +538,107 @@ public final class RunBudgetLedger {
         if (dispatched == null || !clock.instant().isBefore(expiry(dispatched.validUntil()))) {
             throw failure("not-ready", "A current pinned price qualification is required before dispatch");
         }
-        long daily = 0;
-        try {
-            for (final var entry : runs.entrySet()) {
-                final var run = entry.getValue();
-                if (run.state().limits().costBudgetDisabled()
-                        || run.state().requests().isEmpty()) {
-                    continue;
-                }
-                final var price = policies.get(entry.getKey());
-                if (price == null) {
-                    throw failure("reconciliation-required", "Historical dispatch has no qualified price envelope");
-                }
-                long cumulative = 0;
-                for (final var request : run.state().requests().entrySet()) {
-                    final var reservation = request.getValue();
-                    final var cost = Math.multiplyExact(
-                            Math.addExact(reservation.inputTokens(), reservation.outputTokens()),
-                            price.maximumMicrosPerToken());
-                    cumulative = Math.addExact(cumulative, cost);
-                    final var date = run.dates().get(request.getKey());
-                    if (date == null || date.equals(day) || !reservation.settled()) {
-                        daily = Math.addExact(daily, cost);
-                    }
-                }
-                if (cumulative > price.maxRunMicros()) {
-                    throw failure("budget-exhausted", "Cumulative logical-run monetary budget exhausted");
+        final var requestedMicros = cost(requested, dispatched);
+        final var overflow = "Monetary envelope exceeds supported limits";
+        Long daily = 0L;
+        for (final var entry : runs.entrySet()) {
+            final var run = entry.getValue();
+            final var dispatch = entry.getKey().equals(dispatchRun);
+            if (run.state().limits().costBudgetDisabled()
+                    || (!dispatch && run.state().requests().isEmpty())) {
+                continue;
+            }
+            final var price = policies.get(entry.getKey());
+            if (price == null) {
+                throw failure("reconciliation-required", "Historical dispatch has no qualified price envelope");
+            }
+            Long cumulative = 0L;
+            for (final var request : run.state().requests().entrySet()) {
+                final var reservation = request.getValue();
+                final var cost = cost(reservation, price);
+                cumulative = add(cumulative, cost);
+                final var date = run.dates().get(request.getKey());
+                if (date == null || date.equals(day) || !reservation.settled()) {
+                    daily = add(daily, cost);
                 }
             }
+            enforceLimit(
+                    "run-money-limit",
+                    cumulative,
+                    price.maxRunMicros(),
+                    dispatch ? requestedMicros : Long.valueOf(0),
+                    "Cumulative logical-run monetary budget exhausted",
+                    overflow);
+        }
+        enforceLimit(
+                "daily-money-limit",
+                daily,
+                dispatched.maxDailyMicros(),
+                requestedMicros,
+                "Cross-run daily monetary budget exhausted",
+                overflow);
+    }
+
+    private static Long cost(final Reservation reservation, final MonetaryLimits price) {
+        try {
+            return Math.multiplyExact(
+                    Math.addExact(reservation.inputTokens(), reservation.outputTokens()),
+                    price.maximumMicrosPerToken());
         } catch (final ArithmeticException overflow) {
-            throw failure("budget-exhausted", "Monetary envelope exceeds supported limits");
+            return null;
         }
-        if (daily > dispatched.maxDailyMicros()) {
-            throw failure("budget-exhausted", "Cross-run daily monetary budget exhausted");
+    }
+
+    private static void enforceLimit(
+            final String limit,
+            final Long used,
+            final long cap,
+            final Long requested,
+            final String exhausted,
+            final String overflow) {
+        final var total = add(used, requested);
+        if (total == null || total > cap) {
+            throw new BudgetDenied(limit, used, cap, requested, total == null ? overflow : exhausted);
         }
+    }
+
+    private static Long add(final Long left, final Long right) {
+        try {
+            return left == null || right == null ? null : Math.addExact(left, right);
+        } catch (final ArithmeticException overflow) {
+            return null;
+        }
+    }
+
+    private static TokenUsage tokenUsage(final State state) {
+        Long input = 0L;
+        Long output = 0L;
+        for (final var reservation : state.requests().values()) {
+            if (!state.limits().costBudgetDisabled() || reservation.settled()) {
+                input = add(input, reservation.inputTokens());
+                output = add(output, reservation.outputTokens());
+            }
+        }
+        return new TokenUsage(input, output);
+    }
+
+    private static void enforceObservedTargets(final State state) {
+        if (state.limits().costBudgetDisabled()) {
+            final var used = tokenUsage(state);
+            final var message = "Observed usage reached a cumulative token target";
+            if (targetReached(used.input(), state.limits().maxInputTokens())) {
+                throw new BudgetDenied(
+                        RUN_INPUT_TOKEN_LIMIT, used.input(), state.limits().maxInputTokens(), null, message);
+            }
+            if (targetReached(used.output(), state.limits().maxOutputTokens())) {
+                throw new BudgetDenied(
+                        RUN_OUTPUT_TOKEN_LIMIT, used.output(), state.limits().maxOutputTokens(), null, message);
+            }
+        }
+    }
+
+    private static boolean targetReached(final Long used, final long cap) {
+        return used == null || used >= cap;
     }
 
     private byte[] encodeMoney(final MonetaryLimits limits) {
@@ -757,6 +880,43 @@ public final class RunBudgetLedger {
         return new BestieJournal.JournalException(code, message);
     }
 
+    /** A ceiling evaluated against one accounting snapshot. The legacy journal code remains budget-exhausted. */
+    public static final class BudgetDenied extends BestieJournal.JournalException {
+        private final String limit;
+        private final Long used;
+        private final Long cap;
+        private final Long requested;
+
+        private BudgetDenied(
+                final String limit, final Long used, final long cap, final Long requested, final String message) {
+            super("budget-exhausted", message);
+            this.limit = limit;
+            this.used = used;
+            this.cap = cap;
+            this.requested = requested;
+        }
+
+        public String limit() {
+            return limit;
+        }
+
+        /** Usage before the denied operation, or null if it cannot be represented as a long. */
+        public Long used() {
+            return used;
+        }
+
+        public Long cap() {
+            return cap;
+        }
+
+        /** Increment in the same units as the cap (micros for money), or null for unknown/unrepresentable usage. */
+        public Long requested() {
+            return requested;
+        }
+    }
+
+    private record TokenUsage(Long input, Long output) {}
+
     private record Stored(State state, Map<String, LocalDate> dates, LocalDate day, Instant observedAt) {}
 
     @JsonModel
@@ -803,19 +963,9 @@ public final class RunBudgetLedger {
 
         /** Soft targets use durable observations only; a crossing receipt is always retained. */
         public boolean tokenBudgetRemaining() {
-            long input = 0;
-            long output = 0;
-            try {
-                for (final var reservation : requests.values()) {
-                    if (!limits.costBudgetDisabled() || reservation.settled()) {
-                        input = Math.addExact(input, reservation.inputTokens());
-                        output = Math.addExact(output, reservation.outputTokens());
-                    }
-                }
-            } catch (final ArithmeticException overflow) {
-                return false;
-            }
-            return input < limits.maxInputTokens() && output < limits.maxOutputTokens();
+            final var used = tokenUsage(this);
+            return !targetReached(used.input(), limits.maxInputTokens())
+                    && !targetReached(used.output(), limits.maxOutputTokens());
         }
     }
 }

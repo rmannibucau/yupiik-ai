@@ -153,7 +153,7 @@ export function SecretsPage({ navigate }: { navigate?: (page: Page) => void }) {
         </div>
       </form>
     </section>}
-    <section className="bestie-card" aria-labelledby="secret-editor-heading">
+    <section className={selection ? "bestie-management-editor" : "bestie-card"} aria-labelledby="secret-editor-heading">
       <h2 ref={editor} tabIndex={-1} id="secret-editor-heading">{selection ? `${verb} secret` : 'Secret editor'}</h2>
       {view?.actions.some(item => item.id === 'SAVE') && <button type="button" className="bestie-primary" disabled={blocked} onClick={event => select(event.currentTarget, 'SAVE')}>Add secret</button>}
       {selection ? <form aria-label="Confirm secret mutation" onSubmit={event => { event.preventDefault(); submit(); }}>

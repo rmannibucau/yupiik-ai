@@ -17,11 +17,14 @@ package io.yupiik.ai.mcp.client;
 
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.mcp.model.ResultType;
 import io.yupiik.fusion.mcp.model.ToolResponse;
+import io.yupiik.fusion.mcp.protocol.MCPProtocol;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
@@ -52,6 +55,7 @@ import java.util.concurrent.locks.ReentrantLock;
 abstract class RemoteMcpClient implements McpClient {
     // Bound each buffered response, not the lifetime of a persistent SSE connection.
     protected static final int MAX_RESPONSE_SIZE = 16 * 1024 * 1024;
+    protected static final Map<String, String> CLIENT_INFO = Map.of("name", "yca", "version", "1.0.0");
     private static final int MAX_PAGES = 1_000;
     private static final int MAX_TOOLS = 100_000;
     protected final String name;
@@ -62,6 +66,7 @@ abstract class RemoteMcpClient implements McpClient {
     protected volatile String sessionId;
     protected volatile String protocolVersion;
     private final String apiKey;
+    private final McpOAuth oauth;
     private final List<String> headers;
     private final long timeoutSeconds;
     private final AtomicLong ids = new AtomicLong();
@@ -77,6 +82,18 @@ abstract class RemoteMcpClient implements McpClient {
             final long timeoutSeconds,
             final JsonMapper mapper,
             final ExtendedHttpClient client) {
+        this(name, url, apiKey, headers, timeoutSeconds, mapper, client, null);
+    }
+
+    protected RemoteMcpClient(
+            final String name,
+            final String url,
+            final String apiKey,
+            final List<String> headers,
+            final long timeoutSeconds,
+            final JsonMapper mapper,
+            final ExtendedHttpClient client,
+            final McpOAuth oauth) {
         this.name = name;
         this.uri = parseUri(url);
         if (!("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
@@ -87,6 +104,21 @@ abstract class RemoteMcpClient implements McpClient {
         }
         this.apiKey = apiKey;
         this.headers = headers == null ? List.of() : List.copyOf(headers);
+        this.oauth = oauth;
+        if (oauth != null
+                && (!uri.equals(oauth.server())
+                        || client.followRedirects() != HttpClient.Redirect.NEVER
+                        || (apiKey != null && !apiKey.isBlank())
+                        || this.headers.stream().anyMatch(header -> {
+                            final int split = header.indexOf('=');
+                            return split > 0
+                                    && "authorization"
+                                            .equalsIgnoreCase(
+                                                    header.substring(0, split).strip());
+                        }))) {
+            throw new IllegalArgumentException(
+                    "OAuth requires a matching MCP URL, no static Authorization and no redirects");
+        }
         this.timeoutSeconds = timeoutSeconds;
         this.mapper = mapper;
         this.client = client;
@@ -111,13 +143,24 @@ abstract class RemoteMcpClient implements McpClient {
     private void initialize(final Operation op) throws IOException, InterruptedException {
         lock.lockInterruptibly();
         try {
-            initializeLocked(op);
+            if (!isStateless() && !discoverStateless(op)) {
+                initializeLegacyLocked(op);
+            }
         } finally {
             lock.unlock();
         }
     }
 
-    private void initializeLocked(final Operation op) throws IOException, InterruptedException {
+    protected boolean discoverStateless(final Operation op) throws IOException, InterruptedException {
+        return false;
+    }
+
+    protected final boolean isStateless() {
+        final var version = protocolVersion;
+        return version != null && MCPProtocol.STATELESS_VERSIONS.contains(version);
+    }
+
+    private void initializeLegacyLocked(final Operation op) throws IOException, InterruptedException {
         sessionId = null;
         protocolVersion = null;
         IOException last = null;
@@ -127,13 +170,7 @@ abstract class RemoteMcpClient implements McpClient {
                 result = request(
                         op,
                         "initialize",
-                        Map.of(
-                                "protocolVersion",
-                                candidate,
-                                "capabilities",
-                                Map.of(),
-                                "clientInfo",
-                                Map.of("name", "yca", "version", "1.0.0")));
+                        Map.of("protocolVersion", candidate, "capabilities", Map.of(), "clientInfo", CLIENT_INFO));
             } catch (final McpHttpException e) {
                 // Only a protocol rejection is a reason to try an older version, not auth/rate limiting.
                 if (e.statusCode() != 400) {
@@ -182,6 +219,7 @@ abstract class RemoteMcpClient implements McpClient {
         String cursor = null;
         for (int page = 0; page < MAX_PAGES; page++) {
             final var result = request(op, "tools/list", cursor == null ? Map.of() : Map.of("cursor", cursor));
+            checkToolResult(result, false);
             for (final var descriptor : McpWire.tools(result)) {
                 if (tools.size() >= MAX_TOOLS) {
                     throw new IOException("MCP " + name + ": too many tools");
@@ -222,10 +260,28 @@ abstract class RemoteMcpClient implements McpClient {
                     }
                     throw e; // Never replay a potentially mutating call.
                 }
+                checkToolResult(result, true);
                 return McpWire.text(mapper, McpWire.payload(mapper, result, ToolResponse.class));
             });
         } catch (final McpFailure failure) {
             throw sanitize(failure);
+        }
+    }
+
+    private void checkToolResult(final Object result, final boolean allowToolError) throws IOException {
+        if (!isStateless()) {
+            return;
+        }
+        final var kind = result instanceof Map<?, ?> map ? map.get("resultType") : null;
+        if (ResultType.input_required.equals(kind)) {
+            throw new IOException("MCP " + name + ": tool interaction requires input; no request was replayed");
+        }
+        if (!ResultType.complete.equals(kind)
+                && !(allowToolError
+                        && ResultType.error.equals(kind)
+                        && result instanceof Map<?, ?> map
+                        && Boolean.TRUE.equals(map.get("isError")))) {
+            throw new IOException("MCP " + name + ": invalid stateless tool result type");
         }
     }
 
@@ -254,7 +310,7 @@ abstract class RemoteMcpClient implements McpClient {
         lock.lockInterruptibly();
         try {
             if (expiredSession.equals(sessionId)) {
-                initializeLocked(op);
+                initializeLegacyLocked(op);
             }
         } finally {
             lock.unlock();
@@ -264,12 +320,18 @@ abstract class RemoteMcpClient implements McpClient {
     private Object request(final Operation op, final String method, final Map<String, Object> params)
             throws IOException, InterruptedException {
         final var id = ids.incrementAndGet();
-        // MCP forbids cancelling initialization. Other requests can be cancelled best-effort.
-        op.requestId = "initialize".equals(method) ? null : id;
+        // Only legacy requests (other than initialize) use out-of-band cancellation notifications.
+        op.requestId = isStateless() || "initialize".equals(method) ? null : id;
+        op.scopeOperation = "tools/call".equals(method) ? method + ":" + params.get("name") : method;
         try {
-            return exchange(op, message(id, method, params), id, "initialize".equals(method));
+            final var result = exchange(op, message(id, method, params), id, "initialize".equals(method));
+            if (oauth != null) {
+                oauth.scopeSatisfied(op.scopeOperation);
+            }
+            return result;
         } finally {
             op.requestId = null;
+            op.scopeOperation = null;
         }
     }
 
@@ -297,24 +359,34 @@ abstract class RemoteMcpClient implements McpClient {
     }
 
     protected final HttpRequest.Builder builder(final URI target, final Operation op) throws IOException {
+        return builder(target, op, null);
+    }
+
+    protected final HttpRequest.Builder builder(final URI target, final Operation op, final String statelessVersion)
+            throws IOException {
         validateOrigin(target);
         final var builder = HttpRequest.newBuilder(target).header("accept", "application/json, text/event-stream");
         for (final var header : headers) {
             final var split = header.indexOf('=');
             if (split > 0) {
-                builder.header(
-                        header.substring(0, split).strip(),
-                        header.substring(split + 1).strip());
+                final var key = header.substring(0, split).strip();
+                if (statelessVersion == null
+                        || !(MCPProtocol.SESSION_HEADER.equalsIgnoreCase(key)
+                                || MCPProtocol.METHOD_HEADER.equalsIgnoreCase(key)
+                                || MCPProtocol.NAME_HEADER.equalsIgnoreCase(key))) {
+                    builder.header(key, header.substring(split + 1).strip());
+                }
             }
         }
         if (apiKey != null && !apiKey.isBlank()) {
             builder.setHeader("authorization", "Bearer " + apiKey);
         }
-        if (sessionId != null) {
-            builder.setHeader("Mcp-Session-Id", sessionId);
+        if (statelessVersion == null && sessionId != null) {
+            builder.setHeader(MCPProtocol.SESSION_HEADER, sessionId);
         }
-        if (protocolVersion != null) {
-            builder.setHeader("MCP-Protocol-Version", protocolVersion);
+        final var version = statelessVersion == null ? protocolVersion : statelessVersion;
+        if (version != null) {
+            builder.setHeader(MCPProtocol.PROTOCOL_VERSION_HEADER, version);
         }
         if (op.deadline != Long.MAX_VALUE) {
             builder.timeout(Duration.ofNanos(op.remaining()));
@@ -339,6 +411,53 @@ abstract class RemoteMcpClient implements McpClient {
 
     protected final HttpResponse<InputStream> send(final Operation op, final HttpRequest request)
             throws IOException, InterruptedException {
+        return send(op, request, false);
+    }
+
+    protected final HttpResponse<InputStream> send(
+            final Operation op, final HttpRequest request, final boolean retryAuth)
+            throws IOException, InterruptedException {
+        if (oauth == null) {
+            return sendOnce(op, request);
+        }
+        op.check();
+        final var token = oauth.accessToken();
+        try {
+            return sendOnce(op, authenticated(op, request, token));
+        } catch (final McpHttpException failure) {
+            if (failure.statusCode() != 401) {
+                throw failure;
+            }
+            oauth.rejected(token);
+            if (!retryAuth) {
+                throw failure; // Refresh for the next operation, never replay a potentially mutating request.
+            }
+        }
+        final var fresh = oauth.accessToken();
+        try {
+            return sendOnce(op, authenticated(op, request, fresh));
+        } catch (final McpHttpException failure) {
+            if (failure.statusCode() == 401) {
+                oauth.rejected(fresh);
+            }
+            throw failure;
+        }
+    }
+
+    private HttpRequest authenticated(final Operation op, final HttpRequest request, final String token)
+            throws IOException {
+        validateOrigin(request.uri());
+        op.oauthToken = token;
+        final var builder = HttpRequest.newBuilder(request, (key, value) -> !"authorization".equalsIgnoreCase(key))
+                .header("Authorization", "Bearer " + token);
+        if (op.deadline != Long.MAX_VALUE) {
+            builder.timeout(Duration.ofNanos(op.remaining()));
+        }
+        return builder.build();
+    }
+
+    private HttpResponse<InputStream> sendOnce(final Operation op, final HttpRequest request)
+            throws IOException, InterruptedException {
         op.check();
         final HttpResponse<InputStream> response;
         try {
@@ -354,6 +473,13 @@ abstract class RemoteMcpClient implements McpClient {
             // Servers may echo URLs, headers, or bodies, including arbitrary secrets. Keep
             // status/retry semantics, but do not surface or drain an untrusted error body.
             op.release(response.body());
+            if (oauth != null
+                    && response.statusCode() == 403
+                    && op.scopeOperation != null
+                    && oauth.insufficientScope(
+                            op.scopeOperation, response.headers().allValues("WWW-Authenticate"))) {
+                throw new IOException("MCP OAuth requires additional scope; sign in again before retrying");
+            }
             throw new McpHttpException(
                     name,
                     response.statusCode(),
@@ -377,6 +503,7 @@ abstract class RemoteMcpClient implements McpClient {
         if (message.containsKey("error")) {
             final var error = (Map<?, ?>) message.get("error");
             throw new RpcException(
+                    ((Number) error.get("code")).intValue(),
                     "MCP request returned an error",
                     "JSON-RPC error " + error.get("code") + ": " + error.get("message"));
         }
@@ -435,7 +562,11 @@ abstract class RemoteMcpClient implements McpClient {
                     if (closed.get()) {
                         throw new IOException("MCP " + name + " is closed");
                     }
-                    return work.run(op);
+                    try {
+                        return work.run(op);
+                    } catch (final McpFailure failure) {
+                        throw op.oauthToken == null ? failure : failure.sanitized(op.oauthToken, List.of(), null);
+                    }
                 },
                 true);
     }
@@ -609,6 +740,8 @@ abstract class RemoteMcpClient implements McpClient {
     }
 
     protected static final class Operation implements AutoCloseable {
+        private String oauthToken;
+        private String scopeOperation;
         private final long deadline;
         private final Set<InputStream> streams = ConcurrentHashMap.newKeySet();
         private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -671,9 +804,12 @@ abstract class RemoteMcpClient implements McpClient {
         }
     }
 
-    private static final class RpcException extends McpFailure {
-        private RpcException(final String message, final String detail) {
+    protected static final class RpcException extends McpFailure {
+        final int code;
+
+        private RpcException(final int code, final String message, final String detail) {
             super(message, detail);
+            this.code = code;
         }
     }
 }

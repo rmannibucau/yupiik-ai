@@ -160,7 +160,8 @@ class BoundAccessCoherentReadTest {
     }
 
     @Test
-    void unknownSelectedRecordSchemaAndUnselectedCorruptionFailClosed(@TempDir final Path directory) throws Exception {
+    void unknownSelectedRecordSchemaFailsClosedDespiteIgnoringDormantContent(@TempDir final Path directory)
+            throws Exception {
         try (final var fixture = new Fixture(directory)) {
             final var pin = fixture.pin(Set.of(fixture.remember("Prefer focused tests.")));
             try (final var adapter = fixture.adapter()) {
@@ -171,9 +172,8 @@ class BoundAccessCoherentReadTest {
                         .resolve("journal/blobs")
                         .resolve(unrelated.digests().getFirst());
                 Files.write(blob, new byte[] {2});
-                assertThrows(BestieJournal.JournalException.class, access::checkActive);
-                Files.write(blob, new byte[] {1});
                 access.checkActive();
+                assertThrows(BestieJournal.JournalException.class, fixture.journal::verifyIntegrity);
                 fixture.journal.commit(
                         "unknown",
                         fixture.records.revision(),

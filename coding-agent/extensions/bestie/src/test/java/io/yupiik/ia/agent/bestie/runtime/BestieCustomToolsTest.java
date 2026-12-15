@@ -11,19 +11,28 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
+import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.worker.WorkerCustomToolProtocol;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.sandbox.SandboxCredentialGrant;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolCatalog;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolExecutor;
 import java.io.StringReader;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -174,6 +183,157 @@ class BestieCustomToolsTest {
                     () -> {});
             assertEquals("INPUT_LIMIT", result.code());
             assertNull(result.output());
+        }
+    }
+
+    @Test
+    void exactCommandHasNoInputOrWorkerCredentialAndReturnsOnlyAfterDrain() throws Exception {
+        Assumptions.assumeTrue("Linux".equals(System.getProperty("os.name")));
+        final var root = directory.toRealPath();
+        final var workspace = Files.createDirectory(root.resolve("workspace"));
+        final var taskDirectory = Files.createDirectory(root.resolve("task"));
+        final var binary = Files.writeString(workspace.resolve("reader"), """
+                #!/bin/sh
+                test "$READER_TOKEN" = synthetic-fixture || exit 11
+                test "${CUSTOM_TOOL_INPUT+x}" != x || exit 12
+                test "$PWD" = '%s' || exit 13
+                if (echo unsafe > workspace-write) 2>/dev/null; then exit 14; fi
+                printf '%%s' '{"success":true,"result":"Read only"}'
+                """.formatted(workspace));
+        assertTrue(binary.toFile().setExecutable(true, true));
+        try (final var support = new ArtifactTestSupport(root)) {
+            final var mapper = support.mapper();
+            final var json = RUNTIME.replace("{\"tools\"", "{\"mode\":\"BUILD\",\"tools\"")
+                    .replace("/private/controller-only-reader", binary.toString())
+                    .replace("\"set\":{\"API_KEY\":\"private-environment-value\"}", "\"set\":{}")
+                    .replace(
+                            "\"trustedIntegrations\"", """
+                            "helper":{"executable":""},"macOs":{"experimental":false},
+                            "environment":{"inherit":[],"set":{}},"unix":{"socketBridges":[]},
+                            "network":{"allowedDomains":[]},
+                            "filesystem":{"allowRead":["%s"],"allowWrite":["%s"],"denyRead":[],"denyWrite":[]},
+                            """.formatted(workspace, workspace) + "\"trustedIntegrations\"");
+            final var runtime = mapper.fromString(CodingAgentConfiguration.class, json);
+            final var live = resolved(mapper, json, "{\"customTools\":{\"enabled\":true}}");
+            final var reference = new BestieWorkerCredentials.Reference(
+                    "v1",
+                    "bestie.workerSecrets.reader",
+                    "READER_TOKEN",
+                    "local-trust",
+                    true,
+                    true,
+                    List.of("$p/m"),
+                    List.of(binary.toString(), "--private-argument"));
+            final var current = new AtomicReference<>(Map.of("reader", reference));
+            final var reads = new AtomicInteger();
+            final var creds = new BestieWorkerCredentials(
+                    current::get,
+                    () -> Map.of("strict", Set.of("reader")),
+                    key -> {
+                        reads.incrementAndGet();
+                        return Optional.of("synthetic-fixture");
+                    },
+                    value -> {},
+                    () -> {
+                        throw new AssertionError("No vault access");
+                    },
+                    mapper);
+            final var scratch = root.resolve("scopes");
+            final var service = new BestieCustomTools(
+                    () -> live,
+                    runtime,
+                    new CustomToolCatalog(runtime, mapper, new CustomToolExecutor(mapper, null)),
+                    mapper,
+                    UnaryOperator.identity(),
+                    creds,
+                    new BestieScratch(
+                            new BestieConfiguration(BestieExecutionConfiguration.scratchOnly(scratch.toString()))));
+            final var task = mapper.fromString(TaskDefinition.class, """
+                    {"mode":"BUILD","modelRef":"$p/m","executionPolicy":"strict",
+                     "restrictions":{"tools":["mail"],"credentials":["reader"]}}
+                    """);
+            final var pin = new WorkerSessionPin(
+                    "p",
+                    "m",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    taskDirectory.toString(),
+                    workspace.toString(),
+                    runtime.sandbox(),
+                    List.of(),
+                    List.of(),
+                    List.of("mail"),
+                    0,
+                    0,
+                    false);
+            final var selection = service.select(task);
+            final var grants = creds.select(List.of("reader"), Set.of("reader"), "$p/m");
+            assertThrows(
+                    SecurityException.class,
+                    () -> service.selectCommand(
+                            task,
+                            pin,
+                            selection,
+                            List.of(new SandboxCredentialGrant(
+                                    "reader", "v1", "0".repeat(64), "READER_TOKEN", List.of(binary.toString())))));
+            assertThrows(
+                    SecurityException.class,
+                    () -> service.selectCommand(
+                            task,
+                            pin,
+                            new BestieCustomTools.Selection(
+                                    List.of(
+                                            selection.descriptors().getFirst(),
+                                            selection.descriptors().getFirst()),
+                                    selection.configurationRevision()),
+                            grants));
+            final var command = service.selectCommand(task, pin, selection, grants);
+            final var spec = mapper.fromString(
+                    RunSpec.class,
+                    mapper.toString(Map.of(
+                            "task",
+                            task,
+                            "inputs",
+                            Map.of(),
+                            "claims",
+                            List.of(),
+                            "pins",
+                            Map.of(
+                                    WorkerSessionPin.KEY, mapper.toString(pin),
+                                    BestieCustomTools.PIN, mapper.toString(selection),
+                                    BestieCustomTools.COMMAND_PIN, mapper.toString(command)))));
+            assertTrue(pin.credentials().isEmpty());
+            assertFalse(pin.tools().contains("bash"));
+            final var revision = selection.descriptors().getFirst().revision();
+            assertEquals(
+                    "INPUT_LIMIT",
+                    service.invoke(
+                                    spec,
+                                    new WorkerCustomToolProtocol.Invocation(
+                                            "extra", "mail", revision, Map.of("extra", "denied")),
+                                    () -> {})
+                            .code());
+            assertEquals(0, reads.get());
+
+            Assumptions.assumeTrue(Files.isExecutable(Path.of("/usr/bin/bwrap")));
+            final var probe =
+                    new ProcessBuilder("/usr/bin/bwrap", "--unshare-all", "--ro-bind", "/", "/", "/bin/true").start();
+            Assumptions.assumeTrue(probe.waitFor() == 0, "Linux user namespaces unavailable");
+            final var invocation = new WorkerCustomToolProtocol.Invocation("exact", "mail", revision, Map.of());
+            final var result = service.invoke(spec, invocation, () -> {});
+            assertTrue(result.success(), () -> "Unexpected result: " + result.code() + " / " + result.exitCode());
+            assertEquals("Read only", result.output());
+            assertEquals("exact", result.invocationId());
+            assertFalse(Files.exists(workspace.resolve("workspace-write")));
+            try (final var scopes = Files.list(scratch)) {
+                assertEquals(0, scopes.count(), "Private scratch and launch control must be drained");
+            }
+            current.set(Map.of());
+            assertEquals("REVOKED", service.invoke(spec, invocation, () -> {}).code());
+            assertEquals(1, reads.get());
         }
     }
 

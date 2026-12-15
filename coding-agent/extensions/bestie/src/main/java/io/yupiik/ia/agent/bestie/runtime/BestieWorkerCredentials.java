@@ -255,7 +255,8 @@ public final class BestieWorkerCredentials {
                     : mapper.toString(List.of(reference, vaultRevision));
             final var fingerprint = HexFormat.of()
                     .formatHex(MessageDigest.getInstance("SHA-256").digest(metadata.getBytes(StandardCharsets.UTF_8)));
-            return new SandboxCredentialGrant(id, reference.revision(), fingerprint, reference.environment());
+            return new SandboxCredentialGrant(
+                    id, reference.revision(), fingerprint, reference.environment(), reference.exactArgv());
         } catch (final NoSuchAlgorithmException impossible) {
             throw new IllegalStateException(impossible);
         }
@@ -334,9 +335,34 @@ public final class BestieWorkerCredentials {
             boolean allowOutputDisclosure,
 
             @Property(documentation = "Exact model references allowed on worker runs using this credential.")
-            List<String> allowedModelRefs) {
+            List<String> allowedModelRefs,
+
+            @Property(
+                    documentation =
+                            "Optional exact argument vector for a direct, shell-free launch in a read-only task workspace.")
+            List<String> exactArgv) {
+        public Reference(
+                final String revision,
+                final String configurationKey,
+                final String environment,
+                final String trustMode,
+                final boolean enabled,
+                final boolean allowOutputDisclosure,
+                final List<String> allowedModelRefs) {
+            this(
+                    revision,
+                    configurationKey,
+                    environment,
+                    trustMode,
+                    enabled,
+                    allowOutputDisclosure,
+                    allowedModelRefs,
+                    null);
+        }
+
         public Reference {
             allowedModelRefs = allowedModelRefs == null ? List.of() : List.copyOf(allowedModelRefs);
+            exactArgv = SandboxCredentialGrant.validateExactArgv(exactArgv);
         }
     }
 }

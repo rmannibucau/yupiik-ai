@@ -47,6 +47,8 @@ public class SubagentRegistry implements AutoCloseable {
     private final ProviderManager providerManager;
     private final Map<String, SubagentState> subagents = new ConcurrentHashMap<>();
     private final ReentrantLock admissionLock = new ReentrantLock();
+    private final java.util.concurrent.locks.Condition completion = admissionLock.newCondition();
+    private long completionVersion;
     private boolean closed;
     private long completedSequence;
     private final Map<String, ConversationTranscript> subagentTranscripts = new ConcurrentHashMap<>();
@@ -327,9 +329,14 @@ public class SubagentRegistry implements AutoCloseable {
         admissionLock.lock();
         try {
             final var state = subagents.get(id);
-            if (state == null || state.invocation() != invocation || state.isDone() || state.terminalPending) {
+            if (state == null
+                    || state.invocation() != invocation
+                    || state.isDone()
+                    || state.terminalPending
+                    || (state.isCancelled() && state.workers > 0)) {
                 return false;
             }
+
             final var resumable = result.budgetExhausted()
                     && !state.isCancelled()
                     && state.resume != null
@@ -346,6 +353,37 @@ public class SubagentRegistry implements AutoCloseable {
         }
     }
 
+    /** Keep a cancelled invocation active until the runner has unwound its tools and resources. */
+    // Lifecycle methods used by other beans must delegate through the Fusion scope proxy.
+    public boolean beginWork(final SubagentState state, final long invocation) {
+        admissionLock.lock();
+        try {
+            if (closed
+                    || subagents.get(state.id()) != state
+                    || state.invocation() != invocation
+                    || state.isDone()
+                    || state.isCancelled()
+                    || state.terminalPending) {
+                return false;
+            }
+            state.workers++;
+            return true;
+        } finally {
+            unlockAdmission();
+        }
+    }
+
+    public void endWork(final SubagentState state) {
+        admissionLock.lock();
+        try {
+            if (--state.workers == 0 && state.isCancelled() && !state.terminalPending) {
+                finishAfterCleanup(state, null);
+            }
+        } finally {
+            unlockAdmission();
+        }
+    }
+
     private void publishCompletion(final SubagentState state, final SubagentResult result) {
         state.completeLocal(result);
         rememberDelivery(state);
@@ -353,6 +391,7 @@ public class SubagentRegistry implements AutoCloseable {
         release(state);
         completedResults.put(state.id(), new CompletedResult(state.parentSessionId(), result));
         cleanup();
+        signalCompletion();
     }
 
     /** Claim termination under admission, but close retained resources before publishing any terminal outcome. */
@@ -375,10 +414,41 @@ public class SubagentRegistry implements AutoCloseable {
                     publishCompletion(state, result);
                 }
                 state.terminalPending = false;
+                signalCompletion();
             } finally {
                 unlockAdmission();
             }
         });
+    }
+
+    private void signalCompletion() {
+        completionVersion++;
+        completion.signalAll();
+    }
+
+    public long completionVersion() {
+        admissionLock.lock();
+        try {
+            return completionVersion;
+        } finally {
+            unlockAdmission();
+        }
+    }
+
+    public void awaitCompletion(final long version, final boolean checkCancellation) throws InterruptedException {
+        admissionLock.lockInterruptibly();
+        try {
+            if (!closed && completionVersion == version) {
+                if (checkCancellation) {
+                    // Some callers supply only a boolean probe, with no interrupt on cancellation.
+                    completion.await(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else {
+                    completion.await();
+                }
+            }
+        } finally {
+            unlockAdmission();
+        }
     }
 
     private int maxContinues() {
@@ -539,6 +609,7 @@ public class SubagentRegistry implements AutoCloseable {
                 cancelState(state);
             }
             subagents.clear();
+            signalCompletion();
             completedResults.clear();
             resultDeliveries.clear();
             subagentTranscripts.clear();
@@ -578,7 +649,7 @@ public class SubagentRegistry implements AutoCloseable {
             return false;
         }
         cancelByParentSession(state.childSessionId());
-        if (!state.terminalPending) {
+        if (!state.terminalPending && state.workers == 0) {
             finishAfterCleanup(state, null);
         }
         return changed;
@@ -770,9 +841,15 @@ public class SubagentRegistry implements AutoCloseable {
         if (parentSessionId == null || parentSessionId.isBlank()) {
             return List.of();
         }
-        return subagents.values().stream()
-                .filter(state -> parentSessionId.equals(state.parentSessionId()) && !state.isDone())
-                .toList();
+        admissionLock.lock();
+        try {
+            return subagents.values().stream()
+                    .filter(state -> parentSessionId.equals(state.parentSessionId())
+                            && (!state.isDone() || state.terminalPending))
+                    .toList();
+        } finally {
+            unlockAdmission();
+        }
     }
 
     public Optional<SubagentState> get(final String subagentId) {
@@ -888,6 +965,7 @@ public class SubagentRegistry implements AutoCloseable {
         private Runnable resume;
         private Runnable close;
         private boolean terminalPending;
+        private int workers;
 
         public SubagentState(final String id, final String parentSessionId, final String task, final long startedAt) {
             this(id, new AgentRunSpec(parentSessionId, task, null, null, null, null, null, null), startedAt);

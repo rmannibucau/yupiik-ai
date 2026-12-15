@@ -33,6 +33,15 @@ java -Dyca.bestie.home=/absolute/private/bestie-home \
 
 The ordinary inherited configuration remains an input, so inspect the reported origins as well as the redacted effective settings.
 A model-free configuration read does not prove that the configured endpoint, authentication, tokenizer, billing, sandbox route or native worker will work.
+
+Run `bestie config validate` after configuring a provider and saving tasks, with the same Bestie home, base configuration and overrides used to start Bestie.
+It checks the configuration already loaded for that invocation, including the default model, saved task routes and existing task scratch permissions, without making provider requests or starting tasks.
+It exits nonzero on errors, and a pass does not verify provider authentication, connectivity, or whether previously blocked runs can be retried.
+
+Bestie creates new task scratch directories under `$YCA_BESTIE_HOME/tasks` with mode `0700`.
+For an existing installation, verify the home, task root, and affected task directory are real directories owned by the account running Bestie, with no symlink in the path.
+If the validator reports unsafe permissions, restore mode `0700` on the reported directory only, for example `chmod 0700 -- "$YCA_BESTIE_HOME/tasks/my-task"`, and validate again.
+Do not recursively change permissions or apply this command to a symlink.
 `config export` is different from a redacted inspection: it exports the editable owner overlay and can contain literal overlay secrets, so keep its output private.
 For cooperating writers, preserve the presented revision through `config import`; do not substitute a newly observed revision automatically after a conflict.
 Arbitrary external editors retain the documented check-to-replace race.
@@ -41,6 +50,51 @@ The wizard suggests current values or examples, shows only the proposed settings
 It edits only the revision-checked Bestie overlay, never the inherited base, and does not grant consent, contact a provider, or restart a service.
 Review setup in the wizard supports cost-budget opt-out with existing learning sources and disclosure policies; use the configuration schema for priced learning policies.
 Provider concurrency is not changed, and provider token caps are requested only if needed for learning admission.
+
+== Configure provider access
+
+Bestie can inherit provider definitions from your YCA base configuration, but it uses its own storage directory for provider login state.
+Signing in to a provider in your ordinary YCA profile does not sign in the Bestie daemon.
+
+=== Sign in to Codex for Bestie
+
+Run the Bestie login command as the profile owner from a terminal.
+Use the same Bestie home, inherited base file, and scratch root as the runtime you want to sign in, and replace `codex-yupiik` with the exact ID of a Codex provider in that profile's merged configuration.
+The command uses browser authorization only; it does not start the Bestie service or send a model request.
+
+[source,shell]
+----
+export YCA_BESTIE_HOME=/absolute/private/bestie-home
+export YCA_CONFIGURATION_JSON=/absolute/private/bestie-base.json
+export YCA_BESTIE_EXECUTION_TEMPROOT=/absolute/private/bestie-scratch
+
+/absolute/path/to/bestie bestie codex login --provider codex-yupiik
+----
+
+The first `bestie` is the native executable; the second is the CLI namespace.
+If you use the launcher function in xref:service-lifecycle.adoc#_choose_a_launcher[the service guide], run `bestie codex login --provider codex-yupiik` because the function already supplies the namespace.
+Open the printed authorization URL privately and wait for the command to exit successfully.
+Verify the login landed in the intended profile without displaying the credentials:
+
+[source,shell]
+----
+test -s "$YCA_BESTIE_HOME/providers/codex-yupiik/codex.auth.json"
+----
+
+If the file is absent, check the selected profile and provider ID before submitting a task.
+Do not copy the OAuth file from your ordinary profile or paste its contents into Bestie configuration.
+Daemon and worker invocations still cannot start interactive Codex login; a saved login neither qualifies the route for background execution nor authorizes spending.
+
+.Legacy fallback for an older Bestie binary
+Use the separate YCA executable only if the same Codex provider ID is already configured in the inherited base file; YCA does not read the Bestie overlay.
+Select the Bestie storage directory explicitly with `--storageHome`, then verify the same profile-specific file as above.
+
+[source,shell]
+----
+yca acp --login true --provider codex-yupiik \
+    --storageHome "$YCA_BESTIE_HOME" \
+    --configuration-json "$YCA_CONFIGURATION_JSON"
+----
 
 == Configure foreground sessions without inferred learning
 
@@ -91,6 +145,37 @@ This is not a purge or an offline mode: foreground turns still require their own
 To make new chats eligible for inferred learning, enable learning, choose `review` or `automatic` publication, and configure `bestie.learning.sources.foreground` with the actual Bestie session-store path, the eligible canonical project paths, the same data policy, and no session IDs.
 That source is not a bulk historical import and does not authorize a learning batch by itself.
 Older configurations without `bestie.foreground` retain their existing source-bound admission rules until migrated.
+
+== Configure management chat
+
+Management chat has separate settings under `bestie.management.chat` in the trusted Bestie configuration.
+
+[source,json]
+----
+{
+  "bestie": {
+    "management": {
+      "chat": {
+        "enabled": "AUTO", <1>
+        "modelRef": "$local/team/Model:Tag" <2>
+      }
+    }
+  }
+}
+----
+<1> Omit `enabled` or use `"AUTO"` to limit chat to authenticated administrators.
+Use the JSON boolean `true` to allow any authenticated Bestie user to chat, subject to server-side permissions for each tool, or `false` to disable chat.
+<2> Use an exact `$provider/model` reference, preserving case.
+In this example, the provider ID is `local` and the model ID is `team/Model:Tag`.
+Chat is unavailable without an explicit reference; Bestie does not fall back to a default provider or model.
+
+Choose a model that supports function calling and is approved to receive your chat messages and Bestie metadata.
+Open *Chat* in the daemon's account-based Bestie web app, with report HTTP and its management UI enabled, then select *Management*.
+Viewer accounts can ask about published reports only; administrators can also inspect task, run, automation, activity and inbox metadata.
+The provider receives the conversation and selected metadata, not report bodies, command inputs, credentials, or verified report URLs.
+Run states are last recorded, not a live health check, and report links are available only while Bestie can verify a ready viewer.
+Chat can propose cancellation, pausing an automation, or acknowledging an inbox item; the user must confirm the specific action in the UI.
+Starting or resuming tasks and changing other management settings remain dedicated operations outside chat.
 
 == Keep the authorities separate
 

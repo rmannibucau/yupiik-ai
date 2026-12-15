@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 export default defineConfig({
   plugins: [pluginReact()],
-  source: { entry: { index: './src/index.tsx', viewer: './src/viewer.tsx' } },
+  source: { entry: { index: './src/index.tsx' } },
   resolve: { alias: {
     '@shared': fileURLToPath(new URL('../../../../../web/src/main/frontend/src', import.meta.url)),
     ...Object.fromEntries(['react', 'react-dom', '@assistant-ui/react', '@assistant-ui/react-markdown', '@assistant-ui/react-syntax-highlighter']

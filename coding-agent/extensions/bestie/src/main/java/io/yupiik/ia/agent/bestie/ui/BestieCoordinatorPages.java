@@ -93,20 +93,29 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
             @Override
             public CompletionStage<BestieManagement.View> read(
                     final BestieManagement.Owner owner, final String target) {
-                final var snapshot = coordinator.snapshot();
+                return runs(coordinator.recentRuns(target, 1000));
+            }
+
+            @Override
+            public CompletionStage<BestieManagement.View> latestRunForTask(
+                    final BestieManagement.Owner owner, final String taskId) {
+                return runs(coordinator.latestRunForTask(taskId));
+            }
+
+            private CompletionStage<BestieManagement.View> runs(
+                    final io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Observation snapshot) {
                 final var rows = snapshot.runs().stream()
-                        .filter(run -> target.isEmpty() || target.equals(run.id()))
-                        .limit(1000)
                         .map(run -> new BestieManagement.Row(
                                 run.id(),
                                 Long.toString(run.generation()),
                                 run.taskId() == null ? run.id() : run.taskId(),
-                                data(run),
+                                BestieServicePages.withFailure(data(run), run.failure()),
                                 switch (run.status()) {
                                     case WAITING, BLOCKED ->
                                         List.of(BestieManagement.Action.CANCEL, BestieManagement.Action.RESUME);
                                     case QUEUED, PREPARING, RUNNING, FINISHING ->
                                         List.of(BestieManagement.Action.CANCEL);
+                                    case RECONCILIATION_REQUIRED -> List.of(BestieManagement.Action.RECONCILE);
                                     default -> List.of();
                                 }))
                         .toList();
@@ -114,8 +123,7 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                         "runs",
                         Long.toString(snapshot.revision()),
                         "observed",
-                        "Committed coordinator observations; not proof of process termination. Reconciliation is"
-                                + " unavailable: no explicit evidence-qualified management API is connected.",
+                        "Reconcile run checks the exact attempt against controller evidence. It never retries the run.",
                         rows,
                         List.of()));
             }
@@ -129,6 +137,16 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                 final var generation = Long.parseLong(command.targetRevision());
                 if (generation < 0) {
                     throw new IllegalArgumentException("Invalid run generation");
+                }
+                if (command.action() == BestieManagement.Action.RECONCILE) {
+                    final var recovery = coordinator.recoverFailedRun(command.target(), generation, true);
+                    final var released = "released".equals(recovery.status());
+                    return completedFuture(new BestieManagement.Result(
+                            released ? "recorded" : "held",
+                            released
+                                    ? "Run closed as failed; claims released without replay."
+                                    : "Claims retained: " + String.join(", ", recovery.blockers()),
+                            Map.of("generation", recovery.generation(), "blockers", recovery.blockers())));
                 }
                 final var run =
                         switch (command.action()) {

@@ -74,6 +74,55 @@ class TaskSandboxTest {
     }
 
     @Test
+    void ownerComposedTaskAllowsExternalReadOnlyRootsAndKeepsWorkspaceAndScratch() throws Exception {
+        final var external = Files.createDirectory(root.resolve("external"));
+        final var scratch = Files.createTempDirectory(
+                scratchRoot,
+                "composed-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var task = new TaskSandboxPolicy(
+                "composed",
+                AgentMode.BUILD,
+                taskDirectory,
+                workspace,
+                scratch,
+                Set.of("read"),
+                List.of(new SandboxFilesystemConfiguration(
+                        null, null, List.of(external.resolve("denied").toString()), List.of())),
+                List.of(),
+                false,
+                List.of(),
+                SandboxCredentialResolver.DENY,
+                null,
+                taskDirectory);
+        final var resolver = new SandboxPolicyResolver();
+        final var fs = resolver.resolve(configWithReadRoot(external), task).filesystem();
+        final var paths = new SandboxPaths(
+                fs.allowRead(), fs.allowWrite(), fs.denyRead(), fs.denyWrite(), taskDirectory, workspace, scratch);
+        assertTrue(paths.allowed(external, false));
+        assertFalse(paths.allowed(external, true));
+        assertFalse(paths.allowed(external.resolve("denied"), false));
+        assertTrue(paths.allowed(workspace, true));
+        assertTrue(paths.allowed(scratch, true));
+        assertFalse(paths.allowed(taskDirectory, false));
+        assertFalse(paths.allowed(workspace.resolve(".git"), true));
+        assertThrows(IllegalArgumentException.class, () -> resolver.resolve(configWithReadRoot(root), task));
+    }
+
+    private SandboxConfiguration configWithReadRoot(final Path read) {
+        final var base = config(List.of(), List.of());
+        return new SandboxConfiguration(
+                base.enabled(),
+                base.helper(),
+                new SandboxFilesystemConfiguration(List.of(read.toString()), List.of(), List.of(), List.of()),
+                base.network(),
+                base.trustedIntegrations(),
+                base.macOs(),
+                base.environment(),
+                base.unix());
+    }
+
+    @Test
     @SuppressWarnings("try") // Early close checks that unresolved resources retain scratch.
     void ownedScratchReservationsAndChildrenCleanOnlyAfterPositiveDrain() throws Exception {
         assumeTrue("Linux".equals(System.getProperty("os.name")));
@@ -694,6 +743,56 @@ class TaskSandboxTest {
             assertThrows(
                     IllegalArgumentException.class,
                     () -> new SandboxCredentialGrant("publisher", "r1", "a".repeat(64), name));
+        }
+    }
+
+    @Test
+    void exactCredentialCommandRejectsOtherLaunchesBeforeResolving() throws Exception {
+        assumeTrue("Linux".equals(System.getProperty("os.name")) && Files.isExecutable(Path.of("/usr/bin/bwrap")));
+        final var executable = workspace.resolve("collector");
+        Files.writeString(executable, "#!/bin/sh\ntest \"$GH_TOKEN\" = precise-fixture && test \"$1\" = collect\n");
+        assertTrue(executable.toFile().setExecutable(true, true));
+        final var argv = List.of(executable.toString(), "collect");
+        final var grant = new SandboxCredentialGrant("publisher", "r1", "a".repeat(64), "GH_TOKEN", argv);
+        final var lookups = new AtomicInteger();
+        final var base = policy(AgentMode.BUILD, Set.of("bash"), List.of(), false);
+        final var readOnly = new SandboxFilesystemConfiguration(null, List.of(), null, null);
+        final var policy = new TaskSandboxPolicy(
+                base.scopeId(),
+                base.mode(),
+                taskDirectory,
+                workspace,
+                base.scratch(),
+                base.tools(),
+                List.of(readOnly),
+                List.of(),
+                false,
+                List.of(grant),
+                selected -> {
+                    assertEquals(grant, selected);
+                    lookups.incrementAndGet();
+                    return "precise-fixture";
+                },
+                null);
+        try (final var sandbox = new SessionSandbox(config(List.of(), List.of()), permissions(), policy)) {
+            assertThrows(
+                    SecurityException.class,
+                    () -> sandbox.launch(new ProcessBuilder(executable.toString(), "collect", "extra")
+                            .directory(workspace.toFile())));
+            assertThrows(
+                    SecurityException.class,
+                    () -> sandbox.launch(
+                            new ProcessBuilder("/bin/sh", "-c", String.join(" ", argv)).directory(workspace.toFile())));
+            assertThrows(
+                    SecurityException.class,
+                    () -> sandbox.launch(
+                            new ProcessBuilder(argv).directory(base.scratch().toFile())));
+            assertEquals(0, lookups.get());
+            try (final var command = sandbox.launch(new ProcessBuilder(argv).directory(workspace.toFile()))) {
+                assertTrue(command.process().waitFor(10, TimeUnit.SECONDS));
+                assertEquals(0, command.process().exitValue());
+            }
+            assertEquals(1, lookups.get());
         }
     }
 

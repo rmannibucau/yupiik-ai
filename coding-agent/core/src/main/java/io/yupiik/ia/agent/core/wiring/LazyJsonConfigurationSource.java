@@ -136,7 +136,7 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 : child;
         // Project $inherit:false must not discard trusted execution or telemetry policy.
         // In particular, a repository must never enable export or redirect credentials.
-        return key -> isSandboxKey(key) || isOpenTelemetryKey(key) || isCustomToolsKey(key)
+        return key -> isSandboxKey(key) || isOpenTelemetryKey(key) || isCustomToolsKey(key) || isMcpOAuthKey(key)
                 ? (parent == null ? null : parent.get(key))
                 : ordinary.get(key);
     }
@@ -187,6 +187,11 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         return "tools.custom".equals(normalized) || normalized.startsWith("tools.custom.");
     }
 
+    private static boolean isMcpOAuthKey(final String key) {
+        final var normalized = KEY_NORMALIZER.apply(key);
+        return "mcp.oauthServers".equals(normalized) || normalized.startsWith("mcp.oauthServers.");
+    }
+
     private static void rejectProjectTrustedSettings(final Object value, final String prefix, final Path path) {
         if (value instanceof Map<?, ?> map) {
             for (final var entry : map.entrySet()) {
@@ -204,6 +209,10 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 if (isCustomToolsKey(key)) {
                     throw new IllegalArgumentException(
                             "Project configuration must not override tools.custom settings. Use trusted global configuration instead.");
+                }
+                if (isMcpOAuthKey(key)) {
+                    throw new IllegalArgumentException(
+                            "Project configuration must not define MCP OAuth servers. Use trusted global configuration instead.");
                 }
                 rejectProjectTrustedSettings(entry.getValue(), key, path);
             }

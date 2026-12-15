@@ -486,14 +486,11 @@ public final class LinuxSandbox {
             final var ownedEnvironmentFile = environmentFile;
             final var handle = new SandboxCommand(builder.start(), () -> {
                 try {
-                    proxy.close();
+                    proxy.closeAndVerify();
                 } finally {
-                    try {
-                        deleteEnvironmentFile(ownedEnvironmentFile);
-                    } finally {
-                        released.run();
-                    }
+                    deleteEnvironmentFile(ownedEnvironmentFile);
                 }
+                released.run();
             });
             handle.process().onExit().thenRun(handle::close);
             // Only the embedded JVM helper or the exact build-pinned native helper qualifies here.

@@ -15,10 +15,12 @@ import io.yupiik.fusion.http.server.api.Response;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.web.BestieAccessCapabilities;
 import io.yupiik.ia.agent.bestie.web.BestieWebSecurity;
 import java.io.ByteArrayOutputStream;
+import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
@@ -32,13 +34,16 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Install these in BestieWebSecurity, behind the shared exact Host/Origin dispatcher, never as a second listener. */
 public final class BestieManagementEndpoints {
     private static final String PREFIX = "/api/bestie/";
     private final BestieManagement management;
-    private final BestieAccessCapabilities capabilities;
+    private final BiPredicate<String, String> permits;
+    private final Consumer<String> revoke;
     private final BestieWebSecurity security;
     private final BestieManagement.Owner owner;
     private final JsonMapper mapper;
@@ -58,12 +63,23 @@ public final class BestieManagementEndpoints {
             final BestieManagement.Owner owner,
             final JsonMapper mapper,
             final Supplier<BestieConfigurationService> configuration) {
+        this(management, owner, mapper, configuration, capabilities::permits, capabilities::revoke);
+    }
+
+    public BestieManagementEndpoints(
+            final BestieManagement management,
+            final BestieManagement.Owner owner,
+            final JsonMapper mapper,
+            final Supplier<BestieConfigurationService> configuration,
+            final BiPredicate<String, String> permits,
+            final Consumer<String> revoke) {
         this.configuration = configuration;
         this.mapper = mapper;
         this.management = management;
-        this.capabilities = capabilities;
+        this.permits = permits;
+        this.revoke = revoke;
         this.owner = owner;
-        security = new BestieWebSecurity(capabilities, List.of(), mapper);
+        security = new BestieWebSecurity(null, List.of(), mapper);
     }
 
     public List<Endpoint> endpoints() {
@@ -71,7 +87,7 @@ public final class BestieManagementEndpoints {
     }
 
     private CompletionStage<Response> handle(final Request request) {
-        final var denied = security.reject(request);
+        final var denied = security.rejectManagement(request, permits);
         if (denied != null) {
             return completedFuture(denied);
         }
@@ -79,7 +95,7 @@ public final class BestieManagementEndpoints {
             return configuration(request);
         }
         // Defense in depth for direct adapter calls; Host/Origin remain the dispatcher's responsibility.
-        if (!capabilities.permits(request.header("authorization"), "manage")) {
+        if (!permits.test(request.header("authorization"), "manage")) {
             return completedFuture(error(401, "unauthorized"));
         }
         final var query = request.query();
@@ -96,11 +112,30 @@ public final class BestieManagementEndpoints {
                         .handle((view, failure) -> failure == null ? response(200, view.json()) : failure(failure));
             }
             if (path.length == 1 && path[0].equals("logout") && request.method().equals("POST")) {
-                capabilities.revoke(request.header("authorization"));
+                revoke.accept(request.header("authorization"));
                 return completedFuture(response(200, Map.of("status", "revoked")));
             }
             if (!BestieManagement.PAGES.contains(path[0])) {
                 return completedFuture(error(404, "not-found"));
+            }
+            if ("GET".equals(request.method())
+                    && (path.length == 2 && "settings".equals(path[0]) && "draft".equals(path[1])
+                            || path.length == 3
+                                    && List.of("tasks", "automations").contains(path[0])
+                                    && !path[1].isEmpty()
+                                    && "draft".equals(path[2]))) {
+                return draft(request, path[0], path.length == 3 ? path[1] : "");
+            }
+
+            if (path.length == 3
+                    && "reports".equals(path[0])
+                    && "GET".equals(request.method())
+                    && List.of("preview", "status").contains(path[2])) {
+                final var value = management.reportPreview(owner, path[1], "preview".equals(path[2]));
+                return completedFuture(
+                        permits.test(request.header("authorization"), "manage")
+                                ? response(200, value)
+                                : error(401, "unauthorized"));
             }
             if ((path.length == 1 || path.length == 2) && request.method().equals("GET")) {
                 return management
@@ -113,7 +148,7 @@ public final class BestieManagementEndpoints {
                 return body(request)
                         .thenCompose(text -> {
                             // Recheck expiry/revocation after reading a possibly delayed body.
-                            if (!capabilities.permits(request.header("authorization"), "manage")) {
+                            if (!permits.test(request.header("authorization"), "manage")) {
                                 return completedFuture(error(401, "unauthorized"));
                             }
                             final var data = parse(mapper, text);
@@ -139,7 +174,7 @@ public final class BestieManagementEndpoints {
                                     object(data.get("input")));
                             return management.mutate(owner, command).thenApply(result -> response(200, result.json()));
                         })
-                        .exceptionally(this::failure);
+                        .exceptionally(cause -> actionFailure(path[0], path[2], cause));
             }
             return completedFuture(error(405, "method-not-allowed"));
         } catch (final RuntimeException failure) {
@@ -150,7 +185,11 @@ public final class BestieManagementEndpoints {
     private CompletionStage<BestieManagement.View> taskChoices(final String pathPolicy, final String query) {
         var policy = pathPolicy;
         var agent = "";
-        for (final var part : query.split("&", 3)) {
+        var modelRef = "";
+        if (query.length() > 2048) {
+            throw new IllegalArgumentException("Invalid task choice query");
+        }
+        for (final var part : query.split("&", 4)) {
             final var parameter = part.split("=", 2);
             if (parameter.length != 2 || parameter[1].isEmpty()) {
                 throw new IllegalArgumentException("Invalid task choice query");
@@ -159,15 +198,17 @@ public final class BestieManagementEndpoints {
                 policy = parameter[1];
             } else if (parameter[0].equals("agent") && agent.isEmpty()) {
                 agent = parameter[1];
+            } else if (parameter[0].equals("modelRef") && modelRef.isEmpty()) {
+                modelRef = URLDecoder.decode(parameter[1], StandardCharsets.UTF_8);
             } else {
                 throw new IllegalArgumentException("Invalid task choice query");
             }
         }
-        return management.readTaskChoices(owner, policy, agent);
+        return management.readTaskChoices(owner, policy, agent, modelRef);
     }
 
     private CompletionStage<Response> configuration(final Request request) {
-        if (!capabilities.permits(request.header("authorization"), "configure")) {
+        if (!permits.test(request.header("authorization"), "configure")) {
             return completedFuture(error(403, "configuration-pairing-required"));
         }
         if (configuration == null) {
@@ -191,7 +232,7 @@ public final class BestieManagementEndpoints {
         }
         return body(request)
                 .thenApply(text -> {
-                    if (!capabilities.permits(request.header("authorization"), "configure")) {
+                    if (!permits.test(request.header("authorization"), "configure")) {
                         return error(403, "configuration-pairing-required");
                     }
                     final var data = parse(mapper, text);
@@ -238,6 +279,43 @@ public final class BestieManagementEndpoints {
                 .exceptionally(this::configurationFailure);
     }
 
+    private CompletionStage<Response> draft(final Request request, final String page, final String target) {
+        if (configuration == null) {
+            return completedFuture(error(503, "configuration-unavailable"));
+        }
+        return management
+                .read(owner, page, target)
+                .thenApply(view -> {
+                    final var targetRevision = target.isEmpty()
+                            ? (view.actions().contains(BestieManagement.Action.SAVE) ? view.revision() : null)
+                            : view.rows().stream()
+                                    .filter(row -> row.id().equals(target)
+                                            && row.actions().contains(BestieManagement.Action.SAVE))
+                                    .findFirst()
+                                    .map(BestieManagement.Row::revision)
+                                    .orElse(null);
+                    if (!"available".equals(view.status()) || targetRevision == null) {
+                        return error(404, "draft-not-available");
+                    }
+                    if (!permits.test(request.header("authorization"), "manage")) {
+                        return error(401, "unauthorized");
+                    }
+                    final var input = configuration.get().managementDraft(view.revision(), page, target);
+                    return permits.test(request.header("authorization"), "manage")
+                            ? response(
+                                    200,
+                                    Map.of(
+                                            "revision",
+                                            view.revision(),
+                                            "targetRevision",
+                                            targetRevision,
+                                            "input",
+                                            input))
+                            : error(401, "unauthorized");
+                })
+                .exceptionally(this::configurationFailure);
+    }
+
     private Response configurationFailure(final Throwable cause) {
         final var failure = cause instanceof CompletionException && cause.getCause() != null ? cause.getCause() : cause;
         if (failure instanceof IllegalStateException
@@ -262,7 +340,7 @@ public final class BestieManagementEndpoints {
                 subscription.get().cancel();
             }
         });
-        request.body().subscribe(new Flow.Subscriber<>() {
+        request.fullBody().subscribe(new Flow.Subscriber<>() {
             private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
             @Override
@@ -302,12 +380,28 @@ public final class BestieManagementEndpoints {
         return result;
     }
 
-    private Response failure(final Throwable cause) {
+    private Response actionFailure(final String page, final String action, final Throwable cause) {
+        final var failure = unwrap(cause);
+        if ((("tasks".equals(page) && "RUN".equals(action)) || ("runs".equals(page) && "RESUME".equals(action)))
+                && failure instanceof AdmissionRejection rejection) {
+            final var reason = rejection.reason();
+            return response(
+                    400, Map.of("error", "admission-rejected", "reasonCode", reason.code(), "detail", reason.detail()));
+        }
+        return failure(failure);
+    }
+
+    private static Throwable unwrap(final Throwable cause) {
         Throwable failure = cause;
         while ((failure instanceof CompletionException || failure instanceof ExecutionException)
                 && failure.getCause() != null) {
             failure = failure.getCause();
         }
+        return failure;
+    }
+
+    private Response failure(final Throwable cause) {
+        final var failure = unwrap(cause);
         if (failure instanceof SecurityException) {
             return error(403, "consent-or-authority-required");
         }

@@ -19,6 +19,7 @@ import java.security.KeyStore;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -45,6 +46,9 @@ public final class SingleAttemptTransportFixture {
         for (final var secure : tls == null ? new boolean[] {false} : new boolean[] {false, true}) {
             for (final var response : new String[] {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                "HTTP/1.1 200 OK\r\nSet-Cookie: first=one; Expires=Wed, 21 Oct 2037 07:28:00 GMT\r\n"
+                        + "set-cookie: second=two\r\nSet-Cookie2: first=one; Version=1\r\nset-cookie2: second=two; Version=1\r\n"
+                        + "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\u00c3\u00a9", // Valid UTF-8 bytes, not ASCII.
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\u00c3(", // Invalid UTF-8 must not be repaired.
                 "", // Entire request accepted; response lost. Must not replay.
@@ -168,6 +172,18 @@ public final class SingleAttemptTransportFixture {
                 final var expected = Integer.parseInt(response.substring(9, 12));
                 check(reply.statusCode() == expected, "Wrong status");
                 check(reply.previousResponse().isEmpty(), "Redirect history");
+                if (response.contains("Set-Cookie:")) {
+                    check(
+                            reply.headers()
+                                    .allValues("Set-Cookie")
+                                    .equals(List.of("first=one; Expires=Wed, 21 Oct 2037 07:28:00 GMT", "second=two")),
+                            "Set-Cookie field values were lost, joined or reordered");
+                    check(
+                            reply.headers()
+                                    .allValues("Set-Cookie2")
+                                    .equals(List.of("first=one; Version=1", "second=two; Version=1")),
+                            "Set-Cookie2 field values were lost, joined or reordered");
+                }
                 if (expected == 200) {
                     check(
                             (response.endsWith("\u00c3\u00a9") ? "\u00e9" : "ok").equals(reply.body()),

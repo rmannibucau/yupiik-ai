@@ -36,7 +36,7 @@ public final class NativeReportSanitizerFixture {
         contains(output, "<table><tr><td colspan=\"2\">Result</td></tr></table>");
         contains(output, "<a href=\"#top\">Top</a>");
         contains(output, "style=\"color:red;font-weight:bold\"");
-        contains(output, "sandbox; default-src &#39;none&#39;");
+        contains(output, "default-src &#39;none&#39;");
         absent(output, "position:", "url(", "outside.invalid", "target=");
 
         final var hostile = sanitize("<?xml-stylesheet href='https://outside.invalid'?>"

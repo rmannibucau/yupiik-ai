@@ -110,7 +110,10 @@ No second learner, implicit activation, or paid idle polling is introduced.
 * Only inline checkpoint blobs are currently resolved by outcome ownership validation.
 Nonempty artifact/report references need the report/artifact owner's trusted metadata and publication integration; they are not accepted merely because the worker names them.
 Report publication and separately mediated external-effect operations are not yet control-protocol operations.
-* Unknown termination/effects remain reconciliation-required and retain claims indefinitely.
+* Unknown termination, ambiguous accepted completion, and unresolved mediated Git effects retain claims.
+A qualified nonzero worker exit can instead close as `failed` with reason `effects-unconfirmed` when no outcome was accepted, resources are drained, and mediated effects, report staging and request accounting are settled.
+This also applies to tasks that share a workspace; for legacy attempts without staging tracking, absence of an intent alone does not establish cleanup.
+This keeps the uncertainty in history, releases the run's claims, and lets normal admission handle a new manual or scheduled run without replaying the old attempt.
 There is no operator evidence-verification/reconciliation API or automatic uncertain-attempt retry in this slice.
 * Explicit model-free inbox delivery is available through `BestieRunDelivery.deliver(runId)` using the inbox journal commit as its receipt; see xref:artifacts.adoc[the delivery contract].
 Neither coordinator inspection nor `tick()` invokes delivery; the parent must wire an authorized explicit controller/command boundary.
@@ -120,10 +123,35 @@ The journal's existing hard storage/frame limits fail closed instead of pruning 
 Pinned launch specifications are rejected before admission above 900 KiB.
 Every inline checkpoint, including content not referenced by the outcome, must have a valid bounded blob identity and contain between one and 65,536 UTF-8 bytes.
 Malformed checkpoint completions currently fail closed and retain reconciliation claims rather than claiming verified completion or retrying.
+* For classified task failures, *Runs*, *Inbox*, and run *Diagnostics* display a stable failure code, its phase, and a specific explanation.
+The recorded cause is separate from the run disposition: it is not proof of termination or that external effects are resolved.
+Bestie retains the classification in the committed run independently of diagnostic events, but never includes raw provider errors, model output, or parser excerpts in the classification.
+Runs recorded before this information was available cannot be backfilled with a more specific cause.
 * Native packaging, real-provider retry/output-cap qualification, Linux/macOS descendant enforcement and power-loss qualification are not established by subprocess unit/integration tests.
 
 The bounded coordinator authority envelope is journal-backed, not an independently authoritative JSON index.
 New publications separate disposable summaries/checkpoint bodies from that envelope; qualified physical reclamation and historical mixed-blob limits are described in xref:run-retention.adoc[run-content retention].
+
+== Reconcile a held failed run
+
+In Management, open *Runs*, select the held run, choose *Reconcile run*, and confirm the exact attempt.
+Bestie reports any checks that still block release; no browser-supplied evidence is accepted.
+If the checks pass, the run remains in history as `failed` with reason `effects-unconfirmed`, and only its claims are released.
+The operation does not replay the attempt, delete its workspace, or certify unknown effects.
+
+The local CLI inspects by default:
+
+[source,shell]
+----
+bestie runs reconcile --run "$run_id" --generation "$generation"
+----
+
+Use the full run ID and the observed generation.
+To apply from the CLI, first complete a supported service stop and drain, then repeat with `--apply true` while the service is inactive.
+If the drain is refused or the command reports `held`, leave the state intact and address the reported blockers.
+For a legacy run without any staging records, the offline CLI can verify that the entire fixed, private staging location contains no artifacts after a completed drain.
+Missing or unsafe directories and any staged artifacts still block release, and the check does not delete anything.
+This does not replace a missing cleanup receipt for a run with recorded staging.
 
 == Coordinator/worker audit verification
 

@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.configuration;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService.hash;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
@@ -218,9 +219,10 @@ class BestieConfigurationServiceTest {
         final var service = service();
         final var initial = service.resolve().snapshot();
         final var saved = service.importOverlay("request-one", initial.revision(), "{\"mode\":\"PLAN\"}");
+        assertEquals("{\n  \"mode\": \"PLAN\"\n}\n", Files.readString(directory.resolve("bestie/configuration.json")));
         assertEquals(
                 saved.revision(),
-                service.importOverlay("request-one", initial.revision(), "{\"mode\":\"PLAN\"}")
+                service.importOverlay("request-one", initial.revision(), "{ \"mode\" : \"PLAN\" }")
                         .revision());
         assertThrows(
                 IllegalArgumentException.class,
@@ -242,6 +244,34 @@ class BestieConfigurationServiceTest {
                 journal.snapshot().entries().stream()
                         .filter(entry -> entry.kind().equals("config-result"))
                         .count());
+    }
+
+    @Test
+    void legacyImportRetryRecognizesTheCompactFileHash() throws Exception {
+        final var service = service();
+        final var before = service.resolve().snapshot();
+        final var overlay = directory.resolve("bestie/configuration.json");
+        final var journal = new BestieJournal(directory.resolve("bestie/state/journal"));
+        final var requestId = "legacy-import";
+        final var compact = "{\"mode\":\"PLAN\"}\n";
+        journal.commit(
+                "legacy-intent",
+                journal.snapshot().revision(),
+                "config-intent",
+                hash(requestId).substring(0, 56),
+                support.mapper()
+                        .toString(Map.of(
+                                "expectedRevision", before.revision(),
+                                "beforeBase", before.baseHash(),
+                                "beforeOverlay", before.overlayHash(),
+                                "afterOverlay", hash(compact)))
+                        .getBytes(StandardCharsets.UTF_8));
+        Files.writeString(overlay, compact);
+        final var published = service.resolve().snapshot();
+        assertEquals(
+                published.revision(),
+                service.importOverlay(requestId, before.revision(), compact).revision());
+        assertEquals(compact, Files.readString(overlay));
     }
 
     @Test
@@ -343,6 +373,11 @@ class BestieConfigurationServiceTest {
         final var draft = service.configurationDraft();
         final var revision = (String) draft.get("revision");
         assertEquals(true, draft.get("baseEditable"));
+        final var unchanged =
+                service.saveConfiguration(revision, object(draft.get("base")), object(draft.get("overlay")));
+        assertEquals(revision, unchanged.get("revision"));
+        assertEquals(base, Files.readString(profile.baseConfiguration()));
+        assertEquals(overlay, Files.readString(profile.overlay()));
         final var baseEdit = Map.<String, Object>of(
                 "mode", "BUILD", "provider", object(draft.get("base")).get("provider"));
         final var overlayEdit = Map.<String, Object>of(
@@ -391,9 +426,9 @@ class BestieConfigurationServiceTest {
         final var savedBase = Files.readString(profile.baseConfiguration());
         final var savedOverlay = Files.readString(profile.overlay());
         assertTrue(savedBase.contains("private-value"));
-        assertTrue(savedBase.contains("\"defaultProvider\":\"demo\""));
+        assertTrue(savedBase.contains("\n    \"defaultProvider\": \"demo\""));
         assertTrue(savedOverlay.contains("9223372036854775807"));
-        assertTrue(savedOverlay.contains("\"enforceCostBudget\":false"));
+        assertTrue(savedOverlay.contains("\n        \"enforceCostBudget\": false"));
         assertThrows(IllegalStateException.class, () -> service.saveConfiguration(revision, null, null, edits));
     }
 

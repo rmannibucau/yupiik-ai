@@ -40,7 +40,61 @@ public record ProviderRequestObservation(
         Usage usage,
         Instant occurredAt,
         long measuredWaitNanos,
-        long firstOutputNanos) {
+        long firstOutputNanos,
+        Failure failure) {
+    public ProviderRequestObservation(
+            final String requestId,
+            final String turnId,
+            final String sessionId,
+            final String subagentId,
+            final String providerId,
+            final String model,
+            final Kind kind,
+            final Phase phase,
+            final Outcome outcome,
+            final long durationNanos,
+            final int attempts,
+            final int waits,
+            final long requestedWaitMillis,
+            final Usage usage,
+            final Instant occurredAt,
+            final long measuredWaitNanos,
+            final long firstOutputNanos) {
+        this(
+                requestId,
+                turnId,
+                sessionId,
+                subagentId,
+                providerId,
+                model,
+                kind,
+                phase,
+                outcome,
+                durationNanos,
+                attempts,
+                waits,
+                requestedWaitMillis,
+                usage,
+                occurredAt,
+                measuredWaitNanos,
+                firstOutputNanos,
+                null);
+    }
+
+    /** Closed vocabulary only; never attach exception text or response content. */
+    public enum Failure {
+        AUTH_REQUIRED,
+        REQUEST_SETUP,
+        TRANSPORT,
+        HTTP_AUTH,
+        HTTP_REJECTED,
+        HTTP_THROTTLED,
+        HTTP_SERVER,
+        RESPONSE_PROTOCOL,
+        BUDGET_DENIED,
+        UNKNOWN
+    }
+
     public enum Kind {
         MAIN,
         AUXILIARY

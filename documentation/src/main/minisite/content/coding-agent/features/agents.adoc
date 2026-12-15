@@ -163,6 +163,10 @@ Inheritance of the main route is exact and does not re-resolve its bare model na
 Profiles and defaults cannot implicitly cross providers; cross-provider selection requires an explicit `$other/model` route and the applicable authorization.
 Profiles do not bypass authorization or initiate approvals.
 An implicit profile/default that is not permitted is rejected rather than silently substituted or approved.
+Pass an optional `variant` to select a named variant for the child without changing the parent session, for example `{"task":"Review the change","model":"$codex/gpt-5.5","variant":"high"}`.
+If `variant` is omitted, the child inherits the parent's selected variant only when it uses the same provider and model; otherwise it uses the destination model's default.
+Pass `null` or a blank string to use the destination model's default even when the route is unchanged.
+
 
 === Explicit destination approval
 

@@ -51,6 +51,7 @@ public final class BestieForegroundSessionRetention {
     private final JsonMapper mapper;
     private final Clock clock;
     private int cursor;
+    private int compressionCursor;
 
     public BestieForegroundSessionRetention(
             final KnowledgeRecords records,
@@ -75,6 +76,14 @@ public final class BestieForegroundSessionRetention {
     }
 
     public Result maintain(final RetentionRules rules, final int maximum) {
+        return sweep(rules, maximum, false);
+    }
+
+    void compressRetained(final RetentionRules rules) {
+        sweep(rules, 128, true);
+    }
+
+    private Result sweep(final RetentionRules rules, final int maximum, final boolean compress) {
         require(maximum > 0 && maximum <= 250, "Foreground retention batch must be at most 250");
         try (final var ignored = gate.exclusive()) {
             if (records.entries("learning-source").size() > 8192
@@ -93,11 +102,13 @@ public final class BestieForegroundSessionRetention {
                     .forEach((entry, child) -> children.put(entry.entityId(), child));
             final var closures = records.readEntries("foreground-closure", Long.class);
             final var candidates = latest.keySet().stream().sorted().toList();
-            final var start = candidates.isEmpty() ? 0 : Math.floorMod(cursor, candidates.size());
+            final var start =
+                    candidates.isEmpty() ? 0 : Math.floorMod(compress ? compressionCursor : cursor, candidates.size());
+            final var compression = new BestieTranscriptCompression(store, sources, registrations, clock);
             final var held = new LinkedHashMap<String, Integer>();
             int examined = 0;
             int rewritten = 0;
-            while (examined < Math.min(maximum, candidates.size())) {
+            while (examined < Math.min(maximum, candidates.size()) && (!compress || compression.hasAllowance())) {
                 final var session = candidates.get((start + examined++) % candidates.size());
                 var reason = "missing-trusted-timing";
                 try {
@@ -140,7 +151,7 @@ public final class BestieForegroundSessionRetention {
                             && Instant.parse(text).isBefore(deadline)) {
                         deadline = Instant.parse(text);
                     }
-                    if (!deadline.toString().equals(previous.get("expiresAt"))) {
+                    if (!compress && !deadline.toString().equals(previous.get("expiresAt"))) {
                         expected = records.commit(
                                         KnowledgeRecords.transaction(),
                                         expected,
@@ -152,10 +163,10 @@ public final class BestieForegroundSessionRetention {
                     final var now = clock.instant();
                     final var observed = records.latest("foreground-retention-expired", session, Map.class)
                             .isPresent();
-                    if (!observed && now.isBefore(deadline)) {
+                    if (compress == (observed || !now.isBefore(deadline))) {
                         continue;
                     }
-                    if (!observed) {
+                    if (!compress && !observed) {
                         expected = records.commit(
                                         KnowledgeRecords.transaction(),
                                         expected,
@@ -235,8 +246,10 @@ public final class BestieForegroundSessionRetention {
                     }
                     // No age-based cancellation, no requirement that the learner assessed this history.
                     // Expiry is non-content and permanent even if physical cleanup is interrupted/held.
-                    for (final var member : group.values()) {
-                        expected = sources.expire(expected, member.sourceId(), now);
+                    if (!compress) {
+                        for (final var member : group.values()) {
+                            expected = sources.expire(expected, member.sourceId(), now);
+                        }
                     }
                     reason = "explicit-session-hold";
                     require(
@@ -247,6 +260,11 @@ public final class BestieForegroundSessionRetention {
                                                             .equals(member.getValue()
                                                                     .sourceId()))),
                             "Explicit hold");
+                    if (compress) {
+                        require(expected == records.revision(), "Foreground retention authority changed");
+                        compression.compress(group, deadline);
+                        continue;
+                    }
                     reason = "sweep-rewrite-capacity-held";
                     require(rewritten + group.size() <= maximum, "Sweep rewrite bound");
                     reason = "controlled-representation-held";
@@ -271,7 +289,11 @@ public final class BestieForegroundSessionRetention {
                     held.merge(reason, 1, Integer::sum);
                 }
             }
-            cursor = start + examined;
+            if (compress) {
+                compressionCursor = start + examined;
+            } else {
+                cursor = start + examined;
+            }
             return new Result(examined, rewritten, held);
         }
     }

@@ -495,6 +495,10 @@ class WebSearchManagerTest {
 
         private void handle(final HttpExchange exchange) throws IOException {
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (body.contains("\"method\":\"server/discover\"")) {
+                respond(exchange, 404, "{}", null);
+                return;
+            }
             headers.add(exchange.getRequestHeaders());
             paths.add(exchange.getRequestURI().toString());
             if (body.contains("\"method\":\"initialize\"")) {

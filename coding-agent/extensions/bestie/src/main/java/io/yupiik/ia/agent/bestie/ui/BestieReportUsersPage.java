@@ -10,6 +10,7 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieVaultService;
 import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -81,11 +82,17 @@ public class BestieReportUsersPage implements BestieManagement.Port {
                             "report-users",
                             "accounts",
                             "available",
-                            "Read-only report usernames. Passwords cannot be retrieved or changed; remove and recreate an account.",
-                            store.reportUsers().stream()
-                                    .sorted()
-                                    .map(name -> new BestieManagement.Row(
-                                            name, "account", name, Map.of(), List.of(BestieManagement.Action.DELETE)))
+                            "Viewer and Admin accounts. Passwords cannot be retrieved or changed; remove and recreate an account.",
+                            store.reportIdentities().stream()
+                                    .sorted(Comparator.comparing(Pkcs12Vault.ReportIdentity::username))
+                                    .map(identity -> new BestieManagement.Row(
+                                            identity.username(),
+                                            identity.revision().toString(),
+                                            identity.username(),
+                                            Map.of("role", identity.role().name()),
+                                            List.of(
+                                                    BestieManagement.Action.DELETE,
+                                                    BestieManagement.Action.CHANGE_ROLE)))
                                     .toList(),
                             List.of(BestieManagement.Action.SAVE));
                 },
@@ -100,11 +107,17 @@ public class BestieReportUsersPage implements BestieManagement.Port {
             throw new SecurityException("Explicit owner action required");
         }
         final var create = command.action() == BestieManagement.Action.SAVE;
-        if ((!create && command.action() != BestieManagement.Action.DELETE)
-                || !command.input().keySet().equals(create ? Set.of("password") : Set.of())
+        final var change = command.action() == BestieManagement.Action.CHANGE_ROLE;
+        final var fields = command.input().keySet();
+        if ((!create && !change && command.action() != BestieManagement.Action.DELETE)
+                || !(create
+                        ? fields.equals(Set.of("password")) || fields.equals(Set.of("password", "role"))
+                        : fields.equals(change ? Set.of("role") : Set.of()))
                 || command.target().isEmpty()) {
             throw new IllegalArgumentException("Invalid report account request");
         }
+        final var role =
+                Pkcs12Vault.ReportRole.valueOf(String.valueOf(command.input().getOrDefault("role", "VIEWER")));
         final String password;
         if (create) {
             if (!(command.input().get("password") instanceof String text)
@@ -127,7 +140,10 @@ public class BestieReportUsersPage implements BestieManagement.Port {
                         throw new SecurityException("Vault is locked");
                     }
                     if (create) {
-                        store.createReportUser(command.target(), password);
+                        store.createReportUser(command.target(), password, role);
+                    } else if (change) {
+                        store.changeReportUserRole(
+                                command.target(), role, java.util.UUID.fromString(command.targetRevision()));
                     } else {
                         store.removeReportUser(command.target());
                     }

@@ -55,6 +55,7 @@ public final class BestieTaskSessionRetention {
     private final Clock clock;
     private final Supplier<Holds> holds;
     private int cursor;
+    private int compressionCursor;
 
     public BestieTaskSessionRetention(
             final KnowledgeRecords records,
@@ -91,6 +92,15 @@ public final class BestieTaskSessionRetention {
 
     /** Shared maintenance rewrite allowance; candidate selection and TASK retention policy are unchanged. */
     public Result maintain(final RetentionRules rules, final int maximum, final int rewriteMaximum) {
+        return sweep(rules, maximum, rewriteMaximum, false);
+    }
+
+    void compressRetained(final RetentionRules rules) {
+        sweep(rules, 128, 250, true);
+    }
+
+    private Result sweep(
+            final RetentionRules rules, final int maximum, final int rewriteMaximum, final boolean compress) {
         require(maximum > 0 && maximum <= 250, "Task retention batch must be at most 250");
         require(rewriteMaximum > 0 && rewriteMaximum <= 250, "Task rewrite allowance must be at most 250");
         try (final var _ = gate.exclusive()) {
@@ -128,12 +138,14 @@ public final class BestieTaskSessionRetention {
             final var candidates = latest.entrySet().stream()
                     .sorted(Map.Entry.comparingByKey())
                     .toList();
-            final var start = candidates.isEmpty() ? 0 : Math.floorMod(cursor, candidates.size());
+            final var start =
+                    candidates.isEmpty() ? 0 : Math.floorMod(compress ? compressionCursor : cursor, candidates.size());
+            final var compression = new BestieTranscriptCompression(store, sources, registrations, clock);
             int examined = 0;
             int redacted = 0;
             int held = 0;
             int rewritten = 0;
-            while (examined < Math.min(maximum, candidates.size())) {
+            while (examined < Math.min(maximum, candidates.size()) && (!compress || compression.hasAllowance())) {
                 final var candidate = candidates.get((start + examined++) % candidates.size());
                 final var session = candidate.getKey();
                 final var timing = candidate.getValue();
@@ -169,7 +181,7 @@ public final class BestieTaskSessionRetention {
                                     && Instant.parse(text).isBefore(expiry)
                             ? Instant.parse(text)
                             : expiry;
-                    if (!deadline.toString().equals(previous.get("expiresAt"))) {
+                    if (!compress && !deadline.toString().equals(previous.get("expiresAt"))) {
                         expected = records.commit(
                                         KnowledgeRecords.transaction(),
                                         expected,
@@ -180,10 +192,10 @@ public final class BestieTaskSessionRetention {
                     }
                     final var observed = records.latest("task-retention-expired", session, Map.class)
                             .isPresent();
-                    if (!observed && now.isBefore(deadline)) {
+                    if (compress == (observed || !now.isBefore(deadline))) {
                         continue;
                     }
-                    if (!observed) {
+                    if (!compress && !observed) {
                         expected = records.commit(
                                         KnowledgeRecords.transaction(),
                                         expected,
@@ -273,6 +285,11 @@ public final class BestieTaskSessionRetention {
                                                             .equals(member.getValue()
                                                                     .sourceId()))),
                             "Explicit session hold");
+                    if (compress) {
+                        require(expected == records.revision(), "Task retention authority changed");
+                        compression.compress(group, deadline);
+                        continue;
+                    }
                     // Fence before ANY parsing or mutation. An interrupted rewrite is still permanently
                     // ineligible.
                     for (final var member : group.values()) {
@@ -305,7 +322,11 @@ public final class BestieTaskSessionRetention {
                     held++;
                 }
             }
-            cursor = start + examined;
+            if (compress) {
+                compressionCursor = start + examined;
+            } else {
+                cursor = start + examined;
+            }
             return new Result(examined, redacted, held, "task-only-foreground-legacy-protected", rewritten);
         }
     }

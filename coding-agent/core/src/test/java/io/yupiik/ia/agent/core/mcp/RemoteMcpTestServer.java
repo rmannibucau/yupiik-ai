@@ -47,7 +47,14 @@ final class RemoteMcpTestServer implements AutoCloseable {
         http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration().setDelegate(delegate));
         server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.setExecutor(executor);
-        server.createContext("/", handler);
+        server.createContext("/", exchange -> {
+            if ("server/discover".equals(exchange.getRequestHeaders().getFirst("Mcp-Method"))) {
+                exchange.getRequestBody().readAllBytes();
+                empty(exchange, 404);
+            } else {
+                handler.handle(exchange);
+            }
+        });
         server.start();
     }
 

@@ -281,17 +281,11 @@ public final class BestieTuiContribution implements TuiUiContribution {
     private record SavedDefinition(String id, String revision, String notice) {}
 
     private CompletionStage<ShellOutcome> open(final ShellEnv env, final String page) {
-        final CompletionStage<java.util.Optional<String>> target =
-                page.equals("diagnostics") || page.equals("custom-tools")
-                        ? env.io()
-                                .readLine(
-                                        page.equals("custom-tools")
-                                                ? "Execution policy identity (empty cancels): "
-                                                : "Run identity (empty cancels): ")
-                        : completedFuture(java.util.Optional.of(""));
+        final CompletionStage<java.util.Optional<String>> target = page.equals("custom-tools")
+                ? env.io().readLine("Execution policy identity (empty cancels): ")
+                : completedFuture(java.util.Optional.of(""));
         return target.thenCompose(selected -> {
-                    if (selected.isEmpty()
-                            || page.equals("diagnostics") && selected.get().isBlank()) {
+                    if (selected.isEmpty()) {
                         return completedFuture(ShellOutcome.none());
                     }
                     return CompletableFuture.supplyAsync(authenticate, executor)
@@ -308,6 +302,39 @@ public final class BestieTuiContribution implements TuiUiContribution {
         return CompletableFuture.supplyAsync(authenticate, executor)
                 .thenComposeAsync(owner -> management.read(owner, page, target), executor)
                 .thenCompose(view -> show(env, view, target, ""));
+    }
+
+    private CompletionStage<Optional<String>> diagnosticInput(
+            final ShellEnv env, final TuiUiContribution.ManagementFrontend pane, final String prompt) {
+        // The native line editor does not render the ShellIO prompt itself.
+        if (pane != null) {
+            pane.management("# Diagnostics\n\n" + prompt + "\n");
+        }
+        return env.io().readLine(prompt).whenComplete((answer, failure) -> {
+            if (pane != null) {
+                pane.management(null);
+            }
+        });
+    }
+
+    private CompletionStage<ShellOutcome> selectDiagnosticRun(
+            final ShellEnv env, final TuiUiContribution.ManagementFrontend pane) {
+        return diagnosticInput(env, pane, "Enter an exact run ID, or press Enter on blank to browse Runs. Esc cancels.")
+                .thenCompose(id -> {
+                    if (id.isEmpty()) {
+                        return completedFuture(ShellOutcome.none());
+                    }
+                    final var run = id.get().strip();
+                    if (run.isEmpty()) {
+                        return inspect(env, "runs", "");
+                    }
+                    if (!ID.matcher(run).matches()) {
+                        return completedFuture(
+                                ShellOutcome.error("Invalid run ID. Use up to 128 letters, digits, hyphens or"
+                                        + " underscores, starting with a letter or digit."));
+                    }
+                    return inspect(env, "diagnostics", run);
+                });
     }
 
     private String render(final BestieManagement.View view, final String search) {
@@ -366,13 +393,17 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     .append(" (revision ")
                     .append(escape(row.revision()))
                     .append(")\n\n");
-            if (exact) {
+            if (exact && page != BestieManagement.Page.DIAGNOSTICS) {
                 text.append(escape(fields)).append("\n\n");
             } else {
                 appendSummary(text, page, row.fields());
             }
         }
-        if (shown == 0 && !exact) {
+        if (shown == 0
+                && page == BestieManagement.Page.DIAGNOSTICS
+                && !view.rows().isEmpty()) {
+            text.append("No loaded events match. Submit an empty filter to show all loaded events.\n\n");
+        } else if (shown == 0 && !exact) {
             text.append(view.rows().isEmpty() ? "No records in this observation.\n\n" : "No matching records.\n\n");
         }
         return text.toString();
@@ -385,10 +416,18 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     case ACTIVITY -> List.of("sampledAt", "runRecordsStatus", "storageStatus");
                     case TASKS -> List.of("status", "mode", "agent", "executionPolicy");
                     case AUTOMATIONS -> List.of("status", "enabled", "task");
-                    case RUNS -> List.of("status", "taskId", "generation", "cancelRequested");
+                    case RUNS ->
+                        List.of(
+                                "admittedAt",
+                                "expiresAt",
+                                "status",
+                                "reason",
+                                "taskId",
+                                "generation",
+                                "cancelRequested");
                     case INBOX -> List.of("kind", "unread", "needsAttention", "taskId", "runId");
                     case REPORTS -> List.of("status", "taskId", "runId");
-                    case DIAGNOSTICS -> List.of("status", "runId", "generation");
+                    case DIAGNOSTICS -> List.of("phase", "outcome", "detail", "policyRule");
                     case KNOWLEDGE -> List.of("kind", "scope", "status");
                     case CUSTOM_TOOLS -> List.of("description", "enabled", "readonly");
                     case TASK_CHOICES -> List.of("values");
@@ -403,6 +442,10 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         .append(escape(String.valueOf(value)))
                         .append('\n');
             }
+        }
+        if (page == BestieManagement.Page.RUNS && "worker-failed".equals(fields.get("reason"))) {
+            text.append("The worker ended without an accepted completion. Inspect diagnostics for this run, or check"
+                    + " the Bestie service journal around the admission time.\n");
         }
         text.append('\n');
     }
@@ -421,6 +464,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
         // A transient pane must not append repeated observations to conversation/evidence.
         final var pane = env.frontend() instanceof TuiUiContribution.ManagementFrontend frontend ? frontend : null;
         final var nativeSecrets = view.page().equals("secrets") && env.io().secretFormAvailable();
+        final var diagnostics = view.page().equals("diagnostics");
         final var legacyUnlock = justUnlocked && !nativeSecrets;
         if (pane == null) {
             env.frontend().transcript(render(view, search));
@@ -441,8 +485,8 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         + (choice.action().destructive() ? " [changes/deletes data]" : ""))
                 .toList());
         labels.add("Refresh observation (model-free)");
-        labels.add("Search this bounded projection");
-        labels.add("Inspect exact record identity");
+        labels.add(diagnostics ? "Filter loaded events (optional)" : "Search this bounded projection");
+        labels.add(diagnostics ? "Load diagnostics by run ID" : "Inspect exact record identity");
         for (final var page : BestieManagement.PAGES) {
             labels.add("Open " + label(page));
         }
@@ -537,12 +581,28 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         return inspect(env, view.page(), observedTarget);
                     }
                     if (navigation == 1) {
+                        if (diagnostics) {
+                            if (view.rows().isEmpty()) {
+                                return show(env, view, observedTarget, "");
+                            }
+                            return diagnosticInput(
+                                            env,
+                                            pane,
+                                            "Filter loaded events by reason code, phase or outcome. "
+                                                    + "Enter on blank shows all loaded events; Esc cancels.")
+                                    .thenCompose(
+                                            query -> query.map(value -> show(env, view, observedTarget, value.strip()))
+                                                    .orElseGet(() -> completedFuture(ShellOutcome.none())));
+                        }
                         return env.io()
                                 .readLine("Search (empty shows all): ")
                                 .thenCompose(query -> query.map(value -> show(env, view, observedTarget, value))
                                         .orElseGet(() -> completedFuture(ShellOutcome.none())));
                     }
                     if (navigation == 2) {
+                        if (diagnostics) {
+                            return selectDiagnosticRun(env, pane);
+                        }
                         return env.io()
                                 .readLine("Exact record identity (empty lists all): ")
                                 .thenCompose(id -> id.map(value -> inspect(env, view.page(), value))
@@ -744,16 +804,21 @@ public final class BestieTuiContribution implements TuiUiContribution {
         }
         if (choice.action() == BestieManagement.Action.SAVE
                 && List.of("tasks", "automations", "settings").contains(view.page())) {
-            final var existing = view.rows().stream()
-                    .filter(row -> row.id().equals(target))
-                    .findFirst()
-                    .map(BestieManagement.Row::fields)
-                    .orElse(Map.of());
-            return new BestieTuiEditor(mapper)
+            final var row = view.rows().stream()
+                    .filter(item -> item.id().equals(target) && item.actions().contains(BestieManagement.Action.SAVE))
+                    .findFirst();
+            final var protectedEdit = configuration != null && ("settings".equals(view.page()) || row.isPresent());
+            final var saved = protectedEdit
+                    ? configurationCall(() -> configuration.managementDraft(view.revision(), view.page(), target))
+                    : completedFuture(Map.<String, Object>of());
+            final var key = "settings".equals(view.page()) ? "overlay" : "definition";
+            return saved.thenCompose(draft -> new BestieTuiEditor(mapper)
                     .edit(
                             env,
                             view.page(),
-                            existing,
+                            protectedEdit
+                                    ? object(draft.get(key))
+                                    : row.map(BestieManagement.Row::fields).orElse(Map.of()),
                             () -> CompletableFuture.supplyAsync(authenticate, executor)
                                     .thenComposeAsync(owner -> management.read(owner, "secrets", "names"), executor)
                                     .thenApply(names -> "available".equals(names.status())
@@ -772,7 +837,15 @@ public final class BestieTuiContribution implements TuiUiContribution {
                             "automations".equals(view.page())
                                     ? new BestieSavedTaskPicker(
                                             () -> savedTasks(""), () -> createSavedTask(env, revision))
-                                    : null);
+                                    : null)
+                    .thenApply(edited -> edited.map(values -> {
+                        if (!protectedEdit) {
+                            return values;
+                        }
+                        final var input = new java.util.LinkedHashMap<>(values);
+                        input.put("preserveHidden", true);
+                        return input;
+                    })));
         }
         return choice.action().input()
                 ? env.io()
@@ -1007,7 +1080,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
             case INBOX -> "Review delivered items. Acknowledging an item does not resolve its underlying issue.";
             case KNOWLEDGE -> "Review retained knowledge and choose what to remember or remove.";
             case REPORTS -> "Review published reports and open their separately paired viewers.";
-            case DIAGNOSTICS -> "Inspect the diagnostic evidence recorded for a run.";
+            case DIAGNOSTICS ->
+                "Load diagnostics by run ID, or Open Runs and choose Inspect diagnostics for a run. "
+                        + "The optional filter searches only the loaded sanitized events.";
             case ACTIVITY -> "Review recent activity and freshness of observations.";
             case CUSTOM_TOOLS -> "Inspect the tools exposed by the selected execution policy.";
             case TASK_CHOICES -> "Inspect configured task references and restrictions.";

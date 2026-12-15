@@ -1,6 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { webFetch } from '@shared/api/transport';
 import { MarkdownContent } from '@shared/components/MarkdownContent';
+import { ReferencePicker } from './ReferencePicker';
+import { BestieThread, BestieTranscript, type ChatMessage } from './BestieThread';
 
 export type BestieChatInput = {
   prompt: string; send: true; resume: string | null; project: string | null;
@@ -63,25 +65,6 @@ async function loadProjects(signal: AbortSignal): Promise<ProjectCatalog> {
 
 const absoluteDirectory = /^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i;
 
-function ChatChoice({ label, ariaLabel = label, value, onChange, choices, placeholder }: {
-  label: string; ariaLabel?: string; value: string; onChange: (value: string) => void; choices: string[]; placeholder?: string;
-}) {
-  const id = useId();
-  return <label>{label}<input aria-label={ariaLabel} list={id} value={value} placeholder={placeholder} autoComplete="off"
-    onChange={event => onChange(event.target.value)} />
-    <datalist id={id}>{choices.map(choice => <option key={choice} value={choice} />)}</datalist>
-  </label>;
-}
-
-function ChatTurn({ command, receipt, busy }: { command: BestieChatRequest; receipt?: BestieChatReceipt; busy?: boolean }) {
-  return <article className="bestie-chat-turn">
-    <div className="bestie-chat-user"><strong>You</strong><p>{command.prompt}</p></div>
-    {receipt?.assistantTexts.length ? <div className="bestie-chat-reply"><strong>Bestie</strong>
-      {receipt.assistantTexts.map((text, index) => <MarkdownContent key={index} content={text} variant="assistant" />)}</div> : null}
-    {busy && <p role="status">Waiting for Bestie...</p>}
-  </article>;
-}
-
 /** Uses the already paired same-origin transport. Never auto-retries or invokes ordinary YCA RPC. */
 export async function sendBestieChat(command: BestieChatRequest, inspect = false): Promise<BestieChatReceipt> {
   const response = await webFetch(`/api/bestie/foreground/${inspect ? 'receipt' : command.prompt === '/btw-cancel' ? 'btw-cancel' : command.prompt.startsWith('/btw ') ? 'btw' : command.resume === null ? 'send' : 'resume'}`, {
@@ -138,6 +121,17 @@ export function BestieChat() {
   const [pending, setPending] = useState<BestieChatRequest>();
   const [receipt, setReceipt] = useState<BestieChatReceipt>();
   const [history, setHistory] = useState<{ command: BestieChatRequest; receipt: BestieChatReceipt }[]>([]);
+  const messages = useMemo(() => {
+    const result: ChatMessage[] = [];
+    for (const turn of pending ? [...history, { command: pending, receipt }] : history) {
+      const { requestId, prompt } = turn.command;
+      result.push({ id: `${requestId}-user`, role: 'user', texts: [prompt] });
+      if (turn.receipt?.assistantTexts.length) {
+        result.push({ id: `${requestId}-assistant`, role: 'assistant', texts: turn.receipt.assistantTexts });
+      }
+    }
+    return result;
+  }, [history, pending, receipt]);
   const [lastRoute, setLastRoute] = useState<{ provider: string; model: string }>();
   const [error, setError] = useState('');
   const [sideQuestion, setSideQuestion] = useState('');
@@ -329,8 +323,8 @@ export function BestieChat() {
   const displayedProvider = lastRoute?.provider || (!restoring ? catalog?.defaultProvider : undefined);
   const shownModel = !provider || provider === displayedProvider
     ? lastRoute?.model || (!restoring ? catalog?.defaultModel : undefined) : undefined;
-  const providers = catalog?.providers ?? [];
-  const modelOptions = providers.find(entry => entry.id === (provider || displayedProvider))?.models ?? [];
+  const providers = catalog?.providers;
+  const modelOptions = providers && (providers.find(entry => entry.id === (provider || displayedProvider))?.models ?? []);
   const scopeReady = !!scope || (catalog?.mode === 'legacy' || (modern && (custom
     ? canChooseCustom && absoluteDirectory.test(customDir)
     : catalog.projects.some(entry => `id:${entry.id}` === projectChoice))));
@@ -372,9 +366,9 @@ export function BestieChat() {
       if (attempt.owns()) { attempt.release(); setBusy(false); }
     }
   };
-  return <main className="bestie-page bestie-conversation" aria-labelledby="bestie-conversation-title">
-    <header className="bestie-management-header"><div>
-      <h1 id="bestie-conversation-title">Foreground conversation</h1>
+  return <section className="bestie-chat-panel" aria-labelledby="bestie-project-chat-title">
+    <header className="bestie-chat-heading"><div>
+      <h2 id="bestie-project-chat-title">Project chat</h2>
       {selectedDirectory && <p className="bestie-chat-directory" title={selectedDirectory}>{selectedDirectory}</p>}
     </div>{scope && !pending && <button type="button" onClick={() => prepare(false)}>Start a new conversation</button>}</header>
     <details><summary>How sending, tools and recovery work</summary>
@@ -384,12 +378,10 @@ export function BestieChat() {
     {!catalog && (catalogError
       ? <p role="alert">Project catalog unavailable. <button onClick={() => setCatalogAttempt(attempt => attempt + 1)}>Retry project catalog</button></p>
       : <p role="status">Loading project catalog...</p>)}
-    <section className="bestie-chat-transcript" aria-label="Conversation transcript">
-      {!history.length && !pending && <p className="bestie-chat-empty">Start a conversation with Bestie.</p>}
-      {history.map(turn => <ChatTurn key={turn.command.requestId} {...turn} />)}
-      {pending && <ChatTurn command={pending} receipt={receipt} busy={busy} />}
-    </section>
-    <form hidden={!!pending} className="bestie-card bestie-composer" onSubmit={event => {
+    <BestieThread messages={messages} busy={busy}>
+      <BestieTranscript empty="Start a project conversation with Bestie." busy={busy} />
+    </BestieThread>
+    <form hidden={!!pending} className="bestie-composer bestie-chat-composer bestie-project-composer" onSubmit={event => {
       event.preventDefault();
       if (pending || busy || !scopeReady || !consent || !prompt.trim()) { return; }
       void send({ requestId: crypto.randomUUID(), prompt, send: true,
@@ -398,7 +390,7 @@ export function BestieChat() {
     }}>
       <fieldset disabled={busy || !!pending}>
         <legend>Compose a turn</legend>
-        {modern && <div className="bestie-composer-options">
+        {modern && <div className="bestie-form-fields">
           <label>Project<select aria-label="Project" value={projectChoice} disabled={!!scope}
             onChange={event => setProjectChoice(event.target.value)}>
             <option value="" disabled>Choose a project</option>
@@ -412,23 +404,23 @@ export function BestieChat() {
           {catalog.projects.length === 0 && !canChooseCustom && <p>No foreground projects are available.</p>}
         </div>}
         <label>Prompt<textarea aria-label="Prompt" placeholder="Message Bestie" value={prompt} onChange={event => setPrompt(event.target.value)} required /></label>
-        <details><summary>Session and routing options</summary><div className="bestie-composer-options">
+        <details><summary>Session and routing options</summary><div className="bestie-form-fields">
         <label>Resume session<input aria-label="Resume session" value={resume} disabled={!!scope} onChange={event => setResume(event.target.value)} /></label>
         {catalog?.mode === 'legacy' && <>
           <label>Project<input aria-label="Project" value={project} disabled={!!scope} onChange={event => setProject(event.target.value)} /></label>
           <label>Working directory<input aria-label="Working directory" value={workingDir} placeholder={defaultWorkingDir} disabled={!!scope} onChange={event => setWorkingDir(event.target.value)} /></label>
         </>}
-        <ChatChoice label="Provider" value={provider} placeholder={displayedProvider ?? (restoring ? 'Saved provider' : 'Default provider')}
-          choices={providers.map(entry => entry.id)} onChange={value => { setProvider(value); setModel(''); }} />
-        <ChatChoice label="Model" ariaLabel="Literal model" value={model} choices={modelOptions} onChange={setModel}
+        <ReferencePicker label="Provider" value={provider} placeholder={displayedProvider ?? (restoring ? 'Saved provider' : 'Default provider')}
+          suggestions={providers?.map(entry => entry.id)} change={value => { setProvider(value); setModel(''); }} />
+        <ReferencePicker label="Literal model" value={model} suggestions={modelOptions} change={setModel}
           placeholder={shownModel ?? (restoring && !provider ? 'Saved model' : 'Default model')} />
-        {!!catalog?.personas?.length && <><ChatChoice label="Persona" value={profile} choices={catalog.personas} onChange={setProfile}
+        {!!catalog?.personas?.length && <><ReferencePicker label="Persona" value={profile} suggestions={catalog.personas} change={setProfile}
           placeholder={restoring ? 'Saved persona' : 'Default persona'} />
           <p>Optional instructions for how Bestie responds. A persona cannot change the model, tools, or permissions.</p></>}
         {!restoring && <label>Remember directive (new sessions only)<input aria-label="Remember directive" value={remember} onChange={event => setRemember(event.target.value)} /></label>}
         </div></details>
         <label><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} />I authorize this human turn and its model cost</label>
-        <button type="submit" disabled={!scopeReady || !consent || !prompt.trim()}>Send explicit human turn</button>
+        <div className="bestie-chat-composer-actions"><button className="bestie-chat-send" type="submit" disabled={!scopeReady || !consent || !prompt.trim()}>Send explicit human turn</button></div>
       </fieldset>
     </form>
     {pending && <details open={error ? true : undefined} className="bestie-chat-recovery" aria-label="Turn recovery"><summary>Request and recovery details</summary><p>Request ID: <code>{pending.requestId}</code></p>
@@ -485,5 +477,5 @@ export function BestieChat() {
       {receipt.status === 'absent' && <p>No claim exists yet. Only an explicit retry with the same ID may send this turn.</p>}
       {['complete', 'not-sent'].includes(receipt.status) && <button disabled={busy} onClick={() => prepare(true)}>Prepare another explicit turn</button>}
     </div>}
-  </main>;
+  </section>;
 }

@@ -4,6 +4,9 @@
 
 `FirefoxBrowserQualificationTest.realFirefoxPackagedManagementAndViewer` is the opt-in packaged-UI browser test.
 It uses `firefox-qualification.mjs`, rather than a generated copy of the scenario.
+The paired management and vault-backed daemon fixtures run simultaneously on ephemeral loopback ports with independent handles to the same test vault.
+The journey bootstraps the first Admin through the paired listener, signs in to the already-running daemon, and checks Viewer denial, listener-bound sessions, reload, logout, and opaque report rendering.
+When using Snap Firefox, set `BESTIE_FIREFOX_PROFILE_ROOT` to a directory writable and visible to Firefox (for example, `$HOME/snap/firefox/common`).
 `browser-resource-cleanup.mjs` owns bounded cleanup of the browser harness's WebSocket, direct browser process, local HTTP server, profile and input reader.
 `browser-qualification-result.mjs` publishes one result only after cleanup settles, including concurrent watchdog/finally calls.
 Neither helper starts a browser on import.
@@ -36,6 +39,34 @@ Cleanup has one ten-second absolute budget, including at most five seconds for g
 Forced termination is attempted when needed, but an unconfirmed death or exhausted cleanup budget cannot pass.
 Independent cleanup steps are still attempted after another step fails.
 The existing functional watchdog and Java harness wait remain separate finite bounds.
+
+== Authenticated viewer timing
+
+`BestieReportViewerTest` checks `Server-Timing` on authenticated shell, index and content GETs against an ephemeral loopback listener.
+It also checks that the authentication stage includes time blocked inside the test verifier, that both stages fit inside the client-observed full response time, and that rejected or expired requests do not provide a timing sample.
+The opt-in Firefox qualification exercises the packaged UI on another ephemeral Basic viewer using test-only credentials, from the native Basic challenge through the index and into the report iframe.
+Look for `BASIC_VIEWER_TIMING_MS` in its output: `shell` and `resource` record time to first byte and body completion plus `auth` and `report` server durations in milliseconds.
+`visibleObservedMs` is the browser's monotonic clock since the corresponding navigation began, sampled after the link or report was observed in the DOM; it is not an exact paint timestamp.
+These are observations, not latency thresholds or measurements of live vault verification or report history.
+
+For live HTTP shell timing, require an operator who already has a valid report-reader account and a running timed viewer at exactly `http://localhost:6062/`.
+On an interactive terminal with curl 7.84 or later, from the repository root run:
+
+[source,bash]
+----
+bash coding-agent/extensions/bestie/src/test/browser/live-viewer-timing.sh EXISTING_REPORT_USERNAME
+----
+
+Enter the existing password only at curl's hidden prompt.
+The helper does not read credential stores or curl configuration, follow redirects, use a proxy, save the body, or print raw response headers.
+It reports only a successful HTTP 200 with both stages; a 401 challenge is not an authenticated measurement.
+Curl timings are in seconds, server timings in milliseconds; the shell's `report` stage measures shell handling, not report indexing or rendering.
+
+IMPORTANT: An authenticated browser visit to the live root automatically fetches the index, and opening a report fetches content and later status.
+Those GETs can persist normal report expiry, so the strict read-only live probe does not make them.
+Actual live index and click-to-visible timing still need existing authorized credentials, a known published unexpired report, served code with `Server-Timing`, and either a verified non-mutating read path or explicit permission for normal expiry side effects.
+If approved, use a private browser profile, enter credentials in the native prompt, measure the shell, index and content requests plus report visibility, and retain only statuses and durations (no HAR, authorization headers, or report bodies).
+Do not create a report by invoking a provider for this check.
 
 == Secrets browser journey
 

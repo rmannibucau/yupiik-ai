@@ -154,7 +154,10 @@ class BestieReadOnlyManagementTest {
             assertTrue(empty.rows().isEmpty());
             final var entry = support.journal().snapshot().entries().getLast();
             support.journal().purge("purge-state", 2, Set.copyOf(entry.digests()));
-            assertThrows(BestieJournal.JournalException.class, () -> runs.read(owner, ""));
+            assertEquals(
+                    "revoked",
+                    assertThrows(BestieJournal.JournalException.class, () -> runs.read(owner, ""))
+                            .code());
         }
     }
 

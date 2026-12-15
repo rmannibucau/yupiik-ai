@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.worker;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.ia.agent.bestie.report.ReportOutputService;
+import io.yupiik.ia.agent.bestie.report.ReportRevocation;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
@@ -68,7 +69,7 @@ public final class WorkerReportProtocol implements AutoCloseable {
         final var context = budget.context(launch.runId(), launch.generation());
         this.invocation = context.invocationId();
         if (launch.version() != WorkerProtocol.VERSION || !context.attemptId().equals(launch.attempt())) {
-            throw new JournalException("revoked", "Report launch does not match the admitted attempt");
+            throw new ReportRevocation(ReportRevocation.Reason.ATTEMPT_MISMATCH);
         }
         this.maxSubmissions = limits.remainingReports();
         this.maxBytes = Math.min(MAX_HTML_BYTES, limits.maxReportBytes());
@@ -80,7 +81,7 @@ public final class WorkerReportProtocol implements AutoCloseable {
         lock.lock();
         try {
             if (closed) {
-                throw new JournalException("revoked", "Report adapter is closed");
+                throw new ReportRevocation(ReportRevocation.Reason.OUTPUT_CLOSED);
             }
             authenticate(request == null ? null : request.authority());
             final var submission = request.submission();
@@ -131,7 +132,10 @@ public final class WorkerReportProtocol implements AutoCloseable {
                 return projectionFailure(pending.transaction(), failure);
             }
         } catch (final JournalException failure) {
-            return failure(failure.code());
+            final var reply = rejection(failure.code());
+            return "revoked".equals(failure.code())
+                    ? new Reply(reply.status(), reply.failureCode(), null, false, ReportRevocation.reasonOf(failure))
+                    : reply;
         } finally {
             lock.unlock();
         }
@@ -161,7 +165,7 @@ public final class WorkerReportProtocol implements AutoCloseable {
                 || !MessageDigest.isEqual(
                         launch.credential().getBytes(StandardCharsets.UTF_8),
                         request.credential().getBytes(StandardCharsets.UTF_8))) {
-            throw new JournalException("revoked", "Report request does not match its control binding");
+            throw new ReportRevocation(ReportRevocation.Reason.CONTROL_BINDING_MISMATCH);
         }
         authenticator.authenticate(request);
     }
@@ -213,10 +217,16 @@ public final class WorkerReportProtocol implements AutoCloseable {
         }
     }
 
-    private Reply failure(final String code) {
+    /** Convert a controller failure code to a bounded publication diagnostic. */
+    public static Reply rejection(final String code) {
+        if (code == null) {
+            return new Reply(Status.FAILED, "report-publication-failed", null, false);
+        }
         return switch (code) {
-            case "revoked", "expired", "not-found", "not-ready" -> new Reply(Status.UNAVAILABLE, code, null, false);
+            case "revoked", "expired", "not-found", "not-ready", "unsupported-capability" ->
+                new Reply(Status.UNAVAILABLE, code, null, false);
             case "stale-revision" -> new Reply(Status.CONFLICT, code, null, false);
+            case "observability-failed", "reconciliation-required" -> new Reply(Status.FAILED, code, null, false);
             case "invalid-definition",
                     "report-too-large",
                     "unsafe-report",
@@ -267,7 +277,21 @@ public final class WorkerReportProtocol implements AutoCloseable {
 
     /** Publication status is independent of execution status; no arbitrary worker artifact strings. */
     @JsonModel
-    public record Reply(Status status, String failureCode, ReportService.Reference report, boolean projectionReady) {}
+    // ReportResult explicitly maps the wire fields, excluding this controller-only diagnostic.
+    public record Reply(
+            Status status,
+            String failureCode,
+            ReportService.Reference report,
+            boolean projectionReady,
+            ReportRevocation.Reason revocationReason) {
+        public Reply(
+                final Status status,
+                final String failureCode,
+                final ReportService.Reference report,
+                final boolean projectionReady) {
+            this(status, failureCode, report, projectionReady, null);
+        }
+    }
 
     private record Pending(String fingerprint, String stage, String transaction) {}
 }

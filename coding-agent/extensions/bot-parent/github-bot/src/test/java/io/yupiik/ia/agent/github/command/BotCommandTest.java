@@ -629,7 +629,8 @@ class BotCommandTest {
                                 new BotMaintenance(
                                         BotTestConfiguration.store(conf, json),
                                         BotTestConfiguration.CLOCK,
-                                        diagnostics)),
+                                        diagnostics,
+                                        conf)),
                         new CreateCommand(
                                 new CreateCommand.Options("acme/repo", 1, TaskKind.help, "preview", true),
                                 json,

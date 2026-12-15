@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
@@ -67,6 +68,31 @@ class BestieJournalTest {
         assertEquals(appended, new BestieJournal(directory).snapshot().entries().getLast());
         assertArrayEquals(
                 "new".getBytes(UTF_8), journal.readBlob(appended.digests().getFirst()));
+    }
+
+    @Test
+    void warmJournalReplaysAnExternallyReplacedGeneration() throws Exception {
+        final var directory = temporary.toRealPath().resolve("replaced-generation");
+        final var journal = new BestieJournal(directory);
+        journal.commit("one", 0, "memory", "one", new byte[] {1});
+        final var before = journal.snapshot();
+        assertEquals(before, new BestieJournal(directory).checkpoint());
+        assertEquals(before, journal.snapshot());
+
+        final var active = directory.resolve("journal.bin");
+        final var replacement = directory.resolve("replacement.bin");
+        final var corrupt = Files.readAllBytes(active);
+        corrupt[corrupt.length - 1] ^= 1;
+        Files.write(replacement, corrupt);
+        Files.setPosixFilePermissions(replacement, PosixFilePermissions.fromString("rw-------"));
+        Files.setLastModifiedTime(replacement, Files.getLastModifiedTime(active));
+        Files.move(replacement, active, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+
+        assertEquals(
+                "reconciliation-required",
+                assertThrows(BestieJournal.JournalException.class, journal::snapshot)
+                        .code());
+        assertArrayEquals(corrupt, Files.readAllBytes(active));
     }
 
     @Test
@@ -208,8 +234,9 @@ class BestieJournalTest {
         assertEquals(5, journal.commit("three", 4, "run", "r2", new byte[] {4}).sequence());
         final var validSize = Files.size(state.resolve("journal.bin"));
         Files.write(state.resolve("journal.bin"), new byte[] {0x42, 0x53}, StandardOpenOption.APPEND);
-        assertEquals(5, new BestieJournal(state).snapshot().revision());
+        assertEquals(5, journal.snapshot().revision());
         assertEquals(validSize, Files.size(state.resolve("journal.bin")));
+        assertEquals(journal.snapshot(), new BestieJournal(state).snapshot());
         assertEquals(put, before.entries().getFirst());
     }
 
@@ -524,7 +551,9 @@ class BestieJournalTest {
                 .digests()
                 .getFirst();
         Files.delete(state.resolve("blobs").resolve(hash));
-        assertThrows(BestieJournal.JournalException.class, journal::snapshot);
+        assertEquals(1, journal.snapshot().revision());
+        assertThrows(BestieJournal.JournalException.class, () -> journal.readBlob(hash));
+        assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
         final var other = temporary.resolve("unsafe");
         Files.createDirectory(other);
         Files.setPosixFilePermissions(other, PosixFilePermissions.fromString("rwxr-xr-x"));

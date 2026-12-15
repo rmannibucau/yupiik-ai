@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -60,7 +61,14 @@ public final class SandboxProxy implements AutoCloseable {
                     continue;
                 }
                 connections.add(channel);
-                workers.submit(() -> tunnel(channel));
+                try {
+                    workers.submit(() -> tunnel(channel));
+                } catch (final java.util.concurrent.RejectedExecutionException stopped) {
+                    channel.close();
+                    connections.remove(channel);
+                    slots.release();
+                    return;
+                }
             } catch (final IOException error) {
                 return;
             }
@@ -68,68 +76,77 @@ public final class SandboxProxy implements AutoCloseable {
     }
 
     private void tunnel(final SocketChannel client) {
-        final var timeout = deadlines.schedule(() -> quietlyClose(client), 15, TimeUnit.SECONDS);
         try (client;
                 final var upstream = new Socket()) {
             connections.add(upstream);
+            if (closed.get()) {
+                connections.remove(upstream);
+                return;
+            }
             try {
-                final var header = readHeader(client);
-                final var firstLine = header.substring(0, header.indexOf("\r\n"));
-                final var words = firstLine.split(" ");
-                if (words.length != 3 || !"CONNECT".equals(words[0]) || !words[2].startsWith("HTTP/1.")) {
-                    throw new SecurityException("Only HTTPS CONNECT is supported by the sandbox proxy");
-                }
-                final var destination = URI.create("https://" + words[1]);
-                if (!"".equals(destination.getRawPath())
-                        || destination.getRawQuery() != null
-                        || destination.getRawFragment() != null) {
-                    throw new SecurityException("Invalid CONNECT authority");
-                }
-                final var addresses = destinations.resolve(destination);
-                IOException last = null;
-                for (final var address : addresses) {
-                    try {
-                        // No second DNS lookup: the validated concrete address is used for the socket.
-                        upstream.connect(new InetSocketAddress(address, SandboxDestinations.port(destination)), 10_000);
-                        last = null;
-                        break;
-                    } catch (final IOException error) {
-                        last = error;
-                        break; // A failed Socket must not be reused for another address.
-                    }
-                }
-                if (last != null || !upstream.isConnected()) {
-                    throw last == null ? new IOException("No public destination address") : last;
-                }
-                write(
-                        client,
-                        ByteBuffer.wrap(
-                                "HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII)));
-                timeout.cancel(false);
-                upstream.setSoTimeout(120_000);
-                final var incoming = workers.submit(() -> {
-                    try {
-                        final var buffer = new byte[16_384];
-                        int count;
-                        while ((count = upstream.getInputStream().read(buffer)) >= 0) {
-                            write(client, ByteBuffer.wrap(buffer, 0, count));
-                        }
-                    } catch (final IOException ignored) {
-                        // Either peer closed the tunnel.
-                    } finally {
-                        quietlyClose(client);
-                        quietlyClose(upstream);
-                    }
-                });
+                final var timeout = deadlines.schedule(() -> quietlyClose(client), 15, TimeUnit.SECONDS);
                 try {
-                    final var buffer = ByteBuffer.allocate(16_384);
-                    while (client.read(buffer) >= 0) {
-                        buffer.flip();
-                        upstream.getOutputStream().write(buffer.array(), 0, buffer.remaining());
-                        buffer.clear();
+                    final var header = readHeader(client);
+                    final var firstLine = header.substring(0, header.indexOf("\r\n"));
+                    final var words = firstLine.split(" ");
+                    if (words.length != 3 || !"CONNECT".equals(words[0]) || !words[2].startsWith("HTTP/1.")) {
+                        throw new SecurityException("Only HTTPS CONNECT is supported by the sandbox proxy");
+                    }
+                    final var destination = URI.create("https://" + words[1]);
+                    if (!"".equals(destination.getRawPath())
+                            || destination.getRawQuery() != null
+                            || destination.getRawFragment() != null) {
+                        throw new SecurityException("Invalid CONNECT authority");
+                    }
+                    final var addresses = destinations.resolve(destination);
+                    IOException last = null;
+                    for (final var address : addresses) {
+                        try {
+                            // No second DNS lookup: the validated concrete address is used for the socket.
+                            upstream.connect(
+                                    new InetSocketAddress(address, SandboxDestinations.port(destination)), 10_000);
+                            last = null;
+                            break;
+                        } catch (final IOException error) {
+                            last = error;
+                            break; // A failed Socket must not be reused for another address.
+                        }
+                    }
+                    if (last != null || !upstream.isConnected()) {
+                        throw last == null ? new IOException("No public destination address") : last;
+                    }
+                    write(
+                            client,
+                            ByteBuffer.wrap(
+                                    "HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII)));
+                    timeout.cancel(false);
+                    upstream.setSoTimeout(120_000);
+                    final var incoming = workers.submit(() -> {
+                        try {
+                            final var buffer = new byte[16_384];
+                            int count;
+                            while ((count = upstream.getInputStream().read(buffer)) >= 0) {
+                                write(client, ByteBuffer.wrap(buffer, 0, count));
+                            }
+                        } catch (final IOException ignored) {
+                            // Either peer closed the tunnel.
+                        } finally {
+                            quietlyClose(client);
+                            quietlyClose(upstream);
+                        }
+                    });
+                    try {
+                        final var buffer = ByteBuffer.allocate(16_384);
+                        while (client.read(buffer) >= 0) {
+                            buffer.flip();
+                            upstream.getOutputStream().write(buffer.array(), 0, buffer.remaining());
+                            buffer.clear();
+                        }
+                    } finally {
+                        incoming.cancel(true);
                     }
                 } finally {
-                    incoming.cancel(true);
+                    timeout.cancel(false);
                 }
             } finally {
                 connections.remove(upstream);
@@ -145,7 +162,6 @@ public final class SandboxProxy implements AutoCloseable {
                 // The native bridge may already have closed the client.
             }
         } finally {
-            timeout.cancel(false);
             connections.remove(client);
             slots.release();
         }
@@ -196,6 +212,40 @@ public final class SandboxProxy implements AutoCloseable {
                 Files.deleteIfExists(path);
             } catch (final IOException ignored) {
                 // The session also removes its private control directory.
+            }
+        }
+    }
+
+    void closeAndVerify() {
+        close();
+        if (!awaitTermination(workers, 3)
+                || !awaitTermination(deadlines, 1)
+                || listener.isOpen()
+                || !connections.isEmpty()
+                || !Files.notExists(path)) {
+            throw new IllegalStateException("Sandbox proxy drainage unconfirmed");
+        }
+    }
+
+    private static boolean awaitTermination(final ExecutorService executor, final long seconds) {
+        // Cancellation must not skip teardown or extend its deadline. Restore it for the caller.
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        var interrupted = false;
+        try {
+            for (; ; ) {
+                final var remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    return executor.isTerminated();
+                }
+                try {
+                    return executor.awaitTermination(remaining, TimeUnit.NANOSECONDS);
+                } catch (final InterruptedException interruption) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }

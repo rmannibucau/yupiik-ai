@@ -117,7 +117,9 @@ public record AutomationDefinition(
             @Property(documentation = "Knowledge scopes, references, and provider exceptions for an inline agent-task.")
             TaskDefinition.Knowledge knowledge,
 
-            @Property(documentation = "Time, usage, and output ceilings for an inline agent-task.")
+            @Property(
+                    documentation =
+                            "Time, usage, and output ceilings for an inline agent-task. Omitted limits use finite defaults.")
             TaskDefinition.Limits limits,
 
             @Property(documentation = "Optional continuation policy for an inline agent-task.")
@@ -132,7 +134,59 @@ public record AutomationDefinition(
             List<String> conflicts,
 
             @Property(documentation = "Destination for result notifications from an inline agent-task.")
-            TaskDefinition.Delivery delivery) {
+            TaskDefinition.Delivery delivery,
+
+            @Property(
+                    documentation =
+                            "Exact $providerId/model reference for inline task compaction. Omitted or blank uses the task model.")
+            String compactionModelRef) {
+        public Action(
+                final String type,
+                final String task,
+                final Map<String, TaskDefinition.Value> inputs,
+                final String text,
+                final String project,
+                final String prompt,
+                final String executionPolicy,
+                final String mode,
+                final String agent,
+                final List<String> skills,
+                final List<String> instructions,
+                final TaskDefinition.Workspace workspace,
+                final TaskDefinition.Restrictions restrictions,
+                final String modelRef,
+                final List<String> fallbackModelRefs,
+                final TaskDefinition.Knowledge knowledge,
+                final TaskDefinition.Limits limits,
+                final TaskDefinition.Continuation continuation,
+                final TaskDefinition.Reports reports,
+                final List<String> conflicts,
+                final TaskDefinition.Delivery delivery) {
+            this(
+                    type,
+                    task,
+                    inputs,
+                    text,
+                    project,
+                    prompt,
+                    executionPolicy,
+                    mode,
+                    agent,
+                    skills,
+                    instructions,
+                    workspace,
+                    restrictions,
+                    modelRef,
+                    fallbackModelRefs,
+                    knowledge,
+                    limits,
+                    continuation,
+                    reports,
+                    conflicts,
+                    delivery,
+                    null);
+        }
+
         public Action {
             inputs = inputs == null ? null : Map.copyOf(inputs);
             skills = skills == null ? null : List.copyOf(skills);

@@ -12,10 +12,29 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); configureWebTransport(); vi.useRealTimers(); vi.restoreAllMocks(); });
 const flush = async () => { await act(async () => { await Promise.resolve(); }); };
-const click = async (label: string) => { await act(async () => {
-  const button = [...container.querySelectorAll('button')].find(value => value.textContent === label);
+const click = async (label: string, scope: ParentNode = container) => { await act(async () => {
+  const button = [...scope.querySelectorAll('button')].find(value => value.textContent === label);
   expect(button).toBeDefined(); button!.click();
 }); };
+
+it('uses projected task names as text and falls back to stable IDs for unusable names', async () => {
+  const rows = [
+    { id: 'named-task', title: 'named-task', fields: { name: '<img src=x>', prompt: '<redacted>' } },
+    { id: 'redacted-task', title: 'redacted-task', fields: { name: '<redacted>' } },
+    { id: 'missing-name', title: '<redacted>', fields: {} },
+    { id: 'blank-name', title: '', fields: { name: '  ' } },
+    { id: 'invalid-name', title: '<redacted>', fields: { name: 123 } },
+  ];
+  configureWebTransport((async () => Response.json({
+    page: 'tasks', status: 'available', revision: '7', message: 'Task definitions', actions: [],
+    rows: rows.map(row => ({ ...row, revision: '2', actions: [] })),
+  })) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="tasks" />)); await flush();
+  expect([...container.querySelectorAll('article h2')].map(heading => heading.textContent))
+    .toEqual(['<img src=x>', 'redacted-task', 'missing-name', 'blank-name', 'invalid-name']);
+  expect(container.querySelector('img')).toBeNull();
+  expect(container.querySelectorAll('article pre')[1].textContent).toContain('"name": "<redacted>"');
+});
 
 it('renders adversarial metadata as text; listing and canceling do not acknowledge or dispatch', async () => {
   const calls: RequestInit[] = [];
@@ -32,7 +51,7 @@ it('renders adversarial metadata as text; listing and canceling do not acknowled
   expect(container.textContent).toContain('<script>paid()</script>');
   expect(calls).toHaveLength(1);
   await click('Mark as read');
-  expect(document.activeElement).toBe(container.querySelector('[role=dialog]'));
+  expect(document.activeElement).toBe(container.querySelector('.bestie-management-editor'));
   expect(container.querySelector<HTMLButtonElement>('button:not([disabled])')).not.toBeNull();
   expect([...container.querySelectorAll('button')].find(button => button.textContent === 'Confirm: Mark as read')!.disabled).toBe(true);
   await click('Cancel without changes');
@@ -53,7 +72,7 @@ it('requires fresh explicit consent and sends exactly the shown revision once', 
   }) as typeof fetch);
   await act(async () => { root.render(<ManagementPage page="inbox" />); }); await flush();
   await click('Mark as read');
-  await act(async () => { container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click(); });
+  await act(async () => { container.querySelector<HTMLInputElement>('.bestie-management-editor input[type=checkbox]')!.click(); });
   await click('Confirm: Mark as read');
   expect(commands).toHaveLength(1);
   expect(commands[0]).toMatchObject({ target: 'item', expectedRevision: '7', targetRevision: '2', consent: true, input: {} });
@@ -117,7 +136,7 @@ it('keeps acknowledged blocked inbox content under attention but not unread', as
   const filters = container.querySelectorAll<HTMLInputElement>('fieldset input[type=checkbox]');
   await act(async () => { filters[1].click(); });
   await click('Mark as read');
-  await act(async () => { container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click(); });
+  await act(async () => { container.querySelector<HTMLInputElement>('.bestie-management-editor input[type=checkbox]')!.click(); });
   await click('Confirm: Mark as read'); await flush();
   expect(commands).toHaveLength(1);
   expect(commands[0]).toMatchObject({ target: 'item', expectedRevision: '7', targetRevision: '2' });
@@ -132,7 +151,7 @@ it('shows an honest unavailable state with no hidden model action', async () => 
   configureWebTransport(transport as typeof fetch);
   await act(async () => { root.render(<ManagementPage page="knowledge" />); }); await flush();
   expect(container.textContent).toContain('unavailable'); expect(transport).toHaveBeenCalledTimes(1);
-  expect(container.querySelector('[role=dialog]')).toBeNull();
+  expect(container.querySelector('.bestie-management-editor')).toBeNull();
 });
 
 it('forgets only the exact displayed canonical item after explicit consent', async () => {
@@ -196,6 +215,101 @@ it('refreshes Activity sequentially at configured cadence, retains stale observa
   await act(async () => { await vi.advanceTimersByTimeAsync(60000); }); expect(calls).toBe(stopped);
 });
 
+it('shows recent limits without accounting and separates a retained worker claim from publication evidence', async () => {
+  const denial = { code: 'invocation-limit-exhausted', detail: 'No invocation slots remain for this run.', used: 1, cap: 1 };
+  configureWebTransport((async (input, init) => {
+    expect(init?.method).not.toBe('POST');
+    const activity = String(input).endsWith('/activity');
+    return Response.json({ revision: '7', status: 'observed', message: '', actions: [], rows: [{
+      id: activity ? 'activity' : 'run-1', revision: '1', title: 'Review', actions: [], fields: activity ? {
+        runRecordsStatus: 'observed', runRecords: [{ runId: 'run-1', taskId: 'review', budgetDenial: denial }],
+      } : {
+        status: 'FAILED', reason: denial.code, budgetDenial: denial,
+        workerOutcome: { status: 'BLOCKED', summary: 'Report not published', reason: '<b>Publisher rejected the label</b>' },
+      },
+    }] });
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="activity" />));
+  await flush();
+  const recent = container.querySelector('[aria-label="Recent run limits"]')!;
+  expect(recent.textContent).toContain('1 / 1 invocations used');
+  await click('Inspect limit for run-1');
+  await flush();
+  const article = container.querySelector('article')!;
+  expect([...article.querySelectorAll('h3')].map(heading => heading.textContent)).toEqual([
+    'Report publication', 'Worker-reported outcome: BLOCKED', 'Controller disposition',
+  ]);
+  expect(article.textContent).toContain('No publication receipt is available');
+  expect(article.textContent).toContain('<b>Publisher rejected the label</b>');
+  expect(article.textContent).not.toContain('Review the task’s continuation settings');
+  expect(article.querySelector('b')).toBeNull();
+});
+
+it('shows timestamped controller budget denials in Activity and run detail without mixing in worker text', async () => {
+  const admittedAt = '2026-12-01T10:00:00Z';
+  const observedAt = '2026-12-01T10:01:00Z';
+  const workerText = 'Unverified worker explanation';
+  const denials = [
+    { runId: 'run-1', taskId: 'review', observedAt, limit: 'daily-money-limit', used: 0, cap: 1250000, requested: 1300000, currency: 'EUR', reason: workerText },
+    { runId: 'run-1', observedAt: '2026-12-01T10:00:30Z', limit: 'run-money-limit', used: null, cap: 3000000, requested: null, detail: 'The controller could not reserve the monetary envelope.' },
+    { runId: 'run-1', observedAt: '2026-12-01T10:00:15Z', limit: 'daily-request-limit', used: 20, cap: 20, requested: 1 },
+  ];
+  const transport = vi.fn(async (input: unknown, init?: RequestInit) => {
+    expect(init?.method).not.toBe('POST');
+    const activity = String(input).endsWith('/activity');
+    return Response.json({ revision: '7', status: 'observed', message: '', actions: [], rows: [{
+      id: activity ? 'activity' : 'run-1', revision: '1', title: 'Review', actions: [], fields: activity ? {
+        budgetDenials: denials, budgetDenialsStatus: 'last-recorded',
+        runRecords: [{ runId: 'run-1', taskId: 'review', admittedAt, reason: 'budget-exhausted' }],
+      } : {
+        budgetDenials: denials, admittedAt, reason: 'budget-exhausted', workerOutcome: { status: 'BLOCKED', summary: workerText },
+      },
+    }] });
+  });
+  configureWebTransport(transport as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="activity" />));
+  await flush();
+  const history = () => container.querySelector('[aria-label="Budget denial history"]')!;
+  const facts = (row: Element) => Object.fromEntries([...row.querySelectorAll('dl > div')].map(item => [item.querySelector('dt')!.textContent, item.querySelector('dd')!.textContent]));
+  const rows = [...history().querySelectorAll('li')];
+  expect(rows).toHaveLength(3);
+  expect([...history().querySelectorAll('time')].map(time => time.title)).toEqual(denials.map(denial => denial.observedAt));
+  expect(rows[0]?.textContent).toContain('Blocked by the daily monetary limit.');
+  expect(facts(rows[0]!)).toMatchObject({ Run: 'run-1', Task: 'review', Limit: 'daily-money-limit', Used: '0 EUR micros', Cap: '1250000 EUR micros', Requested: '1300000 EUR micros' });
+  expect(rows[1]?.querySelector('p')?.textContent).toBe(denials[1]?.detail);
+  expect(facts(rows[1]!)).toMatchObject({ Used: 'unknown', Cap: '3000000 micros', Requested: 'unknown' });
+  expect(facts(rows[1]!)).not.toHaveProperty('Task');
+  expect(facts(rows[2]!)).toMatchObject({ Used: '20', Requested: '1' });
+  expect(history().textContent).not.toContain(workerText);
+  expect(history().textContent).not.toContain('exact controller cause was not recorded');
+  expect(container.querySelector('[aria-label="Recent run limits"] time')).toBeNull();
+
+  await act(async () => rows[0]!.querySelector('button')!.click());
+  await flush();
+  expect(transport.mock.calls.at(-1)?.[0]).toBe('/api/bestie/runs/run-1');
+  expect(history().querySelector('time')?.title).toBe(observedAt);
+  expect(history().querySelector(`time[title="${admittedAt}"]`)).toBeNull();
+  expect(container.querySelector(`time[title="${admittedAt}"]`)).not.toBeNull();
+  expect(facts(history().querySelector('li')!)).not.toHaveProperty('Task');
+  expect(history().textContent).not.toContain(workerText);
+  expect(container.querySelector('[aria-label="Worker-reported outcome"]')?.textContent).toContain(workerText);
+  expect(container.textContent).toContain('Budget limit reached; the exact controller cause was not recorded.');
+});
+
+it.each([
+  ['last-recorded', 'No recorded budget denials.'],
+  ['unavailable', 'Budget denial history is unavailable.'],
+])('distinguishes empty Activity history with status %s from unavailable history', async (budgetDenialsStatus, message) => {
+  configureWebTransport((async () => Response.json({ revision: '7', status: 'observed', message: '', actions: [], rows: [{
+    id: 'activity', revision: '1', title: 'Activity', actions: [], fields: { budgetDenials: [], budgetDenialsStatus },
+  }] })) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="activity" />));
+  await flush();
+  const history = container.querySelector('[aria-label="Budget denial history"]')!;
+  expect(history.querySelector('p')?.textContent).toBe(message);
+  expect(history.querySelector('li')).toBeNull();
+});
+
 it('groups reports by owning task and run and drills into exact records with model-free reads', async () => {
   const calls: string[] = [];
   configureWebTransport((async (input, init) => {
@@ -224,24 +338,39 @@ it('groups reports by owning task and run and drills into exact records with mod
 
 it('shows recorded run state and drills into a run and its sanitized diagnostics without POSTing', async () => {
   const calls: string[] = [];
+  const failureCause = { code: 'TURN_INTERNAL', phase: 'agent turn', detail: 'An unexpected internal error stopped the agent.' };
+  const failureExcerpt = ['java.lang.IllegalStateException', '    at io.yupiik.ia.Example.run:42', 'Caused by: java.io.IOException'];
   configureWebTransport((async (url, init) => {
     expect(init?.method).not.toBe('POST'); calls.push(String(url));
     const diagnostics = String(url).includes('/diagnostics');
     return Response.json({ status: 'available', revision: '42', message: 'Recorded data only', actions: [], rows: diagnostics ? [
-      { id: 'event', revision: '3', title: 'policy-denied', actions: [], fields: { phase: 'preparing', outcome: 'blocked', createdAt: 0, detail: '<script>untrusted</script>' } },
+      { id: 'event', revision: '3', title: 'policy-denied', actions: [], fields: { phase: 'preparing', outcome: 'blocked', createdAt: 0, detail: '<script>untrusted</script>', failureCause } },
     ] : [
-      { id: 'run-1', revision: '4', title: 'Task', actions: [], fields: { status: 'WAITING', claimsHeld: true, cancelRequested: false, nextEligible: '2026-12-03T00:00:00Z' } },
+      { id: 'run-1', revision: '4', title: 'Task', actions: [], fields: { status: 'FAILED', reason: 'worker-failed', admittedAt: '2026-12-03T00:00:00.094805218Z', expiresAt: '2026-12-03T00:30:00Z', cancelRequested: false, failureCause, failureExcerpt: String(url).endsWith('/run-1') ? failureExcerpt : null } },
+      ...(!String(url).endsWith('/run-1') ? [{ id: 'run-2', revision: '4', title: 'Held task', actions: [], fields: { status: 'RECONCILIATION_REQUIRED', reason: 'effects-unconfirmed', claimsHeld: true } }] : []),
     ] });
   }) as typeof fetch);
   await act(async () => root.render(<ManagementPage page="runs" />));
-  expect(container.querySelector('article dl')?.textContent).toContain('Recorded stateWAITING');
+  expect(container.querySelector('article dl')?.textContent).toContain('Recorded stateFAILED');
+  expect([...container.querySelectorAll('article:first-of-type dt')].map(dt => dt.textContent)).toEqual(expect.arrayContaining(['Admitted at', 'Expires at']));
+  const [admitted, expires] = container.querySelectorAll('article time');
+  expect(admitted.getAttribute('datetime')).toBe('2026-12-03T00:00:00.094Z');
+  expect(admitted.getAttribute('title')).toBe('2026-12-03T00:00:00.094805218Z');
+  expect(expires.getAttribute('datetime')).toBe('2026-12-03T00:30:00.000Z');
+  expect(container.querySelector('article dl')?.textContent).toContain('Next eligibleunknown');
+  expect(container.querySelector('article')?.textContent).toContain('The worker ended without an accepted completion');
+  expect(container.querySelector('[aria-label="Failure cause"]')?.textContent).toContain(failureCause.detail);
   expect(container.querySelector('article dl')?.textContent).toContain('Cancellation requestedfalse');
-  await click('Inspect run');
+  expect(container.textContent).toContain('External effects could not be confirmed');
+  expect(container.querySelector('[aria-label="Exception excerpt"]')).toBeNull();
+  await click('Inspect run', container.querySelector('article')!);
+  expect(container.querySelector('[aria-label="Exception excerpt"]')?.textContent).toBe(failureExcerpt.join('\n'));
   await click('Inspect run diagnostics');
   expect(calls).toEqual(['/api/bestie/runs', '/api/bestie/runs/run-1', '/api/bestie/diagnostics/run-1']);
   expect(document.activeElement).toBe(container.querySelector('h1'));
-  expect(container.querySelector('article')?.textContent).toContain('Recorded at (UTC)1970-01-01T00:00:00.000Z');
+  expect(container.querySelector('article time')?.getAttribute('datetime')).toBe('1970-01-01T00:00:00.000Z');
   expect(container.querySelector('article')?.textContent).toContain('<script>untrusted</script>');
+  expect(container.querySelector('[aria-label="Failure cause"]')?.textContent).toContain(failureCause.code);
   expect(container.querySelector('script')).toBeNull();
 });
 
@@ -267,4 +396,43 @@ it('does not request diagnostics for a run identity until the bounded lookup is 
   await click('Clear run selection');
   expect(input.value).toBe('');
   expect(calls.at(-1)).toBe('/api/bestie/diagnostics');
+});
+
+it('browses to a run with blank inputs and filters its loaded diagnostics without further requests', async () => {
+  const calls: string[] = [];
+  const run = { id: 'run-1', revision: '4', title: 'Run one', actions: [], fields: { status: 'FAILED' } };
+  const events = [
+    { id: 'event-1', revision: '1', title: 'policy-denied', actions: [], fields: { phase: 'preparing', outcome: 'blocked' } },
+    { id: 'event-2', revision: '2', title: 'provider-http-auth', actions: [], fields: {
+      phase: 'provider', outcome: 'failed', detail: 'Check the selected provider credentials in Bestie.',
+    } },
+  ];
+  configureWebTransport((async (url, init) => {
+    expect(init?.method).not.toBe('POST'); calls.push(String(url));
+    const rows = String(url) === '/api/bestie/runs' ? [run] : String(url) === '/api/bestie/diagnostics/run-1' ? events : [];
+    return Response.json({ status: 'available', revision: '42', message: 'Recorded data only', actions: [], rows });
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="diagnostics" />));
+  expect(container.querySelector<HTMLInputElement>('form input')!.value).toBe('');
+  expect(container.querySelector('input[aria-describedby="bestie-diagnostic-filter-help"]')).toBeNull();
+  await click('Browse runs');
+  await click('Inspect run diagnostics');
+  const filter = container.querySelector<HTMLInputElement>('input[aria-describedby="bestie-diagnostic-filter-help"]')!;
+  const titles = () => [...container.querySelectorAll('article h2')].map(heading => heading.textContent);
+  const enter = async (value: string) => { await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter, value);
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+  }); };
+  expect(filter.value).toBe('');
+  expect(filter.form).toBeNull();
+  expect(container.textContent).toContain('Leave blank to show all loaded events for this run');
+  expect(titles()).toEqual(['policy-denied', 'provider-http-auth']);
+  expect(container.textContent).toContain('Check the selected provider credentials in Bestie.');
+  await enter(' BLOCKED ');
+  expect(titles()).toEqual(['policy-denied']);
+  await enter('not present');
+  expect(container.textContent).toContain('No loaded events match');
+  await enter('');
+  expect(titles()).toEqual(['policy-denied', 'provider-http-auth']);
+  expect(calls).toEqual(['/api/bestie/diagnostics', '/api/bestie/runs', '/api/bestie/diagnostics/run-1']);
 });

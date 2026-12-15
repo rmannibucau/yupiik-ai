@@ -79,6 +79,30 @@ public class AttemptPreparation {
                 .prepare(configuration, attemptRoot, "yca-github-");
     }
 
+    /** Apply only after restricted services replace the provider credentials and the broker is staged. */
+    public void stageDockerOnlyIsolation(final Path attempt) throws IOException {
+        final var file = attempt.resolve("configuration.json");
+        final var document = json.fromString(AgentConfigurationDocument.class, Files.readString(file));
+        final var staged = document.configuration();
+        final var isolated = new LinkedHashMap<String, Object>();
+        for (final var key :
+                List.of("provider", "githubContext", "home", "storageHome", "workingDir", "mode", "permissions")) {
+            if (!staged.containsKey(key)) {
+                throw new IOException("Missing required Docker-only attempt configuration: " + key);
+            }
+            isolated.put(key, staged.get(key));
+        }
+        for (final var key : List.of("mcp", "memory", "skills", "subagents", "notifications", "sandbox")) {
+            isolated.put(key, Map.of("enabled", false));
+        }
+        isolated.put("hooks", Map.of());
+        Files.writeString(
+                file,
+                json.toString(new AgentConfigurationDocument(isolated, Map.of())),
+                StandardOpenOption.TRUNCATE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS);
+    }
+
     @JsonModel
     public record UserRequest(
             @Property(documentation = "Untrusted invocation text encoded as prompt data.")

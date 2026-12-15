@@ -401,9 +401,7 @@ public class Poller {
                         if (store.transaction(state -> state.receipts().containsKey(receipt))) {
                             continue;
                         }
-                        final var recovery = new LinkedHashMap<String, Object>();
-                        recovery.put("fixTarget", fixRequests.pinRequest(task.document()));
-                        task.recovery(recovery);
+                        task.recovery(fixRequests.pinBindings(task.document()));
                     }
                     final var id = store.transaction(state -> {
                         if (state.receipts().containsKey(receipt)) {

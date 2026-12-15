@@ -15,11 +15,14 @@
  */
 package io.yupiik.ia.agent.core.llm;
 
+import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.configuration.ModelVariantConfiguration;
+import io.yupiik.ia.agent.core.context.ContextMeasurement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * Core chat request: wire fields plus the sender's per-session selection
@@ -56,7 +59,62 @@ public record ChatCompletionRequest(
         String reasoningEffort,
         Map<String, Object> others,
         String sessionId,
-        ChatSettings settings) {
+        ChatSettings settings,
+        Context context) {
+
+    /** Internal ownership and payload observation, deliberately excluded by LlmWire. */
+    public record Context(TurnObservation.Correlation turn, Consumer<ContextMeasurement.Payload> capture) {}
+
+    /** Source-compatible constructor for callers without internal request context. */
+    public ChatCompletionRequest(
+            String model,
+            List<Message> messages,
+            Double temperature,
+            Double topP,
+            Boolean stream,
+            List<Tool> tools,
+            String toolChoice,
+            Integer maxTokens,
+            String reasoningEffort,
+            Map<String, Object> others,
+            String sessionId,
+            ChatSettings settings) {
+        this(
+                model,
+                messages,
+                temperature,
+                topP,
+                stream,
+                tools,
+                toolChoice,
+                maxTokens,
+                reasoningEffort,
+                others,
+                sessionId,
+                settings,
+                null);
+    }
+
+    public ChatCompletionRequest withContext(final Context value) {
+        return new ChatCompletionRequest(
+                model,
+                messages,
+                temperature,
+                topP,
+                stream,
+                tools,
+                toolChoice,
+                maxTokens,
+                reasoningEffort,
+                others,
+                sessionId,
+                settings,
+                value);
+    }
+
+    public ChatCompletionRequest withContextCapture(final Consumer<ContextMeasurement.Payload> capture) {
+        return withContext(new Context(context == null ? null : context.turn(), capture));
+    }
 
     /** Process-default selection ({@link ChatSettings#EMPTY}). */
     public ChatCompletionRequest(
@@ -125,7 +183,8 @@ public record ChatCompletionRequest(
                 reasoningEffort,
                 others,
                 sessionId,
-                value);
+                value,
+                context);
     }
 
     /** A copy recording this request's retry mode under a reserved {@code others} key (see {@link io.yupiik.ia.agent.core.llm.ChatClient#RETRY_MODE_OTHERS_KEY}). */
@@ -142,7 +201,8 @@ public record ChatCompletionRequest(
                 reasoningEffort,
                 putIfAbsent(others, ChatClient.RETRY_MODE_OTHERS_KEY, mode),
                 sessionId,
-                settings);
+                settings,
+                context);
     }
 
     /** A copy carrying the given session attribution (replacing the previous one); keeps the settings. */
@@ -159,7 +219,8 @@ public record ChatCompletionRequest(
                 reasoningEffort,
                 others,
                 value,
-                settings);
+                settings,
+                context);
     }
 
     /**
@@ -203,7 +264,8 @@ public record ChatCompletionRequest(
                 (reasoningEffort == null || reasoningEffort.isBlank()) ? tuning.reasoningEffort() : reasoningEffort,
                 otherMap,
                 sessionId,
-                settings);
+                settings,
+                context);
     }
 
     private static Map<String, Object> putIfAbsent(

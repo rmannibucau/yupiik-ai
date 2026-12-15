@@ -177,7 +177,7 @@ class BestieJournalPrefixValidationTest {
     }
 
     @Test
-    void freshCallsRevalidateAllBlobsAndRebuildAfterARejectedPrefix() throws Exception {
+    void freshCallsRevalidateSelectedBlobsAndRebuildAfterARejectedPrefix() throws Exception {
         final var directory = temporary.toRealPath().resolve("journal");
         final var journal = new BestieJournal(directory);
         journal.commit("put", 0, "selected", "parent", "parent".getBytes(UTF_8));
@@ -196,10 +196,10 @@ class BestieJournalPrefixValidationTest {
         assertEquals(expected, journal.snapshot(), "A failed recovery cannot poison the next prefix");
         final var blob = directory.resolve("blobs").resolve(CHILD);
         Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-r-----"));
-        assertCode("not-ready", () -> journal.readEntries("selected"));
+        assertCode("not-ready", () -> journal.readEntries("other"));
         Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-------"));
         Files.writeString(blob, "wrong");
-        assertCode("reconciliation-required", () -> journal.readEntries("selected"));
+        assertCode("reconciliation-required", () -> journal.readEntries("other"));
         Files.writeString(blob, "child");
         assertEquals(expected, journal.snapshot());
     }

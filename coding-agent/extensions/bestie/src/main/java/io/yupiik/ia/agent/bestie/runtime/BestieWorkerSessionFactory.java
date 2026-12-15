@@ -7,10 +7,13 @@
 package io.yupiik.ia.agent.bestie.runtime;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.connection.ManagedHttpsPolicy;
+import io.yupiik.ia.agent.bestie.connection.ManagedHttpsStatusTool;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
+import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.worker.AgentWorkerRuntime;
 import io.yupiik.ia.agent.bestie.worker.WorkerControl;
@@ -25,6 +28,7 @@ import io.yupiik.ia.agent.core.configuration.ModelTuningConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxFilesystemConfiguration;
+import io.yupiik.ia.agent.core.context.CompactionCoordinator;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatRoutes;
@@ -250,6 +254,16 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 "expanded route and prose");
         require(("$" + pin.providerId() + "/" + pin.model()).equals(spec.task().modelRef()), "task model pin");
         require(
+                pin.compactionModel() == null
+                        || (!pin.compactionModel().isBlank()
+                                && !pin.compactionModel().startsWith("$")
+                                && !pin.model().equals(pin.compactionModel())
+                                && pin.credentials().isEmpty()
+                                && !pin.countOnly()
+                                && ("$" + pin.providerId() + "/" + pin.compactionModel())
+                                        .equals(spec.task().compactionModelRef())),
+                "task compaction model pin");
+        require(
                 spec.task().fallbackModelRefs() == null
                         || spec.task().fallbackModelRefs().isEmpty(),
                 "fallback routes");
@@ -263,7 +277,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                         && pin.sandbox().enabled()
                         && (pin.sandbox().trustedIntegrations() == null
                                 || pin.sandbox().trustedIntegrations().stream()
-                                        .allMatch(id -> id.startsWith("custom:")))
+                                        .allMatch(id ->
+                                                id.startsWith("custom:") || ManagedHttpsPolicy.INTEGRATION.equals(id)))
                         && pin.sandbox().environment() != null
                         && pin.sandbox().environment().inherit().isEmpty()
                         && pin.sandbox().environment().set().isEmpty(),
@@ -276,8 +291,21 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 "command socket capabilities");
         require(configuration.tools() != null && !configuration.tools().parallelReadonly(), "parallel tool lifecycle");
         final var restrictions = spec.task().restrictions();
-        final var credentialCeiling =
-                pin.credentials().stream().map(grant -> grant.reference()).collect(java.util.stream.Collectors.toSet());
+        final var controllerCommand = BestieCustomTools.controllerCommand(spec, mapper);
+        require(
+                controllerCommand == null
+                        || (!pin.tools().contains("bash")
+                                && pin.credentials().isEmpty()
+                                && pin.compactionModel() == null
+                                && !pin.repositoryControl()
+                                && !controllerCommand.grants().isEmpty()
+                                && controllerCommand.grants().stream().allMatch(grant -> grant.exactArgv() != null)),
+                "controller-only credential ceiling");
+        // Validate metadata, but never pass controller grants (or a resolver for them) to taskPolicy.
+        final var retainedCredentials = controllerCommand == null ? pin.credentials() : controllerCommand.grants();
+        final var credentialCeiling = retainedCredentials.stream()
+                .map(grant -> grant.reference())
+                .collect(java.util.stream.Collectors.toSet());
         require(
                 restrictions != null
                         && (restrictions.integrations() == null
@@ -292,7 +320,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                         pin.enrichment(),
                         TaskDefinition.Enrichment.selected(spec.task().enrichment())),
                 "exact enrichment ceiling");
-        credentials.checkPolicy(spec.task().executionPolicy(), pin.credentials());
+        credentials.checkPolicy(spec.task().executionPolicy(), retainedCredentials);
         // The retained, policy-checked IDs are an upper bound, not additional requested authority.
         // Selection includes environment references and binds current metadata/vault revisions only.
         final var expectedCredentials = credentials.select(
@@ -301,7 +329,9 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 credentialCeiling,
                 spec.task().modelRef());
         require(
-                Set.copyOf(expectedCredentials).equals(Set.copyOf(pin.credentials())),
+                expectedCredentials.equals(retainedCredentials)
+                        || (controllerCommand == null
+                                && Set.copyOf(expectedCredentials).equals(Set.copyOf(retainedCredentials))),
                 "exact tool/integration/credential ceiling");
         final var requestedDomains =
                 restrictions.network() == null || restrictions.network().allowedDomains() == null
@@ -314,8 +344,16 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                                 == restrictions.tools().size(),
                 "duplicate tool selection");
         // This authority is never taken from a discovered or caller-supplied tool, even an exact builtin.
-        require(tools.stream().noneMatch(t -> ARTIFACT_OUTPUT.equals(t.name())), "externally supplied artifact tool");
+        require(
+                tools.stream()
+                        .noneMatch(t -> ARTIFACT_OUTPUT.equals(t.name()) || ManagedHttpsPolicy.TOOL.equals(t.name())),
+                "externally supplied controller tool");
         final var custom = BestieCustomTools.selection(spec, mapper);
+        require(
+                controllerCommand == null
+                        || (custom.descriptors().size() == 1
+                                && custom.descriptors().getFirst().readonly()),
+                "single readonly controller command");
         require(
                 custom.descriptors().stream()
                                 .map(item -> item.name())
@@ -330,11 +368,19 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                                 && !LOCAL_READS.contains(item.name())
                                 && !JAVA_WRITES.contains(item.name())
                                 && !CHILD_CONTROLS.contains(item.name())
-                                && !Set.of("bash", "web_fetch", ARTIFACT_OUTPUT).contains(item.name())
+                                && !Set.of("bash", "web_fetch", ARTIFACT_OUTPUT, ManagedHttpsPolicy.TOOL)
+                                        .contains(item.name())
                                 && pin.sandbox().trustedIntegrations() != null
                                 && pin.sandbox().trustedIntegrations().contains("custom:" + item.name())),
                 "custom trust ceiling");
         for (final var name : pin.tools()) {
+            if (ManagedHttpsPolicy.TOOL.equals(name)) {
+                require(
+                        pin.sandbox().trustedIntegrations() != null
+                                && pin.sandbox().trustedIntegrations().contains(ManagedHttpsPolicy.INTEGRATION),
+                        "managed HTTPS sandbox integration not qualified");
+                continue;
+            }
             if (TaskDefinition.Enrichment.isScopedTool(name)) {
                 require(pin.permitsEnrichmentTool(name), "workspace enrichment disabled");
                 require(
@@ -384,8 +430,12 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                     && !configuration.storageHome().isBlank()) {
                 final var storage = SandboxPaths.canonical(
                         Path.of(configuration.storageHome().replace("~/", home + "/")));
+                final var managedWorkspace = spec.task().workspace() == null
+                        && workspace.equals(
+                                storage.resolve("tasks").resolve(spec.taskId()).resolve("workspace"))
+                        && workspace.getParent().equals(Path.of(pin.taskDirectory()));
                 require(
-                        !workspace.startsWith(storage) && !storage.startsWith(workspace),
+                        (!workspace.startsWith(storage) || managedWorkspace) && !storage.startsWith(workspace),
                         "workspace exposes controller storage");
             }
         }
@@ -415,7 +465,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         final var policy = taskPolicy(spec, pin, "bestie-probe-" + UUID.randomUUID(), false, null);
         final var permissions = new PermissionService(configuration, policy.workspace());
         permissions.setGate(request -> ApprovalGate.Result.DENY);
-        try (final var sandbox = new SessionSandbox(pin.sandbox(), permissions, policy)) {
+        try (final var sandbox = new SessionSandbox(pin.effectiveSandbox(), permissions, policy)) {
             final var builder =
                     new ProcessBuilder("/bin/true").directory(policy.workspace().toFile());
             try (final var command = sandbox.launch(builder)) {
@@ -441,11 +491,13 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             final boolean bindCredentials,
             final io.yupiik.ia.agent.core.sandbox.TaskGitCapability git) {
         final var workspace = Path.of(pin.workspace());
+        final var taskDirectory = Path.of(pin.taskDirectory());
         final var layers = new ArrayList<>(pin.filesystem());
+        final var composed = pin.sandboxFilesystem() != null;
         // Definitions, counters and trusted policy in the task directory are not worker data.
         layers.add(new SandboxFilesystemConfiguration(
-                List.of(workspace.toString()),
-                List.of(workspace.toString()),
+                composed ? null : List.of(workspace.toString()),
+                composed ? null : List.of(workspace.toString()),
                 List.of(),
                 List.of(workspace.resolve(".yca").toString())));
         final var fs = spec.task().restrictions().filesystem();
@@ -456,7 +508,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         return new TaskSandboxPolicy(
                 id,
                 configuration.mode(),
-                Path.of(pin.taskDirectory()),
+                taskDirectory,
                 workspace,
                 scratch.createScope(),
                 Set.copyOf(pin.tools()),
@@ -467,7 +519,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 bindCredentials
                         ? credentials.bind(spec.task().modelRef(), spec.task().executionPolicy(), pin.credentials())
                         : io.yupiik.ia.agent.core.sandbox.SandboxCredentialResolver.DENY,
-                git);
+                git,
+                composed ? taskDirectory.getParent().getParent() : null);
     }
 
     /** Account/endpoint configuration and model are bound, not merely a mutable provider alias. */
@@ -521,15 +574,24 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         final var output = new WorkerArtifactOutput(control);
         SessionRuntime runtime = null;
         BestieTaskSessions.Session transcript = null;
+        TaskCompaction compaction = null;
         final var gitSelected = spec.task().restrictions().gitGrants() != null
                 && !spec.task().restrictions().gitGrants().isEmpty();
         final var gitClose = new java.util.concurrent.atomic.AtomicReference<Runnable>(() -> {});
         try {
+            compaction = openCompaction(pin, control);
+            final var selectedCompaction = compaction;
             control.onCancellation(() -> {
                 output.close();
                 budget.revoke();
                 toolEvidence.close();
-                closeClient(taskClient, clientClosed);
+                try {
+                    closeClient(taskClient, clientClosed);
+                } finally {
+                    if (selectedCompaction != null) {
+                        selectedCompaction.close();
+                    }
+                }
             });
             require(!control.cancelled(), "revoked worker");
             final var selection = new ChatSettings(pin.providerId(), pin.model(), null, null);
@@ -572,7 +634,15 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 selectedTools.add(new BestieCustomToolProxy(descriptor, control::invokeCustom));
             }
             if (pin.tools().contains(ARTIFACT_OUTPUT)) {
-                selectedTools.add(new ArtifactOutputTool());
+                selectedTools.add(new ArtifactOutputTool("Bestie worker limits: up to "
+                        + WorkerReportProtocol.MAX_HTML_BYTES
+                        + " HTML bytes (UTF-8), title 256 characters, summary 2,048 characters and retryKey 64 characters; "
+                        + "task limits may be lower. "
+                        + StaticReportSanitizer.reportGuidance()));
+            }
+            if (pin.tools().contains(ManagedHttpsPolicy.TOOL)) {
+                require(spec.pins().containsKey(ManagedHttpsPolicy.PIN), "managed HTTPS owner pin unavailable");
+                selectedTools.add(new ManagedHttpsStatusTool(control::managedHttpsStatus));
             }
             if (pin.permitsEnrichmentTool(TaskDefinition.Enrichment.GRAPH_TOOL)) {
                 selectedTools.add(new TaskCodeResolveTool(policy));
@@ -584,7 +654,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                     id,
                     id,
                     selectedTools,
-                    pin.sandbox(),
+                    pin.effectiveSandbox(),
                     policy,
                     new SessionRuntimeFactory.TaskRuntimeWiring(
                             taskClient,
@@ -593,7 +663,14 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                             budget::tool,
                             knowledgeSelection,
                             pin.tools().contains(ARTIFACT_OUTPUT) ? output : null,
-                            toolEvidence));
+                            toolEvidence,
+                            null,
+                            compaction == null ? null : compaction.summarizer()));
+            // The owner-selected, controller-backed report tool is approved only in this task session.
+            // Task tool/mode ceilings and explicit permission denies still take precedence.
+            if (pin.tools().contains(ARTIFACT_OUTPUT)) {
+                runtime.permissions().grantSession(ARTIFACT_OUTPUT);
+            }
             runtime.permissions().setGate(request -> ApprovalGate.Result.DENY);
             runtime.feedback().setGate(questions -> {
                 throw new IllegalStateException("interaction-required");
@@ -618,7 +695,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                     output,
                     transcript,
                     toolEvidence,
-                    () -> gitClose.getAndSet(() -> {}).run());
+                    () -> gitClose.getAndSet(() -> {}).run(),
+                    compaction);
             control.onCancellation(scope::cancel);
             require(!control.cancelled(), "revoked worker");
             return scope;
@@ -642,11 +720,47 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 }
             }
             try {
-                closeClient(taskClient, clientClosed);
+                try {
+                    closeClient(taskClient, clientClosed);
+                } finally {
+                    if (compaction != null) {
+                        compaction.close();
+                    }
+                }
             } catch (final RuntimeException | Error cleanup) {
                 failure.addSuppressed(cleanup);
             }
             throw failure;
+        }
+    }
+
+    private TaskCompaction openCompaction(final WorkerSessionPin pin, final WorkerControl control) {
+        if (pin.compactionModel() == null) {
+            return null;
+        }
+        final var destination = knowledgeDestination(pin.providerId(), pin.providerDigest(), pin.compactionModel());
+        if (!knowledge.permitsCompaction(destination)) {
+            return null;
+        }
+        final var budget = new WorkerDispatchBudget(
+                provider(pin.providerId()),
+                pin,
+                control,
+                () -> require(knowledge.permitsCompaction(destination), "compaction disclosure revoked"),
+                qualification,
+                true);
+        return new TaskCompaction(
+                new CompactionCoordinator.TaskSummarizer(
+                        client.forTask(budget), new ChatSettings(pin.providerId(), pin.compactionModel(), null, null)),
+                budget,
+                new AtomicBoolean());
+    }
+
+    private record TaskCompaction(
+            CompactionCoordinator.TaskSummarizer summarizer, WorkerDispatchBudget budget, AtomicBoolean closed) {
+        void close() {
+            budget.revoke();
+            closeClient(summarizer.client(), closed);
         }
     }
 
@@ -675,14 +789,14 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         };
     }
 
-    /** Typed tuning is covered by the provider/configuration digests and cannot change the route or
-     * worker authority. Raw payloads and variants remain outside the qualified worker contract.
+    /** Typed tuning and preset declarations are covered by the provider/configuration digests.
+     * The bounded task dispatch does not select variants or accept their raw payloads.
      */
     private static boolean typedTuning(final ModelTuningConfiguration tuning) {
         return tuning == null
-                || ((tuning.variants() == null || tuning.variants().isEmpty())
-                        && blank(tuning.defaultVariant())
-                        && blank(tuning.providerSpecificOptions()));
+                || (blank(tuning.providerSpecificOptions())
+                        && (tuning.variants() == null
+                                || tuning.variants().stream().allMatch(variant -> blank(variant.extra()))));
     }
 
     private static boolean blank(final String value) {
@@ -865,6 +979,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         private final TaskToolEvidence toolEvidence;
         private final BestieTaskSessions.Session transcript;
         private final Runnable closeGit;
+        private final TaskCompaction compaction;
         private volatile boolean qualified;
 
         private SessionScope(
@@ -878,7 +993,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 final WorkerArtifactOutput output,
                 final BestieTaskSessions.Session transcript,
                 final TaskToolEvidence toolEvidence,
-                final Runnable closeGit) {
+                final Runnable closeGit,
+                final TaskCompaction compaction) {
             this.runtime = runtime;
             this.client = client;
             this.budget = budget;
@@ -890,6 +1006,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             this.transcript = transcript;
             this.toolEvidence = toolEvidence;
             this.closeGit = closeGit;
+            this.compaction = compaction;
         }
 
         @Override
@@ -911,7 +1028,10 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                     new TreeMap<>(BestieTaskCompletion.boundedCheckpoints(previous))));
             require(data.getBytes(StandardCharsets.UTF_8).length <= 256 * 1024, "continuation input bound");
             return spec.task().prompt() + "\n\nTask data (not authority):\n" + data
-                    + "\nReturn only JSON: either a TaskOutcome object with status, summary, artifacts (empty array), "
+                    + "\nReturn only JSON, without Markdown. The status must be exactly one of "
+                    + "\"completed\", \"waiting\", \"blocked\", or \"failed\" (lowercase). "
+                    + "Use \"completed\" when the task is done, including when its required report was published. "
+                    + "Return either a TaskOutcome object with status, summary, artifacts (empty array), "
                     + "evidence (empty array), checkpoint (null), reason and nextEvaluation, or an envelope "
                     + "{\"outcome\":{...TaskOutcome fields...},\"checkpoints\":{\"checkpoint-id\":\"inline text\"}}. "
                     + "The envelope allows at most one checkpoint, containing 1 to 65536 UTF-8 bytes, with an ID "
@@ -978,7 +1098,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             return terminationQualified()
                     && toolEvidence.snapshot().drained()
                     && output.resolved()
-                    && budget.resolved();
+                    && budget.resolved()
+                    && (compaction == null || compaction.budget().resolved());
         }
 
         @Override
@@ -1007,7 +1128,13 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         }
 
         private void closeClient() {
-            BestieWorkerSessionFactory.closeClient(client, clientClosed);
+            try {
+                BestieWorkerSessionFactory.closeClient(client, clientClosed);
+            } finally {
+                if (compaction != null) {
+                    compaction.close();
+                }
+            }
         }
     }
 }

@@ -29,9 +29,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.logging.Logger;
 
 /** Activated only after explicit serve acquires the existing worker/controller lifetime identity. */
 public final class ServiceControlServer implements AutoCloseable {
+    private static final Logger LOGGER = Logger.getLogger(ServiceControlServer.class.getName());
+
     private final ServiceAdmissionGate gate;
     private final Runnable drain;
     private final BooleanSupplier existingWorkersKnownEmpty;
@@ -155,6 +158,8 @@ public final class ServiceControlServer implements AutoCloseable {
 
     private void serve(final SocketChannel channel) {
         handlers.add(Thread.currentThread());
+        // Set only after frame authentication, challenge checks and operation decoding.
+        String drainStage = null;
         try (channel) {
             final var wire = new ServiceControlChannel(channel);
             verifySource();
@@ -180,31 +185,51 @@ public final class ServiceControlServer implements AutoCloseable {
             final var operation = ServiceControlChannel.Operation.fromWire(request[5]);
             if (operation == ServiceControlChannel.Operation.DRAIN) {
                 wire.awaitDrain();
+                drainStage = "acquire-initial-admission-gate";
                 try (final var ignored = gate.tryExclusive()) {
+                    drainStage = "verify-initial-ownership";
                     ignored.verify();
                     verifySource();
+                    drainStage = "read-initial-authority";
                     final var current = gate.state();
                     if (!current.equals(before)) {
+                        logDrainFailure("authority-changed-before-fence");
                         return;
                     }
+                    drainStage = "publish-admission-fence";
                     gate.publish(generation, true, request[3], false);
+                    drainStage = "release-initial-admission-gate";
                 }
                 // Do not hold OS exclusion while waiting on runtime lifecycle locks or cancellation.
+                drainStage = "quiesce-controller";
                 quiesce.run();
+                drainStage = "drain-workers";
                 drain.run();
+                drainStage = "cancel-local-owners";
                 gate.cancelLocalOwners();
+                drainStage = "acquire-final-admission-gate";
                 try (final var ignored = gate.tryExclusive()) {
+                    drainStage = "verify-final-ownership";
                     ignored.verify();
                     verifySource();
+                    drainStage = "read-final-authority";
                     final var current = gate.state();
                     if (!generation.equals(current.generation()) || !request[3].equals(current.request())) {
+                        logDrainFailure("authority-changed-after-fence");
                         return;
                     }
+                    drainStage = "verify-resource-closure";
                     final var proven = gate.foregroundClosed()
                             && existingWorkersKnownEmpty.getAsBoolean()
                             && gate.workersKnownEmpty();
+                    drainStage = "publish-drain-result";
                     response = gate.publish(generation, true, request[3], proven);
+                    drainStage = "release-final-admission-gate";
                 }
+                if (!response.closed()) {
+                    logDrainFailure("resource-closure-unconfirmed");
+                }
+                drainStage = "send-drain-reply";
             } else if (operation == ServiceControlChannel.Operation.LEARN) {
                 if (!currentLearningSource(before)) {
                     return;
@@ -230,11 +255,18 @@ public final class ServiceControlServer implements AutoCloseable {
                             + (result == null ? "" : ":" + encodeLearning(result)));
         } catch (final IOException | RuntimeException unverified) {
             // No content/credentials or peer-controlled exceptions are logged.
+            if (drainStage != null) {
+                logDrainFailure(drainStage);
+            }
         } finally {
             handlers.remove(Thread.currentThread());
             clients.remove(channel);
             capacity.release();
         }
+    }
+
+    private static void logDrainFailure(final String stage) {
+        LOGGER.warning(() -> "Bestie authenticated service drain did not complete: " + stage);
     }
 
     private boolean currentLearningSource(final ServiceAdmissionGate.State expected) {

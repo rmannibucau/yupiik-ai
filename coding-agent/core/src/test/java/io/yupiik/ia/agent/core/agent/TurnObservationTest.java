@@ -26,16 +26,54 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class TurnObservationTest {
     private static final Path ROOT = Path.of("/private/work");
 
     @Test
+    void internalFailureReturnsBoundedCodeMetadataWithoutSendingItToTelemetry() {
+        final var hidden = new UnsupportedOperationException("third cause must not appear");
+        final var second = new IllegalArgumentException("secret cause message", hidden);
+        final var first = new RuntimeException("another secret", second);
+        final var failure = new IllegalStateException("private URL", first);
+        final var frame = new StackTraceElement(getClass().getName(), "execute", "/private/source.java", 42);
+        failure.setStackTrace(new StackTraceElement[] {
+            new StackTraceElement("external.Client", "invoke", "Client.java", 1), frame, frame, frame, frame
+        });
+        first.setStackTrace(new StackTraceElement[] {frame, frame});
+        second.setStackTrace(new StackTraceElement[] {frame, frame});
+        final var events = new ArrayList<Object>();
+        final var result = TurnObservation.runResult(events::add, "s", null, false, state -> {
+            state.failInternal(failure);
+            return null;
+        });
+        final var expectedFrame = "    at " + getClass().getName() + ".execute:42";
+        assertEquals(TurnObservation.Failure.INTERNAL, result.failure());
+        assertEquals(
+                List.of(
+                        "java.lang.IllegalStateException",
+                        expectedFrame,
+                        expectedFrame,
+                        expectedFrame,
+                        "Caused by: java.lang.RuntimeException",
+                        expectedFrame,
+                        "Caused by: java.lang.IllegalArgumentException",
+                        expectedFrame),
+                result.failureExcerpt());
+        assertEquals(result.failureExcerpt(), TurnFailureExcerpt.validated(result.failureExcerpt()));
+        assertNull(TurnFailureExcerpt.validated(List.of("java.lang.IllegalStateException: secret")));
+        assertNull(
+                TurnFailureExcerpt.validated(List.of("java.lang.IllegalStateException", expectedFrame + "\nsecret")));
+        assertFalse(events.toString().contains("java.lang.IllegalStateException"));
+    }
+
+    @Test
     void pairsResumedTurnsAndUsesExistingTerminalFactsWithoutContent() {
         final var events = new ArrayList<Object>();
-        assertEquals("private answer", TurnObservation.run(events::add, "session", null, true, () -> {
-            TurnObservation.observe(new AgentEvent.TurnDone("private answer", "session", ROOT));
+        assertEquals("private answer", TurnObservation.run(events::add, "session", null, true, state -> {
+            state.observe(new AgentEvent.TurnDone("private answer", "session", ROOT));
             return "private answer";
         }));
         final var started = (TurnObservation) events.getFirst();
@@ -48,21 +86,20 @@ class TurnObservationTest {
         assertEquals(TurnObservation.Outcome.SUCCESS, ended.outcome());
         assertTrue(ended.durationNanos() >= 0);
         assertFalse(ended.toString().contains("private"));
-        assertNull(TurnObservation.current());
     }
 
     @Test
     void nestedChildrenCannotCompleteTheirParent() {
         final var events = new ArrayList<Object>();
-        TurnObservation.run(events::add, "s", null, false, () -> {
-            final var parent = TurnObservation.current();
-            TurnObservation.observe(new AgentEvent.TurnDone("child", "s", "child", null, ROOT));
-            TurnObservation.run(events::add, "s", "child", false, () -> {
-                assertNotEquals(parent.turnId(), TurnObservation.current().turnId());
-                TurnObservation.observe(new AgentEvent.TurnCancelled("s", "child", null, ROOT));
+        TurnObservation.run(events::add, "s", null, false, state -> {
+            final var parent = state.identity();
+            state.observe(new AgentEvent.TurnDone("child", "s", "child", null, ROOT));
+            TurnObservation.run(events::add, "s", "child", false, child -> {
+                assertNotEquals(parent.turnId(), child.identity().turnId());
+                child.observe(new AgentEvent.TurnCancelled("s", "child", null, ROOT));
                 return null;
             });
-            assertSame(parent, TurnObservation.current());
+            assertSame(parent, state.identity());
             return null;
         });
         assertEquals(TurnObservation.Outcome.CANCELLED, ((TurnObservation) events.get(2)).outcome());
@@ -77,15 +114,14 @@ class TurnObservationTest {
                 failure,
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> TurnObservation.run(events::add, "s", null, false, () -> {
+                        () -> TurnObservation.run(events::add, "s", null, false, state -> {
                             throw failure;
                         })));
         assertEquals(2, events.size());
         assertEquals(TurnObservation.Outcome.FAILED, ((TurnObservation) events.getLast()).outcome());
         assertFalse(events.toString().contains("private error"));
-        assertNull(TurnObservation.current());
         events.clear();
-        TurnObservation.run(events::add, "s", null, false, () -> null);
+        TurnObservation.run(events::add, "s", null, false, state -> null);
         assertEquals(TurnObservation.Outcome.STOPPED, ((TurnObservation) events.getLast()).outcome());
     }
 
@@ -103,6 +139,6 @@ class TurnObservationTest {
                         "s",
                         null,
                         false,
-                        () -> "ok"));
+                        state -> "ok"));
     }
 }

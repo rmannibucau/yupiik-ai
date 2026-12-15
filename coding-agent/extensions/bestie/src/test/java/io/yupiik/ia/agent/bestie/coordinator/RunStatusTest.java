@@ -24,13 +24,17 @@ import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -119,6 +123,55 @@ class RunStatusTest {
                                 .toString(next)
                                 .contains("\"status\":\"" + next.status().toJsonString() + "\""));
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    void cancellationReceiptReplayUsesOneFreshPrivacyAwareRecovery() throws Exception {
+        try (final var json = new Json()) {
+            final var syncs = new AtomicInteger();
+            final var directory = root.resolve("journal");
+            final var journal = new BestieJournal(directory, path -> {
+                syncs.incrementAndGet();
+                try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
+                    channel.force(true);
+                }
+            });
+            seed(journal, json.mapper, run(json.mapper, RunStatus.SUCCEEDED));
+            try (final var coordinator = coordinator(journal, json.mapper)) {
+                final var cancelled = coordinator.cancel("cli", "cancel", "run", 7);
+                assertFalse(cancelled.cancelRequested(), "Cancellation cannot undo a completed effect");
+                final var unrelated = journal.commit(
+                        "unrelated", journal.snapshot().revision(), "unrelated", "other", new byte[] {1});
+                final var fence =
+                        journal.commit("privacy", unrelated.sequence(), "run-privacy-fence", "run", new byte[] {2});
+
+                syncs.set(0);
+                final var replay = coordinator.cancel("cli", "cancel", "run", 7);
+                assertEquals(4, syncs.get(), "One recovery retains all four namespace syncs");
+                assertEquals(RunStatus.SUCCEEDED, replay.status());
+                assertTrue(replay.cancelRequested(), "Replay must observe a fence written after cancellation");
+                assertEquals(fence.sequence(), journal.snapshot().revision());
+                assertEquals(
+                        "invalid-definition",
+                        assertThrows(
+                                        BestieJournal.JournalException.class,
+                                        () -> coordinator.cancel("cli", "cancel", "run", 6))
+                                .code());
+
+                final var blob =
+                        directory.resolve("blobs").resolve(unrelated.digests().getFirst());
+                Files.write(blob, new byte[] {3});
+                try {
+                    final var afterTampering = coordinator.cancel("cli", "cancel", "run", 7);
+                    assertEquals(RunStatus.SUCCEEDED, afterTampering.status());
+                    assertTrue(afterTampering.cancelRequested());
+                    assertEquals(fence.sequence(), journal.snapshot().revision());
+                    assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
+                } finally {
+                    Files.write(blob, new byte[] {1});
                 }
             }
         }

@@ -318,7 +318,9 @@ class WebSearchToolTest {
 
         private void handle(final HttpExchange exchange) throws IOException {
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            if (body.contains("\"method\":\"initialize\"")) {
+            if (body.contains("\"method\":\"server/discover\"")) {
+                respond(exchange, 404, "{}");
+            } else if (body.contains("\"method\":\"initialize\"")) {
                 respond(
                         exchange,
                         200,

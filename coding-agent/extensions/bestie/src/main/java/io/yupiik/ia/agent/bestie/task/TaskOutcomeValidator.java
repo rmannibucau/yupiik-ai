@@ -71,32 +71,37 @@ public class TaskOutcomeValidator {
         }
         require(requested.isAfter(context.now()), "nextEvaluation future");
         if (!requested.isBefore(context.expiry())) {
-            throw new TaskValidationService.ValidationException("expired", "nextEvaluation");
+            throw new BudgetDenied(ControllerBudgetDenial.NEXT_EVALUATION_EXPIRED, "nextEvaluation");
         }
         final Instant minimum;
         try {
             minimum = context.now()
                     .plus(TaskValidationService.duration(context.continuation().minDelay(), "minDelay"));
         } catch (final DateTimeException | ArithmeticException ex) {
-            throw new TaskValidationService.ValidationException("expired", "minDelay");
+            throw new BudgetDenied(ControllerBudgetDenial.MINIMUM_DELAY_EXPIRED, "minDelay");
         }
         final var eligible = requested.isAfter(minimum) ? requested : minimum;
         if (!eligible.isBefore(context.expiry())) {
-            throw new TaskValidationService.ValidationException("expired", "nextEvaluation");
+            throw new BudgetDenied(ControllerBudgetDenial.MINIMUM_DELAY_EXPIRED, "nextEvaluation");
         }
         return new ValidatedOutcome(outcome, eligible.toString());
     }
 
     private void remaining(final Context context) {
         if (!context.now().isBefore(context.expiry())) {
-            throw new TaskValidationService.ValidationException("expired", "lifetime");
+            throw new BudgetDenied(ControllerBudgetDenial.LIFETIME_EXPIRED, "lifetime");
         }
-        if (!context.budgetRemaining()
-                || context.continuation() == null
-                || context.invocationsReserved() < 1
-                || context.continuation().maxInvocations() == null
-                || context.invocationsReserved() >= context.continuation().maxInvocations()) {
-            throw new TaskValidationService.ValidationException("budget-exhausted", "continuation");
+        if (context.continuation() == null) {
+            throw new BudgetDenied(ControllerBudgetDenial.CONTINUATION_DISABLED, "continuation");
+        }
+        if (context.budgetDenial() != null) {
+            throw new BudgetDenied(context.budgetDenial(), "continuation");
+        }
+        if (context.invocationsReserved() < 1 || context.continuation().maxInvocations() == null) {
+            throw new BudgetDenied(ControllerBudgetDenial.CONTINUATION_UNAVAILABLE, "continuation");
+        }
+        if (context.invocationsReserved() >= context.continuation().maxInvocations()) {
+            throw new BudgetDenied(ControllerBudgetDenial.INVOCATION_LIMIT, "continuation");
         }
     }
 
@@ -121,12 +126,53 @@ public class TaskOutcomeValidator {
             Instant expiry,
             TaskDefinition.Continuation continuation,
             long invocationsReserved,
-            boolean budgetRemaining,
+            ControllerBudgetDenial budgetDenial,
             long encodedBytes,
             long maxResultBytes,
             Map<String, Blob> blobs) {
         public Context {
             blobs = Map.copyOf(blobs);
+        }
+
+        public Context(
+                final String runId,
+                final boolean rootInvocation,
+                final Instant now,
+                final Instant expiry,
+                final TaskDefinition.Continuation continuation,
+                final long invocationsReserved,
+                final boolean budgetRemaining,
+                final long encodedBytes,
+                final long maxResultBytes,
+                final Map<String, Blob> blobs) {
+            this(
+                    runId,
+                    rootInvocation,
+                    now,
+                    expiry,
+                    continuation,
+                    invocationsReserved,
+                    budgetRemaining ? null : ControllerBudgetDenial.BUDGET_EXHAUSTED,
+                    encodedBytes,
+                    maxResultBytes,
+                    blobs);
+        }
+
+        public boolean budgetRemaining() {
+            return budgetDenial == null;
+        }
+    }
+
+    public static final class BudgetDenied extends TaskValidationService.ValidationException {
+        private final ControllerBudgetDenial denial;
+
+        private BudgetDenied(final ControllerBudgetDenial denial, final String field) {
+            super(denial.legacyCode(), field);
+            this.denial = denial;
+        }
+
+        public ControllerBudgetDenial denial() {
+            return denial;
         }
     }
 

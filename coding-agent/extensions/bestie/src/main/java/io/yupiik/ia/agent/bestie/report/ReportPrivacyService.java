@@ -17,18 +17,24 @@ import io.yupiik.ia.agent.bestie.runtime.BestieOwnedSessionPurge;
 import io.yupiik.ia.agent.bestie.service.PrivateArtifacts;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Function;
 
 /** Bounded report-origin owner join. The existing run fence also stores the immutable non-content
  * intent, atomically: a crash can never leave an admitted intent invisible to runtime authority.
  * Cancellation is invoked OUTSIDE home exclusion, through the existing coordinator owner only.
  */
 public final class ReportPrivacyService {
+    private static final String FENCE = "run-privacy-fence";
+    private static final String PROGRESS = "report-purge-progress";
+    private static final String COMPLETION = "report-purge-complete";
+
     private final BestieJournal journal;
     private final JsonMapper mapper;
     private final ReportService reports;
@@ -174,18 +180,68 @@ public final class ReportPrivacyService {
         if (maximum < 1 || maximum > 64) {
             throw new IllegalArgumentException("Report purge recovery bound must be 1..64");
         }
-        return intents().stream()
-                .filter(i -> !"complete"
-                                .equals(latest(
-                                                i.identity(),
-                                                "report-purge-progress",
-                                                Progress.class,
-                                                new Progress(i.identity(), i.reportId(), "pending", Map.of(), 0))
-                                        .status())
-                        || latest(i.identity(), "report-purge-complete", Map.class, null) == null)
-                .limit(maximum)
-                .map(this::resume)
-                .toList();
+        final var selection = recoverySelection();
+        var metadata = selection.metadata();
+        final var recovered = new ArrayList<Progress>();
+        for (final var intent : selection.intents()) {
+            if (metadata == null) {
+                final var view = journal.readView(Set.of(PROGRESS, COMPLETION));
+                metadata = recoveryMetadata(view.snapshot(), view.content());
+            }
+            if (needsRecovery(metadata, intent)) {
+                recovered.add(resume(intent));
+                if (recovered.size() == maximum) {
+                    break;
+                }
+                // Resume can commit or invoke an owner that changes later candidates. Keep the
+                // original ordered intent list, but never select across that boundary on old metadata.
+                metadata = null;
+            }
+        }
+        return List.copyOf(recovered);
+    }
+
+    private RecoverySelection recoverySelection() {
+        final var view = journal.readView(Set.of(FENCE, PROGRESS, COMPLETION));
+        final var snapshot = view.snapshot();
+        requireIntentBound(snapshot);
+        final var content = view.content();
+        return new RecoverySelection(
+                intents(snapshot, entry -> requireProjectedBlob(content.get(entry)), entry -> content.get(entry)),
+                recoveryMetadata(snapshot, content));
+    }
+
+    private Map<MetadataKey, MetadataValue> recoveryMetadata(
+            final BestieJournal.Snapshot snapshot, final Map<BestieJournal.Entry, byte[]> content) {
+        final var latest = new HashMap<MetadataKey, MetadataValue>();
+        for (final var entry : snapshot.entries()) {
+            if (entry.operation() == BestieJournal.Operation.PUT
+                    && (entry.kind().equals(PROGRESS) || entry.kind().equals(COMPLETION))) {
+                // Index the latest PUT even if its bytes are excluded. Never fall back to an older PUT.
+                latest.put(new MetadataKey(entry.kind(), entry.entityId()), new MetadataValue(content.get(entry)));
+            }
+        }
+        return latest;
+    }
+
+    private boolean needsRecovery(final Map<MetadataKey, MetadataValue> metadata, final Intent intent) {
+        final var progress = metadata.get(new MetadataKey(PROGRESS, intent.identity()));
+        if (progress == null
+                || !decode(Progress.class, requireProjectedBlob(progress.bytes()))
+                        .status()
+                        .equals("complete")) {
+            return true;
+        }
+        final var completion = metadata.get(new MetadataKey(COMPLETION, intent.identity()));
+        return completion == null || decode(Map.class, requireProjectedBlob(completion.bytes())) == null;
+    }
+
+    private byte[] requireProjectedBlob(final byte[] bytes) {
+        if (bytes == null) {
+            // In a validated readView, a selected PUT has no bytes only when it was excluded.
+            throw new BestieJournal.JournalException("revoked", "Content has been purged");
+        }
+        return bytes;
     }
 
     private Progress progress(final Intent intent) {
@@ -340,6 +396,8 @@ public final class ReportPrivacyService {
                 .filter(e -> e.operation() == BestieJournal.Operation.PUT
                         && e.digests().stream().anyMatch(digests::contains)
                         && !e.kind().equals("storage-backup")
+                        // Diagnostic bodies have no projection outside the journal's dependent closure.
+                        && !e.kind().equals("diagnostic")
                         && roots.stream()
                                 .noneMatch(r -> r.sequence() == e.sequence()
                                         && r.kind().equals(e.kind())
@@ -388,16 +446,27 @@ public final class ReportPrivacyService {
 
     private List<Intent> intents() {
         final var state = journal.snapshot();
+        requireIntentBound(state);
+        final Function<BestieJournal.Entry, byte[]> blob =
+                e -> journal.readBlob(e.digests().getFirst());
+        return intents(state, blob, blob);
+    }
+
+    private void requireIntentBound(final BestieJournal.Snapshot state) {
         if (state.entries().size() > 10000) {
             throw new BestieJournal.JournalException("capacity-exhausted", "Report privacy manifest exceeds bound");
         }
+    }
+
+    private List<Intent> intents(
+            final BestieJournal.Snapshot state,
+            final Function<BestieJournal.Entry, byte[]> probe,
+            final Function<BestieJournal.Entry, byte[]> blob) {
         return state.entries().stream()
                 .filter(e ->
-                        e.operation() == BestieJournal.Operation.PUT && e.kind().equals("run-privacy-fence"))
-                .filter(e -> mapper.fromBytes(
-                                Map.class, journal.readBlob(e.digests().getFirst()))
-                        .containsKey("publication"))
-                .map(e -> decode(Intent.class, journal.readBlob(e.digests().getFirst())))
+                        e.operation() == BestieJournal.Operation.PUT && e.kind().equals(FENCE))
+                .filter(e -> mapper.fromBytes(Map.class, probe.apply(e)).containsKey("publication"))
+                .map(e -> decode(Intent.class, blob.apply(e)))
                 .peek(i -> {
                     if (i.version() != 1) {
                         throw new BestieJournal.JournalException(
@@ -440,6 +509,12 @@ public final class ReportPrivacyService {
     private String arguments(final String report, final long revision, final long publication) {
         return claimDigest("PURGE\n" + report + "\n" + revision + "\n" + publication);
     }
+
+    private record RecoverySelection(List<Intent> intents, Map<MetadataKey, MetadataValue> metadata) {}
+
+    private record MetadataValue(byte[] bytes) {}
+
+    private record MetadataKey(String kind, String identity) {}
 
     /** Must be implemented by the EXISTING coordinator: exact generation, no dispatch/replay,
      * cancellation callback reconciliation (not receipt short-circuit), attempt output close/recovery.

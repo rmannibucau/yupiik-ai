@@ -32,9 +32,12 @@ public final class CompletionRecoveryWorkerProcess {
             try (final var control = new WorkerControl(mapper, launch, Clock.systemUTC())) {
                 control.register();
                 final var reservation = control.reserveRequest(20, 10);
-                control.settleRequest(reservation, 12, 4);
-                if (!mode.equals("missing-cleanup")) {
-                    final var scope = new ClosedScope(home, !mode.equals("uncertain-effects"));
+                final var independent = mode.startsWith("independent-");
+                if (!mode.equals("independent-unsettled")) {
+                    control.settleRequest(reservation, 12, 4);
+                }
+                if (!mode.endsWith("missing-cleanup")) {
+                    final var scope = new ClosedScope(home, !independent && !mode.equals("uncertain-effects"));
                     scope.close();
                     control.resourcesClosed(scope);
                 }
@@ -47,7 +50,7 @@ public final class CompletionRecoveryWorkerProcess {
                                 "Durably accepted",
                                 List.of(),
                                 List.of(),
-                                "checkpoint",
+                                independent ? null : "checkpoint",
                                 mode.equals("waiting") ? "Wait for next evaluation" : null,
                                 mode.equals("waiting")
                                         ? Clock.systemUTC()
@@ -55,12 +58,12 @@ public final class CompletionRecoveryWorkerProcess {
                                                 .plusSeconds(120)
                                                 .toString()
                                         : null),
-                        Map.of("checkpoint", "Resume from accepted checkpoint"),
+                        independent ? Map.of() : Map.of("checkpoint", "Resume from accepted checkpoint"),
                         true,
-                        true));
+                        !independent));
             }
         }
-        if (mode.equals("nonzero")) {
+        if (mode.endsWith("nonzero")) {
             System.exit(7);
         }
     }

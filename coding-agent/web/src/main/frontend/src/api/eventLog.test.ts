@@ -157,6 +157,18 @@ describe('eventsToBlocks', () => {
     expect(eventsToBlocks([text, done])[0]).not.toHaveProperty('startedAt');
   });
 
+  it('does not duplicate the timed answer when an unfinished-todos notice precedes turn completion', () => {
+    const answer = 'The streamed answer is complete.';
+    const blocks = eventsToBlocks([
+      ev({ type: 'feedback-started', sessionId: 's1', message: 'text', data: { startedAt: 1000, speakerLabel: '[one] model' } }),
+      ev({ type: 'text-delta', sessionId: 's1', message: answer }),
+      ev({ type: 'notice', sessionId: 's1', message: 'Turn ended with unfinished todos', data: { level: 'WARN' } }),
+      ev({ type: 'turn-done', sessionId: 's1', message: answer }),
+    ]);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({ kind: 'text', startedAt: 1000, speakerLabel: '[one] model', content: answer, writing: false });
+  });
+
   it('starts a fresh block even for same-kind feedback and keeps replay boundaries and first times', () => {
     const blocks = eventsToBlocks([
       ev({ type: 'text-delta', sessionId: 's1', message: 'first', data: { feedbackStart: true, startedAt: 1000, speakerLabel: '[first] model' } }),

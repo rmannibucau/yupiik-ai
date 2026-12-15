@@ -103,7 +103,7 @@ public class ScrollService {
      * @return the new offset, at least {@code 0}
      */
     public int apply(final int current, final int delta) {
-        return Math.max(0, current + delta);
+        return Math.clamp((long) current + delta, 0, Integer.MAX_VALUE);
     }
 
     /**

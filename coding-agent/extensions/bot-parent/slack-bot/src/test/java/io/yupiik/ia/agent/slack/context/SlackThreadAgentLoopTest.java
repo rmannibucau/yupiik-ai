@@ -958,6 +958,17 @@ class SlackThreadAgentLoopTest {
             }
             final var body = object(json, text);
             final var method = (String) body.get("method");
+            if ("server/discover".equals(method)) {
+                // The public search fixture uses the legacy MCP lifecycle.
+                return respond(
+                        request,
+                        handler,
+                        "application/json",
+                        json.toString(Map.of(
+                                "jsonrpc", "2.0",
+                                "id", body.get("id"),
+                                "error", Map.of("code", -32601, "message", "Method not found"))));
+            }
             publicMethods.add(method);
             final Object result =
                     switch (method) {

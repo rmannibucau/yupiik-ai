@@ -1,11 +1,16 @@
-import { useId, useState } from 'react';
 import specs from '../../resources/META-INF/bestie/form-spec.json';
 import { AutomationInputFields } from './AutomationInputFields';
+import { ReferenceMultiPicker, ReferencePicker } from './ReferencePicker';
 
 export type AutomationTaskChoice = { id: string; fields: { inputs?: unknown } & Record<string, unknown> };
 type Fields = Record<string, unknown>;
 type Variant = '' | 'task' | 'inline' | 'reminder' | 'learn';
+type ChoiceStatus = 'loading' | 'unavailable';
 const taskField = specs.automations.fields.find(field => field.id === 'action.task')!;
+const inlineChoiceKeys: Partial<Record<string, string>> = {
+  project: 'project', executionPolicy: 'executionPolicy', agent: 'agent', modelRef: 'modelRef',
+  skills: 'knowledge.references.skill', instructions: 'knowledge.references.instruction', conflicts: 'conflicts',
+};
 const inlineKeys = new Set([
   ...specs.automations.inlineActionFields.map(field => field.id.split('.')[0]),
   'fallbackModelRefs', 'restrictions', 'knowledge', 'limits', 'continuation', 'reports', 'delivery',
@@ -37,11 +42,11 @@ function actionVariant(action: Fields): Variant | undefined {
   return type === 'agent-task' || task != null || inputs != null ? 'task' : '';
 }
 
-export function AutomationActionFields({ value, change, tasks, invalidate, jsonRevision, createTask }: {
+export function AutomationActionFields({ value, change, tasks, choices, choiceStatus, taskChoiceStatus, invalidate, jsonRevision, createTask }: {
   value: unknown; change: (action: Fields) => void; tasks?: readonly AutomationTaskChoice[];
-  invalidate: () => void; jsonRevision?: number; createTask?: (select: (id: string) => void) => void;
+  choices?: Record<string, string[]>; choiceStatus?: ChoiceStatus; taskChoiceStatus?: ChoiceStatus;
+  invalidate: () => void; jsonRevision?: number; createTask?: (select: (id: string) => void, trigger: HTMLButtonElement) => void;
 }) {
-  const listId = useId();
   const action = value === undefined ? {} : value;
   if (!isObject(action) || hasUnsafeAutomationNumber(action)) { return unsupported; }
   const variant = actionVariant(action);
@@ -49,7 +54,6 @@ export function AutomationActionFields({ value, change, tasks, invalidate, jsonR
   const task = typeof action.task === 'string' ? action.task : '';
   const activeTasks = tasks?.filter(row => row.fields.status !== 'removed-by-overlay');
   const selected = activeTasks?.find(row => row.id === task);
-  const suggestions = [...new Set(activeTasks?.map(row => row.id))];
   const changeTask = (id: string) => change({ ...action, type: 'agent-task', task: id });
   const changeInline = (key: string, value: unknown) => {
     const updated = set({ ...action, type: 'agent-task' }, key, value);
@@ -71,19 +75,17 @@ export function AutomationActionFields({ value, change, tasks, invalidate, jsonR
     {variant === 'reminder' && <ActionText field={specs.automations.reminderText} value={action.text}
       change={text => change({ ...action, text })} />}
     {variant === 'task' && <>
-      {editableTask ? <label>{taskField.label}<input aria-label={taskField.label} list={suggestions.length ? listId : undefined}
-        value={task} onChange={event => changeTask(event.target.value)} /></label>
+      {editableTask ? <ReferencePicker label={taskField.label} value={task} change={changeTask}
+        suggestions={activeTasks?.map(row => row.id)} status={taskChoiceStatus} />
         : <p>The existing task identity is not a string. Edit it in Advanced automation fields.</p>}
-      {editableTask && createTask && <button type="button" onClick={() => createTask(changeTask)}>Create saved task</button>}
-      {suggestions.length > 0 && <datalist id={listId}>{suggestions.map(id => <option key={id} value={id} />)}</datalist>}
-      {tasks && task && !selected && <small>Not in the current task choices; this reference has been kept.</small>}
+      {editableTask && createTask && <button type="button" onClick={event => createTask(changeTask, event.currentTarget)}>Create saved task</button>}
       {editableTask && <AutomationInputFields key={`${jsonRevision ?? 0}/${task}`} value={action.inputs}
         declarations={selected ? selected.fields.inputs ?? {} : undefined}
         change={inputs => change(set({ ...action, type: 'agent-task' }, 'inputs', inputs))} invalidate={invalidate} />}
     </>}
     {variant === 'inline' && <>
       <p>Inline task fields are stored directly in the action. Use Advanced automation fields for additional settings.</p>
-      <div className="bestie-management-fields">{specs.automations.inlineActionFields.map(field => {
+      <div className="bestie-form-fields">{specs.automations.inlineActionFields.map(field => {
         if (field.id === 'workspace.path') {
           if (action.workspace != null && !isObject(action.workspace)) {
             return <p key={field.id}>{field.label}: use Advanced automation fields to edit this value.</p>;
@@ -94,38 +96,37 @@ export function AutomationActionFields({ value, change, tasks, invalidate, jsonR
             changeInline('workspace', Object.keys(next).length ? next : undefined);
           }} />;
         }
-        return <ActionText key={field.id} field={field} value={action[field.id]}
-          change={item => changeInline(field.id, item)} />;
+        const value = action[field.id];
+        const change = (item: string | string[] | undefined) => changeInline(field.id, item);
+        const choiceKey = inlineChoiceKeys[field.id];
+        const suggestions = choiceKey === undefined ? undefined : choices?.[choiceKey];
+        if (field.type === 'TEXT_LIST') {
+          return <ReferenceMultiPicker key={`${jsonRevision ?? 0}/${field.id}`} label={field.label} value={value}
+            change={change} suggestions={suggestions} status={choiceStatus} />;
+        }
+        if (choiceKey !== undefined && (value == null || typeof value === 'string')) {
+          return <ReferencePicker key={field.id} label={field.label} value={value ?? ''}
+            change={item => change(item || undefined)} suggestions={suggestions} status={choiceStatus} />;
+        }
+        return <ActionText key={field.id} field={field} value={value} change={change} />;
       })}</div>
     </>}
   </fieldset>;
 }
 
 function ActionText({ field, value, change }: {
-  field: { label: string; type: string; options?: string[] }; value: unknown; change: (value: string | string[] | undefined) => void;
+  field: { label: string; type: string; options?: string[] }; value: unknown; change: (value: string | undefined) => void;
 }) {
-  const [lines, setLines] = useState<{ raw: string; normalized: string }>();
-  const list = field.type === 'TEXT_LIST';
-  if (value != null && (list ? !Array.isArray(value) || !value.every(item => typeof item === 'string' && item && !/[\r\n]/.test(item))
-    : typeof value !== 'string')) {
+  if (value != null && typeof value !== 'string') {
     return <p>{field.label}: use Advanced automation fields to edit this value.</p>;
   }
-  const text = Array.isArray(value) ? value.join('\n') : typeof value === 'string' ? value : '';
+  const text = value ?? '';
   if (field.type === 'CHOICE') {
     return <label>{field.label}<select aria-label={field.label} value={text} onChange={event => change(event.target.value || undefined)}>
       <option value="">Not set</option>
       {text && !field.options?.includes(text) && <option value={text} disabled>{text} (unavailable)</option>}
       {field.options?.map(option => <option key={option}>{option}</option>)}
     </select></label>;
-  }
-  if (list) {
-    return <label>{field.label} (one per line)<textarea aria-label={field.label} value={lines?.normalized === text ? lines.raw : text}
-      onBlur={() => setLines(undefined)} onChange={event => {
-        const raw = event.target.value;
-        const items = raw.split('\n').filter(Boolean);
-        setLines({ raw, normalized: items.join('\n') });
-        change(items.length ? items : undefined);
-      }} /></label>;
   }
   return <label>{field.label}{field.type === 'MULTILINE'
     ? <textarea aria-label={field.label} value={text} onChange={event => change(event.target.value)} />

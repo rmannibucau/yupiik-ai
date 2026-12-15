@@ -68,6 +68,55 @@ class WorkerDispatchBudgetTest {
             false);
 
     @Test
+    void explicitCompactionAndPrimaryHaveSeparateExactRoutesButShareAccounting() {
+        final var multi = new WorkerSessionPin(
+                "p",
+                "m",
+                provider.baseUrl(),
+                "digest",
+                "digest",
+                "system",
+                "profile",
+                "/task",
+                "/workspace",
+                null,
+                List.of(),
+                List.of(),
+                List.of(),
+                32000,
+                1024,
+                false,
+                List.of(),
+                null,
+                true,
+                null,
+                "small");
+        final var accounting = new Receipts();
+        final var primary = new WorkerDispatchBudget(provider, multi, accounting);
+        final var authorized = new AtomicBoolean(true);
+        final var compact = new WorkerDispatchBudget(
+                provider,
+                multi,
+                accounting,
+                () -> {
+                    if (!authorized.get()) {
+                        throw new IllegalStateException("Disclosure revoked");
+                    }
+                },
+                null,
+                true);
+        final var flavor = ApiFlavor.COMPLETIONS;
+        assertThrows(IllegalStateException.class, () -> reserve(primary, request("small", 128), provider, flavor));
+        assertThrows(IllegalStateException.class, () -> reserve(compact, request("m", 128), provider, flavor));
+        assertTrue(accounting.events.isEmpty());
+        reserve(primary, request("m", 128), provider, flavor);
+        reserve(compact, request("small", 128), provider, flavor);
+        authorized.set(false);
+        assertThrows(IllegalStateException.class, () -> reserve(compact, request("small", 128), provider, flavor));
+        assertEquals(List.of("reserve:0:0", "reserve:0:0"), accounting.events);
+    }
+
+    @Test
     void hardAccountingUsesSharedDialectAndIgnoresSoftObservations() {
         final var accounting = new Receipts();
         final var budget = qualifiedBudget(accounting);

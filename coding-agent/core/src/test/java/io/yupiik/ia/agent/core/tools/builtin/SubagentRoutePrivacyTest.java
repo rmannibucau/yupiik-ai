@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.core.tools.builtin;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.json.JsonMapper;
@@ -119,6 +120,34 @@ class SubagentRoutePrivacyTest {
     class ExplicitAlternativeRequiresDedicatedConsentAndSessionAnswerIsReusedScenario {
         @TempDir
         static Path directory;
+
+        @Test
+        void variantsAreScopedToTheSelectedRoute(@Fusion final CodingAgentConfiguration configuration) {
+            final var f = new Fixture(configuration);
+            f.permissions.setGate(request -> ApprovalGate.Result.ALLOW_ONCE);
+            final var ctx = f.context(f.permissions, new ChatSettings("private", "shared", "xhigh", null), () -> false);
+
+            assertTrue(f.spawn(Map.of(), ctx).success());
+            assertEquals("xhigh", f.started.getLast().admittedModel().settings().variant());
+            assertTrue(f.spawn(Map.of("model", "$private/shared"), ctx).success());
+            assertEquals("xhigh", f.started.getLast().admittedModel().settings().variant());
+            assertTrue(f.spawn(Map.of("model", "$private/other"), ctx).success());
+            assertNull(f.started.getLast().admittedModel().settings().variant());
+            assertTrue(f.spawn(Map.of("model", "$external/shared"), ctx).success());
+            assertNull(f.started.getLast().admittedModel().settings().variant());
+            assertTrue(f.spawn(Map.of("model", "$external/shared", "variant", " high "), ctx)
+                    .success());
+            assertEquals("high", f.started.getLast().admittedModel().settings().variant());
+
+            // Explicit null, empty and whitespace all reset even on the same route.
+            final var args = new HashMap<String, Object>();
+            for (final var variant : new String[] {null, "", "  "}) {
+                args.put("variant", variant);
+                assertTrue(f.spawn(args, ctx).success());
+                assertNull(f.started.getLast().admittedModel().settings().variant());
+            }
+            assertEquals("xhigh", ctx.settings().variant());
+        }
 
         @Test
         void explicitAlternativeRequiresDedicatedConsentAndSessionAnswerIsReused(
@@ -1282,6 +1311,12 @@ class SubagentRoutePrivacyTest {
                 final String provider,
                 final String model,
                 final BooleanSupplier cancelled) {
+            return context(
+                    permissions, ChatSettings.EMPTY.withProviderId(provider).withModel(model), cancelled);
+        }
+
+        private ToolContext context(
+                final PermissionService permissions, final ChatSettings settings, final BooleanSupplier cancelled) {
             return new ToolContext(
                     "parent",
                     null,
@@ -1293,7 +1328,7 @@ class SubagentRoutePrivacyTest {
                     null,
                     null,
                     cancelled,
-                    ChatSettings.EMPTY.withProviderId(provider).withModel(model),
+                    settings,
                     null,
                     testWorkdir,
                     new DisabledSandbox(testWorkdir));

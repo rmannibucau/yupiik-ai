@@ -305,12 +305,16 @@ class WorkerTest {
     }
 
     private WorkerOptions workerOptions(final int parallelism) {
+        return workerOptions(parallelism, defaultOptions.agentCommenting());
+    }
+
+    private WorkerOptions workerOptions(final int parallelism, final boolean agentCommenting) {
         return new WorkerOptions(
                 0,
                 parallelism,
                 defaultOptions.agentConfiguration(),
                 defaultOptions.forkOwner(),
-                defaultOptions.agentCommenting(),
+                agentCommenting,
                 defaultOptions.provisionFork(),
                 defaultOptions.cacheRoot(),
                 defaultOptions.cacheGit(),
@@ -521,6 +525,32 @@ class WorkerTest {
     @FusionSupport(modules = GithubConfigurationTestModule.class)
     class Defaults {
         @Test
+        void dockerOnlyIsolationRejectsUnrestrictedDockerAndDefaultConnectProxy() {
+            enqueue("review");
+            final var options = new WorkerOptions(
+                    0,
+                    1,
+                    "",
+                    "",
+                    false,
+                    false,
+                    "",
+                    "git",
+                    false,
+                    new WorkerOptions.Source(WorkerOptions.SourceMode.broker, "", 1000, 536870912L, 120),
+                    defaultOptions.dependencyCache(),
+                    true);
+            final var unrestricted = assertThrows(IllegalArgumentException.class, () -> worker().run(id, options));
+            assertTrue(unrestricted.getMessage().contains("Docker-only isolation"));
+            backend = servicesExecution("");
+            final var proxy = assertThrows(IllegalArgumentException.class, () -> worker().run(id, options));
+            assertTrue(proxy.getMessage().contains("Docker-only isolation"));
+            assertEquals(
+                    TaskState.pending,
+                    store.transaction(state -> state.task(id).document().state()));
+        }
+
+        @Test
         void rejectsIncompleteProviderBudgetFromInjectedConfigurationBeforeClaimingTask() {
             enqueue("review");
             final var worker = BotTestConfiguration.worker(
@@ -554,6 +584,180 @@ class WorkerTest {
             assertTrue(String.valueOf(posts.getFirst().get("body")).contains("Assess the proposal"));
             assertFalse(requests.stream().anyMatch(request -> request.contains("/pulls/")));
             assertFalse(Files.exists(invocations));
+        }
+
+        @Test
+        void wrongFixBaseIsTerminalEvenWhenStatusDeliveryFails() {
+            enqueue("fix");
+            final var rejected = id;
+            store.transaction(state -> {
+                final var task = state.task(rejected);
+                task.state(TaskState.publishing);
+                task.recovery(Map.of("fixTarget", Map.of("headSha", "a".repeat(40))));
+                task.result(TaskFixtures.result(Map.of(
+                        "taskId",
+                        rejected,
+                        "summary",
+                        "Fix conflicts",
+                        "strictSolve",
+                        Map.of("baseSha", "b".repeat(40)))));
+                return null;
+            });
+            postStatus = 503;
+            worker().run(rejected, workerOptions(1, false));
+            final var failed = store.transaction(state -> state.task(rejected).document());
+            assertEquals(TaskState.failed, failed.state());
+            assertEquals("fix-result-rejected", failed.lastFailure().stage());
+            assertNull(failed.result());
+            assertEquals(1, posts.size());
+            assertTrue(String.valueOf(posts.getFirst().get("body")).contains("No ref was updated"));
+            assertTrue(requests.stream().noneMatch(r -> r.contains("/git/") || r.contains("/graphql")));
+
+            postStatus = 200;
+            final var restarted = worker();
+            restarted.run(rejected, workerOptions(1, false));
+            assertEquals(1, posts.size());
+            final var later = store.transaction(state -> state.enqueue(
+                    "comment:2",
+                    TaskFixtures.task(
+                            Map.of("repository", "owner/repo", "number", 12, "actorId", 42, "kind", "help"))));
+            restarted.run(later, workerOptions(1));
+            assertEquals(
+                    TaskState.done, store.transaction(state -> state.task(later).state()));
+            assertEquals(2, posts.size());
+            assertFalse(Files.exists(invocations));
+        }
+
+        @Test
+        void retargetedReplayFailsBeforeWritingAndDoesNotBlockLaterTasks() {
+            enqueue("fix");
+            final var rejected = id;
+            final var head = "a".repeat(40);
+            final var tip = "b".repeat(40);
+            final var snapshot = "12345678-1234-1234-1234-123456789abc";
+            final var target = FixPublisher.targetMap(new FixPublisher.Target(
+                    "FORK",
+                    "fork/repo",
+                    "topic",
+                    head,
+                    "UPSTREAM",
+                    "owner/repo",
+                    12,
+                    "PR",
+                    "https://github.com/owner/repo/pull/12"));
+            final var binding = new LinkedHashMap<>(target);
+            binding.put("requesterId", "42");
+            binding.put("upstreamRef", "refs/heads/release/2.x");
+            store.transaction(state -> {
+                final var task = state.task(rejected);
+                task.state(TaskState.publishing);
+                task.actorId("42");
+                task.attempts(1);
+                task.runtimeId("attempt-1");
+                task.recovery(Map.of(
+                        "fixTarget",
+                        target,
+                        "fixRequest",
+                        binding,
+                        "fixUpstreamSnapshots",
+                        Map.of(
+                                "version",
+                                "1",
+                                "task",
+                                rejected,
+                                "attempt",
+                                "1",
+                                "runtime",
+                                "attempt-1",
+                                "entries",
+                                Map.of(
+                                        snapshot,
+                                        Map.of(
+                                                "repositoryId",
+                                                "UPSTREAM",
+                                                "repository",
+                                                "owner/repo",
+                                                "ref",
+                                                "refs/heads/release/2.x",
+                                                "sha",
+                                                tip)))));
+                task.result(TaskFixtures.result(Map.of(
+                        "taskId",
+                        rejected,
+                        "replay",
+                        Map.of(
+                                "version",
+                                1,
+                                "originalHead",
+                                head,
+                                "snapshot",
+                                snapshot,
+                                "tests",
+                                List.of(),
+                                "commits",
+                                List.of(Map.of(
+                                        "original",
+                                        head,
+                                        "title",
+                                        "Fix conflicts",
+                                        "tree",
+                                        "c".repeat(40),
+                                        "changes",
+                                        List.of(Map.of("path", "pom.xml", "content", "eA==", "delete", false))))))));
+                return null;
+            });
+            responses.put(
+                    "/repos/owner/repo/pulls/12",
+                    Map.of(
+                            "number",
+                            12,
+                            "node_id",
+                            "PR",
+                            "state",
+                            "open",
+                            "html_url",
+                            "https://github.com/owner/repo/pull/12",
+                            "head",
+                            Map.of(
+                                    "repo",
+                                    Map.of("node_id", "FORK", "full_name", "fork/repo"),
+                                    "ref",
+                                    "topic",
+                                    "sha",
+                                    head),
+                            "base",
+                            Map.of(
+                                    "repo",
+                                    Map.of("node_id", "UPSTREAM", "full_name", "owner/repo"),
+                                    "ref",
+                                    "main",
+                                    "sha",
+                                    tip)));
+            final var worker = BotTestConfiguration.worker(
+                    injectedPrompts,
+                    injectedPresentation,
+                    conf,
+                    store,
+                    github,
+                    json,
+                    backend,
+                    key -> Optional.empty(),
+                    new ProviderBudgetConfiguration(null, null, null),
+                    new DockerControlConfiguration("", ""),
+                    new FixConfiguration(true, "fork/repo", true, "fork/repo:refs/heads/topic"));
+            worker.run(rejected, workerOptions(1, false));
+            final var failed = store.transaction(state -> state.task(rejected).document());
+            assertEquals(TaskState.failed, failed.state());
+            assertEquals("fix-result-rejected", failed.lastFailure().stage());
+            assertTrue(requests.stream().anyMatch(r -> r.equals("GET /repos/owner/repo/pulls/12")));
+            assertTrue(requests.stream().noneMatch(r -> r.contains("/git/") || r.contains("/graphql")));
+            final var later = store.transaction(state -> state.enqueue(
+                    "comment:2",
+                    TaskFixtures.task(
+                            Map.of("repository", "owner/repo", "number", 12, "actorId", 42, "kind", "help"))));
+            worker.run(later, workerOptions(1));
+            assertEquals(
+                    TaskState.done, store.transaction(state -> state.task(later).state()));
         }
 
         @Test

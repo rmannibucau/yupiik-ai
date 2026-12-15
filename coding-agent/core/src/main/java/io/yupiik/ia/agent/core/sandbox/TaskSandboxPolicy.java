@@ -33,7 +33,37 @@ public record TaskSandboxPolicy(
         boolean repositoryControl,
         List<SandboxCredentialGrant> credentials,
         SandboxCredentialResolver credentialResolver,
-        TaskGitCapability git) {
+        TaskGitCapability git,
+        Path privateTaskHome) {
+    public TaskSandboxPolicy(
+            final String scopeId,
+            final AgentMode mode,
+            final Path taskDirectory,
+            final Path workspace,
+            final Path scratch,
+            final Set<String> tools,
+            final List<SandboxFilesystemConfiguration> filesystem,
+            final List<String> allowedDomains,
+            final boolean repositoryControl,
+            final List<SandboxCredentialGrant> credentials,
+            final SandboxCredentialResolver credentialResolver,
+            final TaskGitCapability git) {
+        this(
+                scopeId,
+                mode,
+                taskDirectory,
+                workspace,
+                scratch,
+                tools,
+                filesystem,
+                allowedDomains,
+                repositoryControl,
+                credentials,
+                credentialResolver,
+                git,
+                null);
+    }
+
     public TaskSandboxPolicy(
             final String scopeId,
             final AgentMode mode,
@@ -65,6 +95,14 @@ public record TaskSandboxPolicy(
         }
         credentials = List.copyOf(credentials);
         Objects.requireNonNull(credentialResolver, "credentialResolver");
+        if (credentials.stream().anyMatch(grant -> grant.exactArgv() != null)
+                && credentials.stream()
+                                .map(grant -> grant.exactArgv())
+                                .distinct()
+                                .count()
+                        != 1) {
+            throw new IllegalArgumentException("All credentials in an exact command scope must share the same argv");
+        }
         if (credentials.size() > 32
                 || credentials.stream()
                                 .map(grant -> grant.reference())
@@ -81,6 +119,12 @@ public record TaskSandboxPolicy(
         }
         Objects.requireNonNull(scopeId, "scopeId");
         Objects.requireNonNull(mode, "mode");
+        if (privateTaskHome != null
+                && (!privateTaskHome.equals(SandboxPaths.canonical(privateTaskHome))
+                        || !taskDirectory.startsWith(privateTaskHome)
+                        || privateTaskHome.startsWith(workspace))) {
+            throw new IllegalArgumentException("Invalid private home for composed task filesystem");
+        }
         if (scopeId.isBlank()) {
             throw new IllegalArgumentException("Empty task scope identity");
         }
@@ -119,6 +163,10 @@ public record TaskSandboxPolicy(
                 .toList();
         allowedDomains = List.copyOf(allowedDomains);
         new SandboxDestinations(allowedDomains);
+    }
+
+    public List<String> credentialCommand() {
+        return credentials.isEmpty() ? null : credentials.getFirst().exactArgv();
     }
 
     private static List<String> freeze(final List<String> rules) {

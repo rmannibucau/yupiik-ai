@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.task;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.ia.agent.bestie.report.ReportStylesheets;
 import io.yupiik.ia.agent.bestie.runtime.TaskSecretReferences;
 import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
@@ -23,18 +24,23 @@ import java.util.regex.Pattern;
 /** Pure structural/reference validation. Backend qualification and current authorization belong to admission. */
 public class TaskValidationService {
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
+    private static final Pattern EXACT_MODEL_REF =
+            Pattern.compile("\\$[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/[A-Za-z0-9][A-Za-z0-9_.:/@+~-]{0,191}");
     private static final Set<String> KINDS = Set.of("skill", "instruction", "memory");
     public static final int MAX_REFERENCES = 256;
     public static final int MAX_INPUTS = 256;
     public static final int MAX_TEXT_BYTES = 65536;
+    public static final int MAX_REPORT_STYLESHEETS = 8;
+    private static final int MAX_REPORT_STYLESHEET_CHARS = 4096;
 
     public ValidatedTask validate(
             final String id,
-            final TaskDefinition task,
+            final TaskDefinition definition,
             final Map<String, TaskDefinition.Value> values,
             final Bindings bindings) {
         identifier(id, "task");
-        require(task != null && bindings != null && values != null, "task/bindings/inputs");
+        require(definition != null && bindings != null && values != null, "task/bindings/inputs");
+        final var task = definition.withDefaultLimits();
         require(
                 Set.of("definition", "admission", "admitted")
                         .contains(bindings.phase() == null ? "" : bindings.phase()),
@@ -53,6 +59,11 @@ public class TaskValidationService {
         if (task.modelRef() != null) {
             reference(task.modelRef(), bindings.modelRefs(), "modelRef");
         }
+        final var compaction = task.compactionModelRef();
+        if (compaction != null && !compaction.isBlank()) {
+            require(isExactModelRef(compaction), "compactionModelRef");
+            reference(compaction, bindings.modelRefs(), "compactionModelRef");
+        }
         if (task.fallbackModelRefs() != null) {
             bounded(task.fallbackModelRefs(), MAX_REFERENCES, "fallbackModelRefs");
             require(
@@ -63,6 +74,7 @@ public class TaskValidationService {
         }
         validateLimits(task.limits());
         validateContinuation(task.continuation(), task.limits());
+        require(!Boolean.TRUE.equals(task.independentRuns()) || task.permitsIndependentRuns(), "independentRuns");
         if (task.reports() != null) {
             require(
                     !Boolean.TRUE.equals(task.reports().required())
@@ -77,6 +89,7 @@ public class TaskValidationService {
             if (task.reports().retention() != null) {
                 duration(task.reports().retention(), "reports.retention");
             }
+            validateReportStylesheets(task.reports().stylesheets());
         }
         if (task.delivery() != null) {
             require("agent-inbox".equals(task.delivery().type()), "delivery.type");
@@ -115,6 +128,13 @@ public class TaskValidationService {
                 task.restrictions() == null ? null : task.restrictions().tools());
         final var normalized = normalizeKnowledge(task);
         final var warnings = new ArrayList<Warning>();
+        if (isExactModelRef(compaction)
+                && isExactModelRef(task.modelRef())
+                && !compaction
+                        .substring(0, compaction.indexOf('/'))
+                        .equals(task.modelRef().substring(0, task.modelRef().indexOf('/')))) {
+            warnings.add(new Warning("model", "compactionModelRef", "cross-provider-compaction"));
+        }
         for (final var ref : normalized) {
             final var actual = bindings.knowledge().get(ref.id());
             if (actual != null && !ref.kind().equals(actual.kind())) {
@@ -142,6 +162,10 @@ public class TaskValidationService {
         validateKnowledge(task.knowledge(), bindings);
         final var resolved = validateInputs(task.inputs(), values);
         return new ValidatedTask(task, normalized, resolved, warnings);
+    }
+
+    public static boolean isExactModelRef(final String value) {
+        return value != null && EXACT_MODEL_REF.matcher(value).matches();
     }
 
     /** Neither an opt-in nor a tool name alone confers access. The ordinary trusted ceilings also apply. */
@@ -313,6 +337,10 @@ public class TaskValidationService {
     }
 
     public void validateLimits(final TaskDefinition.Limits limits) {
+        validateEffectiveLimits(TaskDefinition.Limits.forTask(limits));
+    }
+
+    private void validateEffectiveLimits(final TaskDefinition.Limits limits) {
         require(limits != null, "limits");
         final var duration = duration(limits.maxDuration(), "maxDuration");
         if (limits.maxInvocationDuration() != null) {
@@ -338,10 +366,9 @@ public class TaskValidationService {
         if (continuation == null) {
             return;
         }
-        require(limits != null, "limits");
         positive(continuation.maxInvocations(), "maxInvocations");
         final var minimum = duration(continuation.minDelay(), "minDelay");
-        final var lifetime = duration(limits.maxDuration(), "maxDuration");
+        final var lifetime = duration(TaskDefinition.Limits.forTask(limits).maxDuration(), "maxDuration");
         require(minimum.compareTo(lifetime) < 0, "minDelay");
         if (continuation.defaultDelay() != null) {
             final var delay = duration(continuation.defaultDelay(), "defaultDelay");
@@ -350,20 +377,20 @@ public class TaskValidationService {
     }
 
     /** Compares integral limits without narrowing to int or converting token/byte budgets to floating point. */
-    public void validateWithinCeiling(final TaskDefinition.Limits requested, final TaskDefinition.Limits ceiling) {
-        validateLimits(requested);
-        validateLimits(ceiling);
+    public void validateWithinCeiling(final TaskDefinition.Limits declared, final TaskDefinition.Limits ceiling) {
+        final var requested = TaskDefinition.Limits.forTask(declared);
+        validateEffectiveLimits(requested);
+        // A task default is not an owner policy ceiling. Keep the ceiling's existing omission semantics.
+        validateEffectiveLimits(ceiling);
         require(
                 duration(requested.maxDuration(), "maxDuration")
                                 .compareTo(duration(ceiling.maxDuration(), "maxDuration"))
                         <= 0,
                 "maxDuration ceiling");
-        final var requestedInvocation =
-                requested.maxInvocationDuration() == null ? requested.maxDuration() : requested.maxInvocationDuration();
         final var ceilingInvocation =
                 ceiling.maxInvocationDuration() == null ? ceiling.maxDuration() : ceiling.maxInvocationDuration();
         require(
-                duration(requestedInvocation, "maxInvocationDuration")
+                duration(requested.maxInvocationDuration(), "maxInvocationDuration")
                                 .compareTo(duration(ceilingInvocation, "maxInvocationDuration"))
                         <= 0,
                 "maxInvocationDuration ceiling");
@@ -375,10 +402,26 @@ public class TaskValidationService {
         require(requested.maxArtifactBytes() <= ceiling.maxArtifactBytes(), "maxArtifactBytes ceiling");
         if (ceiling.maxModelRoundsPerInvocation() != null) {
             require(
-                    requested.maxModelRoundsPerInvocation() != null
-                            && requested.maxModelRoundsPerInvocation() <= ceiling.maxModelRoundsPerInvocation(),
+                    requested.maxModelRoundsPerInvocation() <= ceiling.maxModelRoundsPerInvocation(),
                     "maxModelRoundsPerInvocation ceiling");
         }
+    }
+
+    public static void validateReportStylesheets(final Map<String, TaskDefinition.Reports.Stylesheet> stylesheets) {
+        if (stylesheets == null) {
+            return;
+        }
+        require(stylesheets.size() <= MAX_REPORT_STYLESHEETS, "reports.stylesheets");
+        stylesheets.forEach((url, stylesheet) -> {
+            require(ReportStylesheets.validUrl(url), "reports.stylesheets.url");
+            require(
+                    stylesheet != null
+                            && stylesheet.css() != null
+                            && stylesheet.css().length() <= MAX_REPORT_STYLESHEET_CHARS,
+                    "reports.stylesheets.css");
+            final var sanitized = ReportStylesheets.sanitize(stylesheet.css());
+            require(sanitized != null && !sanitized.isEmpty(), "reports.stylesheets.css");
+        });
     }
 
     public void validateReportCeiling(

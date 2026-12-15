@@ -82,7 +82,7 @@ it('acknowledges only the presented revision while attention survives the read m
   await toggle('Needs attention only'); await toggle('Unread only');
   expect(commands).toHaveLength(0);
   await click('Mark as read');
-  await act(async () => container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click());
+  await act(async () => container.querySelector<HTMLInputElement>('.bestie-management-editor input[type=checkbox]')!.click());
   await click('Confirm: Mark as read'); await flush();
   expect(commands).toHaveLength(1);
   expect(commands[0]).toMatchObject({ target: 'Blocked', targetRevision: '2', expectedRevision: '7', consent: true, input: {} });

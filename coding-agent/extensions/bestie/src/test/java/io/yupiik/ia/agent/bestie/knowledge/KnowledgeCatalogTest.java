@@ -304,18 +304,16 @@ class KnowledgeCatalogTest {
                         Clock.fixed(now, ZoneOffset.UTC),
                         () -> BestieKnowledgeService.Mode.REVIEW);
                 final var executor = Executors.newSingleThreadExecutor()) {
-            final var retained =
-                    adapter.withPin(pin, temporary, "alpha-session", "alpha-turn", policy, instruction, () ->
-                            (BestieKnowledgeAdapter.BoundAccess) CanonicalKnowledgeAccess.resolve(configuration));
-            // The scope has ended: a tool callback can still use its explicit retained authority.
+            final var retained = adapter.bind(pin, temporary, "alpha-session", "alpha-turn", policy, instruction);
+            // A tool callback uses only its explicit retained authority.
             assertEquals(
                     "saved",
                     executor.submit(() -> retained.write(false, instruction.text(), temporary))
                             .get());
-            adapter.withPin(empty, temporary.resolve("beta"), "beta-session", "beta-turn", policy, null, () -> {
-                assertEquals("proposed", retained.write(false, "Prefer focused regression checks.", temporary));
-                return null;
-            });
+            final var beta = adapter.bind(empty, temporary.resolve("beta"), "beta-session", "beta-turn", policy, null);
+            assertTrue(beta.memory(false, beta.workdir()).isEmpty());
+            assertThrows(IllegalArgumentException.class, () -> CanonicalKnowledgeAccess.resolve(configuration));
+            assertEquals("proposed", retained.write(false, "Prefer focused regression checks.", temporary));
             final var saved = knowledge
                     .current()
                     .get(BestieKnowledgeService.identity(

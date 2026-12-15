@@ -24,6 +24,20 @@ config=${BESTIE_CONFIG:-${YCA_CONFIGURATION_JSON:-$default_config}}
 bestie_home=$(realpath -e -- "$bestie_home")
 config=$(realpath -e -- "$config")
 
+# Reuse the provisioned encrypted credential for the default local installation.
+vault_credential=${BESTIE_SERVICE_INSTALL_VAULT_CREDENTIAL_ENCRYPTED:-}
+default_vault_credential="$HOME/.config/bestie/credentials/bestie-vault.cred"
+if [[ -z $vault_credential && $bestie_home == "$HOME/.yupiik/coding-agent/bestie" &&
+      ( -e $default_vault_credential || -L $default_vault_credential ) ]]; then
+  vault_credential=$default_vault_credential
+fi
+vault_args=()
+if [[ -n $vault_credential ]]; then
+  [[ $vault_credential == /* && -f $vault_credential && -s $vault_credential &&
+      -O $vault_credential && ! -L $vault_credential ]] || fail 'Invalid encrypted Bestie vault credential file.'
+  vault_args=(--vault-credential-encrypted "$vault_credential")
+fi
+
 # Keep the reactor tests away from the real user configuration and service sockets.
 scratch= tmp= staging=
 cleanup() {
@@ -83,6 +97,8 @@ export YCA_BESTIE_HOME="$bestie_home" YCA_CONFIGURATION_JSON="$config"
 export YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY="${YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY:-$XDG_RUNTIME_DIR}"
 export YCA_BESTIE_SERVICE_BUSADDRESS="${YCA_BESTIE_SERVICE_BUSADDRESS:-${DBUS_SESSION_BUS_ADDRESS:-unix:path=$YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY/bus}}"
 control=(bestie service control --action)
+"$staging/bestie" bestie service install --home "$bestie_home" --base-configuration "$config" \
+  --native-executable "$BIN/bestie" "${vault_args[@]}" >/dev/null
 status=$("$staging/bestie" "${control[@]}" status)
 drained=false
 case "$status" in
@@ -98,7 +114,7 @@ for file in "$staging"/*; do
   mv -Tf -- "$file" "$BIN/${file##*/}"
 done
 "$BIN/bestie" bestie service install --home "$bestie_home" --base-configuration "$config" \
-  --native-executable "$BIN/bestie" --apply true --replace-owned true
+  --native-executable "$BIN/bestie" "${vault_args[@]}" --apply true --replace-owned true
 if $drained; then
   "$BIN/bestie" "${control[@]}" resume --apply true
 fi

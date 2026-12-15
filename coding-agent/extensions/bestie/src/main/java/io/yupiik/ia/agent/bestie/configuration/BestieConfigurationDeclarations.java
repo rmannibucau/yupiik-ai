@@ -41,7 +41,26 @@ public record BestieConfigurationDeclarations(
         Map<String, TaskDefinition> tasks,
 
         @Property(documentation = "Scheduled actions and their triggers, keyed by automation ID.")
-        Map<String, AutomationDefinition> automations) {
+        Map<String, AutomationDefinition> automations,
+
+        @Property(documentation = "Settings for the Bestie management interface.")
+        Management management) {
+    @JsonModel
+    public record Management(
+            @Property(documentation = "Access policy and model route for management chat.")
+            ManagementChat chat) {}
+
+    /** Schema metadata; the document parser enforces the boolean-or-AUTO union. */
+    @JsonModel
+    public record ManagementChat(
+            @Property(
+                    documentation = "Defaults to AUTO (authenticated admins only). Use true for all authenticated"
+                            + " users, subject to tool permissions, or false to disable chat.")
+            String enabled,
+
+            @Property(documentation = "Exact $provider/model reference. Chat has no default route.")
+            String modelRef) {}
+
     /** IDs to remove from the merged configuration. */
     @JsonModel
     public record Inheritance(
@@ -74,6 +93,9 @@ public record BestieConfigurationDeclarations(
 
             @Property(documentation = "Additional filesystem policy layers that constrain task access.")
             List<SandboxFilesystemConfiguration> filesystem,
+
+            @Property(documentation = "Opt in to owner-composed filesystem grants for tasks using this policy.")
+            TaskSandboxFilesystem sandboxFilesystem,
 
             @Property(documentation = "Tool IDs this policy permits tasks to use.")
             List<String> tools,

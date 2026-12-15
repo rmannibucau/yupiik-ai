@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 
-export const MEMBERS = Object.freeze(['META-INF/bestie/ui/index.html', 'META-INF/bestie/ui/viewer.html']);
+export const MEMBERS = Object.freeze(['META-INF/bestie/ui/index.html']);
 export const CONTRACT = 'artifact-static-script-text-not-preview-data-v1';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const demand = value => { if (!value) { throw new Error('binding'); } };

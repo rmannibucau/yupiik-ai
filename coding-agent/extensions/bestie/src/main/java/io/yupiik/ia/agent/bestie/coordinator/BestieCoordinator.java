@@ -11,7 +11,12 @@ import static io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog.claimDigest;
 
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.connection.ManagedHttpsEvidence;
+import io.yupiik.ia.agent.bestie.connection.ManagedHttpsInvocation;
+import io.yupiik.ia.agent.bestie.connection.ManagedHttpsPolicy;
+import io.yupiik.ia.agent.bestie.connection.NamedHttpsReads;
 import io.yupiik.ia.agent.bestie.execution.BestieTaskSpending;
+import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningLifecycle;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningSchedule;
@@ -19,6 +24,7 @@ import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService.Cancellation;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService.PendingReason;
+import io.yupiik.ia.agent.bestie.report.ReportRevocation;
 import io.yupiik.ia.agent.bestie.runtime.BestieConfigurationFingerprint;
 import io.yupiik.ia.agent.bestie.runtime.BestieCustomTools;
 import io.yupiik.ia.agent.bestie.runtime.WorkerSessionPin;
@@ -26,7 +32,9 @@ import io.yupiik.ia.agent.bestie.schedule.AutomationValidationService;
 import io.yupiik.ia.agent.bestie.schedule.ScheduleCalculator;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.task.ControllerBudgetDenial;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskFailure;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.task.TaskOutcomeValidator;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
@@ -38,6 +46,7 @@ import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
@@ -59,10 +68,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.logging.Logger;
 
 /**
  * Durable, model-free admission and scheduler service. No background thread or provider activity is
@@ -70,6 +82,7 @@ import java.util.function.UnaryOperator;
  * Journal CAS is the sole commit point; all in-memory state is disposable.
  */
 public final class BestieCoordinator implements AutoCloseable {
+    private static final Logger LOGGER = Logger.getLogger(BestieCoordinator.class.getName());
     private static final String KIND = "coordinator";
     private static final String LEARNING_SCHEDULE = "@learning";
     private static final String LEARNING_DISABLED = "@disabled";
@@ -91,6 +104,9 @@ public final class BestieCoordinator implements AutoCloseable {
     private final WorkerControlConfiguration control;
     private final Map<String, String> customReservations = new LinkedHashMap<>();
     private final Map<String, CustomInvocation> customInvocations = new LinkedHashMap<>();
+    private final ManagedHttpsPolicy managedHttps;
+    private final ManagedHttpsEvidence httpsEvidence;
+    private final Map<String, HttpsCall> httpsCalls = new ConcurrentHashMap<>();
     private final Map<String, ReportAttempt> reportAttempts = new LinkedHashMap<>();
 
     private final Map<String, WorkerProtocol.Request> registrations = new LinkedHashMap<>();
@@ -169,6 +185,8 @@ public final class BestieCoordinator implements AutoCloseable {
         this.journal = Objects.requireNonNull(journal);
         this.emitter = Objects.requireNonNull(emitter);
         this.serviceGate = new ServiceAdmissionGate(workers.home(), journal, mapper);
+        this.managedHttps = new ManagedHttpsPolicy(serviceGate.home());
+        this.httpsEvidence = new ManagedHttpsEvidence(journal);
         this.mapper = Objects.requireNonNull(mapper);
         this.records = new CoordinatorRecords(journal, mapper);
         this.clock = Objects.requireNonNull(clock);
@@ -188,8 +206,19 @@ public final class BestieCoordinator implements AutoCloseable {
         this.maxRuns = maxRuns;
     }
 
+    public CoordinatorModels.Observation recentRuns(final String target, final int limit) {
+        return records.observeRuns(target, limit);
+    }
+
+    public CoordinatorModels.Observation latestRunForTask(final String taskId) {
+        return records.latestRunForTask(taskId);
+    }
+
     public Snapshot snapshot() {
-        final var loaded = load();
+        return snapshot(load());
+    }
+
+    private Snapshot snapshot(final CoordinatorRecords.Loaded loaded) {
         return new Snapshot(
                 loaded.revision(),
                 loaded.state().runs().values().stream()
@@ -375,6 +404,83 @@ public final class BestieCoordinator implements AutoCloseable {
         return control(caller, requestId, runId, generation, true);
     }
 
+    /** Inspect or release one exact held attempt. Operator input is not evidence. */
+    public RunRecovery recoverFailedRun(final String runId, final long generation, final boolean apply) {
+        lock.lock();
+        try (final var admission = serviceGate.exclusive()) {
+            verifyAdmission(admission);
+            open();
+            final var run = required(load().state(), runId);
+            require(run.generation() == generation, "stale-revision", "Attempt changed");
+            if (run.status() == RunStatus.FAILED && !run.claimsHeld() && "effects-unconfirmed".equals(run.reason())) {
+                return new RunRecovery(runId, generation, "released", List.of());
+            }
+            require(
+                    run.status() == RunStatus.RECONCILIATION_REQUIRED && run.claimsHeld(),
+                    "not-ready",
+                    "Run is not held for reconciliation");
+            final var blockers = new ArrayList<String>();
+            final var gate = serviceGate.state();
+            if (serving) {
+                verifyServiceOwnership();
+                if (gate.fenced()) {
+                    blockers.add("service-fenced");
+                }
+            } else if (!gate.fenced() || !gate.closed()) {
+                // Only the active controller can inspect its in-memory resources. The CLI
+                // must use a completed service drain before making a recovery decision.
+                blockers.add("active-owner-or-drain-required");
+            }
+            if (run.attempt() == null) {
+                blockers.add("attempt-unavailable");
+            } else {
+                final var exit = serviceGate.workerExitCode(run.attempt(), generation);
+                if (exit == null || exit == 0) {
+                    blockers.add("nonzero-worker-exit-unverified");
+                }
+                final var custom = customInvocations.get(run.attempt());
+                if ((custom != null && custom.execution().isAlive())
+                        || !httpsDrained(run)
+                        || (git != null && !git.attemptResourcesDrained(run))) {
+                    blockers.add("resources-not-drained");
+                }
+                if (!customEffectsResolved(run) || (git != null && !git.attemptEffectsResolved(run))) {
+                    blockers.add("mediated-effects-unsettled");
+                }
+            }
+            if (run.outcome() != null) {
+                blockers.add("outcome-present");
+            }
+            if (!requestAccountingSettled(run)) {
+                blockers.add("request-accounting-unsettled");
+            }
+            if (run.attempt() != null
+                    && !reportStagingSettled(run)
+                    && !(blockers.isEmpty()
+                            && !serving
+                            && gate.fenced()
+                            && gate.closed()
+                            && serviceGate.workersKnownEmpty()
+                            && reportFactory != null
+                            && !reportStagingRecorded(run)
+                            && reportFactory.legacyStagingEmpty(serviceGate.home(), apply))) {
+                blockers.add("report-staging-cleanup-unverified");
+            }
+            if (!blockers.isEmpty() || !apply) {
+                return new RunRecovery(runId, generation, blockers.isEmpty() ? "ready" : "held", List.copyOf(blockers));
+            }
+            change(run, transition(run, RunStatus.FAILED, false, run.cancelRequested(), null, "effects-unconfirmed"));
+            processes.remove(run.attempt());
+            return new RunRecovery(runId, generation, "released", List.of());
+        } catch (final IOException unavailable) {
+            throw new UncheckedIOException("Service ownership unavailable", unavailable);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public record RunRecovery(String runId, long generation, String status, List<String> blockers) {}
+
     private RunView control(
             final String caller,
             final String requestId,
@@ -393,7 +499,8 @@ public final class BestieCoordinator implements AutoCloseable {
             final var prior = loaded.receipts().get(key);
             if (prior != null) {
                 require(prior.binding().equals(binding), "invalid-definition", "Idempotency key was reused");
-                return task(prior.runId());
+                // Receipt and public projection come from the same privacy-aware, validated read.
+                return view(required(loaded, prior.runId()));
             }
             final var run = required(loaded, runId);
             require(run.generation() == generation, "stale-revision", "Attempt changed");
@@ -413,7 +520,12 @@ public final class BestieCoordinator implements AutoCloseable {
                     require(!clock.instant().isBefore(eligible), "not-ready", "Waiting time has not elapsed");
                 }
                 authority.revalidate(run.spec());
-                remaining(run);
+                try {
+                    remaining(run);
+                } catch (final BudgetDenied denied) {
+                    recordContinuationDenial(run, denied.denial);
+                    throw denied;
+                }
             }
             if (!resume) {
                 closeGit(run.attempt());
@@ -426,7 +538,8 @@ public final class BestieCoordinator implements AutoCloseable {
                 if (resume) {
                     serviceGate.requireOpen();
                 }
-                update(state -> {
+                final var firstQueuedCancellation = !resume && run.status() == RunStatus.QUEUED && generation == 0;
+                update(firstQueuedCancellation, state -> {
                     // Another authenticated frontend can commit this same operation between the
                     // optimistic read above and this CAS retry. Its receipt wins, just as at admission.
                     final var committed = state.receipts().get(key);
@@ -464,6 +577,7 @@ public final class BestieCoordinator implements AutoCloseable {
             if (!resume) {
                 workers.cancel(run.attempt());
             }
+            // Read the public projection anew: a privacy fence may have landed after the commit.
             return task(runId);
         } finally {
             lock.unlock();
@@ -472,6 +586,11 @@ public final class BestieCoordinator implements AutoCloseable {
 
     /** One scheduler iteration: no model polling, sleeps or implicit retries. */
     public Snapshot tick() {
+        return tick(null);
+    }
+
+    /** Daemon iteration with schedule wake hints. Hints never confer dispatch authority. */
+    public Snapshot tick(final Consumer<Instant> wakeAt) {
         lock.lock();
         try (final var admission = serviceGate.exclusive()) {
             verifyAdmission(admission);
@@ -480,7 +599,7 @@ public final class BestieCoordinator implements AutoCloseable {
                 return snapshot();
             }
             if (!serving) {
-                workers.start(this::dispatch);
+                workers.start(this::dispatch, this::closeHttps);
                 serving = true;
                 // A new owner cannot infer descendant death from a previous boot or PID.
                 update(state -> {
@@ -497,15 +616,25 @@ public final class BestieCoordinator implements AutoCloseable {
                     return new State(runs, state.schedules(), state.receipts());
                 });
             }
-            reconcile();
-            evaluateSchedules(catalog.get());
-            for (final var run : new ArrayList<>(load().state().runs().values())
-                    .stream()
-                            .sorted(Comparator.comparing(value -> value.spec().admittedAt()))
-                            .toList()) {
+            // Closure reconciliation can write. Observe only after it, and reuse the
+            // observation as the result only when no remaining phase can mutate it.
+            final var observed = reconcile();
+            final var definitions = catalog.get();
+            if (wakeAt != null
+                    && observed != null
+                    && definitions.automations().values().stream()
+                            .noneMatch(automation ->
+                                    Boolean.TRUE.equals(automation.definition().enabled()))) {
+                return snapshot(observed);
+            }
+            evaluateSchedules(definitions, wakeAt);
+            var candidates = byAdmissionTime(load());
+            boolean advancedWaiting = false;
+            for (final var run : candidates) {
                 if (run.status() == RunStatus.WAITING
                         && run.nextEligible() != null
                         && !clock.instant().isBefore(Instant.parse(run.nextEligible()))) {
+                    advancedWaiting = true;
                     try {
                         authority.revalidate(run.spec());
                         remaining(run);
@@ -515,17 +644,43 @@ public final class BestieCoordinator implements AutoCloseable {
                     }
                 }
             }
-            for (final var run : load().state().runs().values().stream()
-                    .sorted(Comparator.comparing(value -> value.spec().admittedAt()))
-                    .toList()) {
+            if (advancedWaiting) {
+                // Include newly queued runs, but do not replay the journal for an unchanged pass.
+                candidates = byAdmissionTime(load());
+            }
+            for (final var run : candidates) {
                 if (run.status() == RunStatus.QUEUED) {
                     start(run);
                 }
             }
-            return snapshot();
+            final var settled = load();
+            if (wakeAt != null) {
+                for (final var run : settled.state().runs().values()) {
+                    if (run.status().active()) {
+                        wakeAt.accept(Instant.MIN);
+                    } else if (!run.status().terminal() && run.status() != RunStatus.RECONCILIATION_REQUIRED) {
+                        wakeAt.accept(Instant.parse(run.spec().budget().expiresAt()));
+                        if (run.status() == RunStatus.WAITING && run.nextEligible() != null) {
+                            wakeAt.accept(Instant.parse(run.nextEligible()));
+                        }
+                    }
+                }
+            }
+            return snapshot(settled);
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Only launcher-owned work can make progress without new durable evidence. */
+    public void recheckDaemonClosures() {
+        workers.reconcileClosures();
+    }
+
+    private static List<Run> byAdmissionTime(final CoordinatorRecords.Loaded loaded) {
+        return loaded.state().runs().values().stream()
+                .sorted(Comparator.comparing(value -> value.spec().admittedAt()))
+                .toList();
     }
 
     /**
@@ -536,20 +691,32 @@ public final class BestieCoordinator implements AutoCloseable {
     public boolean admitLearningOpportunity(
             final BestieLearningSchedule.Definition definition,
             final Supplier<BestieLearningLifecycle.Idle> observation) {
+        return admitLearningOpportunity(definition, observation, null);
+    }
+
+    public boolean admitLearningOpportunity(
+            final BestieLearningSchedule.Definition definition,
+            final Supplier<BestieLearningLifecycle.Idle> observation,
+            final Consumer<Instant> wakeAt) {
         lock.lock();
         try (final var admission = serviceGate.exclusive()) {
             verifyAdmission(admission);
             open();
             if (serviceGate.state().fenced()) {
+                if (wakeAt != null) {
+                    wakeAt.accept(Instant.MIN);
+                }
                 return false;
             }
             // Only the existing scheduler owner may consume work. Never start a worker/listener here.
             verifyServiceOwnership();
             final var now = clock.instant();
             final var admitted = new AtomicBoolean();
+            final var deadline = new AtomicReference<>(Instant.MAX);
             update(state -> {
                 // update can retry after journal CAS contention: no result survives a failed attempt.
                 admitted.set(false);
+                deadline.set(Instant.MAX);
                 final var previous = state.schedules().get(LEARNING_SCHEDULE);
                 if (definition == null && (previous == null || LEARNING_DISABLED.equals(previous.revision()))) {
                     return state;
@@ -640,17 +807,40 @@ public final class BestieCoordinator implements AutoCloseable {
                         }
                     }
                 }
+                if (wakeAt != null) {
+                    if (pendingInstant != null) {
+                        final var pendingAt = Instant.parse(pendingInstant);
+                        deadline.set(now.isBefore(pendingAt) ? pendingAt : now.plusSeconds(60));
+                    } else {
+                        final var nextOccurrences = definition.preview(
+                                schedules, activation, Instant.parse(evaluated.evaluatedThrough()), 1);
+                        if (!nextOccurrences.isEmpty()) {
+                            deadline.set(
+                                    Instant.parse(nextOccurrences.getFirst().instant()));
+                        }
+                    }
+                }
                 final var next = new Schedule(
                         LEARNING_SCHEDULE,
                         definition.revision(),
                         activation.toString(),
-                        evaluated.evaluatedThrough(),
+                        wakeAt != null
+                                        && sameRevision
+                                        && previous.evaluatedThrough() != null
+                                        && evaluated.due() == null
+                                        && evaluated.expired() == null
+                                        && Objects.equals(previous.pendingOccurrence(), pending)
+                                ? previous.evaluatedThrough()
+                                : evaluated.evaluatedThrough(),
                         pending,
                         pendingInstant,
                         expired,
                         coalesced);
                 return new State(state.runs(), replace(state.schedules(), LEARNING_SCHEDULE, next), receipts);
             });
+            if (wakeAt != null) {
+                wakeAt.accept(deadline.get());
+            }
             return admitted.get();
         } catch (final IOException unavailable) {
             throw new UncheckedIOException("Scheduler ownership unavailable", unavailable);
@@ -661,7 +851,10 @@ public final class BestieCoordinator implements AutoCloseable {
 
     private void start(final Run run) {
         if (!clock.instant().isBefore(Instant.parse(run.spec().budget().expiresAt()))) {
-            change(run, transition(run, RunStatus.FAILED, false, false, null, "expired"));
+            change(
+                    run,
+                    transition(
+                            run, RunStatus.FAILED, false, false, null, ControllerBudgetDenial.LIFETIME_EXPIRED.code()));
             return;
         }
         if (run.spec().action().equals("reminder")) {
@@ -683,6 +876,7 @@ public final class BestieCoordinator implements AutoCloseable {
         }
         try {
             authority.revalidate(run.spec());
+            managedHttps.requireCurrent(run.spec());
             ensureLedger(run);
             remaining(run);
         } catch (final RuntimeException denied) {
@@ -728,8 +922,18 @@ public final class BestieCoordinator implements AutoCloseable {
             return new State(replace(current.runs(), run.id(), preparing), current.schedules(), current.receipts());
         });
         try {
-            ledger.beginInvocation(hash("invocation|" + attempt), run.id());
-            final var process = workers.launch(run.id(), attempt, generation, load().revision(), serviceGate, control);
+            observeDenial(preparing, attempt, () -> ledger.beginInvocation(hash("invocation|" + attempt), run.id()));
+            if (reportsEnabled(preparing) && !preparing.spec().task().permitsIndependentRuns()) {
+                recordReportStaging(preparing, "report-staging-tracked");
+            }
+            final var process = workers.launch(
+                    run.id(),
+                    attempt,
+                    generation,
+                    load().revision(),
+                    serviceGate,
+                    control,
+                    run.spec().taskRevision());
             processes.put(attempt, process);
         } catch (final RuntimeException failed) {
             change(
@@ -807,6 +1011,10 @@ public final class BestieCoordinator implements AutoCloseable {
                     || request.operation() == WorkerProtocol.Operation.CUSTOM_POLL) {
                 return invokeCustom(run, request);
             }
+            if (request.operation() == WorkerProtocol.Operation.MANAGED_HTTPS_INVOKE
+                    || request.operation() == WorkerProtocol.Operation.MANAGED_HTTPS_POLL) {
+                return invokeHttps(run, request);
+            }
             require(request.custom() == null, "invalid-definition", "Unexpected custom payload");
             if (request.operation() == WorkerReportProtocol.OPERATION) {
                 return submitReport(run, request);
@@ -835,16 +1043,19 @@ public final class BestieCoordinator implements AutoCloseable {
             switch (request.operation()) {
                 case REGISTER, HEARTBEAT -> {}
                 case REQUEST ->
-                    observeBudget(
-                            run.id(),
-                            () -> ledger.reserveRequest(
-                                    operationKey,
+                    observeDenial(
+                            run,
+                            operationKey,
+                            () -> observeBudget(
                                     run.id(),
-                                    hash("reservation|" + run.attempt() + "|" + bounded(request.operationId())),
-                                    request.inputTokens(),
-                                    request.outputTokens()));
+                                    () -> ledger.reserveRequest(
+                                            operationKey,
+                                            run.id(),
+                                            hash("reservation|" + run.attempt() + "|" + bounded(request.operationId())),
+                                            request.inputTokens(),
+                                            request.outputTokens())));
                 case TOOL -> {
-                    ledger.reserveToolCall(operationKey, run.id());
+                    observeDenial(run, operationKey, () -> ledger.reserveToolCall(operationKey, run.id()));
                     if (request.operationId() != null) {
                         customReservations.put(run.attempt(), request.operationId());
                     }
@@ -887,6 +1098,10 @@ public final class BestieCoordinator implements AutoCloseable {
             }
             return reply(true, "permitted", permitted, registered);
         } catch (final RuntimeException denied) {
+            if (request.operation() == WorkerReportProtocol.OPERATION) {
+                logReportFailure(
+                        request.runId(), request.generation(), code(denied), ReportRevocation.reasonOf(denied));
+            }
             closeGit(request.attempt());
             closeReports(request.attempt());
             if (request.operation() == WorkerProtocol.Operation.COMPLETE) {
@@ -913,6 +1128,119 @@ public final class BestieCoordinator implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+    }
+
+    private WorkerProtocol.Reply invokeHttps(final Run run, final WorkerProtocol.Request request) {
+        final var registration = registrations.get(run.attempt());
+        require(
+                registration != null
+                        && request.completion() == null
+                        && request.report() == null
+                        && request.custom() == null
+                        && request.inputTokens() == 0
+                        && request.outputTokens() == 0,
+                "revoked",
+                "Managed HTTPS requires an authenticated worker registration");
+        checkGitAuthority(run);
+        final var policy = managedHttps.requireCurrent(run.spec());
+        require(policy != null, "unsupported-capability", "Managed HTTPS not selected");
+        final var code =
+                switch (request.operation()) {
+                    case MANAGED_HTTPS_POLL -> {
+                        final var call = httpsCalls.get(run.attempt());
+                        require(
+                                request.operationId() == null && call != null,
+                                "revoked",
+                                "No managed HTTPS invocation");
+                        if (!call.result().isDone()) {
+                            yield "managed-https-running";
+                        }
+                        httpsCalls.remove(run.attempt());
+                        try {
+                            yield "managed-https-" + call.result().get().name();
+                        } catch (final InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw failure("revoked", "Managed HTTPS interrupted");
+                        } catch (final java.util.concurrent.ExecutionException unavailable) {
+                            throw failure("revoked", "Managed HTTPS result unavailable");
+                        }
+                    }
+                    case MANAGED_HTTPS_INVOKE -> {
+                        final var payload = request.operationId();
+                        require(
+                                payload != null && payload.length() <= 170 && !httpsCalls.containsKey(run.attempt()),
+                                "revoked",
+                                "Invalid managed HTTPS invocation");
+                        final var parts = payload.split(":", -1);
+                        require(
+                                parts.length == 3 && parts[0].equals(customReservations.remove(run.attempt())),
+                                "budget-exhausted",
+                                "Managed HTTPS reservation unavailable");
+                        final var scope = policy.scope(run.id());
+                        require(
+                                scope.grants().containsKey(new ManagedHttpsInvocation.Name(parts[1], parts[2])),
+                                "revoked",
+                                "Managed HTTPS operation not admitted");
+                        // Neither the process incarnation nor the control session is selected by invocation data.
+                        final var binding = new ManagedHttpsInvocation.Binding(
+                                run.id(),
+                                run.attempt(),
+                                run.generation(),
+                                hash(run.boot() + "|" + run.pid() + "|" + run.processStart()),
+                                hash(registration.credential() + "|" + registration.requestId()));
+                        final var handle = new ManagedHttpsInvocation(scope, binding);
+                        final var task = new FutureTask<>(() -> {
+                            // Reacquire the home gate on this thread. Release immediately after submitting the
+                            // exchange;
+                            // neither authority checks nor receipt publication allow a stale owner snapshot to start
+                            // IO.
+                            final var gate = serviceGate.exclusive();
+                            final var released = new java.util.concurrent.atomic.AtomicBoolean();
+                            final Runnable release = () -> {
+                                if (released.compareAndSet(false, true)) {
+                                    gate.close();
+                                }
+                            };
+                            try {
+                                verifyAdmission(gate);
+                                checkGitAuthority(run);
+                                final var current = managedHttps.requireCurrent(run.spec());
+                                return handle.dispatchFenced(
+                                                binding, current.owner(), parts[1], parts[2], httpsEvidence, release)
+                                        .orElseThrow(() -> failure("revoked", "Managed HTTPS dispatch unavailable"));
+                            } finally {
+                                release.run();
+                            }
+                        });
+                        httpsCalls.put(run.attempt(), new HttpsCall(handle, task));
+                        Thread.ofVirtual().name("bestie-managed-https").start(task);
+                        yield "managed-https-running";
+                    }
+                    default -> throw failure("unsupported-capability", "Unexpected managed HTTPS operation");
+                };
+        return reply(true, code, run, false);
+    }
+
+    private record HttpsCall(ManagedHttpsInvocation handle, FutureTask<NamedHttpsReads.Outcome> result) {}
+
+    private void closeHttps(final String attempt) {
+        if (attempt == null) {
+            return;
+        }
+        final var call = httpsCalls.get(attempt);
+        if (call != null) {
+            call.handle().close();
+            if (call.result().isDone()) {
+                httpsCalls.remove(attempt, call);
+            }
+        }
+    }
+
+    private boolean httpsDrained(final Run run) {
+        return run.attempt() == null
+                || (!httpsCalls.containsKey(run.attempt())
+                        && (!ManagedHttpsPolicy.selected(run.spec().task())
+                                || !httpsEvidence.hasUnresolvedDrainage(run.id(), run.attempt(), run.generation())));
     }
 
     /** Authenticated and fenced dispatch only. The reservation and no-replay receipt precede execution. */
@@ -944,7 +1272,7 @@ public final class BestieCoordinator implements AutoCloseable {
                             && pending.revision().equals(invocation.revision()),
                     "revoked",
                     "Custom invocation unavailable");
-            if (!pending.task().isDone()) {
+            if (pending.execution().isAlive()) {
                 result = customRunning(invocation);
             } else {
                 result = customResult(pending.task());
@@ -981,14 +1309,26 @@ public final class BestieCoordinator implements AutoCloseable {
                     "custom-invocation",
                     binding,
                     mapper.toBytes(customConsumedReceipt(binding, consumed)));
-            final var task =
-                    new FutureTask<>(() -> customTools.invoke(run.spec(), invocation, () -> checkGitAuthority(run)));
-            customInvocations.put(
-                    run.attempt(),
-                    new CustomInvocation(invocation.name(), invocation.revision(), consumed, binding, task));
+            final var task = new FutureTask<>(() -> {
+                final var outcome = customTools.invoke(run.spec(), invocation, () -> checkGitAuthority(run));
+                if (!outcome.success()) {
+                    // Report once even if the worker never polls. The result code and exit status
+                    // are controller-generated; do not log output, arguments or exception details.
+                    LOGGER.warning(() -> "CUSTOM_TOOL_FAILED run=" + run.id()
+                            + " generation=" + run.generation() + " invocation=" + consumed
+                            + " code=" + (outcome.code() == null ? "BUSINESS_FAILURE" : outcome.code())
+                            + (outcome.exitCode() == null ? "" : " exit=" + outcome.exitCode())
+                            + "; no acceptance receipt for this result; effects remain unconfirmed");
+                }
+                return outcome;
+            });
             // Only dispatch starts work. Polls observe this one task, never resubmit it.
             // The executable and its authority polling hold neither coordinator lock nor home gate.
-            Thread.ofVirtual().name("bestie-custom").start(task);
+            final var execution = Thread.ofVirtual().name("bestie-custom").unstarted(task);
+            customInvocations.put(
+                    run.attempt(),
+                    new CustomInvocation(invocation.name(), invocation.revision(), consumed, binding, task, execution));
+            execution.start();
             result = customRunning(invocation);
         }
         return new WorkerProtocol.Reply(
@@ -1027,7 +1367,8 @@ public final class BestieCoordinator implements AutoCloseable {
             String revision,
             String consumed,
             String binding,
-            FutureTask<WorkerCustomToolProtocol.Result> task) {}
+            FutureTask<WorkerCustomToolProtocol.Result> task,
+            Thread execution) {}
 
     private Map<String, Object> customConsumedReceipt(final String binding, final String consumed) {
         return Map.of("version", 1, "binding", binding, "invocation", consumed, "consumed", true);
@@ -1120,8 +1461,9 @@ public final class BestieCoordinator implements AutoCloseable {
                 var attempt = reportAttempts.get(run.attempt());
                 if (attempt == null) {
                     final var registration = registrations.get(run.attempt());
-                    require(registration != null, "revoked", "Authenticated registration unavailable");
-                    require(!reportCleanupComplete(run), "revoked", "Report attempt already cleaned");
+                    ReportRevocation.require(registration != null, ReportRevocation.Reason.REGISTRATION_UNAVAILABLE);
+                    ReportRevocation.require(
+                            !reportCleanupComplete(run), ReportRevocation.Reason.ATTEMPT_ALREADY_CLEANED);
                     attempt = new ReportAttempt(
                             run,
                             Objects.requireNonNull(reportFactory.admit(
@@ -1129,6 +1471,8 @@ public final class BestieCoordinator implements AutoCloseable {
                                     registration,
                                     envelope -> authenticateReport(run, envelope),
                                     () -> reportRevision(run))));
+                    // Admission only constructs the adapter. Record intent before it can stage bytes.
+                    recordReportStaging(run, "report-staging-intent");
                     reportAttempts.put(run.attempt(), attempt);
                 }
                 // Pass the EXACT envelope admitted by WorkerLauncher, never a synthesized request.
@@ -1140,6 +1484,9 @@ public final class BestieCoordinator implements AutoCloseable {
             if (result.status() == WorkerReportProtocol.Status.UNAVAILABLE) {
                 closeReports(run.attempt());
             }
+        }
+        if (result.status() != WorkerReportProtocol.Status.COMMITTED) {
+            logReportFailure(run.id(), run.generation(), result.failureCode(), result.revocationReason());
         }
         // Publication is independent of execution. Rejection/conflict never reruns paid work and
         // does not extend the lease or rewrite a run over a concurrent cancellation.
@@ -1155,22 +1502,29 @@ public final class BestieCoordinator implements AutoCloseable {
                 null);
     }
 
+    private static void logReportFailure(
+            final String runId, final long generation, final String code, final ReportRevocation.Reason reason) {
+        final var diagnostic = WorkerReportProtocol.rejection(code);
+        LOGGER.warning(() -> "REPORT_PUBLICATION_FAILED run=" + hash(runId == null ? "" : runId)
+                + " generation=" + generation + " status=" + diagnostic.status().name()
+                + " code=" + diagnostic.failureCode()
+                + ("revoked".equals(code)
+                        ? " reason=" + (reason == null ? ReportRevocation.Reason.UNSPECIFIED : reason)
+                        : ""));
+    }
+
     private void authenticateReport(final Run run, final WorkerProtocol.Request request) {
-        require(
-                lock.isHeldByCurrentThread() && reportRequest == request,
-                "revoked",
-                "Report envelope is outside its authenticated dispatch");
-        require(
+        ReportRevocation.require(
+                lock.isHeldByCurrentThread() && reportRequest == request, ReportRevocation.Reason.DISPATCH_MISMATCH);
+        ReportRevocation.require(
                 reportRun != null
                         && Objects.equals(run.attempt(), reportRun.attempt())
                         && run.generation() == reportRun.generation()
                         && reportRun.equals(required(load().state(), run.id())),
-                "revoked",
-                "Report run changed");
-        require(
+                ReportRevocation.Reason.RUN_CHANGED);
+        ReportRevocation.require(
                 run.pid() == request.pid() && Objects.equals(run.processStart(), request.processStart()),
-                "revoked",
-                "Registered report process changed");
+                ReportRevocation.Reason.PROCESS_MISMATCH);
         require(
                 clock.instant().isBefore(Instant.parse(reportRun.leaseUntil()))
                         && clock.instant().isBefore(Instant.parse(reportRun.invocationDeadline())),
@@ -1224,11 +1578,15 @@ public final class BestieCoordinator implements AutoCloseable {
     }
 
     private void closeReports(final String attempt) {
+        closeHttps(attempt);
         registrations.remove(attempt);
         customReservations.remove(attempt);
-        final var custom = customInvocations.remove(attempt);
+        final var custom = customInvocations.get(attempt);
         if (custom != null) {
             custom.task().cancel(true);
+            if (!custom.execution().isAlive()) {
+                customInvocations.remove(attempt);
+            }
         }
         final var reports = reportAttempts.get(attempt);
         if (reports == null) {
@@ -1256,6 +1614,16 @@ public final class BestieCoordinator implements AutoCloseable {
             }
         }
         throw failure("stale-revision", "Report cleanup publication contended");
+    }
+
+    private void recordReportStaging(final Run run, final String kind) {
+        final var binding = reportCleanupBinding(run);
+        journal.commit(
+                hash(kind + ":" + binding),
+                journal.snapshot().revision(),
+                kind,
+                binding,
+                mapper.toBytes(Map.of("version", 1, "binding", binding)));
     }
 
     private String reportCleanupBinding(final Run run) {
@@ -1308,6 +1676,11 @@ public final class BestieCoordinator implements AutoCloseable {
         default boolean published(final Run run) {
             return false;
         }
+
+        /** Offline only: verify the entire legacy staging location, not a guessed attempt directory. */
+        default boolean legacyStagingEmpty(final Path home, final boolean apply) {
+            return false;
+        }
     }
 
     private void acceptCompletion(final Run run, final WorkerProtocol.Completion completion) {
@@ -1315,22 +1688,29 @@ public final class BestieCoordinator implements AutoCloseable {
                 completion != null && completion.terminationQualified(),
                 "reconciliation-required",
                 "Runtime closure is unqualified");
-        require(completion.effectsResolved(), "reconciliation-required", "External effects require reconciliation");
+        final var effectsUnknown = !completion.effectsResolved();
+        require(
+                !effectsUnknown
+                        || (run.spec().task().permitsIndependentRuns()
+                                && completion.outcome() != null
+                                && completion.checkpoints().isEmpty()),
+                "reconciliation-required",
+                "External effects require reconciliation");
         require(customEffectsResolved(run), "reconciliation-required", "Custom effects require reconciliation");
+        require(httpsDrained(run), "reconciliation-required", "Managed HTTPS drainage unconfirmed");
         require(completion.checkpoints().size() <= 1, "invalid-definition", "Checkpoint capacity exceeded");
         final var blobs = new LinkedHashMap<String, TaskOutcomeValidator.Blob>();
         completion.checkpoints().forEach((id, content) -> {
             TaskValidationService.identifier(id, "checkpoint reference");
             final var size = content.getBytes(StandardCharsets.UTF_8).length;
             // Unreferenced content is still persisted and replayed to a later invocation.
-            // Apply the same ceiling even when the outcome does not name this blob.
             require(size > 0 && size <= 65536, "invalid-definition", "Checkpoint size exceeded");
             blobs.put(id, new TaskOutcomeValidator.Blob(run.id(), "checkpoint", size, 0, 0));
         });
-        final var bytes = mapper.toBytes(completion.outcome()).length;
         final var budget = ledger.state(run.id());
         final TaskOutcomeValidator.ValidatedOutcome validated;
         try {
+            final var bytes = mapper.toBytes(completion.outcome()).length;
             validated = new TaskOutcomeValidator()
                     .validate(
                             completion.outcome(),
@@ -1341,12 +1721,15 @@ public final class BestieCoordinator implements AutoCloseable {
                                     Instant.parse(run.spec().budget().expiresAt()),
                                     run.spec().task().continuation(),
                                     budget.invocations(),
-                                    budgetRemaining(budget),
+                                    continuationBudgetDenial(budget),
                                     bytes,
                                     run.spec().task().limits().maxResultBytes(),
                                     blobs));
         } catch (final TaskValidationService.ValidationException invalid) {
-            if (Set.of("budget-exhausted", "expired").contains(invalid.code())) {
+            if (invalid instanceof TaskOutcomeValidator.BudgetDenied denied) {
+                recordContinuationDenial(run, denied.denial());
+            }
+            if (!effectsUnknown && invalid instanceof TaskOutcomeValidator.BudgetDenied denied) {
                 change(
                         run,
                         result(
@@ -1356,7 +1739,7 @@ public final class BestieCoordinator implements AutoCloseable {
                                 null,
                                 completion.outcome(),
                                 completion.checkpoints(),
-                                invalid.code()));
+                                denied.denial().code()));
                 return;
             }
             // The worker still must exit. Never rerun malformed output or exhausted continuation.
@@ -1367,14 +1750,28 @@ public final class BestieCoordinator implements AutoCloseable {
                     List.of(),
                     null,
                     invalid.code(),
-                    null);
-            change(run, result(run, RunStatus.FINISHING, true, null, failed, Map.of(), invalid.code()));
+                    null,
+                    completion.outcome() != null && completion.outcome().failure() != null
+                            ? completion.outcome().failure()
+                            : classifyOutcomeRejection(invalid.field()));
+            change(
+                    run,
+                    result(
+                            run,
+                            RunStatus.FINISHING,
+                            true,
+                            null,
+                            failed,
+                            Map.of(),
+                            effectsUnknown ? "effects-unconfirmed" : invalid.code()));
             return;
         }
         if (validated.outcome().status() == TaskOutcome.Status.COMPLETED
                 && run.spec().task().reports() != null
                 && Boolean.TRUE.equals(run.spec().task().reports().required())
                 && (reportFactory == null || !reportFactory.published(run))) {
+            LOGGER.warning(() -> "REQUIRED_REPORT_UNAVAILABLE run=" + hash(run.id()) + " generation=" + run.generation()
+                    + " code=required-report-unavailable");
             final var failed = new TaskOutcome(
                     TaskOutcome.Status.FAILED,
                     "Required report was not published",
@@ -1382,10 +1779,21 @@ public final class BestieCoordinator implements AutoCloseable {
                     List.of(),
                     null,
                     "required-report-unavailable",
-                    null);
-            change(run, result(run, RunStatus.FINISHING, true, null, failed, Map.of(), "required-report-unavailable"));
+                    null,
+                    TaskFailure.REQUIRED_REPORT_UNAVAILABLE);
+            change(
+                    run,
+                    result(
+                            run,
+                            RunStatus.FINISHING,
+                            true,
+                            null,
+                            failed,
+                            Map.of(),
+                            effectsUnknown ? "effects-unconfirmed" : "required-report-unavailable"));
             return;
         }
+
         change(
                 run,
                 result(
@@ -1395,29 +1803,74 @@ public final class BestieCoordinator implements AutoCloseable {
                         validated.nextEligible(),
                         validated.outcome(),
                         completion.checkpoints(),
-                        null));
+                        effectsUnknown
+                                ? "effects-unconfirmed"
+                                : validated.outcome().status() == TaskOutcome.Status.FAILED
+                                                && io.yupiik.ia.agent.bestie.runtime.BestieTaskCompletion
+                                                        .INVALID_COMPLETION
+                                                        .equals(validated
+                                                        .outcome()
+                                                        .reason())
+                                        ? io.yupiik.ia.agent.bestie.runtime.BestieTaskCompletion.INVALID_COMPLETION
+                                        : null));
     }
 
-    private void reconcile() {
+    private static TaskFailure classifyOutcomeRejection(final String field) {
+        return switch (field) {
+            case "outcome bytes" -> TaskFailure.OUTCOME_BYTES;
+            case "outcome.summary" -> TaskFailure.OUTCOME_SUMMARY;
+            case "outcome.reason", "blocked.reason", "waiting.reason" -> TaskFailure.OUTCOME_REASON;
+            case "outcome.artifacts", "outcome.artifacts duplicate" -> TaskFailure.ARTIFACTS;
+            case "outcome.evidence", "evidence.qualification" -> TaskFailure.EVIDENCE;
+            case "checkpoint bounds" -> TaskFailure.CHECKPOINT_SIZE;
+            case "waiting.checkpoint" -> TaskFailure.CHECKPOINT_REQUIRED;
+            case "blob reference", "blob ownership/kind" -> TaskFailure.OUTCOME_REFERENCE;
+            case "nextEvaluation only for waiting", "nextEvaluation UTC", "nextEvaluation", "nextEvaluation future" ->
+                TaskFailure.OUTCOME_NEXT_EVALUATION;
+            case "continuation root only", "continuation disabled" -> TaskFailure.OUTCOME_CONTINUATION;
+            default -> TaskFailure.OUTCOME_REJECTED;
+        };
+    }
+
+    /** Returns the validated observation only when all runs were already terminal. */
+    private CoordinatorRecords.Loaded reconcile() {
         workers.reconcileClosures();
-        for (final var run : load().state().runs().values()) {
+        final var observed = load();
+        boolean allTerminal = true;
+        for (final var run : observed.state().runs().values()) {
             if (run.status().terminal()) {
                 continue;
             }
+            allTerminal = false;
             final var now = clock.instant();
             final var expired = !now.isBefore(Instant.parse(run.spec().budget().expiresAt()));
-            final var closedScope = serviceGate.workerKnownClosed(run.attempt(), run.generation())
+            if (run.attempt() != null && httpsCalls.containsKey(run.attempt())) {
+                try {
+                    checkGitAuthority(run);
+                    managedHttps.requireCurrent(run.spec());
+                } catch (final RuntimeException revoked) {
+                    closeHttps(run.attempt());
+                }
+            }
+            final var custom = customInvocations.get(run.attempt());
+            final var closedScope = (custom == null || !custom.execution().isAlive())
+                    && httpsDrained(run)
+                    && serviceGate.workerKnownClosed(run.attempt(), run.generation())
                     && (git == null || git.attemptResourcesDrained(run));
             if (run.status() == RunStatus.FINISHING) {
                 // Acceptance is already durable. Recovery projects it; it never dispatches it again.
                 // Only the exact durable cleanup/exit join survives loss of the Process handle.
                 final var exit = serviceGate.workerExitCode(run.attempt(), run.generation());
+                final var effectsUnknown = "effects-unconfirmed".equals(run.reason())
+                        || !serviceGate.workerEffectsResolved(run.attempt(), run.generation());
                 if (!closedScope
                         || exit == null
                         || (git != null && !git.attemptEffectsResolved(run))
                         || !customEffectsResolved(run)
-                        || !serviceGate.workerEffectsResolved(run.attempt(), run.generation())
-                        || "effects-unconfirmed".equals(run.reason())) {
+                        || (effectsUnknown
+                                && (!run.spec().task().permitsIndependentRuns()
+                                        || !run.checkpoints().isEmpty()
+                                        || !localObligationsSettled(run)))) {
                     if (!closedScope
                             && (expired
                                     || !now.isBefore(Instant.parse(run.invocationDeadline()))
@@ -1430,8 +1883,8 @@ public final class BestieCoordinator implements AutoCloseable {
                         ? RunStatus.CANCELLED
                         : exit != 0
                                         || expired
-                                        || Set.of("budget-exhausted", "expired")
-                                                .contains(run.reason() == null ? "" : run.reason())
+                                        || (effectsUnknown && run.outcome().status() != TaskOutcome.Status.COMPLETED)
+                                        || ControllerBudgetDenial.fromCode(run.reason()) != null
                                 ? RunStatus.FAILED
                                 : switch (run.outcome().status()) {
                                     case COMPLETED -> RunStatus.SUCCEEDED;
@@ -1448,7 +1901,11 @@ public final class BestieCoordinator implements AutoCloseable {
                                 run.nextEligible(),
                                 run.outcome(),
                                 run.checkpoints(),
-                                expired ? "expired" : exit != 0 ? "worker-exit-" + exit : run.reason()));
+                                effectsUnknown
+                                        ? "effects-unconfirmed"
+                                        : expired
+                                                ? ControllerBudgetDenial.LIFETIME_EXPIRED.code()
+                                                : exit != 0 ? "worker-exit-" + exit : run.reason()));
                 processes.remove(run.attempt());
                 continue;
             }
@@ -1465,12 +1922,20 @@ public final class BestieCoordinator implements AutoCloseable {
                         && customEffectsResolved(run)
                         && !"effects-unconfirmed".equals(run.reason());
                 if (!effectsResolved) {
+                    final var exit = serviceGate.workerExitCode(run.attempt(), run.generation());
+                    // A qualified failed exit closes this run, not the question of its external effects.
+                    // In particular, never accept or replay a consumed custom invocation here.
+                    final var failedExit = run.outcome() == null
+                            && exit != null
+                            && exit != 0
+                            && customEffectsResolved(run)
+                            && localObligationsSettled(run);
                     change(
                             run,
                             transition(
                                     run,
-                                    RunStatus.RECONCILIATION_REQUIRED,
-                                    true,
+                                    failedExit ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED,
+                                    !failedExit,
                                     run.cancelRequested(),
                                     null,
                                     "effects-unconfirmed"));
@@ -1492,7 +1957,12 @@ public final class BestieCoordinator implements AutoCloseable {
                     change(
                             run,
                             transition(
-                                    run, RunStatus.FAILED, false, false, null, expired ? "expired" : "worker-failed"));
+                                    run,
+                                    RunStatus.FAILED,
+                                    false,
+                                    false,
+                                    null,
+                                    expired ? ControllerBudgetDenial.LIFETIME_EXPIRED.code() : "worker-failed"));
                 }
                 processes.remove(run.attempt());
                 continue;
@@ -1522,9 +1992,18 @@ public final class BestieCoordinator implements AutoCloseable {
                     workers.cancel(run.attempt());
                 }
             } else if (expired && !run.status().terminal()) {
-                change(run, transition(run, RunStatus.FAILED, false, run.cancelRequested(), null, "expired"));
+                change(
+                        run,
+                        transition(
+                                run,
+                                RunStatus.FAILED,
+                                false,
+                                run.cancelRequested(),
+                                null,
+                                ControllerBudgetDenial.LIFETIME_EXPIRED.code()));
             }
         }
+        return allTerminal ? observed : null;
     }
 
     private static boolean safeReadOnly(final Run run) {
@@ -1536,7 +2015,48 @@ public final class BestieCoordinator implements AutoCloseable {
                         || !Boolean.TRUE.equals(run.spec().task().reports().enabled()));
     }
 
-    private void evaluateSchedules(final Catalog definitions) {
+    private boolean localObligationsSettled(final Run run) {
+        return reportStagingSettled(run) && requestAccountingSettled(run);
+    }
+
+    private boolean requestAccountingSettled(final Run run) {
+        final var spending = ledger.state(run.id());
+        return spending != null && spending.requests().values().stream().allMatch(RunBudgetLedger.Reservation::settled);
+    }
+
+    private boolean reportStagingSettled(final Run run) {
+        if (!reportsEnabled(run) || reportCleanupComplete(run)) {
+            return true;
+        }
+        final var binding = reportCleanupBinding(run);
+        final var intent = hash("report-staging-intent:" + binding);
+        final var tracked = hash("report-staging-tracked:" + binding);
+        final var snapshot = journal.snapshot();
+        // Legacy non-independent attempts could stage without recording intent.
+        return (run.spec().task().permitsIndependentRuns()
+                        || snapshot.entries().stream()
+                                .anyMatch(entry -> entry.transactionId().equals(tracked)
+                                        && entry.operation() == BestieJournal.Operation.PUT
+                                        && entry.kind().equals("report-staging-tracked")
+                                        && entry.entityId().equals(binding)))
+                && snapshot.entries().stream().noneMatch(entry -> intent.equals(entry.transactionId()));
+    }
+
+    private boolean reportStagingRecorded(final Run run) {
+        final var binding = reportCleanupBinding(run);
+        final var keys = Set.of(
+                hash("report-staging-intent:" + binding),
+                hash("report-staging-tracked:" + binding),
+                hash("report-staging-cleanup:" + binding));
+        return journal.snapshot().entries().stream().anyMatch(entry -> keys.contains(entry.transactionId()));
+    }
+
+    private static boolean reportsEnabled(final Run run) {
+        final var reports = run.spec().task().reports();
+        return reports != null && Boolean.TRUE.equals(reports.enabled());
+    }
+
+    private void evaluateSchedules(final Catalog definitions, final Consumer<Instant> wakeAt) {
         for (final var item : definitions.automations().entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
                 .toList()) {
@@ -1550,6 +2070,7 @@ public final class BestieCoordinator implements AutoCloseable {
             final var activation = sameRevision
                     ? previous.activatedAt()
                     : automation.activatedAt() == null ? clock.instant().toString() : automation.activatedAt();
+            final var now = clock.instant();
             final var evaluated = schedules.evaluate(
                     id,
                     automation.revision(),
@@ -1558,7 +2079,7 @@ public final class BestieCoordinator implements AutoCloseable {
                     sameRevision && previous.evaluatedThrough() != null
                             ? Instant.parse(previous.evaluatedThrough())
                             : null,
-                    clock.instant(),
+                    now,
                     null);
             var pending = evaluated.due() != null
                     ? evaluated.due().key()
@@ -1576,16 +2097,39 @@ public final class BestieCoordinator implements AutoCloseable {
                 pending = null;
                 pendingInstant = null;
             }
+            // With no new occurrence, the old watermark still describes the same consumed
+            // occurrences. Keep activation and real transitions durable, including expiration.
+            final var watermark = wakeAt != null
+                            && sameRevision
+                            && previous.evaluatedThrough() != null
+                            && evaluated.due() == null
+                            && evaluated.expired() == null
+                            && Objects.equals(previous.pendingOccurrence(), pending)
+                    ? previous.evaluatedThrough()
+                    : evaluated.evaluatedThrough();
             final var next = new Schedule(
                     id,
                     automation.revision(),
                     activation,
-                    evaluated.evaluatedThrough(),
+                    watermark,
                     pending,
                     pendingInstant,
                     expired,
                     evaluated.coalesced());
-            update(state -> new State(state.runs(), replace(state.schedules(), id, next), state.receipts()));
+            if (!next.equals(previous)) {
+                update(state -> new State(state.runs(), replace(state.schedules(), id, next), state.receipts()));
+            }
+            if (wakeAt != null) {
+                schedules
+                        .preview(
+                                id,
+                                automation.revision(),
+                                automation.definition().trigger(),
+                                Instant.parse(activation),
+                                Instant.parse(evaluated.evaluatedThrough()),
+                                1)
+                        .forEach(occurrence -> wakeAt.accept(Instant.parse(occurrence.instant())));
+            }
             if (pending == null) {
                 continue;
             }
@@ -1618,6 +2162,9 @@ public final class BestieCoordinator implements AutoCloseable {
             } catch (final BestieJournal.JournalException full) {
                 if (!full.code().equals("capacity-exhausted")) {
                     throw full;
+                }
+                if (wakeAt != null) {
+                    wakeAt.accept(now);
                 }
             }
         }
@@ -1690,7 +2237,9 @@ public final class BestieCoordinator implements AutoCloseable {
                             action.continuation(),
                             action.reports(),
                             action.conflicts(),
-                            action.delivery()));
+                            action.delivery(),
+                            null,
+                            action.compactionModelRef()));
         }
         new AutomationValidationService(schedules, tasks)
                 .validate(
@@ -1706,7 +2255,7 @@ public final class BestieCoordinator implements AutoCloseable {
                                         .authorize(
                                                 definitions,
                                                 taskId,
-                                                task.definition(),
+                                                task.definition().withDefaultLimits(),
                                                 action.inputs() == null ? Map.of() : action.inputs())
                                         .bindings(),
                                 task.definition().agent(),
@@ -1739,17 +2288,23 @@ public final class BestieCoordinator implements AutoCloseable {
             final String taskId,
             final Task task,
             final Map<String, TaskDefinition.Value> inputs) {
+        final var definition = task.definition().withDefaultLimits();
         require(
-                task.definition().reports() == null
-                        || !Boolean.TRUE.equals(task.definition().reports().required())
+                definition.reports() == null
+                        || !Boolean.TRUE.equals(definition.reports().required())
                         || reportFactory != null,
                 "unsupported-capability",
                 "Worker report publication requires a controller-owned report factory");
-        final var authorized = authority.authorize(definitions, taskId, task.definition(), Map.copyOf(inputs));
-        final var validated = tasks.validate(taskId, task.definition(), inputs, authorized.bindings());
+        final var authorized = authority.authorize(definitions, taskId, definition, Map.copyOf(inputs));
+        final var pins = new LinkedHashMap<>(authorized.content());
+        require(!pins.containsKey(ManagedHttpsPolicy.PIN), "invalid-definition", "Reserved managed HTTPS pin");
+        if (ManagedHttpsPolicy.selected(definition)) {
+            pins.put(ManagedHttpsPolicy.PIN, managedHttps.pin(taskId, task.revision()));
+        }
+        final var validated = tasks.validate(taskId, definition, inputs, authorized.bindings());
         final var now = clock.instant();
-        final var limits = task.definition().limits();
-        final var continuation = task.definition().continuation();
+        final var limits = definition.limits();
+        final var continuation = definition.continuation();
         final var budget = new RunBudgetLedger.Limits(
                 now.plus(Duration.parse(limits.maxDuration())).toString(),
                 continuation == null ? 1 : Math.toIntExact(continuation.maxInvocations()),
@@ -1764,8 +2319,8 @@ public final class BestieCoordinator implements AutoCloseable {
                                 .costBudgetDisabled());
         final var claims = new ArrayList<>(authorized.claims());
         claims.add("task:" + taskId); // Same task cannot overlap its waiting or uncertain predecessor.
-        if (task.definition().conflicts() != null) {
-            claims.addAll(task.definition().conflicts());
+        if (definition.conflicts() != null) {
+            claims.addAll(definition.conflicts());
         }
         require(
                 claims.size() <= 256 && claims.stream().allMatch(value -> value.length() <= 1024),
@@ -1777,7 +2332,7 @@ public final class BestieCoordinator implements AutoCloseable {
                 definitions.revision(),
                 validated.definition(),
                 validated.inputs(),
-                authorized.content(),
+                pins,
                 claims,
                 now.toString(),
                 budget,
@@ -1786,8 +2341,11 @@ public final class BestieCoordinator implements AutoCloseable {
     }
 
     private Run denial(final Run run, final RuntimeException denied) {
-        final var code = code(denied);
-        final var terminal = Set.of("budget-exhausted", "expired").contains(code);
+        if (denied instanceof BudgetDenied budget) {
+            recordContinuationDenial(run, budget.denial);
+        }
+        final var code = denied instanceof BudgetDenied budget ? budget.denial.code() : code(denied);
+        final var terminal = ControllerBudgetDenial.fromCode(code) != null;
         return transition(
                 run, terminal ? RunStatus.FAILED : RunStatus.BLOCKED, !terminal && run.claimsHeld(), false, null, code);
     }
@@ -1804,21 +2362,39 @@ public final class BestieCoordinator implements AutoCloseable {
     }
 
     private void remaining(final Run run) {
-        require(
-                clock.instant().isBefore(Instant.parse(run.spec().budget().expiresAt())),
-                "expired",
-                "Logical lifetime ended");
+        if (!clock.instant().isBefore(Instant.parse(run.spec().budget().expiresAt()))) {
+            throw new BudgetDenied(ControllerBudgetDenial.LIFETIME_EXPIRED);
+        }
         final var budget = ledger.state(run.id());
-        require(
-                (budget == null ? run.invocation() : budget.invocations())
-                        < run.spec().budget().maxInvocations(),
-                "budget-exhausted",
-                "Invocation slots exhausted");
-        require(budget == null || budgetRemaining(budget), "budget-exhausted", "Cumulative budget exhausted");
+        if ((budget == null ? run.invocation() : budget.invocations())
+                >= run.spec().budget().maxInvocations()) {
+            throw new BudgetDenied(ControllerBudgetDenial.INVOCATION_LIMIT);
+        }
+        final var denial = budget == null ? null : continuationBudgetDenial(budget);
+        if (denial != null) {
+            throw new BudgetDenied(denial);
+        }
     }
 
-    private boolean budgetRemaining(final RunBudgetLedger.State state) {
-        return state.requests().size() < state.limits().maxRequests() && state.tokenBudgetRemaining();
+    private ControllerBudgetDenial continuationBudgetDenial(final RunBudgetLedger.State state) {
+        if (state.requests().size() >= state.limits().maxRequests()) {
+            return ControllerBudgetDenial.REQUEST_LIMIT;
+        }
+        if (!state.tokenBudgetRemaining()) {
+            return state.limits().costBudgetDisabled()
+                    ? ControllerBudgetDenial.OBSERVED_TOKEN_TARGET
+                    : ControllerBudgetDenial.TOKEN_LIMIT;
+        }
+        return null;
+    }
+
+    private static final class BudgetDenied extends BestieJournal.JournalException {
+        private final ControllerBudgetDenial denial;
+
+        private BudgetDenied(final ControllerBudgetDenial denial) {
+            super(denial.legacyCode(), denial.detail());
+            this.denial = denial;
+        }
     }
 
     private boolean conflict(final State state, final Run run) {
@@ -1980,8 +2556,15 @@ public final class BestieCoordinator implements AutoCloseable {
     }
 
     private void update(final UnaryOperator<State> operation) {
+        update(false, operation);
+    }
+
+    private void update(final boolean reusePublicationRead, final UnaryOperator<State> operation) {
         for (int retry = 0; retry < 32; retry++) {
-            final var loaded = load();
+            // Observe again under the service gate, not from the optimistic control read. Retry
+            // from scratch on conflict so newly committed receipts and privacy fences take effect.
+            final var publication = reusePublicationRead ? records.readForPublish() : null;
+            final var loaded = publication == null ? load() : publication.loaded();
             final var next = operation.apply(loaded.state());
             if (next.equals(loaded.state())) {
                 return;
@@ -1998,8 +2581,12 @@ public final class BestieCoordinator implements AutoCloseable {
                 }
             });
             try {
-                records.publish(
-                        loaded.revision(), new Commit(next.runs(), next.schedules(), next.receipts(), terminals));
+                final var commit = new Commit(next.runs(), next.schedules(), next.receipts(), terminals);
+                if (publication == null) {
+                    records.publish(loaded.revision(), commit);
+                } else {
+                    records.publish(publication, commit);
+                }
                 BestieEvents.committed(emitter, loaded.state(), next);
                 next.runs().forEach((id, run) -> {
                     final var old = loaded.state().runs().get(id);
@@ -2041,6 +2628,73 @@ public final class BestieCoordinator implements AutoCloseable {
         throw failure("not-ready", "Concurrent writers prevented a bounded coordinator update");
     }
 
+    private void observeDenial(final Run run, final String operationKey, final Runnable operation) {
+        try {
+            operation.run();
+        } catch (final RunBudgetLedger.BudgetDenied denied) {
+            recordBudgetDenial(
+                    run, operationKey, denied.limit(), denied.used(), denied.cap(), denied.requested(), null);
+            throw denied;
+        }
+    }
+
+    private void recordContinuationDenial(final Run run, final ControllerBudgetDenial denial) {
+        final var attempt = "continuation|" + run.generation() + "|" + denial.code();
+        try {
+            final var state = ledger.state(run.id());
+            if (denial == ControllerBudgetDenial.INVOCATION_LIMIT) {
+                recordBudgetDenial(
+                        run,
+                        attempt,
+                        denial.code(),
+                        (long) (state == null ? run.invocation() : state.invocations()),
+                        (long) run.spec().budget().maxInvocations(),
+                        1L,
+                        null);
+            } else if (denial == ControllerBudgetDenial.REQUEST_LIMIT && state != null) {
+                recordBudgetDenial(
+                        run,
+                        attempt,
+                        denial.code(),
+                        (long) state.requests().size(),
+                        (long) state.limits().maxRequests(),
+                        null,
+                        null);
+            } else {
+                recordBudgetDenial(run, attempt, denial.code(), null, null, null, null);
+            }
+        } catch (final RuntimeException unavailable) {
+            // Optional history must not replace the original denial.
+        }
+    }
+
+    private void recordBudgetDenial(
+            final Run run,
+            final String operationKey,
+            final String limit,
+            final Long used,
+            final Long cap,
+            final Long requested,
+            final String currency) {
+        try {
+            new BudgetDenialHistory(journal, mapper)
+                    .record(
+                            hash("budget-denial|" + run.id() + "|" + operationKey),
+                            new BudgetDenialHistory.Receipt(
+                                    run.id(),
+                                    run.spec().taskId(),
+                                    run.generation(),
+                                    clock.instant().toString(),
+                                    limit,
+                                    used,
+                                    cap,
+                                    requested,
+                                    currency));
+        } catch (final RuntimeException unavailable) {
+            // A telemetry failure must not change the denial or grant dispatch.
+        }
+    }
+
     private RunBudgetLedger.State observeBudget(final String runId, final Supplier<RunBudgetLedger.State> operation) {
         final var previous = ledger.state(runId);
         final var next = operation.get();
@@ -2073,6 +2727,20 @@ public final class BestieCoordinator implements AutoCloseable {
     /** Resource closure is independent of terminal model status, cancellation and effect uncertainty. */
     public boolean serviceWorkersKnownEmpty() {
         workers.reconcileClosures();
+        if (!lock.tryLock()) {
+            return false;
+        }
+        try {
+            if (customInvocations.values().stream()
+                    .anyMatch(invocation -> invocation.execution().isAlive())) {
+                return false;
+            }
+            if (load().state().runs().values().stream().anyMatch(run -> !httpsDrained(run))) {
+                return false;
+            }
+        } finally {
+            lock.unlock();
+        }
         if (git != null && !git.resourcesDrained()) {
             return false;
         }
@@ -2138,7 +2806,7 @@ public final class BestieCoordinator implements AutoCloseable {
         try (final var ignored = serviceGate.exclusive()) {
             verifyAdmission(ignored);
             open();
-            workers.start(this::dispatch);
+            workers.start(this::dispatch, this::closeHttps);
             return workers.boot();
         } finally {
             lock.unlock();
@@ -2155,6 +2823,7 @@ public final class BestieCoordinator implements AutoCloseable {
             if (!serviceGate.state().fenced()) {
                 throw new IllegalStateException("Service drain requires a durable admission fence");
             }
+            List.copyOf(httpsCalls.keySet()).forEach(this::closeHttps);
             update(state -> {
                 final var runs = new LinkedHashMap<>(state.runs());
                 runs.replaceAll((id, run) -> {
@@ -2233,8 +2902,8 @@ public final class BestieCoordinator implements AutoCloseable {
             closing = true;
             closeInProgress = true;
             drained = stopPrepared();
+            List.copyOf(httpsCalls.keySet()).forEach(this::closeHttps);
             customInvocations.values().forEach(invocation -> invocation.task().cancel(true));
-            customInvocations.clear();
             // The stop client may now be holding the home gate while waiting for this process.
             // A matching closed drain already fenced/drained Git and reconciled under that gate.
             if (!drained && git != null) {

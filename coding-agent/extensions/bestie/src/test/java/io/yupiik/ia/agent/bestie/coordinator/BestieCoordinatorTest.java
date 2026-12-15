@@ -19,9 +19,11 @@ import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieControllerProducer;
+import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieWorkerReportProducer;
 import io.yupiik.ia.agent.bestie.cli.BestieControllerCommand;
 import io.yupiik.ia.agent.bestie.cli.BestieServeCommand;
+import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.git.BestieGitPublicationLedger;
 import io.yupiik.ia.agent.bestie.git.BestieGitService;
@@ -48,6 +50,7 @@ import io.yupiik.ia.agent.bestie.service.ServiceControlClient;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.bestie.ui.BestieCoordinatorPages;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
@@ -76,6 +79,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -135,9 +139,8 @@ class BestieCoordinatorTest {
                     assertTrue(gate.workerKnownClosed(observed.attempt(), observed.generation()));
                     assertEquals(
                             effectsResolved, gate.workerEffectsResolved(observed.attempt(), observed.generation()));
-                    assertEquals(
-                            effectsResolved ? RunStatus.CANCELLED : RunStatus.RECONCILIATION_REQUIRED, run.status());
-                    assertEquals(!effectsResolved, run.claimsHeld());
+                    assertEquals(effectsResolved ? RunStatus.CANCELLED : RunStatus.FAILED, run.status());
+                    assertFalse(run.claimsHeld());
                     assertEquals(1, run.invocation());
                     if (!effectsResolved) {
                         assertEquals("effects-unconfirmed", run.reason());
@@ -151,9 +154,52 @@ class BestieCoordinatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"drain-exit-unknown", "drain-exit-report"})
+    void qualifiedFailurePermitsManualAndScheduledSuccessorsWithoutRetryingTheOriginal(final String fixture)
+            throws Exception {
+        try (final var h = new Harness(root, fixture)) {
+            h.clock.freeze();
+            final var original = h.coordinator.runNow("owner", "original", "audit", "task-v1", Map.of());
+            h.coordinator.tick();
+            h.workers.onExit().get(15, TimeUnit.SECONDS);
+            h.coordinator.tick();
+            final var failure = h.coordinator.task(original.id());
+            assertEquals(RunStatus.FAILED, failure.status());
+            assertEquals("effects-unconfirmed", failure.reason());
+            assertFalse(failure.claimsHeld());
+
+            final var manual = h.coordinator.runNow("owner", "manual", "audit", "task-v1", Map.of());
+            assertEquals(RunStatus.QUEUED, manual.status());
+            h.coordinator.tick();
+            h.workers.onExit().get(15, TimeUnit.SECONDS);
+            h.coordinator.tick();
+            assertEquals(RunStatus.FAILED, h.coordinator.task(manual.id()).status());
+
+            final var activation = h.clock.instant();
+            final var automation =
+                    h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"once","instant":"%s"},
+                     "action":{"type":"agent-task","task":"audit"}}
+                    """.formatted(activation.plusSeconds(30)));
+            final var current = h.definitions.get();
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    current.revision(),
+                    current.tasks(),
+                    Map.of(
+                            "audit-schedule",
+                            new CoordinatorModels.Automation("schedule-v1", activation.toString(), automation))));
+            h.clock.advance(30);
+            h.coordinator.tick();
+            assertEquals(3, h.coordinator.list().size());
+            assertEquals(failure, h.coordinator.task(original.id()));
+            assertEquals(1, h.ledger.state(original.id()).invocations());
+        }
+    }
+
     @Test
-    void uncertainEffectsAreNotErasedByEarlierResourceClosureOrWorkerExit() throws Exception {
-        try (final var h = new Harness(root, "uncertain-effects")) {
+    void qualifiedExitWithUnsettledRequestRetainsClaimsWithoutRetrying() throws Exception {
+        try (final var h = new Harness(root, "drain-exit-unsettled")) {
             final var admitted = h.coordinator.runNow("owner", "effects", "audit", "task-v1", Map.of());
             h.coordinator.tick();
             h.workers.onExit().get(10, TimeUnit.SECONDS);
@@ -163,9 +209,72 @@ class BestieCoordinatorTest {
             assertEquals("effects-unconfirmed", run.reason());
             assertTrue(run.claimsHeld());
             assertTrue(h.coordinator.serviceWorkersKnownEmpty(), "Resource drainage is independent of effects");
+            assertTrue(
+                    h.ledger.state(admitted.id()).requests().values().stream().anyMatch(r -> !r.settled()));
+            final var before = h.journal.snapshot().revision();
+            final var held = h.coordinator.recoverFailedRun(run.id(), run.generation(), true);
+            assertEquals("held", held.status());
+            assertEquals(List.of("request-accounting-unsettled"), held.blockers());
+            final var page = new BestieCoordinatorPages(h.coordinator, h.mapper).runs();
+            final var owner = new BestieManagement.Owner("owner");
+            final var view = page.read(owner, run.id()).toCompletableFuture().join();
+            assertEquals(
+                    List.of(BestieManagement.Action.RECONCILE),
+                    view.rows().getFirst().actions());
+            final var command = new BestieManagement.Command(
+                    "runs",
+                    BestieManagement.Action.RECONCILE,
+                    run.id(),
+                    view.revision(),
+                    Long.toString(run.generation()),
+                    "test-reconcile",
+                    true,
+                    Map.of());
+            assertEquals(
+                    "held",
+                    page.mutate(owner, command).toCompletableFuture().join().status());
+            assertEquals(before, h.journal.snapshot().revision());
+            assertEquals(
+                    "stale-revision",
+                    assertThrows(
+                                    BestieJournal.JournalException.class,
+                                    () -> h.coordinator.recoverFailedRun(run.id(), run.generation() + 1, true))
+                            .code());
             h.coordinator.tick();
             assertEquals(run, h.coordinator.task(admitted.id()));
             assertEquals(1, h.ledger.state(admitted.id()).invocations());
+
+            // Fixture supplies the accounting receipt; recovery cannot fabricate one.
+            final var request =
+                    h.ledger.state(run.id()).requests().entrySet().iterator().next();
+            h.ledger.settleRequest(
+                    "a".repeat(64),
+                    run.id(),
+                    request.getKey(),
+                    request.getValue().inputTokens(),
+                    request.getValue().outputTokens());
+            final var settled = h.journal.snapshot().revision();
+            assertEquals(
+                    "ready",
+                    h.coordinator
+                            .recoverFailedRun(run.id(), run.generation(), false)
+                            .status());
+            assertEquals(settled, h.journal.snapshot().revision());
+            assertEquals(
+                    "recorded",
+                    page.mutate(owner, command).toCompletableFuture().join().status());
+            final var failed = h.coordinator.task(run.id());
+            assertEquals(RunStatus.FAILED, failed.status());
+            assertEquals("effects-unconfirmed", failed.reason());
+            assertFalse(failed.claimsHeld());
+            assertEquals(run.invocation(), failed.invocation());
+            final var released = h.journal.snapshot().revision();
+            assertEquals(
+                    "released",
+                    h.coordinator
+                            .recoverFailedRun(run.id(), run.generation(), true)
+                            .status());
+            assertEquals(released, h.journal.snapshot().revision());
         }
     }
 
@@ -560,13 +669,19 @@ class BestieCoordinatorTest {
             final var owner = new BestieManagement.Owner("authenticated-owner");
             final var run = h.coordinator.runNow(owner.id(), "serve-admit", "audit", "task-v1", Map.of());
             h.coordinator.cancel(owner.id(), "serve-cancel", run.id(), 0);
-            final var viewer = new BestieViewerLifecycle(null, null, null, null, null, null, null, null) {
+            final var viewer = new BestieViewerLifecycle(null, null, null, null, null, null, null, null, null) {
                 @Override
                 public void startDaemon() {
                     // This test isolates controller shutdown; viewer startup has its own lifecycle tests.
                 }
             };
-            final var command = new BestieServeCommand(new BestieServeCommand.Conf(100), controller, owner, viewer);
+            final var command = new BestieServeCommand(
+                    new BestieServeCommand.Conf(100),
+                    controller,
+                    owner,
+                    viewer,
+                    new BestieProductProfile(root, root.resolve("base.json"), h.root, h.root.resolve("overlay.json")),
+                    h.clock);
             try {
                 final var started = new CountDownLatch(1);
                 final var future = CompletableFuture.runAsync(() -> {
@@ -621,7 +736,7 @@ class BestieCoordinatorTest {
                     .isEmpty());
             assertFalse(Files.exists(h.root.resolve("control")));
             assertThrows(
-                    BestieManagement.UnavailableException.class,
+                    BestieJournal.JournalException.class,
                     () -> page.mutate(
                             owner,
                             new BestieManagement.Command(
@@ -719,10 +834,8 @@ class BestieCoordinatorTest {
                 h.coordinator.cancel("cli", "cancel-page-" + i, run.id(), 0);
                 expected.add(run.id());
             }
-            try (final var controller = new BestieController(
-                    h.coordinator,
-                    new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD),
-                    1)) {
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
+            try (final var controller = new BestieController(h.coordinator, delivery, 1)) {
                 final var delivered = new HashSet<String>();
                 for (int i = 0; i < 3; i++) {
                     final var iteration = controller.tick();
@@ -744,6 +857,62 @@ class BestieCoordinatorTest {
                                 .next()
                                 .status());
                 expected.forEach(run -> assertNull(h.ledger.state(run)));
+                final var expiry = expected.stream()
+                        .map(run -> Instant.ofEpochMilli(
+                                inbox.get("owner", delivery.inboxId(run)).expiresAt()))
+                        .min(Instant::compareTo)
+                        .orElseThrow();
+                final var revision = h.journal.snapshot().revision();
+                assertEquals(
+                        expiry,
+                        controller.daemonTick(h.clock.instant(), true, false),
+                        "Settled candidates do not consume the fresh attempt budget");
+                assertEquals(revision, h.journal.snapshot().revision(), "Settled delivery sweep is read-only");
+                final var pending = h.coordinator.runNow("cli", "batch-new", "audit", "task-v1", Map.of());
+                h.coordinator.cancel("cli", "cancel-batch-new", pending.id(), 0);
+                final var existing = expected.stream().sorted().toList();
+                final var outcomes = delivery.deliverBatch(
+                        List.of(existing.getFirst(), pending.id(), existing.getLast()), ignored -> {});
+                assertEquals(
+                        BestieRunDelivery.Status.UNCHANGED,
+                        outcomes.get(existing.getFirst()).status());
+                assertEquals(
+                        BestieRunDelivery.Status.DELIVERED,
+                        outcomes.get(pending.id()).status());
+                assertEquals(
+                        BestieRunDelivery.Status.UNCHANGED,
+                        outcomes.get(existing.getLast()).status());
+
+                h.clock.advance(Duration.ofDays(8).toSeconds());
+                final var expired = delivery.deliverBatch(existing, ignored -> {});
+                assertTrue(expired.values().stream()
+                        .allMatch(result -> result.status() == BestieRunDelivery.Status.SUPPRESSED));
+                final var expiredRevision = h.journal.snapshot().revision();
+                final var revoked = delivery.deliverBatch(existing, ignored -> {});
+                assertTrue(revoked.values().stream().allMatch(result -> "revoked".equals(result.failureCode())));
+                assertEquals(expiredRevision, h.journal.snapshot().revision(), "Excluded receipts cannot be recreated");
+            }
+        }
+    }
+
+    @Test
+    void daemonDeliveryBoundsFreshAttemptsAndResumesAtTheNextCandidate() throws Exception {
+        try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), "complete")) {
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            for (int i = 0; i < 3; i++) {
+                final var run = h.coordinator.runNow("cli", "daemon-page-" + i, "audit", "task-v1", Map.of());
+                h.coordinator.cancel("cli", "cancel-daemon-page-" + i, run.id(), 0);
+            }
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
+            try (final var controller = new BestieController(h.coordinator, delivery, 1)) {
+                for (int i = 1; i <= 3; i++) {
+                    assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), i == 1, false));
+                    assertEquals(i, inbox.list("owner", true, false).size());
+                }
+                assertTrue(
+                        controller.daemonTick(h.clock.instant(), false, false).isAfter(h.clock.instant()),
+                        "Settled sweep can sleep again");
             }
         }
     }
@@ -1266,6 +1435,30 @@ class BestieCoordinatorTest {
     }
 
     @Test
+    void exhaustedWaitingOutcomeFailsAfterExitAndRetainsItsCheckpoint() throws Exception {
+        try (final var h = new Harness(root, "waiting", 2, false, 1)) {
+            final var admitted = h.coordinator.runNow("owner", "final-slot", "audit", "task-v1", Map.of());
+            h.coordinator.tick();
+            h.workers.onExit().get(15, TimeUnit.SECONDS);
+            final var finishing = h.coordinator.task(admitted.id());
+            assertEquals(RunStatus.FINISHING, finishing.status());
+            assertEquals("invocation-limit-exhausted", finishing.reason());
+            assertTrue(finishing.claimsHeld());
+
+            h.coordinator.tick();
+            final var failed = h.coordinator.task(admitted.id());
+            assertEquals(RunStatus.FAILED, failed.status());
+            assertEquals(finishing.reason(), failed.reason());
+            assertFalse(failed.claimsHeld());
+            assertNull(failed.nextEligible());
+            final var outcome = h.coordinator.outcome(admitted.id());
+            assertEquals(TaskOutcome.Status.WAITING, outcome.status());
+            assertNotNull(outcome.checkpoint());
+            assertEquals(1, h.ledger.state(admitted.id()).invocations());
+        }
+    }
+
+    @Test
     void waitingResumeCannotRenewOriginalAbsoluteLifetime() throws Exception {
         try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), "waiting")) {
             final var run = h.coordinator.runNow("cli", "waiting", "audit", "task-v1", Map.of());
@@ -1297,12 +1490,28 @@ class BestieCoordinatorTest {
                             .code());
             assertEquals(waiting, h.coordinator.task(run.id()));
             assertEquals(usage, h.ledger.state(run.id()));
-            assertEquals(journal, h.journal.snapshot());
+            final var afterDenial = h.journal.snapshot();
+            assertEquals(journal.revision() + 1, afterDenial.revision());
+            assertEquals(
+                    journal.entries(),
+                    afterDenial.entries().subList(0, journal.entries().size()));
+            assertEquals("run-budget-denial", afterDenial.entries().getLast().kind());
+            final var receipts =
+                    new BudgetDenialHistory(h.journal, h.mapper).recent().receipts();
+            assertEquals(1, receipts.size());
+            assertEquals(run.id(), receipts.getFirst().runId());
+            assertEquals("run-lifetime-expired", receipts.getFirst().limit());
+            assertEquals(h.clock.instant().toString(), receipts.getFirst().observedAt());
             final var unchangedSpec =
                     records.read().state().runs().get(run.id()).spec();
             assertEquals(originalSpec, unchangedSpec);
             assertEquals(
                     originalSpec.budget().expiresAt(), unchangedSpec.budget().expiresAt());
+            h.coordinator.tick();
+            final var failed = h.coordinator.task(run.id());
+            assertEquals(RunStatus.FAILED, failed.status());
+            assertEquals("run-lifetime-expired", failed.reason());
+            assertFalse(failed.claimsHeld());
         }
     }
 
@@ -1345,6 +1554,51 @@ class BestieCoordinatorTest {
             assertEquals(originalSpec, unchangedSpec);
             assertEquals(
                     originalSpec.budget().expiresAt(), unchangedSpec.budget().expiresAt());
+        }
+    }
+
+    @Test
+    void daemonSleepsWithHeldClaimsUntilEvidenceChangesOrQueueExpires() throws Exception {
+        try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), "crash", 1)) {
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
+            final var housekeeping = new AtomicInteger();
+            final var learning = new AtomicInteger();
+            try (final var controller = new BestieController(
+                    h.coordinator,
+                    delivery,
+                    128,
+                    () -> {
+                        learning.incrementAndGet();
+                        return new BestieController.LearningObservation("not-configured", 0, 0);
+                    },
+                    housekeeping::incrementAndGet)) {
+                final var held = h.coordinator.runNow("cli", "held", "audit", "task-v1", Map.of());
+                assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), true, false));
+                h.workers.onExit().get(15, TimeUnit.SECONDS);
+                controller.daemonTick(h.clock.instant(), false, false);
+                assertEquals(
+                        RunStatus.RECONCILIATION_REQUIRED,
+                        h.coordinator.task(held.id()).status());
+                h.clock.advance(60);
+                final var queued = h.coordinator.runNow("cli", "blocked", "audit", "task-v1", Map.of());
+                final var expiry = Instant.parse(queued.expiresAt());
+                assertEquals(expiry, controller.daemonTick(h.clock.instant(), true, false));
+                final var before = h.journal.snapshot();
+                final var maintenanceCalls = housekeeping.get();
+                final var learningCalls = learning.get();
+                h.clock.advance(60);
+                assertEquals(expiry, controller.daemonTick(h.clock.instant(), false, true));
+                assertEquals(before, h.journal.snapshot());
+                assertEquals(maintenanceCalls, housekeeping.get());
+                assertEquals(learningCalls, learning.get());
+                h.clock.advance(Duration.between(h.clock.instant(), expiry).toSeconds() + 1);
+                controller.daemonTick(h.clock.instant(), false, false);
+                assertEquals(RunStatus.FAILED, h.coordinator.task(queued.id()).status());
+                assertTrue(h.coordinator.task(held.id()).claimsHeld());
+                assertEquals(maintenanceCalls, housekeeping.get());
+            }
         }
     }
 
@@ -1435,6 +1689,39 @@ class BestieCoordinatorTest {
             assertEquals(3, h.coordinator.list().size());
             h.coordinator.tick();
             assertEquals(3, h.coordinator.list().size());
+        }
+    }
+
+    @Test
+    void daemonDoesNotCommitEmptyScheduleWatermarksButWakesAtNextOccurrence() throws Exception {
+        try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), "complete")) {
+            h.clock.freeze();
+            final var initial = h.clock.instant();
+            final var automation = h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"interval","anchor":"%s","interval":"PT1H"},
+                     "action":{"type":"reminder","text":"Private reminder"}}
+                    """.formatted(initial));
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    "config-v1",
+                    Map.of(),
+                    Map.of(
+                            "reminder",
+                            new CoordinatorModels.Automation("schedule-v1", initial.toString(), automation))));
+            final var wakes = new ArrayList<Instant>();
+            h.coordinator.tick(wakes::add);
+            assertEquals(List.of(initial.plusSeconds(3600)), wakes);
+            final var revision = h.journal.snapshot().revision();
+            h.clock.advance(30);
+            wakes.clear();
+            h.coordinator.tick(wakes::add);
+            assertEquals(revision, h.journal.snapshot().revision());
+            assertEquals(List.of(initial.plusSeconds(3600)), wakes);
+            h.clock.advance(-60);
+            h.coordinator.tick(wakes::add);
+            assertEquals(1, h.coordinator.list().size());
+            h.clock.advance(3630);
+            h.coordinator.tick(wakes::add);
+            assertEquals(2, h.coordinator.list().size());
         }
     }
 
@@ -1613,6 +1900,16 @@ class BestieCoordinatorTest {
 
         private Harness(final Path root, final String fixture, final int capacity, final boolean withGit)
                 throws Exception {
+            this(root, fixture, capacity, withGit, 3);
+        }
+
+        private Harness(
+                final Path root,
+                final String fixture,
+                final int capacity,
+                final boolean withGit,
+                final int invocationSlots)
+                throws Exception {
             // The caller owns deletion even if construction or shutdown fails.
             this.root = root.toRealPath();
             journal = new BestieJournal(this.root.resolve("state"));
@@ -1640,18 +1937,22 @@ class BestieCoordinatorTest {
             container = ConfiguringContainer.of().register(codecs).start();
             mapperHandle = container.lookup(JsonMapper.class);
             mapper = mapperHandle.instance();
+            final var completionPolicy = fixture.equals("drain-exit-unknown")
+                    ? "\"independentRuns\":true"
+                    : "\"continuation\":{\"maxInvocations\":%d,\"minDelay\":\"PT1M\",\"defaultDelay\":\"PT2M\"}"
+                            .formatted(invocationSlots);
             final var task = mapper.fromString(TaskDefinition.class, """
                 {"name":"Audit","agent":"auditor","project":"project","prompt":"PRIVATE-PINNED-PROMPT",
                  "executionPolicy":"audit","mode":"BUILD","modelRef":"model",
                  "limits":{"maxDuration":"PT1H","maxInvocationDuration":"PT5M","maxModelRoundsPerInvocation":4,
                            "maxRequests":8,"maxInputTokens":1000,"maxOutputTokens":1000,"maxToolCalls":8,
                            "maxResultBytes":65536,"maxArtifactBytes":65536},
-                 "continuation":{"maxInvocations":3,"minDelay":"PT1M","defaultDelay":"PT2M"}}
-                """.replace(
-                    "\"continuation\":",
-                    fixture.startsWith("report")
-                            ? "\"reports\":{\"enabled\":" + !fixture.equals("report-disabled") + "},\"continuation\":"
-                            : "\"continuation\":"));
+                 %s%s}
+                """.formatted(
+                            fixture.startsWith("report") || fixture.equals("drain-exit-report")
+                                    ? "\"reports\":{\"enabled\":" + !fixture.equals("report-disabled") + "},"
+                                    : "",
+                            completionPolicy));
             definitions.set(new CoordinatorModels.Catalog(
                     "config-v1", Map.of("audit", new CoordinatorModels.Task("task-v1", task)), Map.of()));
             authority = new AdmissionAuthority() {

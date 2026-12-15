@@ -6,18 +6,25 @@
  */
 package io.yupiik.ia.agent.bestie.location;
 
+import io.yupiik.fusion.framework.api.RuntimeContainer;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
+import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieVaultService;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
+import io.yupiik.ia.agent.bestie.ui.BestieManagementEndpoints;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
+import io.yupiik.ia.agent.bestie.web.BestieForegroundEndpoints;
+import io.yupiik.ia.agent.bestie.web.BestieManagementChatEndpoints;
 import io.yupiik.ia.agent.bestie.web.BestieReportViewer;
 import java.net.URI;
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -32,6 +39,7 @@ public class BestieViewerLifecycle implements AutoCloseable {
     private final Clock clock;
     private final ViewerLocationAuthority locations;
     private final BestieVaultService vaults;
+    private final RuntimeContainer container;
     private final ReentrantLock lifecycle = new ReentrantLock();
     private BestieReportViewer viewer;
     private boolean started;
@@ -45,7 +53,8 @@ public class BestieViewerLifecycle implements AutoCloseable {
             final BestieUiResources resources,
             final Clock clock,
             final ViewerLocationAuthority locations,
-            final BestieVaultService vaults) {
+            final BestieVaultService vaults,
+            final RuntimeContainer container) {
         this.configuration = configuration;
         this.reports = reports;
         this.mapper = mapper;
@@ -54,6 +63,7 @@ public class BestieViewerLifecycle implements AutoCloseable {
         this.clock = clock;
         this.locations = locations;
         this.vaults = vaults;
+        this.container = container;
     }
 
     /** Called only by the explicit daemon command, after controller ownership is acquired. */
@@ -99,13 +109,49 @@ public class BestieViewerLifecycle implements AutoCloseable {
                                 http.port() == null ? 6062 : http.port(),
                                 null,
                                 managementOrigin,
-                                daemon),
+                                daemon,
+                                http.maxFailedAuthChecksPerMinute() == null
+                                        ? ReportHttpService.Configuration.DEFAULT_MAX_FAILED_AUTH_CHECKS_PER_MINUTE
+                                        : http.maxFailedAuthChecksPerMinute(),
+                                http.maxConcurrentAuthChecks() == null
+                                        ? ReportHttpService.Configuration.DEFAULT_MAX_CONCURRENT_AUTH_CHECKS
+                                        : http.maxConcurrentAuthChecks()),
                         reports,
                         mapper,
                         owner,
                         resources,
                         clock,
-                        vault == null ? null : vault::verifyReportUser);
+                        vault,
+                        daemon && Boolean.TRUE.equals(http.managementEnabled()),
+                        (permits, revoke) -> {
+                            try (final var foreground = container.lookup(BestieForegroundEndpoints.class);
+                                    final var management = container.lookup(BestieManagement.class)) {
+                                final var routes = new ArrayList<Endpoint>();
+                                routes.add(foreground.instance().forListener(permits));
+                                routes.addAll(new BestieManagementEndpoints(
+                                                management.instance(),
+                                                owner,
+                                                mapper,
+                                                () -> configuration,
+                                                permits,
+                                                revoke)
+                                        .endpoints());
+                                return List.copyOf(routes);
+                            }
+                        },
+                        permits -> {
+                            try (final var management = container.lookup(BestieManagement.class)) {
+                                return BestieManagementChatEndpoints.forListener(
+                                        mapper,
+                                        permits,
+                                        configuration,
+                                        container,
+                                        management.instance(),
+                                        owner,
+                                        reports,
+                                        locations::location);
+                            }
+                        });
                 viewer.start(locations);
             } catch (final RuntimeException failure) {
                 close();

@@ -15,6 +15,7 @@ import io.yupiik.ia.agent.bestie.bootstrap.BestieControllerProducer;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.observability.BestieObservation;
+import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
 import io.yupiik.ia.agent.core.session.SessionStorageLayout;
@@ -53,6 +54,7 @@ public class WorkerLauncher implements AutoCloseable {
     private final JsonMapper mapper;
     private final java.util.function.Supplier<List<String>> command;
     private final BackendWitness backend;
+    private final DiagnosticService diagnostics;
     private final String boot;
     private final ExecutorService io;
     private final java.util.concurrent.ScheduledExecutorService deadlines;
@@ -72,12 +74,22 @@ public class WorkerLauncher implements AutoCloseable {
             final JsonMapper mapper,
             final Emitter emitter,
             final Configuration configuration) {
+        this(profile, mapper, emitter, configuration, null);
+    }
+
+    public WorkerLauncher(
+            final BestieProductProfile profile,
+            final JsonMapper mapper,
+            final Emitter emitter,
+            final Configuration configuration,
+            final DiagnosticService diagnostics) {
         this(
                 profile == null ? null : profile.home().resolve("control"),
                 mapper,
                 () -> BestieControllerProducer.workerCommand(profile, configuration),
                 launch -> identity -> "yca-task-scope",
-                emitter);
+                emitter,
+                diagnostics);
     }
 
     /** command is the same artifact's Fusion Launcher invocation, ending in the internal worker command. */
@@ -105,7 +117,7 @@ public class WorkerLauncher implements AutoCloseable {
             final java.util.function.Supplier<List<String>> command,
             final BackendWitness backend,
             final Emitter emitter) {
-        return new WorkerLauncher(java.util.Objects.requireNonNull(directory), mapper, command, backend, emitter);
+        return new WorkerLauncher(java.util.Objects.requireNonNull(directory), mapper, command, backend, emitter, null);
     }
 
     private WorkerLauncher(
@@ -113,7 +125,9 @@ public class WorkerLauncher implements AutoCloseable {
             final JsonMapper mapper,
             final java.util.function.Supplier<List<String>> command,
             final BackendWitness backend,
-            final Emitter emitter) {
+            final Emitter emitter,
+            final DiagnosticService diagnostics) {
+        this.diagnostics = diagnostics;
         // Fusion's delegating subclass calls the public constructor with null dependencies.
         // Only the real instance owns executors and runtime state.
         if (directory == null) {
@@ -205,6 +219,12 @@ public class WorkerLauncher implements AutoCloseable {
 
     /** Explicit start only; constructing a read/admission service starts no listener or process. */
     public void start(final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler) {
+        start(handler, ignored -> {});
+    }
+
+    public void start(
+            final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler,
+            final java.util.function.Consumer<String> disconnected) {
         if (closed) {
             throw new IllegalStateException("Worker launcher closed");
         }
@@ -237,12 +257,12 @@ public class WorkerLauncher implements AutoCloseable {
             server.bind(UnixDomainSocketAddress.of(socket));
             Files.setPosixFilePermissions(socket, PosixFilePermissions.fromString("rw-------"));
             try {
-                observations =
-                        new WorkerObservationServer(directory.resolve("obs.sock"), emitter, this::authorizeObservation);
+                observations = new WorkerObservationServer(
+                        directory.resolve("obs.sock"), emitter, this::authorizeObservation, diagnostics);
             } catch (final IOException | RuntimeException ignored) {
                 // Observation transport failure must never change control admission or accounting.
             }
-            io.submit(() -> accept(handler));
+            io.submit(() -> accept(handler, disconnected));
         } catch (final IOException | RuntimeException failure) {
             close();
             throw new IllegalStateException("Bestie worker control preflight failed", failure);
@@ -276,7 +296,19 @@ public class WorkerLauncher implements AutoCloseable {
             final long revision,
             final ServiceAdmissionGate gate,
             final WorkerControlConfiguration control) {
-        return gate.admitted(() -> launchAdmitted(runId, attempt, generation, revision, gate, control));
+        return launch(runId, attempt, generation, revision, gate, control, null);
+    }
+
+    public Process launch(
+            final String runId,
+            final String attempt,
+            final long generation,
+            final long revision,
+            final ServiceAdmissionGate gate,
+            final WorkerControlConfiguration control,
+            final String definitionRevision) {
+        return gate.admitted(
+                () -> launchAdmitted(runId, attempt, generation, revision, gate, control, definitionRevision));
     }
 
     private Process launchAdmitted(
@@ -285,7 +317,8 @@ public class WorkerLauncher implements AutoCloseable {
             final long generation,
             final long revision,
             final ServiceAdmissionGate gate,
-            final WorkerControlConfiguration control) {
+            final WorkerControlConfiguration control,
+            final String definitionRevision) {
         if (closed || server == null) {
             throw new IllegalStateException("Worker control is not ready");
         }
@@ -312,7 +345,7 @@ public class WorkerLauncher implements AutoCloseable {
                 generation,
                 revision,
                 control);
-        final var ticket = new Ticket(packet);
+        final var ticket = new Ticket(packet, definitionRevision);
         if (tickets.putIfAbsent(attempt, ticket) != null) {
             throw new IllegalStateException("Worker attempt already launched");
         }
@@ -384,7 +417,9 @@ public class WorkerLauncher implements AutoCloseable {
         }
     }
 
-    private void accept(final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler) {
+    private void accept(
+            final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler,
+            final java.util.function.Consumer<String> disconnected) {
         try {
             while (!closed) {
                 final var channel = server.accept();
@@ -393,7 +428,7 @@ public class WorkerLauncher implements AutoCloseable {
                     continue;
                 }
                 connections.add(channel);
-                io.submit(() -> serve(channel, handler));
+                io.submit(() -> serve(channel, handler, disconnected));
             }
         } catch (final IOException ignored) {
             // EOF/shutdown grants nothing; persisted attempts are reconciled by the coordinator.
@@ -401,7 +436,10 @@ public class WorkerLauncher implements AutoCloseable {
     }
 
     private void serve(
-            final SocketChannel channel, final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler) {
+            final SocketChannel channel,
+            final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler,
+            final java.util.function.Consumer<String> disconnected) {
+        String authenticatedAttempt = null;
         try (channel;
                 final var input = new DataInputStream(Channels.newInputStream(channel));
                 final var output = new DataOutputStream(Channels.newOutputStream(channel))) {
@@ -410,6 +448,7 @@ public class WorkerLauncher implements AutoCloseable {
             if (ticket == null || !ticket.claim(first)) {
                 return;
             }
+            authenticatedAttempt = ticket.launch.attempt();
             long sequence = 0;
             long revision = ticket.launch.revision();
             boolean settlementOnly = false;
@@ -493,6 +532,9 @@ public class WorkerLauncher implements AutoCloseable {
         } finally {
             connections.remove(channel);
             connectionCapacity.release();
+            if (authenticatedAttempt != null) {
+                disconnected.accept(authenticatedAttempt);
+            }
         }
     }
 
@@ -584,7 +626,7 @@ public class WorkerLauncher implements AutoCloseable {
         }
     }
 
-    private WorkerObservations.Correlation authorizeObservation(final WorkerObservations.Auth auth) {
+    private WorkerObservationServer.Authorized authorizeObservation(final WorkerObservations.Auth auth) {
         try {
             verifyOwnership();
         } catch (final IOException revoked) {
@@ -606,10 +648,12 @@ public class WorkerLauncher implements AutoCloseable {
                 || !ticket.observationClaimed.compareAndSet(false, true)) {
             return null;
         }
-        return new WorkerObservations.Correlation(
+        final var correlation = new WorkerObservations.Correlation(
                 BestieEvents.id(ticket.launch.runId()),
                 BestieEvents.id(ticket.launch.attempt()),
                 ticket.launch.generation());
+        return new WorkerObservationServer.Authorized(
+                correlation, ticket.launch.runId(), correlation.workerId(), ticket.definitionRevision);
     }
 
     public void cancel(final String attempt) {
@@ -685,6 +729,7 @@ public class WorkerLauncher implements AutoCloseable {
 
     private static final class Ticket {
         private final WorkerProtocol.Launch launch;
+        private final String definitionRevision;
         private final java.util.concurrent.atomic.AtomicBoolean claimed =
                 new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicBoolean observationClaimed =
@@ -701,8 +746,9 @@ public class WorkerLauncher implements AutoCloseable {
         private LaunchIdentity identity;
         private BackendClosure backend;
 
-        private Ticket(final WorkerProtocol.Launch launch) {
+        private Ticket(final WorkerProtocol.Launch launch, final String definitionRevision) {
             this.launch = launch;
+            this.definitionRevision = definitionRevision;
         }
 
         private boolean claim(final WorkerProtocol.Request request) {

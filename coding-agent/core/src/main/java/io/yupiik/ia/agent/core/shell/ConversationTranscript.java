@@ -807,7 +807,8 @@ public class ConversationTranscript {
                         var _)) {
             flushThinking();
             flushPending();
-            breakFeedbackContinuation();
+            // A notice interrupts rendering, not the response. TurnDone still needs the flushed prefix.
+            closeFeedbackBlock();
             final var tag =
                     switch (level) {
                         case ERROR -> "⚠ error";
@@ -932,16 +933,18 @@ public class ConversationTranscript {
                 flushPending();
             } else {
                 pending.setLength(0);
-                if (!answerHeaderWritten) {
-                    answerHeaderWritten = true;
-                    transcript.append("\n\n" + feedbackMarker() + "\n\n");
-                } else if (previousFeedback == null) {
-                    transcript.append("\n\n");
-                }
                 // the final message is authoritative but is never persisted raw: a flash-class model
                 // can echo a bare "@N" anchor (without its closing '@') directly in the final
                 // payload and it must not freeze into the durable transcript
-                transcript.append(compression.withholdDanglingPrefix(visible)).append('\n');
+                final var tail = compression.withholdDanglingPrefix(visible);
+                if (!tail.isEmpty()) {
+                    if (!answerHeaderWritten) {
+                        transcript.append("\n\n" + feedbackMarker() + "\n\n");
+                    } else if (previousFeedback == null) {
+                        transcript.append("\n\n");
+                    }
+                    transcript.append(tail).append('\n');
+                }
             }
             thinking.setLength(0);
             touchThinking();
@@ -1217,6 +1220,11 @@ public class ConversationTranscript {
     private record SplitTrailing(String text, String fragment) {}
 
     private void breakFeedbackContinuation() {
+        closeFeedbackBlock();
+        flushedAnswer.setLength(0);
+    }
+
+    private void closeFeedbackBlock() {
         // Legacy producers have no feedback-start events and historically keep one heading
         // through tool rounds. End timed blocks without changing that fallback contract.
         if (previousFeedback != null) {
@@ -1228,7 +1236,6 @@ public class ConversationTranscript {
             touchTranscript();
         }
         previousFeedback = null;
-        flushedAnswer.setLength(0);
     }
 
     public synchronized String markdown(final String spinner, final String fallback) {

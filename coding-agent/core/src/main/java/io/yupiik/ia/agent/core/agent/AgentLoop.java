@@ -1277,7 +1277,6 @@ public class AgentLoop {
     private final ReentrantLock feedbackLock = new ReentrantLock();
 
     void emit(final AgentEvent event) {
-        TurnObservation.observe(event);
         feedbackLock.lock();
         try {
             feedbackTiming.accept(event, clock, emitter::emit);
@@ -1556,8 +1555,8 @@ public class AgentLoop {
         return message.others() != null && Boolean.TRUE.equals(message.others().get("volatileTail"));
     }
 
-    void emitTurnMetrics(final String content, final long turnStartNanos) {
-        turnNotificationReporter.emitTurnMetrics(content, turnStartNanos);
+    void emitTurnMetrics(final String content, final long turnStartNanos, final TurnObservation.State observation) {
+        turnNotificationReporter.emitTurnMetrics(content, turnStartNanos, observation);
     }
 
     void emitTurnEndNotification(final String sessionId, final List<Message> messages) {
@@ -1768,12 +1767,6 @@ public class AgentLoop {
 
     ContextMeasurement.Payload contextPayload(final ChatCompletionRequest request) throws IOException {
         return chatClient.contextPayload(request, usageTracker);
-    }
-
-    <T, X extends Throwable> T withContextCapture(
-            final Consumer<ContextMeasurement.Payload> consumer, final ScopedValue.CallableOp<T, X> operation)
-            throws X {
-        return chatClient.withContextCapture(consumer, operation);
     }
 
     /**
@@ -2308,6 +2301,16 @@ public class AgentLoop {
             final String explicitModel,
             final CanonicalKnowledgeAccess.Turn turn) {
         return turnExecutor.run(prompt, agentName, sessionId, history, cancelled, queuedPrompt, explicitModel, turn);
+    }
+
+    /** Background task result with a content-free failure classification. */
+    public TurnObservation.Result runTask(
+            final String prompt,
+            final String agentName,
+            final String sessionId,
+            final BooleanSupplier cancelled,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        return turnExecutor.runResult(prompt, prompt, agentName, sessionId, null, cancelled, null, null, turn);
     }
 
     /** A resume is a new foreground request and needs its own explicit turn identity. */

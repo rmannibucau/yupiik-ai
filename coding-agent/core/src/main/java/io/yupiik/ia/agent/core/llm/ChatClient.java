@@ -182,12 +182,9 @@ public class ChatClient implements AutoCloseable {
         return client;
     }
 
-    private final ScopedValue<Consumer<ContextMeasurement.Payload>> contextCapture = ScopedValue.newInstance();
-
-    /** Scoped to the synchronous request owner, including every repaired/fallback attempt. */
-    public <T, X extends Throwable> T withContextCapture(
-            final Consumer<ContextMeasurement.Payload> capture, final ScopedValue.CallableOp<T, X> operation) throws X {
-        return ScopedValue.where(contextCapture, capture).call(operation);
+    /** Whether this client is bound to a mandatory task dispatch budget. */
+    public final boolean isTaskScoped() {
+        return taskDispatch != null;
     }
 
     private final ProviderManager providerManager;
@@ -1242,7 +1239,8 @@ public class ChatClient implements AutoCloseable {
                 reasoningEffort,
                 others,
                 request_.sessionId(),
-                request_.settings());
+                request_.settings(),
+                request_.context());
     }
 
     /**
@@ -1709,7 +1707,8 @@ public class ChatClient implements AutoCloseable {
                 request.reasoningEffort(),
                 stripped,
                 request.sessionId(),
-                request.settings());
+                request.settings(),
+                request.context());
     }
 
     /** Protocol fields that free-form options must never override (duplicate-key protection). */
@@ -1763,7 +1762,8 @@ public class ChatClient implements AutoCloseable {
                 request.reasoningEffort(),
                 others,
                 request.sessionId(),
-                request.settings());
+                request.settings(),
+                request.context());
     }
 
     private ChatCompletionRequest applyOutputBudget(final ChatCompletionRequest request, final ApiFlavor flavor) {
@@ -1812,7 +1812,8 @@ public class ChatClient implements AutoCloseable {
                 request.reasoningEffort(),
                 request.others(),
                 request.sessionId(),
-                request.settings());
+                request.settings(),
+                request.context());
     }
 
     /**
@@ -1883,10 +1884,13 @@ public class ChatClient implements AutoCloseable {
         }
     }
 
-    private ChatResult taskChat(final ChatCompletionRequest request, final BooleanSupplier cancelled)
+    private ChatResult taskChat(
+            final ChatCompletionRequest request,
+            final BooleanSupplier cancelled,
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
         if (taskDispatch.sharedDialect()) {
-            return sharedTaskChat(request, cancelled);
+            return sharedTaskChat(request, cancelled, observation);
         }
 
         taskTransportOwnership.lock();
@@ -1945,7 +1949,8 @@ public class ChatClient implements AutoCloseable {
                 providerManager.reasoningEffort(provider, routed.model()),
                 Map.of(),
                 request.sessionId(),
-                routed.request().settings());
+                routed.request().settings(),
+                routed.request().context());
         // A separate dialect avoids all configured payload overrides. Static headers remain visible
         // to the trusted route validator through the provider passed to reserve.
         final var completeUsage = new AtomicBoolean();
@@ -2069,7 +2074,7 @@ public class ChatClient implements AutoCloseable {
         try {
             response = LlmWire.join(
                     resilience(provider, providerBounds)
-                            .chat(dialect, wire, stopped, null, !taskDispatch.allowsRetries()),
+                            .chat(dialect, wire, stopped, observation.listener(null), !taskDispatch.allowsRetries()),
                     stopped,
                     ignored -> {});
         } catch (final IOException failure) {
@@ -2129,8 +2134,12 @@ public class ChatClient implements AutoCloseable {
         return Math.min(limit, requested);
     }
 
-    private ChatResult sharedTaskChat(final ChatCompletionRequest request, final BooleanSupplier cancelled)
+    private ChatResult sharedTaskChat(
+            final ChatCompletionRequest request,
+            final BooleanSupplier cancelled,
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
+        observation.failureStage(ProviderRequestObservation.Failure.REQUEST_SETUP);
         final var routed = resolveModel(request);
         final var provider = Objects.requireNonNull(target(routed.request()), "Task provider");
         final var flavor = ChatRoutes.taskFlavor(provider.api(), provider.baseUrl());
@@ -2154,11 +2163,14 @@ public class ChatClient implements AutoCloseable {
                         : request.reasoningEffort(),
                 request.others(),
                 request.sessionId(),
-                routed.request().settings());
+                routed.request().settings(),
+                routed.request().context());
         final var operation = new AtomicReference<String>();
         final var receipt = new AtomicReference<String>();
         final var reservationDenial = new AtomicReference<TaskDispatchBudget.ReservationDenied>();
         final var sent = new AtomicBoolean();
+        final var dispatched = new AtomicBoolean();
+        final var failureStage = new AtomicReference<>(ProviderRequestObservation.Failure.REQUEST_SETUP);
         final var guarded = new ExtendedHttpClient(new ExtendedHttpClientConfiguration().setDelegate(taskHttp)) {
             @Override
             public <T> CompletableFuture<HttpResponse<T>> sendAsync(
@@ -2186,15 +2198,22 @@ public class ChatClient implements AutoCloseable {
                     } finally {
                         taskTransportOwnership.unlock();
                     }
+                    dispatched.set(true);
+                    failureStage.set(ProviderRequestObservation.Failure.TRANSPORT);
                     final var reply = flavor == ApiFlavor.OPENCODE_FREE
                             ? openCodeTaskResponse(provider, http, body, stopped)
                             : attempt.send(http, body, stopped, clock);
+                    failureStage.set(
+                            reply.statusCode() >= 200 && reply.statusCode() < 300
+                                    ? ProviderRequestObservation.Failure.RESPONSE_PROTOCOL
+                                    : ProviderObservations.httpFailure(reply.statusCode()));
                     receipt.set(reply.body());
                     return taskResponse(reply, handler);
                 } catch (final InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     return CompletableFuture.failedFuture(interrupted);
                 } catch (final IOException | RuntimeException failure) {
+                    failureStage.set(ProviderObservations.classify(failure, failureStage.get()));
                     return CompletableFuture.failedFuture(failure);
                 } finally {
                     taskAttempts.remove(attempt);
@@ -2221,7 +2240,13 @@ public class ChatClient implements AutoCloseable {
                 throw denial;
             }
             throw failure;
+        } finally {
+            if (dispatched.get()) {
+                observation.attempt();
+            }
+            observation.failureStage(failureStage.get());
         }
+        observation.failureStage(ProviderRequestObservation.Failure.UNKNOWN);
         final var usage = response.usage();
         if (operation.get() != null
                 && usage != null
@@ -2592,19 +2617,24 @@ public class ChatClient implements AutoCloseable {
             final Consumer<PauseEvent> pauseListener,
             final BooleanSupplier cancelled)
             throws IOException, InterruptedException {
+        final var owner = ProviderObservations.owner(pauseListener);
+        if (owner != null) {
+            return chatObserved(request, ProviderObservations.delegate(pauseListener), cancelled, owner);
+        }
         return ProviderObservations.call(
                 observationEmitter,
                 request,
                 providerId(request.settings()),
                 ProviderRequestObservation.Kind.AUXILIARY,
                 cancelled,
-                () -> chatObserved(request, pauseListener, cancelled));
+                observation -> chatObserved(request, pauseListener, cancelled, observation));
     }
 
     private ChatResult chatObserved(
             final ChatCompletionRequest request,
             final Consumer<PauseEvent> pauseListener,
-            final BooleanSupplier cancelled)
+            final BooleanSupplier cancelled,
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
         // the retry-mode marker rides the request's own `others` map (see withRetryMode); it is
         // stripped before the request reaches the wire / model resolution so it can never leak
@@ -2614,8 +2644,9 @@ public class ChatClient implements AutoCloseable {
         final Object mode = others == null ? null : others.get(RETRY_MODE_OTHERS_KEY);
         if (mode == null) {
             return taskDispatch == null
-                    ? doWithFallback(useModel(request), pauseListener, cancelled, false, null, false, false, false)
-                    : taskChat(request, cancelled);
+                    ? doWithFallback(
+                            useModel(request), pauseListener, cancelled, false, null, false, false, false, observation)
+                    : taskChat(request, cancelled, observation);
         }
         final var stripped = new ChatCompletionRequest(
                 request.model(),
@@ -2629,9 +2660,10 @@ public class ChatClient implements AutoCloseable {
                 request.reasoningEffort(),
                 stripRetryMode(others),
                 request.sessionId(),
-                request.settings());
+                request.settings(),
+                request.context());
         if (taskDispatch != null) {
-            return taskChat(stripped, cancelled);
+            return taskChat(stripped, cancelled, observation);
         }
         return doWithFallback(
                 useModel(stripped),
@@ -2642,7 +2674,8 @@ public class ChatClient implements AutoCloseable {
                 false,
                 false,
                 mode != RetryMode.DELEGATED,
-                mode == RetryMode.SINGLE_ATTEMPT);
+                mode == RetryMode.SINGLE_ATTEMPT,
+                observation);
     }
 
     /**
@@ -2682,11 +2715,14 @@ public class ChatClient implements AutoCloseable {
                 providerId(request.settings()),
                 ProviderRequestObservation.Kind.AUXILIARY,
                 Cancellations.NEVER,
-                () -> chatStructuredObserved(request, schemaName, schema));
+                observation -> chatStructuredObserved(request, schemaName, schema, observation));
     }
 
     private StructuredResult chatStructuredObserved(
-            final ChatCompletionRequest request, final String schemaName, final Map<String, Object> schema)
+            final ChatCompletionRequest request,
+            final String schemaName,
+            final Map<String, Object> schema,
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
         if (taskDispatch != null) {
             throw new IllegalArgumentException("Structured task requests are not qualified");
@@ -2711,7 +2747,8 @@ public class ChatClient implements AutoCloseable {
                 routedReq.reasoningEffort(),
                 base,
                 routedReq.sessionId(),
-                routedReq.settings());
+                routedReq.settings(),
+                routedReq.context());
         final var structuredReq = new ChatCompletionRequest(
                 model,
                 routedReq.messages(),
@@ -2724,14 +2761,17 @@ public class ChatClient implements AutoCloseable {
                 routedReq.reasoningEffort(),
                 withStructuredField(base, flavor, schemaName, schema),
                 routedReq.sessionId(),
-                routedReq.settings());
+                routedReq.settings(),
+                routedReq.context());
         final var providerId = providerIdFor(routedReq);
         final var rejectionKey = providerId + ":" + model + ":" + schemaName;
         if (isStructuredRejected(rejectionKey)) {
-            return new StructuredResult(chatInternal(withPromotedExtras(applyModelDefaults(plainReq))), false);
+            return new StructuredResult(
+                    chatInternal(withPromotedExtras(applyModelDefaults(plainReq)), observation), false);
         }
         try {
-            return new StructuredResult(chatInternal(withPromotedExtras(applyModelDefaults(structuredReq))), true);
+            return new StructuredResult(
+                    chatInternal(withPromotedExtras(applyModelDefaults(structuredReq)), observation), true);
         } catch (final IOException first) {
             if (isSchemaRejection(first)) {
                 // the provider rejected the JSON Schema (e.g. Anthropic 400 'json was malformed' or a
@@ -2741,7 +2781,8 @@ public class ChatClient implements AutoCloseable {
                 // time-bounded (see STRUCTURED_REJECTION_TTL_MILLIS): a transient 400 can never
                 // permanently disable structured output for a working provider/model.
                 structuredOutputRejected.put(rejectionKey, nowMillis());
-                return new StructuredResult(chatInternal(withPromotedExtras(applyModelDefaults(plainReq))), false);
+                return new StructuredResult(
+                        chatInternal(withPromotedExtras(applyModelDefaults(plainReq)), observation), false);
             }
             throw first;
         }
@@ -3122,8 +3163,9 @@ public class ChatClient implements AutoCloseable {
 
     /** Route a request through the current flavor, reusing the shared dispatch logic (process default settings). */
     /** Route a request through the session's flavor/provider (the request carries the selection). */
-    private ChatResult chatInternal(final ChatCompletionRequest request) throws IOException, InterruptedException {
-        return doWithFallback(request, null, () -> false, false, null);
+    private ChatResult chatInternal(final ChatCompletionRequest request, final ProviderObservations.Request observation)
+            throws IOException, InterruptedException {
+        return doWithFallback(request, null, () -> false, false, null, observation);
     }
 
     /**
@@ -3247,7 +3289,8 @@ public class ChatClient implements AutoCloseable {
                 request.reasoningEffort(),
                 request.others(),
                 request.sessionId(),
-                request.settings());
+                request.settings(),
+                request.context());
         return chat(bounded, pauseListener, cancelled);
     }
 
@@ -3271,20 +3314,25 @@ public class ChatClient implements AutoCloseable {
             final Consumer<LlmStreamEvent> onDelta,
             final BooleanSupplier cancelled)
             throws IOException, InterruptedException {
+        final var owner = ProviderObservations.owner(pauseListener);
+        if (owner != null) {
+            return streamObserved(request, ProviderObservations.delegate(pauseListener), onDelta, cancelled, owner);
+        }
         return ProviderObservations.call(
                 observationEmitter,
                 request,
                 providerId(request.settings()),
                 ProviderRequestObservation.Kind.AUXILIARY,
                 cancelled,
-                () -> streamObserved(request, pauseListener, onDelta, cancelled));
+                observation -> streamObserved(request, pauseListener, onDelta, cancelled, observation));
     }
 
     private Message streamObserved(
             final ChatCompletionRequest request,
             final Consumer<PauseEvent> pauseListener,
             final Consumer<LlmStreamEvent> onDelta,
-            final BooleanSupplier cancelled)
+            final BooleanSupplier cancelled,
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
         if (taskDispatch != null) {
             throw new IllegalArgumentException("Streaming task requests are not qualified");
@@ -3302,8 +3350,9 @@ public class ChatClient implements AutoCloseable {
                 request.reasoningEffort(),
                 request.others(),
                 request.sessionId(),
-                routed.request().settings()));
-        return doWithFallback(withPromotedExtras(effective), pauseListener, cancelled, true, onDelta);
+                routed.request().settings(),
+                routed.request().context()));
+        return doWithFallback(withPromotedExtras(effective), pauseListener, cancelled, true, onDelta, observation);
     }
 
     /**
@@ -3325,7 +3374,8 @@ public class ChatClient implements AutoCloseable {
                 request.reasoningEffort(),
                 request.others(),
                 request.sessionId(),
-                routed.request().settings())));
+                routed.request().settings(),
+                routed.request().context())));
         final var flavor = flavorForRouting(defaults.settings());
         if (flavor != ApiFlavor.RESPONSES && flavor != ApiFlavor.CODEX) {
             return request;
@@ -3354,40 +3404,19 @@ public class ChatClient implements AutoCloseable {
                         request.reasoningEffort(),
                         request.others(),
                         request.sessionId(),
-                        request.settings());
+                        request.settings(),
+                        request.context());
     }
 
-    private <A> A doWithFallback(
-            final ChatCompletionRequest request,
-            final Consumer<PauseEvent> pauseListener,
-            final BooleanSupplier cancelled,
-            final boolean stream,
-            final Consumer<LlmStreamEvent> onDelta)
-            throws IOException, InterruptedException {
-        return doWithFallback(request, pauseListener, cancelled, stream, onDelta, false, false, false);
-    }
-
-    @SuppressWarnings("unchecked")
     private <A> A doWithFallback(
             final ChatCompletionRequest request,
             final Consumer<PauseEvent> pauseListener,
             final BooleanSupplier cancelled,
             final boolean stream,
             final Consumer<LlmStreamEvent> onDelta,
-            final boolean reasoningAlreadyDropped,
-            final boolean argumentsAlreadyRepaired,
-            final boolean cooperative)
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
-        return doWithFallback(
-                request,
-                pauseListener,
-                cancelled,
-                stream,
-                onDelta,
-                reasoningAlreadyDropped,
-                argumentsAlreadyRepaired,
-                cooperative,
-                false);
+        return doWithFallback(request, pauseListener, cancelled, stream, onDelta, false, false, false, observation);
     }
 
     @SuppressWarnings("unchecked")
@@ -3400,21 +3429,46 @@ public class ChatClient implements AutoCloseable {
             final boolean reasoningAlreadyDropped,
             final boolean argumentsAlreadyRepaired,
             final boolean cooperative,
-            final boolean singleAttempt)
+            final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
-        final Consumer<LlmStreamEvent> onDeltaSafe = ProviderObservations.streamListener(onDelta);
+        return doWithFallback(
+                request,
+                pauseListener,
+                cancelled,
+                stream,
+                onDelta,
+                reasoningAlreadyDropped,
+                argumentsAlreadyRepaired,
+                cooperative,
+                false,
+                observation);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <A> A doWithFallback(
+            final ChatCompletionRequest request,
+            final Consumer<PauseEvent> pauseListener,
+            final BooleanSupplier cancelled,
+            final boolean stream,
+            final Consumer<LlmStreamEvent> onDelta,
+            final boolean reasoningAlreadyDropped,
+            final boolean argumentsAlreadyRepaired,
+            final boolean cooperative,
+            final boolean singleAttempt,
+            final ProviderObservations.Request observation)
+            throws IOException, InterruptedException {
+        final Consumer<LlmStreamEvent> onDeltaSafe = observation.streamListener(onDelta);
         final var settings = request.settings();
         final var provider = provider(settings);
         final var flavor = flavorForRouting(request.settings());
         final var effective = applyClaudeThinking(applyOutputBudget(request, flavor), flavor);
-        ProviderObservations.resolved(providerIdOf(provider), effective.model());
-        final Consumer<io.yupiik.llm.client.PauseEvent> libraryListener = ProviderObservations.listener(
-                pauseListener == null ? null : event -> onLibraryPause(event, pauseListener));
+        observation.resolved(providerIdOf(provider), effective.model());
+        final Consumer<io.yupiik.llm.client.PauseEvent> libraryListener =
+                observation.listener(pauseListener == null ? null : event -> onLibraryPause(event, pauseListener));
         final var dialect = dialectClient(flavorForRouting(settings), provider);
         try {
-            if (contextCapture.isBound()) {
-                final var capture = contextCapture.get();
-                capture.accept(contextPayloadEffective(effective, provider, flavor));
+            if (effective.context() != null && effective.context().capture() != null) {
+                effective.context().capture().accept(contextPayloadEffective(effective, provider, flavor));
             }
             if (stream) {
                 if (flavor == ApiFlavor.COMPLETIONS
@@ -3505,7 +3559,8 @@ public class ChatClient implements AutoCloseable {
                     onDelta,
                     reasoningAlreadyDropped,
                     argumentsAlreadyRepaired,
-                    cooperative);
+                    cooperative,
+                    observation);
         } catch (final IOException e) {
             if (singleAttempt) {
                 throw e;
@@ -3523,7 +3578,8 @@ public class ChatClient implements AutoCloseable {
                         onDelta,
                         true,
                         argumentsAlreadyRepaired,
-                        cooperative);
+                        cooperative,
+                        observation);
             }
             if (!argumentsAlreadyRepaired
                     && provider != null
@@ -3544,7 +3600,8 @@ public class ChatClient implements AutoCloseable {
                             onDelta,
                             reasoningAlreadyDropped,
                             true,
-                            cooperative);
+                            cooperative,
+                            observation);
                 }
             }
             throw e;
@@ -3608,7 +3665,8 @@ public class ChatClient implements AutoCloseable {
                         request.reasoningEffort(),
                         request.others(),
                         request.sessionId(),
-                        request.settings())
+                        request.settings(),
+                        request.context())
                 : request;
     }
 
@@ -3669,7 +3727,8 @@ public class ChatClient implements AutoCloseable {
                         request.reasoningEffort(),
                         request.others(),
                         request.sessionId(),
-                        request.settings())
+                        request.settings(),
+                        request.context())
                 : request;
     }
 

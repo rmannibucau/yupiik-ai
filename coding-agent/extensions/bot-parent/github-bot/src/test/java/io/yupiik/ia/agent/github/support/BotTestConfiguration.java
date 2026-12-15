@@ -88,7 +88,7 @@ public final class BotTestConfiguration {
                 "html_url",
                 "https://github.com/" + upstream + "/pull/12",
                 "base",
-                Map.of("repo", fixRepository(upstream, "BASE")),
+                Map.of("repo", fixRepository(upstream, "BASE"), "ref", "release/2.x"),
                 "head",
                 Map.of("repo", fixRepository("human/fork", "HEAD"), "ref", "feature", "sha", headSha));
     }
@@ -169,6 +169,32 @@ public final class BotTestConfiguration {
             final Configuration sources,
             final ProviderBudgetConfiguration budgetConfiguration,
             final DockerControlConfiguration dockerControl) {
+        return worker(
+                prompts,
+                presentation,
+                conf,
+                store,
+                github,
+                json,
+                execution,
+                sources,
+                budgetConfiguration,
+                dockerControl,
+                new FixConfiguration(false, ""));
+    }
+
+    public static Worker worker(
+            final PromptConfiguration prompts,
+            final ReviewPresentationConfiguration presentation,
+            final GithubBotConfiguration conf,
+            final TaskStore store,
+            final GitHubClient github,
+            final JsonMapper json,
+            final ExecutorConfiguration execution,
+            final Configuration sources,
+            final ProviderBudgetConfiguration budgetConfiguration,
+            final DockerControlConfiguration dockerControl,
+            final FixConfiguration fixConfiguration) {
         return new Worker(
                 conf,
                 store,
@@ -185,7 +211,7 @@ public final class BotTestConfiguration {
                 new StrictSolvePublisher(github, store, json),
                 new DiscussionPublisher(new DiscussionClient(github), store, conf),
                 new ContextConfiguration("127.0.0.1", 0, "", "", "git", "", 256, 1073741824L, 67108864L),
-                new FixPublisher(github, store, json, new FixConfiguration(false, "")),
+                new FixPublisher(github, store, json, fixConfiguration),
                 new HostAdmissionConfiguration("", 1, ""),
                 CLOCK,
                 sources,

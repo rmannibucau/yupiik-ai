@@ -113,13 +113,21 @@ class BestieJournalCoherentReadViewTest {
     }
 
     @Test
-    void validatesSelectedAndUnselectedBlobs(@TempDir final Path directory) throws Exception {
+    void readViewValidatesOnlySelectedBlobs(@TempDir final Path directory) throws Exception {
         for (final var kind : List.of("selected", "unselected")) {
             final var root = directory.resolve(kind);
             final var journal = new BestieJournal(root);
             final var entry = journal.commit("put", 0, kind, "item", new byte[] {1, 2});
             Files.write(root.resolve("blobs").resolve(entry.digests().getFirst()), new byte[] {9, 9});
-            assertThrows(BestieJournal.JournalException.class, () -> journal.readView(Set.of("selected")));
+            assertEquals(1, journal.snapshot().revision());
+            if (kind.equals("selected")) {
+                assertThrows(BestieJournal.JournalException.class, () -> journal.readView(Set.of("selected")));
+            } else {
+                final var view = journal.readView(Set.of("selected"));
+                assertEquals(List.of(entry), view.snapshot().entries());
+                assertEquals(0, view.content().size());
+            }
+            assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
         }
     }
 

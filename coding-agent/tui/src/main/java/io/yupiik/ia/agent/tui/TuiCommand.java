@@ -150,6 +150,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
+import java.util.function.IntUnaryOperator;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -1805,7 +1806,19 @@ public class TuiCommand implements Runnable {
                             + " diagnostic:\n" + diagnostic.detail());
             return;
         }
+        if (event instanceof AgentEvent.Phase phase
+                && phase.subagentId() == null
+                && AgentEvent.Phase.REQUEST_SENT.equals(phase.name())
+                && state.wait != null
+                && AgentEvent.Status.WAITING_FOR_SUBAGENTS.equals(state.wait.message())) {
+            waiting(state, BusyLabels.thinking(0), SpinnerStyle.CLOCK);
+        }
         if (event instanceof AgentEvent.Status status) {
+            if (status.subagentId() == null && AgentEvent.Status.WAITING_FOR_SUBAGENTS.equals(status.message())) {
+                waiting(state, status.message(), SpinnerStyle.CLOCK);
+                state.dirty = true;
+                return;
+            }
             // informational progress (output optimization, graph refresh, provider pauses,
             // stale-read invalidations...): appended to the trailing notification slot instead
             // of replacing the leading agent state, which must stay short and stable
@@ -2089,6 +2102,12 @@ public class TuiCommand implements Runnable {
         }
         if (event instanceof final MouseEvent wheel && wheel.isScroll()) {
             return scrollTopOverlay(wheel, state);
+        }
+        if (event instanceof final KeyEvent jump
+                && jump.hasCtrl()
+                && (jump.isKey(KeyCode.HOME) || jump.isKey(KeyCode.END))
+                && scrollOverlay(state, jump.isKey(KeyCode.HOME) ? 0 : Integer.MAX_VALUE, true)) {
+            return true;
         }
         if (event instanceof final MouseEvent move && move.kind() == MouseEventKind.MOVE) {
             // a MOVE can drive the tab-bar title tooltip, the tool-output modal footer
@@ -3154,12 +3173,12 @@ public class TuiCommand implements Runnable {
         }
         final var delta = scrollService.keyDelta(key);
         if (delta != 0) {
-            state.btw = withBtwScroll(state.btw, delta);
+            state.btw = withBtwScroll(state.btw, scrollService.apply(state.btw.scroll(), delta));
         }
         return true;
     }
 
-    private UiState.BtwOverlay withBtwScroll(final UiState.BtwOverlay btw, final int delta) {
+    private UiState.BtwOverlay withBtwScroll(final UiState.BtwOverlay btw, final int scroll) {
         return new UiState.BtwOverlay(
                 btw.ordinal(),
                 btw.question(),
@@ -3167,7 +3186,7 @@ public class TuiCommand implements Runnable {
                 btw.error(),
                 btw.running(),
                 btw.retryable(),
-                scrollService.apply(btw.scroll(), delta),
+                scroll,
                 btw.cancelled());
     }
 
@@ -4212,20 +4231,37 @@ public class TuiCommand implements Runnable {
         state.hoverQuotaRect = null;
         state.hoverContextSize = null;
         state.hoverToolCard = -1L;
+        if (!scrollOverlay(state, delta, false)) {
+            if (state.inputZone != null
+                    && state.inputZone.contains(wheel.x(), wheel.y())
+                    && visualRows(state.input, state.inputZone.width()) > state.inputZone.height()) {
+                // wheel over an overflowing prompt scrolls it instead of the transcript
+                inputScrollBy(state, delta, state.inputZone.width(), state.inputZone.height());
+            } else {
+                scrollTranscript(state, delta);
+            }
+        }
+        return true;
+    }
+
+    /** Routes relative scrolling or an absolute boundary jump to the focused overlay, if any. */
+    private boolean scrollOverlay(final UiState state, final int amount, final boolean jump) {
+        // Renderers clamp the requested offset to the height of the current content.
+        final IntUnaryOperator offset = current -> jump ? amount : scrollService.apply(current, amount);
         if (state.toolOverlay != null) {
-            scrollToolOverlay(state, delta);
+            setToolOverlayScroll(state, offset.applyAsInt(state.toolOverlay.scroll()));
         } else if (tabManager.isListOpen()) {
-            tabManager.listScroll(scrollService.apply(tabManager.listScroll(), delta));
+            tabManager.listScroll(offset.applyAsInt(tabManager.listScroll()));
         } else if (state.shortcutsOpen) {
-            state.shortcutsScroll = scrollService.apply(state.shortcutsScroll, delta);
+            state.shortcutsScroll = offset.applyAsInt(state.shortcutsScroll);
         } else if (state.subagentsOverlay != null) {
-            state.subagentsScroll = scrollService.apply(state.subagentsScroll, delta);
+            state.subagentsScroll = offset.applyAsInt(state.subagentsScroll);
         } else if (state.searchOpen) {
             // single line search bar: nothing to scroll
         } else if (state.errorDetail != null && state.errorOpen) {
-            state.errorScroll = scrollService.apply(state.errorScroll, delta);
+            state.errorScroll = offset.applyAsInt(state.errorScroll);
         } else if (state.notificationDetail != null) {
-            state.notificationScroll = scrollService.apply(state.notificationScroll, delta);
+            state.notificationScroll = offset.applyAsInt(state.notificationScroll);
         } else if (state.editPlan != null) {
             // two buttons, no scrollable body
         } else if (state.feedbackPrompt != null) {
@@ -4234,28 +4270,26 @@ public class TuiCommand implements Runnable {
             // tail must stay reachable); otherwise it keeps the legacy behaviour of scrolling
             // through the option selection
             if (prompt.questionMaxScroll() > 0) {
-                prompt.questionScroll(scrollService.apply(prompt.questionScroll(), delta));
-            } else if (prompt.tab() < prompt.questions().size()) {
-                moveOption(prompt, prompt.tab(), delta);
+                prompt.questionScroll(offset.applyAsInt(prompt.questionScroll()));
+            } else if (!jump && prompt.tab() < prompt.questions().size()) {
+                moveOption(prompt, prompt.tab(), amount);
             }
         } else if (state.picker != null) {
-            state.picker.move(delta);
+            if (jump) {
+                state.picker.selectBoundary(amount == 0);
+            } else {
+                state.picker.move(amount);
+            }
         } else if (!state.approvals.isEmpty()) {
             final var approval = state.approvals.peek();
-            approval.detailScroll(scrollService.apply(approval.detailScroll(), delta));
+            approval.detailScroll(offset.applyAsInt(approval.detailScroll()));
         } else if (state.btw != null) {
-            state.btw = withBtwScroll(state.btw, delta);
+            state.btw = withBtwScroll(state.btw, offset.applyAsInt(state.btw.scroll()));
         } else if (state.executingTools != null) {
             state.executingTools = new UiState.ExecutingToolsOverlay(
-                    state.executingTools.content(), scrollService.apply(state.executingTools.scroll(), delta));
-        } else if (state.inputZone != null
-                && state.inputZone.contains(wheel.x(), wheel.y())
-                && visualRows(state.input, state.inputZone.width()) > state.inputZone.height()) {
-            // wheel over the prompt input scrolls the input itself when its content spills
-            // past the (capped) input height, instead of falling through to the transcript
-            inputScrollBy(state, delta, state.inputZone.width(), state.inputZone.height());
+                    state.executingTools.content(), offset.applyAsInt(state.executingTools.scroll()));
         } else {
-            scrollTranscript(state, delta);
+            return false;
         }
         return true;
     }
@@ -5155,7 +5189,7 @@ public class TuiCommand implements Runnable {
                     switch (status.state()) {
                         case ENABLED -> Color.hex(palette.success());
                         case DISABLED, NOT_STARTED -> Color.hex(palette.textMuted());
-                        case PENDING -> Color.hex(palette.warning());
+                        case PENDING, LOGIN_REQUIRED -> Color.hex(palette.warning());
                         case FAILED -> Color.hex(palette.error());
                     };
             text.add(Line.from(
@@ -8535,6 +8569,9 @@ public class TuiCommand implements Runnable {
         final var maxScroll =
                 Math.max(0, text.height() - Math.max(1, splits.getFirst().height()));
         final var scroll = Math.clamp(btw.scroll(), 0, maxScroll);
+        if (scroll != btw.scroll()) {
+            state.btw = withBtwScroll(btw, scroll);
+        }
         if (!splits.getFirst().isEmpty()) {
             frame.renderWidget(
                     Paragraph.builder()
@@ -8576,6 +8613,9 @@ public class TuiCommand implements Runnable {
         final var maxScroll =
                 Math.max(0, text.height() - Math.max(1, splits.getFirst().height()));
         final var scroll = Math.clamp(overlay.scroll(), 0, maxScroll);
+        if (scroll != overlay.scroll()) {
+            state.executingTools = new UiState.ExecutingToolsOverlay(overlay.content(), scroll);
+        }
         if (!splits.getFirst().isEmpty()) {
             frame.renderWidget(
                     Paragraph.builder()
@@ -8672,13 +8712,10 @@ public class TuiCommand implements Runnable {
         state.toolOverlay = new UiState.ToolOverlay(ordinal, entry, 0);
     }
 
-    private void scrollToolOverlay(final UiState state, final int delta) {
+    private void setToolOverlayScroll(final UiState state, final int scroll) {
         state.hoverToolCmd = null;
         state.toolOverlay = new UiState.ToolOverlay(
-                state.toolOverlay.ordinal(),
-                state.toolOverlay.entry(),
-                Math.max(0, state.toolOverlay.scroll() + delta),
-                state.toolOverlay.raw());
+                state.toolOverlay.ordinal(), state.toolOverlay.entry(), scroll, state.toolOverlay.raw());
     }
 
     /** Key/mouse handling while the full tool output overlay is open. */
@@ -8723,7 +8760,7 @@ public class TuiCommand implements Runnable {
             state.selection.clear();
             return true;
         }
-        scrollToolOverlay(state, scrollService.keyDelta(key));
+        setToolOverlayScroll(state, scrollService.apply(state.toolOverlay.scroll(), scrollService.keyDelta(key)));
         return true;
     }
 
@@ -9128,8 +9165,7 @@ public class TuiCommand implements Runnable {
                     splits.getFirst());
         }
         final var hint = ("skill".equals(entry.name()) ? (state.toolOverlay.raw() ? "r rendered | " : "r raw | ") : "")
-                + "Ctrl+O/q/Esc close | Wheel/Up/Down scroll | c copy output | drag or Ctrl+Shift+C copies the"
-                + " selection ";
+                + "Ctrl+O/q/Esc close | Ctrl+Home/End jump | Wheel/↑/↓ scroll | c copy output | drag to copy ";
         final var footerRect = splits.get(1);
         state.toolOverlayFooter = footerRect;
         final var footer = " "
@@ -9598,6 +9634,11 @@ public class TuiCommand implements Runnable {
      *     when the agent is not busy
      */
     private Map.Entry<SpinnerStyle, String> busyIndicator(final UiState state) {
+        if (state.model.busy()
+                && state.wait != null
+                && AgentEvent.Status.WAITING_FOR_SUBAGENTS.equals(state.wait.message())) {
+            return Map.entry(state.wait.style(), state.wait.message());
+        }
         if (state.model.runningTool() != null) {
             final var name = state.model.runningToolCommand() == null
                             || state.model.runningToolCommand().isBlank()
@@ -9779,8 +9820,9 @@ public class TuiCommand implements Runnable {
                     rect);
             return;
         }
-        final var scroll = approval.detailScroll();
         final var total = lines.size();
+        final var scroll = Math.min(approval.detailScroll(), Math.max(0, total - rect.height()));
+        approval.detailScroll(scroll);
         for (int row = 0; row < rect.height(); row++) {
             final var idx = scroll + row;
             if (idx >= total) {
@@ -10754,16 +10796,19 @@ public class TuiCommand implements Runnable {
             return pageSize <= 0 ? 1 : (size + pageSize - 1) / pageSize;
         }
 
+        private void selectBoundary(final boolean first) {
+            selected = first ? 0 : Math.max(0, visible().size() - 1);
+        }
+
         private void stroke(final KeyEvent key, final ScrollService scroll) {
             if (key.isKey(KeyCode.UP)) {
                 move(-1);
             } else if (key.isKey(KeyCode.DOWN)) {
                 move(1);
             } else if (key.isKey(KeyCode.HOME)) {
-                selected = 0;
+                selectBoundary(true);
             } else if (key.isKey(KeyCode.END)) {
-                final var v = visible();
-                selected = v.isEmpty() ? 0 : v.size() - 1;
+                selectBoundary(false);
             } else if (key.isKey(KeyCode.PAGE_UP) || key.isKey(KeyCode.PAGE_DOWN)) {
                 if (pageSize > 0) {
                     movePage(key.isKey(KeyCode.PAGE_UP) ? -1 : 1);

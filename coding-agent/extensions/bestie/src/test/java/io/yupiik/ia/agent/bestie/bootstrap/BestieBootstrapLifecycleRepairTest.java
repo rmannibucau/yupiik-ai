@@ -183,6 +183,20 @@ class BestieBootstrapLifecycleRepairTest {
         assertFalse(Files.exists(directory.resolve("bestie")));
     }
 
+    @Test
+    void loadedDocumentDoesNotReopenTheConfigurationFiles() throws Exception {
+        final var base = directory.resolve("configuration.json");
+        Files.writeString(base, "{\"provider\":{\"model\":\"loaded-model\"}}");
+        final var args = args();
+        final var constraints = new BestieRuntimeConstraintConfigurationSource(args, Optional.empty());
+        constraints.register(new ConfigurationRegistration(Configuration.of(Map.of()), _ -> {}));
+        final var merged = new BestieMergedConfiguration(support.mapper(), constraints);
+        assertEquals("loaded-model", merged.get("yca.provider.model"));
+        Files.writeString(base, "invalid JSON");
+        assertEquals(Map.of("model", "loaded-model"), merged.loadedDocument().get("provider"));
+        assertEquals("loaded-model", merged.get("yca.provider.model"));
+    }
+
     private BestieConfigurationLifecycle lifecycle(final ArgsConfigSource args) {
         final var constraints = new BestieRuntimeConstraintConfigurationSource(args, Optional.empty());
         constraints.register(new ConfigurationRegistration(Configuration.of(Map.of()), _ -> {}));

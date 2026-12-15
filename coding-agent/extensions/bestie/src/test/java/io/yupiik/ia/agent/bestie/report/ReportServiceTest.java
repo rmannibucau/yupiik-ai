@@ -8,6 +8,10 @@ package io.yupiik.ia.agent.bestie.report;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Run;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.State;
+import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.service.PrivateArtifacts;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
@@ -18,11 +22,14 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -31,6 +38,117 @@ class ReportServiceTest {
             new ReportService.Context("task", "run", "invocation", "attempt", "r1");
     private final byte[] html = "<html><body><h1>Milestone</h1><p>Not a success receipt.</p></body></html>"
             .getBytes(StandardCharsets.UTF_8);
+
+    @Test
+    void browserIndexJoinsCommittedRunIdentityWithoutGuessing(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var reports = support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget());
+            final var runs = Map.of(
+                    "daily-run", indexRun("daily-run", "scheduled", Map.of("bestie.automation.id", "daily")),
+                    "weekly-run", indexRun("weekly-run", "scheduled", Map.of("bestie.automation.id", "weekly")),
+                    "manual-run", indexRun("manual-run", "manual", Map.of("bestie.automation.id", "not-used")),
+                    "no-pin", indexRun("no-pin", "scheduled", Map.of()),
+                    "mismatch", indexRun("mismatch", "scheduled", Map.of("bestie.automation.id", "not-used")));
+            // Legacy coordinator envelope with no separated-content fields; occurrence/intent does not convey
+            // attribution.
+            journal.commit(
+                    "admitted",
+                    0,
+                    "coordinator",
+                    "runtime",
+                    support.mapper().toBytes(new State(runs, Map.of(), Map.of())));
+            for (final var id : List.of("daily-run", "weekly-run", "manual-run", "no-pin", "mismatch", "missing")) {
+                reports.publish(
+                        id,
+                        journal.snapshot().revision(),
+                        new ReportService.Context(
+                                "task",
+                                id,
+                                "original-invocation",
+                                "original-attempt",
+                                id.equals("mismatch") ? "different-revision" : "r1"),
+                        id,
+                        "Summary",
+                        null,
+                        html);
+            }
+            final var index = reports.browserIndex();
+            final var knownOrder = List.of("weekly-run", "manual-run", "no-pin", "daily-run");
+            assertEquals(
+                    knownOrder,
+                    index.stream()
+                            .limit(4)
+                            .map(ReportService.BrowserIndexEntry::title)
+                            .toList());
+            assertEquals(
+                    knownOrder,
+                    reports.listByRunStart("").stream()
+                            .limit(4)
+                            .map(ReportService.Reference::title)
+                            .toList());
+            final var byTitle = index.stream()
+                    .collect(Collectors.toMap(ReportService.BrowserIndexEntry::title, Function.identity()));
+            assertEquals(6, byTitle.size());
+            assertEquals("daily", byTitle.get("daily-run").automationId());
+            assertEquals("weekly", byTitle.get("weekly-run").automationId());
+            assertEquals("scheduled", byTitle.get("daily-run").source());
+            assertEquals(1000L, byTitle.get("daily-run").publishedAt());
+            assertEquals(2000L, byTitle.get("daily-run").expiresAt());
+            assertEquals("manual", byTitle.get("manual-run").source());
+            assertNull(byTitle.get("manual-run").automationId());
+            for (final var id : List.of("no-pin", "mismatch", "missing")) {
+                assertNull(byTitle.get(id).source(), id);
+                assertNull(byTitle.get(id).automationId(), id);
+            }
+            journal.commit("privacy", journal.snapshot().revision(), "run-privacy-fence", "weekly-run", new byte[] {1});
+            final var fenced = reports.browserIndex();
+            assertTrue(fenced.stream().noneMatch(entry -> "weekly".equals(entry.automationId())));
+            assertEquals("manual-run", fenced.getFirst().title());
+            support.clock().set(2000);
+            assertTrue(reports.browserIndex().isEmpty());
+        }
+    }
+
+    private Run indexRun(final String id, final String source, final Map<String, String> pins) {
+        return new Run(
+                id,
+                new RunSpec(
+                        "task",
+                        "r1",
+                        "cfg",
+                        null,
+                        Map.of(),
+                        pins,
+                        List.of(),
+                        switch (id) {
+                            case "weekly-run" -> "1970-01-01T00:00:04Z";
+                            case "manual-run" -> "1970-01-01T00:00:03Z";
+                            case "no-pin" -> "1970-01-01T00:00:02Z";
+                            case "daily-run" -> "1970-01-01T00:00:01Z";
+                            default -> "1970-01-01T00:01:00Z";
+                        },
+                        null,
+                        null,
+                        null),
+                source,
+                "opaque-occurrence",
+                RunStatus.RUNNING,
+                2,
+                2,
+                true,
+                false,
+                "new-attempt",
+                null,
+                0,
+                null,
+                null,
+                null,
+                null,
+                null,
+                Map.of(),
+                null);
+    }
 
     @Test
     void legacyMetadataMissingIdentityFieldsStillReadsButCannotReviveExpiredDefault(@TempDir final Path directory) {
@@ -167,6 +285,10 @@ class ReportServiceTest {
             assertEquals(2000, report.expiresAt());
             ceiling.set(Duration.ofMillis(100));
             assertEquals(1100, service.list().getFirst().expiresAt());
+            assertEquals(1100, service.status(report.reportId()).expiresAt());
+            final var content = service.readContent(report.reportId());
+            assertEquals(1100, content.expiresAt());
+            assertArrayEquals(service.content(report.reportId()), content.html());
             support.clock().set(1100);
             assertEquals(
                     "expired",
@@ -178,6 +300,41 @@ class ReportServiceTest {
             final var restarted = support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget());
             restarted.recover();
             assertThrows(JournalException.class, () -> restarted.content(report.reportId()));
+        }
+    }
+
+    @Test
+    void targetedReadRechecksExclusionsAfterResolvingTheReport(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var purge = new AtomicReference<Runnable>();
+            final var reports = new ReportService(
+                    journal,
+                    support.mapper(),
+                    support.clock(),
+                    support.scanner(),
+                    new ReportService.Policy(4096, 5, 1048576, 20, 1000, "v1"),
+                    ArtifactTestSupport.budget(),
+                    directory.resolve("bestie"),
+                    () -> {
+                        final var pending = purge.getAndSet(null);
+                        if (pending != null) {
+                            pending.run();
+                        }
+                        return Duration.ofSeconds(1);
+                    });
+            final var ref = reports.publish("target", 0, context, "Title", "Summary", null, html);
+            final var state = journal.snapshot();
+            final var entry = state.entries().getFirst();
+            purge.set(() -> journal.purge("owner-purge", state.revision(), Set.copyOf(entry.digests())));
+            assertEquals(
+                    "revoked",
+                    assertThrows(JournalException.class, () -> reports.readContent(ref.reportId()))
+                            .code());
+            final var status = reports.status(ref.reportId());
+            assertEquals("deleted", status.status());
+            assertNull(status.context());
+            assertNull(status.title());
         }
     }
 
@@ -224,11 +381,11 @@ class ReportServiceTest {
             final var canonical = Files.readAllBytes(path);
             final var recordedTime = FileTime.fromMillis(500);
             Files.setLastModifiedTime(path, recordedTime);
-            reports.retain();
+            assertEquals(0, reports.retain());
             assertEquals(recordedTime, Files.getLastModifiedTime(path));
             assertArrayEquals(canonical, Files.readAllBytes(path));
             Files.writeString(path, "modified projection");
-            reports.recover();
+            assertEquals(0, reports.retain());
             assertArrayEquals(canonical, Files.readAllBytes(path));
         }
     }

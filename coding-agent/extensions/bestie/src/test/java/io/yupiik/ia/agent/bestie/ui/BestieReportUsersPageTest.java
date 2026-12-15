@@ -28,7 +28,7 @@ class BestieReportUsersPageTest {
     private final BestieManagement.Owner owner = new BestieManagement.Owner("owner");
 
     @Test
-    void usernameOnlyCreateRemoveAndNoImplicitUnlock() throws Exception {
+    void showsUsernameAndRoleWithoutExposingPasswordsOrImplicitlyUnlocking() throws Exception {
         final var unlocks = new AtomicInteger();
         final var protectedValues = new ArrayList<String>();
         final var directory = Files.createDirectory(
@@ -59,9 +59,9 @@ class BestieReportUsersPageTest {
             assertEquals(
                     List.of("reader@example.com"),
                     view.rows().stream().map(BestieManagement.Row::id).toList());
-            assertEquals(Map.of(), view.rows().getFirst().fields());
+            assertEquals(Map.of("role", "VIEWER"), view.rows().getFirst().fields());
             assertEquals(
-                    List.of(BestieManagement.Action.DELETE),
+                    List.of(BestieManagement.Action.DELETE, BestieManagement.Action.CHANGE_ROLE),
                     view.rows().getFirst().actions());
             assertFalse(view.toString().contains("report-password"));
             assertThrows(

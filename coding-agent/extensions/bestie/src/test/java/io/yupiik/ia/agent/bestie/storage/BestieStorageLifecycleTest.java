@@ -333,7 +333,8 @@ class BestieStorageLifecycleTest {
         final var receipt = put(journal, "safety", "safety", "reserved-uncertain-no-replay");
         final var latest = journal.checkpoint();
         Files.delete(directory.resolve("blobs").resolve(hash(memory)));
-        assertThrows(BestieJournal.JournalException.class, journal::snapshot);
+        assertEquals(latest, journal.snapshot());
+        assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
         assertCode(
                 "stale-revision",
                 () -> journal.restoreBackup(

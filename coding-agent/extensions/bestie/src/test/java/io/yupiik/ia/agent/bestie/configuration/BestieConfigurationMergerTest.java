@@ -22,6 +22,90 @@ class BestieConfigurationMergerTest {
     private final BestieConfigurationMerger merger = new BestieConfigurationMerger();
 
     @Test
+    void compactionRouteShapeAndExplicitOptOutArePreservedForBothDefinitionKinds() {
+        final var base = compaction("$local/small");
+        assertEquals(base, merger.merge(base, Map.of()));
+        assertEquals(compaction(""), merger.merge(base, compaction("")));
+        for (final var invalid : List.of(42, "small", "$local/", " $local/small")) {
+            assertThrows(IllegalArgumentException.class, () -> merger.merge(base, compaction(invalid)));
+            final var inline = Map.of("type", "agent-task", "compactionModelRef", invalid);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> merger.merge(
+                            Map.of(),
+                            Map.of("bestie", Map.of("automations", Map.of("scheduled", Map.of("action", inline))))));
+        }
+        final var saved = Map.<String, Object>of("compactionModelRef", "$local/small", "enabled", true);
+        assertEquals("<redacted>", BestieTaskEdit.project(base, saved).get("compactionModelRef"));
+        assertEquals(
+                "$local/small",
+                BestieTaskEdit.replaceVisible(base, saved, Map.of("enabled", false))
+                        .get("compactionModelRef"));
+    }
+
+    private Map<String, Object> compaction(final Object value) {
+        return Map.of(
+                "bestie",
+                Map.of(
+                        "tasks", Map.of("audit", Map.of("compactionModelRef", value)),
+                        "automations",
+                                Map.of(
+                                        "scheduled",
+                                        Map.of("action", Map.of("type", "agent-task", "compactionModelRef", value)))));
+    }
+
+    @Test
+    void stylesheetApprovalsAreProjectedAndReplaceableInProtectedTaskEdits() {
+        final var url = "https://cdn.example.com/Report.css";
+        final var stylesheets = Map.of(url, Map.of("css", "p{color:red}", "auto", true));
+        final var saved = Map.<String, Object>of("reports", Map.of("enabled", true, "stylesheets", stylesheets));
+        final var base = Map.<String, Object>of("bestie", Map.of("tasks", Map.of("audit", saved)));
+        assertEquals(base, merger.merge(base, Map.of()));
+        assertEquals(saved, BestieTaskEdit.project(base, saved));
+        assertEquals(saved, BestieTaskEdit.replaceVisible(base, saved, saved));
+        final var task = Map.<String, Object>of(
+                "reports", Map.of("enabled", true, "stylesheets", stylesheets, "internal", "private"));
+        assertEquals(saved, BestieTaskEdit.project(base, task));
+        final var replacement = Map.of("https://cdn.example.com/New.css", Map.of("css", "p{color:blue}"));
+        assertEquals(
+                Map.of("reports", Map.of("enabled", true, "stylesheets", replacement, "internal", "private")),
+                BestieTaskEdit.replaceVisible(
+                        base, task, Map.of("reports", Map.of("enabled", true, "stylesheets", replacement))));
+        assertEquals(
+                Map.of("reports", Map.of("internal", "private")), BestieTaskEdit.replaceVisible(base, task, Map.of()));
+        assertEquals(saved, BestieTaskEdit.replaceVisible(base, Map.of(), saved));
+    }
+
+    @Test
+    void invalidStylesheetsAreRejectedOnImportAndProtectedEditAndWithheldFromProjection() {
+        final var url = "https://cdn.example.com/Report.css";
+
+        for (final var invalid : List.of(
+                List.of(),
+                Map.of(url, Map.of("css", "p{color:red}", "auto", "true")),
+                Map.of(url, Map.of("css", "p{color:red}", "internal", "private")),
+                Map.of(url, Map.of("css", 1)),
+                Map.of(url, Map.of("css", "invalid")),
+                Map.of(url, Map.of("css", "p{color:red;position:fixed}")),
+                Map.of(url + "?version=1", Map.of("css", "p{color:red}")))) {
+            final var reports = Map.<String, Object>of("reports", Map.of("stylesheets", invalid));
+            assertEquals(
+                    Map.of("reports", Map.of("stylesheets", "<redacted>")), BestieTaskEdit.project(Map.of(), reports));
+            assertEquals(reports, BestieTaskEdit.replaceVisible(Map.of(), reports, Map.of()));
+            assertThrows(
+                    IllegalArgumentException.class, () -> BestieTaskEdit.replaceVisible(Map.of(), Map.of(), reports));
+            final var taskSettings = Map.<String, Object>of("bestie", Map.of("tasks", Map.of("audit", reports)));
+            final var inlineSettings = Map.<String, Object>of(
+                    "bestie", Map.of("automations", Map.of("scheduled", Map.of("action", reports))));
+            for (final var settings : List.of(taskSettings, inlineSettings)) {
+                final var failure =
+                        assertThrows(IllegalArgumentException.class, () -> merger.merge(Map.of(), settings));
+                assertTrue(failure.getMessage().contains("reports.stylesheets"));
+            }
+        }
+    }
+
+    @Test
     void schemaHintMustBeAStringAtTheRoot() {
         final var valid = Map.<String, Object>of("$schema", "./schema.json");
         for (final var value : List.of(1, false, List.of(), Map.of())) {
@@ -53,6 +137,18 @@ class BestieConfigurationMergerTest {
                 IllegalArgumentException.class,
                 () -> merger.merge(
                         Map.of(), Map.of("bestie", Map.of("customTools", Map.of("binary", "/private/tool")))));
+    }
+
+    @Test
+    void reportAuthLimitsRejectInvalidValuesBeforeTypedDecoding() {
+        for (final var key : List.of("maxFailedAuthChecksPerMinute", "maxConcurrentAuthChecks")) {
+            for (final var value : List.of("0", "-1", "1.5", "2147483648", "\"16\"", "true")) {
+                final var invalid = parse(
+                        support.mapper(), "{\"bestie\":{\"reports\":{\"http\":{\"" + key + "\":" + value + "}}}}");
+                final var failure = assertThrows(IllegalArgumentException.class, () -> merger.merge(Map.of(), invalid));
+                assertTrue(failure.getMessage().contains("reports.http." + key));
+            }
+        }
     }
 
     @Test

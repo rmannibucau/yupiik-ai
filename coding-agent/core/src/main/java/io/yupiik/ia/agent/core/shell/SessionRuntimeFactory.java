@@ -262,7 +262,29 @@ public class SessionRuntimeFactory {
             CanonicalKnowledgeAccess.Selection knowledgeSelection,
             ArtifactOutput artifactOutput,
             TaskToolEvidence toolEvidence,
-            Runnable finalToolAdmission) {
+            Runnable finalToolAdmission,
+            CompactionCoordinator.TaskSummarizer taskSummarizer) {
+        public TaskRuntimeWiring(
+                final ChatClient client,
+                final SystemPromptBuilder prompt,
+                final AgentProvider profiles,
+                final Runnable reserveTool,
+                final CanonicalKnowledgeAccess.Selection knowledgeSelection,
+                final ArtifactOutput artifactOutput,
+                final TaskToolEvidence toolEvidence,
+                final Runnable finalToolAdmission) {
+            this(
+                    client,
+                    prompt,
+                    profiles,
+                    reserveTool,
+                    knowledgeSelection,
+                    artifactOutput,
+                    toolEvidence,
+                    finalToolAdmission,
+                    null);
+        }
+
         public TaskRuntimeWiring(
                 final ChatClient client,
                 final SystemPromptBuilder prompt,
@@ -736,7 +758,7 @@ public class SessionRuntimeFactory {
             todos.load();
             final var status = new StatusReporter();
             final var contextView = new ContextView(configuration.compression());
-            // The scoped client admits the active route only. Keep compaction inside the calling
+            // Keep scoped compaction inside the calling
             // turn; a speculative request could outlive that turn's authority.
             final var compactionCoordinator = new CompactionCoordinator(
                     configuration,
@@ -747,7 +769,8 @@ public class SessionRuntimeFactory {
                     sessionId,
                     backoffSleeper,
                     workdir,
-                    wiring != null);
+                    wiring != null,
+                    wiring == null ? null : wiring.taskSummarizer());
             final var contextManager = new ContextManager(configuration, usage, compactionCoordinator, wiring == null);
             final var memoryCompactor = new MemoryCompactor(
                     chatClient, configuration, memoryStore, providerManager, usage, emitter, sessionId);

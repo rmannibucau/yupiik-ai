@@ -27,6 +27,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -47,6 +50,41 @@ class ServiceControlIntegrationTest {
 
     @TempDir
     Path root;
+
+    @Test
+    void authenticatedDrainLogsInitialGateContentionWithoutFencing() throws Exception {
+        final var gate = gate(root.resolve("busy-drain"));
+        final var logged = new CompletableFuture<String>();
+        final var logger = Logger.getLogger(ServiceControlServer.class.getName());
+        final var capture = new Handler() {
+            @Override
+            public void publish(final LogRecord record) {
+                logged.complete(record.getMessage());
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        logger.addHandler(capture);
+        try (final var controller = new ServiceControlServer(gate, () -> {}, () -> true)) {
+            controller.start("busy-controller");
+            final var before = gate.state();
+            try (final var lease = gate.exclusive()) {
+                lease.verify();
+                assertThrows(
+                        IOException.class, () -> new ServiceControlClient(gate).stopAdmissionsAndDrain(gate.home()));
+                assertEquals(
+                        "Bestie authenticated service drain did not complete: acquire-initial-admission-gate",
+                        logged.get(5, TimeUnit.SECONDS));
+                assertEquals(before, gate.state());
+            }
+        } finally {
+            logger.removeHandler(capture);
+        }
+    }
 
     @Test
     void separateJvmOwnerDrainsActualDescendantResourceWithoutWaitingForOwnerExit() throws Exception {

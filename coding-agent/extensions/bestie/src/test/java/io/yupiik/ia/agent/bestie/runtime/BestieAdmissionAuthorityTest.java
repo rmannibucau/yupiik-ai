@@ -23,6 +23,7 @@ import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationMerger;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
@@ -50,6 +51,8 @@ import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.ToolCall;
+import io.yupiik.ia.agent.core.permissions.PermissionService;
+import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretSessionModes;
@@ -80,6 +83,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -154,7 +158,7 @@ class BestieAdmissionAuthorityTest {
         mapperHandle = container.lookup(JsonMapper.class);
         mapper = mapperHandle.instance();
         configuration = mapper.fromString(CodingAgentConfiguration.class, """
-            {"mode":"BUILD","permissions":{"allow":["bash:test *","bash:echo *"]},
+                {"mode":"BUILD","permissions":{"allow":["bash:test *","bash:echo *"]},
              "compaction":{"enabled":false,"mode":"NO_LLM","retriesMaxAttempts":1},
              "llm":{"maxIterations":2},"pruning":{},"compression":{},"optimize":{},"todos":{},"memory":{},"httpClient":{},
              "tools":{"parallelReadonly":false},"storageHome":"%s",
@@ -935,8 +939,8 @@ class BestieAdmissionAuthorityTest {
                 original.conflicts()));
         final var revision = records.revision();
         final var failure = assertThrows(
-                IllegalArgumentException.class, () -> authority.authorize(catalog.get(), "review", task, Map.of()));
-        assertTrue(failure.getMessage().contains("worker pins cannot retain"));
+                AdmissionRejection.class, () -> authority.authorize(catalog.get(), "review", task, Map.of()));
+        assertEquals(AdmissionRejection.Reason.UNSAFE_WORKER_ENVIRONMENT, failure.reason());
         assertFalse(failure.getMessage().contains("private-fixture-value"));
         assertEquals(revision, records.revision());
         assertFalse(Files.exists(root.resolve("tasks/review")));
@@ -973,6 +977,91 @@ class BestieAdmissionAuthorityTest {
         knowledge.forget(
                 "forget", records.revision(), selected.documents().getFirst().id());
         assertThrows(RuntimeException.class, () -> authority.revalidate(spec));
+    }
+
+    @Test
+    void admissionCreatesPrivateTaskScratchUsableByTheCustomToolSandbox() throws Exception {
+        final var tasks = root.resolve("tasks");
+        Files.delete(tasks);
+        final var admitted = authority.authorize(catalog.get(), "review", task, Map.of());
+        final var session =
+                mapper.fromString(WorkerSessionPin.class, admitted.content().get(WorkerSessionPin.KEY));
+        final var scratch = Path.of(session.taskDirectory());
+        final var workspace = Path.of(session.workspace());
+        final var privateMode = PosixFilePermissions.fromString("rwx------");
+        assertEquals(tasks.resolve("review"), scratch);
+        assertEquals(privateMode, Files.getPosixFilePermissions(tasks));
+        assertEquals(privateMode, Files.getPosixFilePermissions(scratch));
+        try (final var sandbox = new SessionSandbox(
+                session.sandbox(), workspace, workspace, new PermissionService(configuration, workspace), scratch)) {
+            assertEquals(scratch, sandbox.tempDir());
+        }
+        authority.revalidate(spec(admitted, task));
+        assertTrue(Files.isDirectory(workspace));
+        assertEquals(0, taskClients.get());
+    }
+
+    @Test
+    void admissionAcceptsLegacyTaskRootBehindPrivateHomeWithoutChangingIt() throws Exception {
+        Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"));
+        final var tasks = root.resolve("tasks");
+        final var legacyMode = PosixFilePermissions.fromString("rwxrwxr-x");
+        Files.setPosixFilePermissions(tasks, legacyMode);
+        final var admitted = authority.authorize(catalog.get(), "review", task, Map.of());
+        assertEquals(legacyMode, Files.getPosixFilePermissions(tasks));
+        assertEquals(
+                PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(tasks.resolve("review")));
+        authority.revalidate(spec(admitted, task));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"rwxrwxr-x", "rwxr-xr-x", "rwxrwxrwx", "r-x------"})
+    void admissionRejectsExistingNonPrivateScratchWithoutRepair(final String mode) throws Exception {
+        final var scratch = Files.createDirectory(root.resolve("tasks/review"));
+        final var permissions = PosixFilePermissions.fromString(mode);
+        Files.setPosixFilePermissions(scratch, permissions);
+        final var revision = records.revision();
+        final var failure = assertThrows(
+                AdmissionRejection.class, () -> authority.authorize(catalog.get(), "review", task, Map.of()));
+        assertEquals(AdmissionRejection.Reason.TASK_SCRATCH_UNAVAILABLE, failure.reason());
+        assertNull(failure.getCause());
+        assertEquals(permissions, Files.getPosixFilePermissions(scratch));
+        assertFalse(Files.exists(scratch.resolve("workspace")));
+        assertEquals(revision, records.revision());
+    }
+
+    @Test
+    void admissionRejectsSymlinkScratchWithoutCreatingWorkspaceAtItsTarget() throws Exception {
+        final var target = Files.createDirectory(
+                root.resolve("redirected"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var scratch = Files.createSymbolicLink(root.resolve("tasks/review"), target);
+        final var failure = assertThrows(
+                AdmissionRejection.class, () -> authority.authorize(catalog.get(), "review", task, Map.of()));
+        assertEquals(AdmissionRejection.Reason.TASK_SCRATCH_UNAVAILABLE, failure.reason());
+        assertTrue(Files.isSymbolicLink(scratch));
+        assertFalse(Files.exists(target.resolve("workspace")));
+    }
+
+    @Test
+    void revalidationRejectsChangedScratchPermissionsAndDoesNotRecreateMissingRoot() throws Exception {
+        final var spec = spec(authority.authorize(catalog.get(), "review", task, Map.of()), task);
+        final var tasks = root.resolve("tasks");
+        final var scratch = tasks.resolve("review");
+        final var permissive = PosixFilePermissions.fromString("rwxrwxr-x");
+        Files.setPosixFilePermissions(scratch, permissive);
+        assertEquals(
+                AdmissionRejection.Reason.TASK_SCRATCH_UNAVAILABLE,
+                assertThrows(AdmissionRejection.class, () -> authority.revalidate(spec))
+                        .reason());
+        assertEquals(permissive, Files.getPosixFilePermissions(scratch));
+        final var retained = Files.move(tasks, root.resolve("retained-tasks"));
+        assertEquals(
+                AdmissionRejection.Reason.TASK_SCRATCH_UNAVAILABLE,
+                assertThrows(AdmissionRejection.class, () -> authority.revalidate(spec))
+                        .reason());
+        assertFalse(Files.exists(tasks));
+        assertTrue(Files.isDirectory(retained.resolve("review/workspace")));
     }
 
     @ParameterizedTest
@@ -1043,6 +1132,21 @@ class BestieAdmissionAuthorityTest {
                 selected.documents().stream().anyMatch(document -> document.id().equals(optionalId)));
         assertFalse(selected.documents().stream()
                 .anyMatch(document -> document.body().startsWith("Inspect tests.")));
+        assertEquals(0, taskClients.get());
+    }
+
+    @Test
+    void missingWorkspaceHasActionableReasonWithoutThePath() {
+        final var missing = root.resolve("project/private-workspace-name");
+        final var selected = editTask(
+                json -> json.substring(0, json.length() - 1) + ",\"workspace\":{\"path\":\"" + missing + "\"}}");
+        final var revision = records.revision();
+        final var failure = assertThrows(
+                AdmissionRejection.class, () -> authority.authorize(catalog.get(), "review", selected, Map.of()));
+        assertEquals(AdmissionRejection.Reason.WORKSPACE_UNAVAILABLE, failure.reason());
+        assertFalse(failure.getMessage().contains("private-workspace-name"));
+        assertNull(failure.getCause());
+        assertEquals(revision, records.revision());
         assertEquals(0, taskClients.get());
     }
 
@@ -1138,6 +1242,31 @@ class BestieAdmissionAuthorityTest {
                 original.systemPrompt(),
                 original.knowledgePolicy(),
                 original.conflicts()));
+        final var permissionCases = Map.of(
+                AdmissionRejection.Reason.REPORT_OUTPUT_DENIED,
+                "{\"allow\":[\"artifact_output\"],\"deny\":[\"artifact_*\"]}");
+        for (final var entry : permissionCases.entrySet()) {
+            final Map<Object, Object> raw =
+                    new LinkedHashMap<>((Map<?, ?>) mapper.fromString(Object.class, mapper.toString(configuration)));
+            raw.put("permissions", mapper.fromString(Object.class, entry.getValue()));
+            final var deniedConfiguration = mapper.fromString(CodingAgentConfiguration.class, mapper.toString(raw));
+            final var denied = new BestieAdmissionAuthority(
+                    catalog::get,
+                    settings::get,
+                    deniedConfiguration,
+                    new ProviderManager(deniedConfiguration, mapper),
+                    knowledge,
+                    workers,
+                    mapper,
+                    Clock.systemUTC(),
+                    BestieWorkerCredentials.unavailable(mapper));
+            assertEquals(
+                    entry.getKey(),
+                    assertThrows(
+                                    AdmissionRejection.class,
+                                    () -> denied.authorize(catalog.get(), "review", reports, Map.of()))
+                            .reason());
+        }
         final var admitted = authority.authorize(catalog.get(), "review", reports, Map.of());
         final var pinned =
                 mapper.fromString(WorkerSessionPin.class, admitted.content().get(WorkerSessionPin.KEY));
@@ -1235,9 +1364,10 @@ class BestieAdmissionAuthorityTest {
                 admitted.text());
         catalog.set(new CoordinatorModels.Catalog("unrelated-edit", Map.of(), Map.of()));
         authority.revalidate(admitted);
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> authority.revalidate(tampered))
-                .getMessage()
-                .contains("trusted runtime configuration changed"));
+        assertEquals(
+                AdmissionRejection.Reason.CONFIGURATION_CHANGED,
+                assertThrows(AdmissionRejection.class, () -> authority.revalidate(tampered))
+                        .reason());
         assertEquals(pin.content(), admitted.pins());
         assertEquals(0, taskClients.get());
     }

@@ -25,6 +25,15 @@ import java.util.Set;
 /** Explicitly registered only: no discovery annotation, constructor handler, paths or legacy output. */
 public final class ArtifactOutputTool implements EmbeddedTool {
     private static final Set<String> FIELDS = Set.of("html", "title", "summary", "retryKey", "expirySeconds");
+    private final String reportGuidance;
+
+    public ArtifactOutputTool() {
+        this("");
+    }
+
+    public ArtifactOutputTool(final String reportGuidance) {
+        this.reportGuidance = reportGuidance;
+    }
 
     @Override
     public String name() {
@@ -34,7 +43,12 @@ public final class ArtifactOutputTool implements EmbeddedTool {
     @Override
     public String description(final Path workdir) {
         return "Submit bounded inline static HTML output to this task's controller. Use a stable retryKey for retries. "
-                + "No file paths, URLs, owner identifiers or transaction IDs. The controller sanitizes and authorizes output.";
+                + "For visual summaries, use divs with inline flex, gap, padding, border-radius and literal colors. "
+                + "Include status labels as well as color. Scripts, event handlers and author CSS rules are stripped. "
+                + "Pass only the supported fields; do not supply a file path or fetch URL instead of inline HTML. "
+                + "The HTML may contain links and labels allowed by the report policy. "
+                + "The controller selects the report owner and transaction, sanitizes the HTML, and authorizes output."
+                + (reportGuidance.isEmpty() ? "" : " " + reportGuidance);
     }
 
     @Override
@@ -46,10 +60,13 @@ public final class ArtifactOutputTool implements EmbeddedTool {
     public Map<String, Object> schema() {
         return Schemas.object(
                 Map.of(
-                        "html", str("Inline static HTML, at most 5 MiB UTF-8; never a path or URL."),
-                        "title", str("Title, at most 512 UTF-8 bytes."),
-                        "summary", str("Summary, at most 8192 UTF-8 bytes."),
-                        "retryKey", str("Stable opaque retry key: 1..128 letters, digits, underscore or hyphen."),
+                        "html", str("Inline static HTML, not a path or fetch URL. Controller limits apply."),
+                        "title", str("Plain-text title: at most 512 UTF-8 bytes and subject to controller limits."),
+                        "summary",
+                                str("Plain-text summary: at most 8192 UTF-8 bytes and subject to controller limits."),
+                        "retryKey",
+                                str(
+                                        "Stable opaque key: letters, digits, underscore or hyphen. Controller limits apply."),
                         "expirySeconds", Schemas.intProp("Optional narrower expiry in seconds (1..604800).")),
                 "html",
                 "title",

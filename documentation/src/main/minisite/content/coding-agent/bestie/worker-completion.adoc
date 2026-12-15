@@ -79,11 +79,27 @@ Service handoff release joins that authenticated YCA task-scope receipt with exi
 The long-running controller starts YCA workers directly; the existing portable YCA sandbox abstraction owns Bubblewrap/tool resources, without a second outer sandbox or a kernel-wide whole-worker witness prerequisite.
 EOF, callback return, cancellation and `onExit` alone do not discharge task resource debt, and this join makes no kernel-wide descendant-death claim.
 The runtime sends cleanup evidence after closing its scope on normal completion, failure and cooperative cancellation, including on the bounded cleanup-only channel after execution authority is revoked.
-Effect certainty remains independent: a drained scope with unknown external effects retains reconciliation/claims, even though resource handoff drainage can finish.
+Effect certainty remains independent: by default a drained scope with unknown external effects retains reconciliation claims, even though resource handoff drainage can finish.
+For Linux commands with HTTPS egress, local drainage requires the namespace launcher to exit and the command's CONNECT proxy to close its sockets and stop its executors.
+That local evidence says nothing about requests already received by a remote service.
 A registered worker that exits without task cleanup evidence retains debt; a never-registered trusted worker has not constructed a runtime and can close its startup-only handoff.
 Automatic recovery is limited to two retries (at most three attempt generations), for nonzero pre-registration startup failures or fully drained exact read/glob/grep work with settled usage and resolved effects, never for malformed completions, report publication, uncertain effects or cancellation.
 Retries retain the original immutable specification, cumulative ledger, absolute invocation deadline and run expiry; each attempt consumes the existing invocation budget and authority is revalidated before dispatch.
 Normal controller shutdown first revokes workers and permits bounded cleanup/settlement without holding the coordinator lock, then joins exit and records known cleanup; an incomplete join remains debt rather than a death claim.
+
+=== Independent recurring runs
+
+For a saved task whose future runs must not depend on the previous run's remote effects, the owner can set `independentRuns: true` in its definition before admission.
+This opt-in requires the task-managed workspace, no continuation, no explicit conflict keys and no mediated Git grants.
+Use it only when each run can independently observe current state and the owner accepts the possibility of unconfirmed remote effects from an older run.
+For example, pair a recurring read-only report with a short-lived, read-only credential and an explicit egress allowlist as described in xref:worker-credentials.adoc[worker credentials].
+Set the saved prompt to read the workspace `README` and reuse its helper script; those files remain task data, not policy or credentials.
+
+The coordinator can retain a validated result, including one backed by an accepted report, while recording `effects-unconfirmed` separately as the run reason.
+It releases local execution and workspace claims only after the authenticated worker closure and exit join and after report staging, provider reservations, custom effects and mediated Git obligations have been accounted for.
+A stopped invocation without an accepted result is not treated as successful.
+A fresh manual or scheduled run is a new run, not a replay of the old invocation.
+Changing a task today does not opt in previously pinned attempts or turn unknown effects into confirmed ones.
 
 == Foreground revocation ordering
 

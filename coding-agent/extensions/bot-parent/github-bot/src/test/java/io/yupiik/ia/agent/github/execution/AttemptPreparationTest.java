@@ -45,6 +45,48 @@ class AttemptPreparationTest {
     private GithubExecutorConfiguration executorRoot;
 
     @Test
+    void dockerOnlyAttemptRetainsScopedServicesButDropsOptionalCredentials(@TempDir final Path attempt)
+            throws Exception {
+        try (final var json = BotJsonMapper.create(key -> Optional.empty())) {
+            final var broker = Map.of("tokenEnv", "YCA_CONTEXT_TOKEN");
+            final var provider = Map.of("apiKey", "attempt-only-capability");
+            final var staged = Map.of(
+                    "provider",
+                    provider,
+                    "githubContext",
+                    broker,
+                    "home",
+                    "/attempt/storage",
+                    "storageHome",
+                    "/attempt/storage",
+                    "workingDir",
+                    "/attempt/workspace",
+                    "mode",
+                    "BUILD",
+                    "permissions",
+                    Map.of("mode", "YOLO"),
+                    "mcp",
+                    Map.of("servers", List.of(Map.of("apiKey", "operator-mcp-key"))),
+                    "tools",
+                    Map.of("secret", "operator-tool-key"));
+            final var file = Files.writeString(
+                    attempt.resolve("configuration.json"),
+                    json.toString(Map.of("yca", staged, "run", Map.of("result-correction-prompt", "operator-prompt"))));
+            new AttemptPreparation(json, prompts, executorRoot.shared()).stageDockerOnlyIsolation(attempt);
+            final var result = Files.readString(file);
+            final var root = TaskStore.map(json.fromString(Object.class, result));
+            final var isolated = TaskStore.map(root.get("yca"));
+            assertEquals(Map.of("enabled", false), isolated.get("sandbox"));
+            assertEquals(Map.of("enabled", false), isolated.get("mcp"));
+            assertEquals(provider, isolated.get("provider"));
+            assertEquals(broker, isolated.get("githubContext"));
+            assertFalse(isolated.containsKey("tools"));
+            assertFalse(root.containsKey("run"));
+            assertFalse(result.contains("operator-"));
+        }
+    }
+
+    @Test
     void retainsTrustedTodosForFlatAndWrappedInputs() throws Exception {
         try (final var json = BotJsonMapper.create(key -> Optional.empty())) {
             for (final var wrapped : List.of(false, true)) {

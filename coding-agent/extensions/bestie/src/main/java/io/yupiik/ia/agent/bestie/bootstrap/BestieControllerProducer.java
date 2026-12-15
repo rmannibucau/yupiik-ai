@@ -20,6 +20,7 @@ import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.coordinator.ResultSanitizer;
+import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.git.BestieGitPolicy;
 import io.yupiik.ia.agent.bestie.git.BestieGitPublicationLedger;
 import io.yupiik.ia.agent.bestie.git.BestieGitPublisher;
@@ -31,6 +32,7 @@ import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.runtime.BestieCustomTools;
+import io.yupiik.ia.agent.bestie.runtime.BestieWorkerCredentials;
 import io.yupiik.ia.agent.bestie.service.BestieController;
 import io.yupiik.ia.agent.bestie.service.BestieForegroundSessionRetention;
 import io.yupiik.ia.agent.bestie.service.BestieIdleObservation;
@@ -57,8 +59,10 @@ import java.nio.file.Path;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 
 /** Lazy composition only. Inspection never starts the control socket, scheduler or a worker. */
@@ -176,7 +180,9 @@ public class BestieControllerProducer {
             final CodingAgentConfiguration runtime,
             final CustomToolCatalog catalog,
             final SecretRegistry secrets,
-            final JsonMapper mapper) {
+            final JsonMapper mapper,
+            final BestieWorkerCredentials credentials,
+            final BestieScratch scratch) {
         for (final var tool : runtime.tools().custom()) {
             tool.environment().set().values().forEach(secrets::registerMandatoryValues);
             for (final var name : tool.environment().inherit()) {
@@ -187,7 +193,13 @@ public class BestieControllerProducer {
             }
         }
         return new BestieCustomTools(
-                configuration::resolve, runtime, catalog, mapper, new PersistentContentSecrets(secrets)::redact);
+                configuration::resolve,
+                runtime,
+                catalog,
+                mapper,
+                new PersistentContentSecrets(secrets)::redact,
+                credentials,
+                scratch);
     }
 
     @Bean
@@ -306,15 +318,19 @@ public class BestieControllerProducer {
             final ReportPrivacyService reportPrivacy,
             final ServiceControlServer lifecycle) {
         final var observation = new BestieIdleObservation(journal, mapper, coordinator::snapshot);
+        final var privacyRetry = new AtomicBoolean();
         return new BestieController(
                 coordinator,
                 delivery,
                 128,
-                () -> {
+                wakeAt -> {
                     try {
                         final var definition = learningSchedule.current();
-                        if (!coordinator.admitLearningOpportunity(definition, observation)) {
+                        if (!coordinator.admitLearningOpportunity(definition, observation, wakeAt)) {
                             final var cleanup = learning.cleanupStaging();
+                            if (wakeAt != null && !cleanup.reasons().isEmpty()) {
+                                wakeAt.accept(Instant.MIN);
+                            }
                             return new BestieController.LearningObservation(
                                     cleanup.reasons().isEmpty()
                                             ? definition == null ? "schedule-disabled" : "not-due"
@@ -332,11 +348,14 @@ public class BestieControllerProducer {
                     }
                 },
                 () -> {
-                    reportPrivacy.recover(16);
+                    final var recovered = reportPrivacy.recover(16);
+                    privacyRetry.set(recovered.size() == 16
+                            || recovered.stream().anyMatch(progress -> !"complete".equals(progress.status())));
                     maintenance.run();
                 },
                 lifecycle,
                 current -> learning.tick(
-                        () -> current.getAsBoolean() ? observation.get() : BestieLearningLifecycle.Idle.UNKNOWN));
+                        () -> current.getAsBoolean() ? observation.get() : BestieLearningLifecycle.Idle.UNKNOWN),
+                () -> privacyRetry.get() ? Instant.MIN : maintenance.nextDeadline());
     }
 }

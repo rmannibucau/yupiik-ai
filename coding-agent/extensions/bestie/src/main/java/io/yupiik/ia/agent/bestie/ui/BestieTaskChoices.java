@@ -9,6 +9,11 @@ package io.yupiik.ia.agent.bestie.ui;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService.Kind;
+import io.yupiik.ia.agent.core.llm.ChatSettings;
+import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -26,40 +31,60 @@ public final class BestieTaskChoices implements BestieManagement.Port {
     private static final Pattern PROVIDER_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}");
     private static final Pattern TOOL = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
     private static final Pattern MODEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:/@+~-]{0,191}");
+    private static final Pattern MODEL_REF =
+            Pattern.compile("\\$([A-Za-z0-9][A-Za-z0-9_.-]{0,127})/" + "([A-Za-z0-9][A-Za-z0-9_.:/@+~-]{0,191})");
     private static final Pattern DOMAIN = Pattern.compile("(?:[A-Za-z0-9.-]+|\\[[A-Fa-f0-9:]+\\]):[0-9]{1,5}");
 
     private final BestieManagement.Owner owner;
     private final Supplier<BestieConfigurationService.Resolved> configuration;
     private final Supplier<KnowledgeChoices> knowledge;
+    private final BestieTaskModelPreview modelPreview;
 
     public BestieTaskChoices(
             final BestieManagement.Owner owner, final Supplier<BestieConfigurationService.Resolved> configuration) {
-        this(owner, configuration, () -> new KnowledgeChoices(List.of(), List.of()));
+        this(owner, configuration, () -> KnowledgeChoices.EMPTY, null);
+    }
+
+    BestieTaskChoices(
+            final BestieManagement.Owner owner,
+            final Supplier<BestieConfigurationService.Resolved> configuration,
+            final ProviderManager providers) {
+        this(owner, configuration, () -> KnowledgeChoices.EMPTY, new BestieTaskModelPreview(providers));
     }
 
     public BestieTaskChoices(
             final BestieManagement.Owner owner,
             final Supplier<BestieConfigurationService.Resolved> configuration,
             final BestieKnowledgePage knowledge) {
-        this(owner, configuration, knowledge::taskChoices);
+        this(owner, configuration, knowledge::taskChoices, null);
+    }
+
+    public BestieTaskChoices(
+            final BestieManagement.Owner owner,
+            final Supplier<BestieConfigurationService.Resolved> configuration,
+            final BestieKnowledgePage knowledge,
+            final BestieTaskModelPreview modelPreview) {
+        this(owner, configuration, knowledge::taskChoices, modelPreview);
     }
 
     private BestieTaskChoices(
             final BestieManagement.Owner owner,
             final Supplier<BestieConfigurationService.Resolved> configuration,
-            final Supplier<KnowledgeChoices> knowledge) {
+            final Supplier<KnowledgeChoices> knowledge,
+            final BestieTaskModelPreview modelPreview) {
         this.owner = Objects.requireNonNull(owner);
         this.configuration = Objects.requireNonNull(configuration);
         this.knowledge = Objects.requireNonNull(knowledge);
+        this.modelPreview = modelPreview;
     }
 
     @Override
     public CompletionStage<BestieManagement.View> read(final BestieManagement.Owner requester, final String target) {
-        return read(requester, target, "");
+        return read(requester, target, "", "");
     }
 
     CompletionStage<BestieManagement.View> read(
-            final BestieManagement.Owner requester, final String target, final String agent) {
+            final BestieManagement.Owner requester, final String target, final String agent, final String modelRef) {
         if (!owner.equals(requester)) {
             throw new SecurityException("Task choices require the management owner");
         }
@@ -92,6 +117,7 @@ public final class BestieTaskChoices implements BestieManagement.Port {
                                 values(agents.stream().map(profile -> profile.get("name")), ID)),
                         row(revision, "project", "Project", projects),
                         row(revision, "modelRef", "Model reference", modelRefs(effective.get("provider"))),
+                        backgroundModels(revision, modelRef, bestie, policy),
                         row(revision, "dataPolicy", "Data policy", dataPolicies),
                         row(revision, "executionPolicy", "Execution policy", ids(policies)),
                         row(revision, "mode", "Mode", List.of("PLAN", "BUILD")),
@@ -100,7 +126,14 @@ public final class BestieTaskChoices implements BestieManagement.Port {
                                 revision,
                                 "knowledge.references.id",
                                 "Knowledge entries",
-                                values(knowledgeChoices.entries().stream(), ID)),
+                                values(
+                                        knowledgeChoices.entriesByKind().values().stream()
+                                                .flatMap(List::stream),
+                                        ID)),
+                        row(revision, "knowledge.references.skill", "Skills", knowledgeChoices.ids(Kind.SKILL)),
+                        // The canonical catalog has no instruction kind. Remembered instructions are memory.
+                        row(revision, "knowledge.references.instruction", "Instructions", List.of()),
+                        row(revision, "knowledge.references.memory", "Memory", knowledgeChoices.ids(Kind.MEMORY)),
                         row(
                                 revision,
                                 "knowledge.providerExceptions.sourceId",
@@ -138,6 +171,79 @@ public final class BestieTaskChoices implements BestieManagement.Port {
                 List.of()));
     }
 
+    BestieManagement.Row backgroundModels(final String revision, final String modelRef) {
+        return backgroundModels(revision, modelRef, null, Map.of());
+    }
+
+    private BestieManagement.Row backgroundModels(
+            final String revision, final String modelRef, final Map<?, ?> bestie, final Map<?, ?> policy) {
+        final var values = new ArrayList<String>();
+        final var warnings = new ArrayList<String>();
+        final var fields = new LinkedHashMap<String, Object>();
+        if (!modelRef.isEmpty()) {
+            final var match = MODEL_REF.matcher(modelRef);
+            final var providers = modelPreview != null && match.matches() ? modelPreview.providers() : null;
+            if (providers == null || !configuredProvider(providers, match.group(1))) {
+                warnings.add("Select an exact task model on a configured provider to preview its background calls.");
+            } else {
+                final var settings = new ChatSettings(match.group(1), match.group(2), null, null);
+                if (providers.resolvedIgnoreLlm(settings)) {
+                    values.add("Compaction: local, no model call");
+                } else {
+                    values.add("Compaction: " + modelRef + " (task model, when needed)");
+                    final var configured = providers.resolvedCompact(settings);
+                    if (configured != null && !configured.isBlank()) {
+                        final var exact = configured.startsWith("$")
+                                ? configured
+                                : "$" + providers.currentProviderId() + "/" + configured;
+                        final var compaction = MODEL_REF.matcher(exact);
+                        if (!compaction.matches() || !configuredProvider(providers, compaction.group(1))) {
+                            warnings.add(
+                                    "The configured compaction model is not an exact reference on a configured provider.");
+                        } else if (!match.group(1).equals(compaction.group(1))) {
+                            warnings.add(
+                                    "The configured compaction model uses a different provider and is not suggested for this task.");
+                        } else if (!modelRef.equals(exact)) {
+                            if ("FREE_REQUEST_COUNT"
+                                    .equals(section(policy.get("requestPolicy")).get("mode"))) {
+                                warnings.add(
+                                        "The execution policy pins a single model. Bestie uses the task model for compaction.");
+                            } else {
+                                fields.put("suggestedCompactionModelRef", exact);
+                                if (bestie != null) {
+                                    final var policyId =
+                                            section(bestie.get("knowledge")).get("defaultDataPolicy");
+                                    final var dataPolicy = policyId instanceof String id
+                                            ? section(section(bestie.get("dataPolicies"))
+                                                    .get(id))
+                                            : Map.of();
+                                    if (items(dataPolicy.get("allowedModelRefs"))
+                                            .noneMatch(exact::equals)) {
+                                        warnings.add(
+                                                "The separate compaction model is not authorized by the default data policy. "
+                                                        + "Bestie will use the task model until that route is allowed.");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                values.add("Session title: generated locally, no model call");
+                values.add("Session memory extraction: disabled for tasks");
+            }
+        }
+        fields.put("values", List.copyOf(values));
+        fields.put("warnings", List.copyOf(warnings));
+        return new BestieManagement.Row("backgroundModels", revision, "Background models", fields, List.of());
+    }
+
+    private static boolean configuredProvider(final ProviderManager providers, final String id) {
+        return providers.providers().stream()
+                .anyMatch(provider -> id.equals(provider.id())
+                        || ("default".equals(id)
+                                && (provider.id() == null || provider.id().isBlank())));
+    }
+
     private static List<String> tools(final Map<?, ?> policy, final List<Map<?, ?>> agents, final String agent) {
         final var policyTools = strings(items(policy.get("tools")), TOOL);
         if (agent.isEmpty()) {
@@ -152,7 +258,13 @@ public final class BestieTaskChoices implements BestieManagement.Port {
         return bounded(policyTools.filter(agentTools::contains));
     }
 
-    record KnowledgeChoices(List<String> entries, List<String> sources) {}
+    record KnowledgeChoices(Map<Kind, List<String>> entriesByKind, List<String> sources) {
+        static final KnowledgeChoices EMPTY = new KnowledgeChoices(Map.of(), List.of());
+
+        private List<String> ids(final Kind kind) {
+            return values(entriesByKind.getOrDefault(kind, List.of()).stream(), ID);
+        }
+    }
 
     @Override
     public CompletionStage<BestieManagement.Result> mutate(

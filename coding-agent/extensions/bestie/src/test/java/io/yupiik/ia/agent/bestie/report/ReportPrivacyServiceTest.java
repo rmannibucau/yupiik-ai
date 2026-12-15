@@ -632,10 +632,163 @@ class ReportPrivacyServiceTest {
             }
             f.records.commit("unknown-schema", f.records.revision(), kind, fence.entityId(), unknown);
             final var revision = f.records.revision();
+            final var callbacks = f.callbacks.get();
             assertThrows(BestieJournal.JournalException.class, () -> f.service.recover(1));
+            assertEquals(callbacks, f.callbacks.get());
             assertEquals(revision, f.records.revision());
             assertTrue(f.records.entries("report-purge-complete").isEmpty());
         }
+    }
+
+    @Test
+    void recoveryUsesFenceOrderAndLatestMetadataWithinTheLimit() throws Exception {
+        try (final var f = new Fixture()) {
+            final var first = f.purge();
+            assertEquals("pending", first.status());
+            final var firstFence = f.records.entries("run-privacy-fence").getFirst();
+            final var intent = f.support
+                    .mapper()
+                    .fromBytes(
+                            ReportPrivacyService.Intent.class,
+                            f.support.journal().readBlob(firstFence.digests().getFirst()));
+            final var second = claimDigest("second-intent");
+            f.records.commit(
+                    "other-fence", f.records.revision(), "run-privacy-fence", "other", Map.of("generation", 1));
+            f.records.commit(
+                    "second-fence",
+                    f.records.revision(),
+                    "run-privacy-fence",
+                    intent.runId(),
+                    new ReportPrivacyService.Intent(
+                            intent.version(),
+                            second,
+                            intent.ownerDigest(),
+                            intent.arguments(),
+                            intent.originalRevision(),
+                            intent.reportId(),
+                            intent.publication(),
+                            intent.dependentDigests(),
+                            intent.runId(),
+                            intent.generation(),
+                            intent.invocation(),
+                            intent.specification(),
+                            intent.transcripts()));
+            f.records.commit("bad-second-progress", f.records.revision(), "report-purge-progress", second, Map.of());
+            // A complete progress PUT without a completion receipt still needs recovery.
+            writeCompleteProgress(f, first.requestIdentity());
+            final var callbacks = f.callbacks.get();
+            assertThrows(IllegalArgumentException.class, () -> f.service.recover(0));
+            assertThrows(IllegalArgumentException.class, () -> f.service.recover(65));
+            assertEquals(
+                    List.of(first.requestIdentity()),
+                    f.service.recover(1).stream()
+                            .map(ReportPrivacyService.Progress::requestIdentity)
+                            .toList());
+            assertEquals(callbacks + 1, f.callbacks.get());
+
+            writeCompleteProgress(f, first.requestIdentity());
+            f.records.commit(
+                    "first-completion",
+                    f.records.revision(),
+                    "report-purge-complete",
+                    first.requestIdentity(),
+                    Map.of("scope", "fixture"));
+            // Latest PUT wins, and a pending progress PUT does not read its completion payload.
+            f.records.commit(
+                    "second-progress",
+                    f.records.revision(),
+                    "report-purge-progress",
+                    second,
+                    new ReportPrivacyService.Progress(second, f.report.reportId(), "pending", Map.of(), 0));
+            f.records.commit(
+                    "bad-second-completion", f.records.revision(), "report-purge-complete", second, List.of(1));
+            assertEquals(
+                    List.of(second),
+                    f.service.recover(1).stream()
+                            .map(ReportPrivacyService.Progress::requestIdentity)
+                            .toList());
+            assertEquals(callbacks + 2, f.callbacks.get());
+
+            f.records.commit(
+                    "first-pending-again",
+                    f.records.revision(),
+                    "report-purge-progress",
+                    first.requestIdentity(),
+                    first);
+            final var recovery = new ReportPrivacyService(
+                    f.support.journal(), f.support.mapper(), f.reports, f.inbox, f.transcripts, request -> {
+                        final var result = f.cancel(request);
+                        writeCompleteProgress(f, second);
+                        f.records.commit(
+                                "second-completion",
+                                f.records.revision(),
+                                "report-purge-complete",
+                                second,
+                                Map.of("scope", "fixture"));
+                        return result;
+                    });
+            assertEquals(
+                    List.of(first.requestIdentity()),
+                    recovery.recover(64).stream()
+                            .map(ReportPrivacyService.Progress::requestIdentity)
+                            .toList(),
+                    "Selection after a resume must see the callback's newer metadata");
+            assertEquals(callbacks + 3, f.callbacks.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"run-privacy-fence", "report-purge-progress", "report-purge-complete"})
+    void recoveryRejectsExcludedMetadataInsteadOfTreatingItAsMissing(final String kind) throws Exception {
+        try (final var f = new Fixture()) {
+            final var pending = f.purge();
+            assertEquals("pending", pending.status());
+            writeCompleteProgress(f, pending.requestIdentity());
+            f.records.commit(
+                    "completion",
+                    f.records.revision(),
+                    "report-purge-complete",
+                    pending.requestIdentity(),
+                    Map.of("scope", "fixture"));
+            final var entry = f.records.entries(kind).getLast();
+            f.support.journal().purge("exclude-metadata", f.records.revision(), Set.copyOf(entry.digests()));
+            final var callbacks = f.callbacks.get();
+            final var revision = f.records.revision();
+            final var failure = assertThrows(BestieJournal.JournalException.class, () -> f.service.recover(1));
+            assertEquals("revoked", failure.code());
+            assertEquals(callbacks, f.callbacks.get());
+            assertEquals(revision, f.records.revision());
+        }
+    }
+
+    @Test
+    void recoveryDoesNotReadUnselectedJournalBlobs() throws Exception {
+        try (final var f = new Fixture()) {
+            final var entry = f.records.commit("unrelated", f.records.revision(), "unrelated", "fixture", Map.of());
+            final var path =
+                    home.resolve("journal/blobs").resolve(entry.digests().getFirst());
+            final var original = Files.readAllBytes(path);
+            try {
+                Files.writeString(path, "corrupt");
+                final var revision = f.records.revision();
+                f.service.recover(1);
+                assertEquals(0, f.callbacks.get());
+                assertEquals(revision, f.records.revision());
+                assertThrows(BestieJournal.JournalException.class, f.support.journal()::verifyIntegrity);
+            } finally {
+                Files.write(path, original); // Fixture shutdown legitimately revalidates the journal.
+            }
+        }
+    }
+
+    private void writeCompleteProgress(final Fixture f, final String identity) {
+        final var revision = f.records.revision();
+        f.records.commit(
+                "fixture-progress-" + revision,
+                revision,
+                "report-purge-progress",
+                identity,
+                new ReportPrivacyService.Progress(identity, f.report.reportId(), "complete", Map.of(), revision + 1));
     }
 
     @Test

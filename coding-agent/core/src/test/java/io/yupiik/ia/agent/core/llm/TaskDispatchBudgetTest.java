@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.core.llm;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpServer;
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
@@ -17,6 +18,9 @@ import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
+import io.yupiik.ia.agent.core.session.InMemorySessionStore;
+import io.yupiik.ia.agent.core.session.SessionEntry;
+import io.yupiik.ia.agent.core.session.SessionTitleGenerator;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmStreamEvent;
@@ -24,6 +28,7 @@ import io.yupiik.llm.client.model.Usage;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -32,6 +37,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -48,7 +55,9 @@ class TaskDispatchBudgetTest {
     private ChatClient ordinary;
     private ChatClient task;
     private JsonMapper mapper;
+    private ProviderManager manager;
     private ProviderConfiguration provider;
+    private final List<ProviderRequestObservation> observations = new CopyOnWriteArrayList<>();
     private final List<String> events = new CopyOnWriteArrayList<>();
     private final List<Map<?, ?>> bodies = new CopyOnWriteArrayList<>();
     private final Budget budget = new Budget();
@@ -87,7 +96,7 @@ class TaskDispatchBudgetTest {
         });
         server.start();
         provider = provider("completions", "/chat/completions", "");
-        final var manager = new ProviderManager(configuration, mapper) {
+        manager = new ProviderManager(configuration, mapper) {
             @Override
             public ProviderConfiguration defaultProvider() {
                 return provider;
@@ -112,8 +121,49 @@ class TaskDispatchBudgetTest {
                 null,
                 List.of(),
                 null,
-                null);
+                new Emitter() {
+                    @Override
+                    public <T> void emit(final T event) {
+                        if (event instanceof ProviderRequestObservation observation) {
+                            observations.add(observation);
+                        }
+                    }
+                });
         task = ordinary.forTask(budget);
+    }
+
+    @Test
+    void taskSessionDoesNotDispatchItsConfiguredCodexTitleModel() throws Exception {
+        provider =
+                provider("codex", "/codex/responses", ",\"backgroundModelOverrides\":{\"title\":{\"name\":\"tiny\"}}");
+        final var settings = new ChatSettings("local", "test", null, null);
+        assertEquals("$local/tiny", manager.resolvedTitle(settings));
+        final var store = new InMemorySessionStore(Clock.systemUTC());
+        final var id = store.create();
+        store.append(id, SessionEntry.of(1, "user", "Fallback title", null, null));
+        try (final var client = ordinary.forTask(new Budget() {
+                    @Override
+                    public boolean sharedDialect() {
+                        return true;
+                    }
+
+                    @Override
+                    public String reserve(
+                            final ChatCompletionRequest request,
+                            final ProviderConfiguration route,
+                            final ApiFlavor flavor) {
+                        events.add("reserve " + flavor + " " + request.model());
+                        throw new IllegalStateException("Task route denied");
+                    }
+                });
+                final var executor = Executors.newSingleThreadExecutor();
+                final var generator = new SessionTitleGenerator(client, manager, store, executor, e -> fail())) {
+            generator.generate(id, "Fallback title", settings, Path.of(".").toAbsolutePath());
+            executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertEquals(List.of(), observations);
+            assertEquals(List.of(), events);
+            assertEquals("Fallback title", store.summary(id));
+        }
     }
 
     @Test
@@ -235,6 +285,37 @@ class TaskDispatchBudgetTest {
                             .getMessage());
         }
         assertEquals(List.of("reserve"), events);
+    }
+
+    @Test
+    void sharedTaskDistinguishesProviderRejectionWithoutPublishingItsBody() {
+        status = 403;
+        response = "private provider rejection";
+        final var records = new ArrayList<Object>();
+        final var request = request(null);
+        try (final var shared = ordinary.forTask(new Budget() {
+            @Override
+            public boolean sharedDialect() {
+                return true;
+            }
+        })) {
+            assertThrows(
+                    IOException.class,
+                    () -> ProviderObservations.call(
+                            records::add,
+                            request,
+                            "test",
+                            ProviderRequestObservation.Kind.MAIN,
+                            () -> false,
+                            observation -> shared.chat(
+                                    request, ProviderObservations.carrying(observation, null), () -> false)));
+        }
+        final var completed = (ProviderRequestObservation) records.getLast();
+        assertEquals(ProviderRequestObservation.Outcome.FAILED, completed.outcome());
+        assertEquals(ProviderRequestObservation.Failure.HTTP_AUTH, completed.failure());
+        assertEquals(1, completed.attempts());
+        assertFalse(completed.toString().contains(response));
+        assertEquals(List.of("reserve", "POST /chat/completions"), events);
     }
 
     @Test

@@ -32,6 +32,7 @@ public final class BestieCustomToolProxy implements EmbeddedTool, SandboxIntegra
             "INVALID_OUTPUT",
             "INVOCATION_FAILED",
             "EXIT_NONZERO",
+            "SNAP_CONFINEMENT",
             "REVOKED",
             "DUPLICATE",
             "BUDGET_EXHAUSTED");
@@ -116,6 +117,10 @@ public final class BestieCustomToolProxy implements EmbeddedTool, SandboxIntegra
                 switch (code) {
                     case "EXIT_NONZERO" ->
                         exit == null ? "process exited unsuccessfully" : "process exited with status " + exit;
+                    case "SNAP_CONFINEMENT" ->
+                        "process reported a possible Snap launcher confinement failure"
+                                + (exit == null ? "" : " (exit status " + exit + ")")
+                                + "; check executable compatibility with the controller service sandbox";
                     case "INPUT_LIMIT" -> "JSON input exceeds the invocation byte limit";
                     case "OUTPUT_LIMIT" -> "process output exceeds the invocation byte limit";
                     case "TIMEOUT" -> "process exceeded its execution deadline";

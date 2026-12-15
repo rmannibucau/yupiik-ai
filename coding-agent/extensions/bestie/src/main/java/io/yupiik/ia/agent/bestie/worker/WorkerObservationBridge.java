@@ -118,7 +118,8 @@ public class WorkerObservationBridge {
                 null,
                 event.occurredAt() == null ? 0 : event.occurredAt().toEpochMilli(),
                 event.measuredWaitNanos(),
-                event.firstOutputNanos()));
+                event.firstOutputNanos(),
+                event.failure()));
     }
 
     public void usage(@OnEvent final AgentEvent event) {
@@ -249,7 +250,8 @@ public class WorkerObservationBridge {
         private void send() {
             try (final var socket = SocketChannel.open(StandardProtocolFamily.UNIX)) {
                 channel = socket;
-                if (closing) {
+                // Scope close permits a bounded drain even if the sender has not yet started.
+                if (stopped) {
                     return;
                 }
                 ioDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);

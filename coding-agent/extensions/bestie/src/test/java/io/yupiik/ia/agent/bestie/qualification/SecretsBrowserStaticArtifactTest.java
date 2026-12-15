@@ -37,7 +37,7 @@ class SecretsBrowserStaticArtifactTest {
             <script>const otherFixture = 1;</script></body></html>
             """;
         try (final var output = new JarOutputStream(Files.newOutputStream(jar))) {
-            for (final var name : List.of("index.html", "viewer.html")) {
+            for (final var name : List.of("index.html")) {
                 Files.writeString(directory.resolve(name), html);
                 output.putNextEntry(new JarEntry("META-INF/bestie/ui/" + name));
                 output.write(html.getBytes(StandardCharsets.UTF_8));
@@ -55,7 +55,7 @@ class SecretsBrowserStaticArtifactTest {
                 "<svg xmlns:xlink='http://www.w3.org/1999/xlink'>"
                         + inline.replace("<script>", "<script xlink:href='https://unknown.invalid/script.js'>")
                         + "</svg>");
-        final var names = List.of("index.html", "viewer.html");
+        final var names = List.of("index.html");
         for (var member = 0; member < names.size(); member++) {
             for (var slot = 0; slot < unsafeSlots.size(); slot++) {
                 final var unsafe = directory.resolve("unsafe-" + member + "-" + slot + ".jar");

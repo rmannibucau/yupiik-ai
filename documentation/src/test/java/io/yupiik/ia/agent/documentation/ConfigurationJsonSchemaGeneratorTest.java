@@ -148,9 +148,19 @@ class ConfigurationJsonSchemaGeneratorTest {
                 """;
         final var errors = validator.validate(valid, InputFormat.JSON);
         assertTrue(errors.isEmpty(), errors::toString);
+        for (final var enabled : List.of("\"AUTO\"", "true", "false")) {
+            final var chatErrors = validator.validate("""
+                    {"bestie":{"management":{"chat":{"enabled":%s,"modelRef":"$local/team/Model:Tag"}}}}
+                    """.formatted(enabled), InputFormat.JSON);
+            assertTrue(chatErrors.isEmpty(), chatErrors::toString);
+        }
         for (final var invalid : List.of(
                 "{\"$schema\":true}",
                 "{\"bestie\":{\"$schema\":\"schema.json\"}}",
+                "{\"bestie\":{\"management\":{\"chat\":{\"enabled\":\"true\"}}}}",
+                "{\"bestie\":{\"management\":{\"chat\":{\"provider\":\"local\",\"model\":\"model\"}}}}",
+                "{\"bestie\":{\"management\":{\"chat\":{\"modelRef\":\"local/model\"}}}}",
+                "{\"bestie\":{\"management\":{\"chat\":{\"modelRef\":\"$local/\"}}}}",
                 "{\"bestie\":{\"foreground\":{\"allowCustomProjectDir\":\"true\"}}}",
                 "{\"bestie\":{\"projects\":{\"demo\":{\"foreground\":\"true\"}}}}",
                 "{\"bestie\":{\"learning\":{\"sources\":{\"foreground\":{\"path\":true}}}}}",

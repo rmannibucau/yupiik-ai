@@ -31,12 +31,15 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -58,10 +61,11 @@ class WorkerObservationBridgeTest {
         final var emitter = new TestBestieEmitter();
         final var original = Set.of(Logger.getLogger("").getHandlers());
         final var bridge = new WorkerObservationBridge();
-        try (final var server = new WorkerObservationServer(
-                directory.resolve("obs.sock"),
-                emitter,
-                auth -> "c".repeat(64).equals(auth.credential()) ? CORRELATION : null)) {
+        try (final var journal = new JournalCapture();
+                final var server = new WorkerObservationServer(
+                        directory.resolve("obs.sock"),
+                        emitter,
+                        auth -> "c".repeat(64).equals(auth.credential()) ? CORRELATION : null)) {
             assertEquals(0, server.dropped(), "New owner transport has no dropped observations");
             try (final var scope = bridge.attach(launch("c".repeat(64)))) {
                 assertNotNull(scope, "Attachment supplies the task-owned lifecycle scope");
@@ -98,7 +102,7 @@ class WorkerObservationBridgeTest {
                         "private-model-secret",
                         ProviderRequestObservation.Kind.AUXILIARY,
                         ProviderRequestObservation.Phase.COMPLETED,
-                        ProviderRequestObservation.Outcome.SUCCESS,
+                        ProviderRequestObservation.Outcome.FAILED,
                         1000,
                         2,
                         1,
@@ -106,7 +110,8 @@ class WorkerObservationBridgeTest {
                         new Usage(4, 2, 6),
                         Instant.now(),
                         100,
-                        500));
+                        500,
+                        ProviderRequestObservation.Failure.AUTH_REQUIRED));
                 final var capture = Arrays.stream(Logger.getLogger("").getHandlers())
                         .filter(handler -> !original.contains(handler))
                         .findFirst()
@@ -140,7 +145,7 @@ class WorkerObservationBridgeTest {
                         turn,
                         false,
                         TurnObservation.Phase.COMPLETED,
-                        TurnObservation.Outcome.SUCCESS,
+                        TurnObservation.Outcome.FAILED,
                         2000,
                         Instant.now()));
                 bridge.closed(new SessionEndedEvent(null, SESSION, "private-session-key"));
@@ -157,8 +162,37 @@ class WorkerObservationBridgeTest {
                         .map(WorkerObservations.Received.class::cast)
                         .allMatch(event -> event.correlation().equals(CORRELATION)));
                 assertTrue(emitter.events().stream().noneMatch(YcaEvent.class::isInstance));
+                final var providerFacts = emitter.events().stream()
+                        .filter(ProviderRequestObservation.class::isInstance)
+                        .map(ProviderRequestObservation.class::cast)
+                        .toList();
+                assertEquals(2, providerFacts.size());
+                assertNull(providerFacts.getFirst().failure());
+                assertEquals(
+                        ProviderRequestObservation.Failure.AUTH_REQUIRED,
+                        providerFacts.getLast().failure());
                 assertFalse(emitter.events().toString().contains("private-"));
                 assertFalse(emitter.events().toString().contains("/private/path"));
+                final var owner = " run=" + CORRELATION.runId() + " worker=" + CORRELATION.workerId() + " generation=3";
+                // Other servers in the same test JVM also publish to this logger.
+                final var ownerRecords = journal.records.stream()
+                        .filter(record -> record.getMessage().contains(owner))
+                        .toList();
+                assertEquals(
+                        Arrays.asList(
+                                "Bestie worker SESSION_OPENED" + owner,
+                                "Bestie worker PROVIDER_COMPLETED" + owner
+                                        + " kind=AUXILIARY outcome=FAILED attempts=2 waits=1 requestedWaitMs=5"
+                                        + " durationMs=0 failure=AUTH_REQUIRED",
+                                "Bestie worker WORKER_WARNING" + owner + " (metadata only)",
+                                "Bestie worker TURN_COMPLETED" + owner + " outcome=FAILED durationMs=0",
+                                "Bestie worker SESSION_CLOSED" + owner),
+                        ownerRecords.stream().map(LogRecord::getMessage).toList());
+                assertEquals(
+                        Arrays.asList(Level.INFO, Level.WARNING, Level.WARNING, Level.WARNING, Level.INFO),
+                        ownerRecords.stream().map(LogRecord::getLevel).toList());
+                assertTrue(ownerRecords.stream()
+                        .allMatch(record -> record.getThrown() == null && record.getParameters() == null));
             }
             assertEquals(
                     original, Set.of(Logger.getLogger("").getHandlers()), "Task closure detaches the capture handler");
@@ -227,10 +261,11 @@ class WorkerObservationBridgeTest {
     @Test
     void forgedAuthenticationMalformedFramesAndRateFloodAreIsolatedFromAnotherConnection() throws Exception {
         final var emitter = new TestBestieEmitter();
-        try (final var server = new WorkerObservationServer(
-                directory.resolve("obs.sock"),
-                emitter,
-                auth -> "c".repeat(64).equals(auth.credential()) ? CORRELATION : null)) {
+        try (final var journal = new JournalCapture();
+                final var server = new WorkerObservationServer(
+                        directory.resolve("obs.sock"),
+                        emitter,
+                        auth -> "c".repeat(64).equals(auth.credential()) ? CORRELATION : null)) {
             assertEquals(0, server.dropped(), "New owner transport has no dropped observations");
             try (final var channel = connect();
                     final var output = new DataOutputStream(Channels.newOutputStream(channel))) {
@@ -244,6 +279,16 @@ class WorkerObservationBridgeTest {
                 output.flush();
                 assertEof(channel);
             }
+            try (final var channel = connect();
+                    final var output = new DataOutputStream(Channels.newOutputStream(channel))) {
+                writeAuth(output, "c".repeat(64));
+                WorkerObservations.writeFrame(output, new byte[] {(byte) 255});
+                assertEof(channel);
+            }
+            try (final var scope = new WorkerObservationBridge().attach(launch("c".repeat(64)))) {
+                assertNotNull(scope);
+            }
+            await(() -> journal.count("SESSION_NOT_OBSERVED") == 1);
             try (final var channel = connect();
                     final var output = new DataOutputStream(Channels.newOutputStream(channel))) {
                 writeAuth(output, "c".repeat(64));
@@ -264,6 +309,26 @@ class WorkerObservationBridgeTest {
                         .anyMatch(event -> WorkerObservations.sessionId(CORRELATION, "sabcdef")
                                 .equals(event.sessionId())));
             }
+            assertEquals(1, journal.count("AUTH_REJECTED"), "Repeated bad handshakes are rate-limited");
+            assertEquals(1, journal.count("FRAME_REJECTED"));
+            assertEquals(1, journal.count("RATE_EXCEEDED"));
+            assertTrue(journal.messages().stream()
+                    .noneMatch(message -> message.contains("c".repeat(64))
+                            || message.contains("d".repeat(64))
+                            || message.contains(SESSION)
+                            || message.contains(directory.toString())));
+        }
+    }
+
+    @Test
+    void listenerStartupFailureDoesNotPrintTheSocketPathOrException() {
+        try (final var journal = new JournalCapture()) {
+            final var path = directory.resolve("private-missing-directory").resolve("obs.sock");
+            assertThrows(
+                    IOException.class, () -> new WorkerObservationServer(path, new TestBestieEmitter(), a -> null));
+            assertEquals(1, journal.count("LISTENER_UNAVAILABLE"));
+            assertFalse(journal.messages().getFirst().contains(path.toString()));
+            assertNull(journal.records.getFirst().getThrown());
         }
     }
 
@@ -298,6 +363,38 @@ class WorkerObservationBridgeTest {
         } finally {
             release.countDown();
             server.close();
+        }
+    }
+
+    private static final class JournalCapture extends Handler implements AutoCloseable {
+        private final Logger logger = Logger.getLogger(WorkerObservationJournal.class.getName());
+        private final CopyOnWriteArrayList<LogRecord> records = new CopyOnWriteArrayList<>();
+
+        private JournalCapture() {
+            logger.addHandler(this);
+        }
+
+        private List<String> messages() {
+            return records.stream().map(LogRecord::getMessage).toList();
+        }
+
+        private long count(final String code) {
+            return messages().stream()
+                    .filter(message -> message.startsWith("Bestie worker " + code))
+                    .count();
+        }
+
+        @Override
+        public void publish(final LogRecord record) {
+            records.add(record);
+        }
+
+        @Override
+        public void flush() {}
+
+        @Override
+        public void close() {
+            logger.removeHandler(this);
         }
     }
 

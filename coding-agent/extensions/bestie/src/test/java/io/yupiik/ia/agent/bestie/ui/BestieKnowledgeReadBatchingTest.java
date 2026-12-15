@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,7 +17,9 @@ import io.yupiik.ia.agent.bestie.bootstrap.BestieRememberAuthority;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeManagementService;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
+import io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
+import io.yupiik.ia.agent.bestie.knowledge.KnowledgePublicationTestSupport;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
@@ -33,6 +36,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -65,7 +70,7 @@ class BestieKnowledgeReadBatchingTest {
             assertEquals(9, view.rows().size());
             assertEquals(oneSource, syncs.get(), "Each poll must have constant fresh recovery boundaries");
             final var choices = page.taskChoices();
-            assertEquals(List.of(), choices.entries());
+            assertEquals(Map.of(), choices.entriesByKind());
             assertEquals(Set.of("a", "s1", "s2", "s3", "s4", "s5", "s6", "s7"), Set.copyOf(choices.sources()));
             assertEquals(
                     true,
@@ -84,6 +89,84 @@ class BestieKnowledgeReadBatchingTest {
                             .fields()
                             .get("revoked"));
         }
+    }
+
+    @Test
+    void taskChoicesUseOnlyActiveUnexpiredCanonicalIdsOfTheRequestedKind() throws Exception {
+        try (final var support = new ArtifactTestSupport(home);
+                final var configurations = new BestieConfigurationTestSupport()) {
+            support.clock().set(2000);
+            final var journal = new BestieJournal(home.resolve("observed"));
+            final var records = new KnowledgeRecords(journal, support.mapper());
+            final var page = page(support, configurations, journal);
+            final var bestieHome = home.resolve("bestie-home");
+            final var profile = new BestieProductProfile(
+                    home, home.resolve("base.json"), bestieHome, bestieHome.resolve("configuration.json"));
+            final var owner = new BestieManagement.Owner("owner");
+            final var skill =
+                    document("skill", BestieKnowledgeService.Kind.SKILL, BestieKnowledgeService.State.ACTIVE, 5000);
+            final var memory =
+                    document("memory", BestieKnowledgeService.Kind.MEMORY, BestieKnowledgeService.State.ACTIVE, 5000);
+            final var proposed = document(
+                    "proposed", BestieKnowledgeService.Kind.SKILL, BestieKnowledgeService.State.PROPOSED, 5000);
+            final var expired =
+                    document("expired", BestieKnowledgeService.Kind.MEMORY, BestieKnowledgeService.State.ACTIVE, 2000);
+            KnowledgePublicationTestSupport.publish(
+                    records,
+                    "choice-fixture",
+                    "choice-fixture",
+                    new BestieKnowledgeService.Publication("assessment", List.of(skill, memory, proposed, expired)),
+                    Set.of());
+            final var port = new BestieTaskChoices(owner, configurations.service(profile)::resolve, page);
+            final var before = journal.snapshot();
+
+            final var view = port.read(owner, "").toCompletableFuture().join();
+
+            assertEquals(
+                    Map.of(
+                            "knowledge.references.id",
+                                    Stream.of(skill.id(), memory.id()).sorted().toList(),
+                            "knowledge.references.skill", List.of(skill.id()),
+                            "knowledge.references.instruction", List.of(),
+                            "knowledge.references.memory", List.of(memory.id())),
+                    view.rows().stream()
+                            .filter(row -> row.id().startsWith("knowledge.references."))
+                            .collect(Collectors.toMap(
+                                    BestieManagement.Row::id,
+                                    row -> row.fields().get("values"))));
+            assertFalse(view.json().toString().contains("private canonical body"));
+            assertFalse(view.rows().stream()
+                    .anyMatch(row ->
+                            Set.of("integrations", "restrictions.integrations").contains(row.id())));
+            assertThrows(SecurityException.class, () -> port.read(new BestieManagement.Owner("other"), ""));
+            assertEquals(before, journal.snapshot());
+        }
+    }
+
+    private BestieKnowledgeService.Document document(
+            final String name,
+            final BestieKnowledgeService.Kind kind,
+            final BestieKnowledgeService.State state,
+            final long retainUntil) {
+        return new BestieKnowledgeService.Document(
+                KnowledgeCatalog.claimDigest(name),
+                kind,
+                "private canonical body",
+                "owner-global",
+                "testing",
+                new KnowledgePolicy(List.of(new KnowledgePolicy.Binding(
+                        "policy",
+                        "1",
+                        List.of(new KnowledgePolicy.Destination("provider", "account")),
+                        true,
+                        true,
+                        retainUntil))),
+                BestieKnowledgeService.Qualification.UNVERIFIED,
+                false,
+                state,
+                List.of(),
+                Map.of(),
+                "fixture");
     }
 
     @Test
@@ -118,7 +201,7 @@ class BestieKnowledgeReadBatchingTest {
     }
 
     @Test
-    void pollingStillValidatesUnselectedLiveContent() throws Exception {
+    void pollingDoesNotValidateUnselectedLiveContent() throws Exception {
         try (final var support = new ArtifactTestSupport(home);
                 final var configurations = new BestieConfigurationTestSupport()) {
             final var journal = new BestieJournal(home.resolve("observed"));
@@ -130,9 +213,10 @@ class BestieKnowledgeReadBatchingTest {
             assertEquals(1, read(page).rows().size());
             Files.writeString(
                     home.resolve("observed/blobs").resolve(other.digests().getFirst()), "corrupt");
+            assertEquals(1, read(page).rows().size());
             assertEquals(
                     "reconciliation-required",
-                    assertThrows(BestieJournal.JournalException.class, () -> read(page))
+                    assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity)
                             .code());
         }
     }

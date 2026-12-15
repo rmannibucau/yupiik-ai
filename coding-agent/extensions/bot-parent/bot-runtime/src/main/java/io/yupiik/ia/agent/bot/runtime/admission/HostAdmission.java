@@ -81,7 +81,8 @@ public final class HostAdmission {
             return Optional.of(new Lease(null, null));
         }
         noSymlinks(root);
-        final var owner = currentOwner();
+        // Shared admission is authorized by the configured group, not the controller's user name.
+        final var owner = configuration.trustedGroup().isBlank() ? currentOwner() : null;
         if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
             if (!configuration.trustedGroup().isBlank()) {
                 throw new IOException("Trusted group admission root must be pre-provisioned");
@@ -158,17 +159,40 @@ public final class HostAdmission {
         }
     }
 
-    private UserPrincipal currentOwner() throws IOException {
+    private Owner currentOwner() throws IOException {
+        if ("Linux".equals(System.getProperty("os.name"))) {
+            return new Owner(filesystemUid(Files.readAllLines(Path.of("/proc/self/status"))), null);
+        }
         final var user = ProcessHandle.current()
                 .info()
                 .user()
                 .orElseThrow(() -> new IOException("Cannot establish current OS user"));
-        return root.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(user);
+        return new Owner(
+                null, root.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(user));
     }
 
-    private void validate(final Path path, final boolean directory, final UserPrincipal owner) throws IOException {
+    static int filesystemUid(final Iterable<String> status) throws IOException {
+        for (final var line : status) {
+            if (line.startsWith("Uid:")) {
+                final var ids = line.substring(4).strip().split("\\s+");
+                // Linux reports real, effective, saved and filesystem UIDs, in that order.
+                if (ids.length == 4 && ids[3].matches("[0-9]{1,10}")) {
+                    final var uid = Long.parseLong(ids[3]);
+                    if (uid < 0xffff_ffffL) {
+                        return (int) uid;
+                    }
+                }
+                break;
+            }
+        }
+        throw new IOException("Cannot establish current filesystem UID");
+    }
+
+    private record Owner(Integer uid, UserPrincipal principal) {}
+
+    private void validate(final Path path, final boolean directory, final Owner owner) throws IOException {
         noSymlinks(path);
-        final var attributes = Files.readAttributes(path, "unix:mode,nlink", LinkOption.NOFOLLOW_LINKS);
+        final var attributes = Files.readAttributes(path, "unix:mode,nlink,uid,gid", LinkOption.NOFOLLOW_LINKS);
         final var mode = ((Number) attributes.get("mode")).intValue();
         if ((directory
                         ? !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
@@ -179,20 +203,28 @@ public final class HostAdmission {
                     "Admission paths must be private real directories/files without hard-link aliases: " + path);
         }
         if (configuration.trustedGroup().isBlank()) {
-            if (!Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).equals(owner) || (mode & 0070) != 0) {
+            final boolean owned = owner.uid() == null
+                    ? Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).equals(owner.principal())
+                    : owner.uid().equals(attributes.get("uid"));
+            if (!owned || (mode & 0070) != 0) {
                 throw new IOException("Admission paths must be private to the current OS user: " + path);
             }
         } else {
-            final var group = Files.readAttributes(path, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
-                    .group();
-            if (!group.getName().equals(configuration.trustedGroup()) || (directory && (mode & 02000) == 0)) {
+            final var group = configuration.trustedGroup();
+            final boolean matches = group.matches("[0-9]+")
+                    ? Integer.toUnsignedString((int) attributes.get("gid")).equals(group)
+                    : Files.readAttributes(path, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+                            .group()
+                            .getName()
+                            .equals(group);
+            if (!matches || (directory && (mode & 02000) == 0)) {
                 throw new IOException(
                         "Admission path must belong to the explicit trusted group (root must be setgid): " + path);
             }
         }
     }
 
-    private void createLock(final Path path, final UserPrincipal owner) throws IOException {
+    private void createLock(final Path path, final Owner owner) throws IOException {
         try {
             Files.createFile(path, permissions());
             Files.setPosixFilePermissions(

@@ -29,6 +29,7 @@ import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.PauseEvent;
+import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
 import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
@@ -272,13 +273,15 @@ public class AgentTurnExecutor implements AutoCloseable {
      * the frontends' context gauge flips to the figure the notice shows (instead of a stale
      * pre-compaction snapshot).
      */
-    private CompactionCoordinator.CompactionProgress compactionProgress(final int toolsTokens) {
+    private CompactionCoordinator.CompactionProgress compactionProgress(
+            final int toolsTokens, final TurnObservation.State observation) {
         return new CompactionCoordinator.CompactionProgress(
                 toolsTokens,
                 effective -> host.usageReporter.pushUsageContext(effective, host.requestModel(host.resolvedModel())),
                 host.subagentId,
                 host.subagentName,
-                host.sessionWorkdir);
+                host.sessionWorkdir,
+                observation == null ? null : observation.correlation());
     }
 
     private void applyToolDirective(
@@ -286,7 +289,8 @@ public class AgentTurnExecutor implements AutoCloseable {
             final List<Message> messages,
             final ContextView.Directive directive,
             final int toolsTokens,
-            final BooleanSupplier cancelled) {
+            final BooleanSupplier cancelled,
+            final TurnObservation.State observation) {
         final var beforeDirectiveContext = host.usageTracker.estimateContext(messages, toolsTokens);
         final var result = "prune".equals(directive.action())
                 ? host.contextManager.prune(messages)
@@ -298,7 +302,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                         directive.urgent(),
                         cancelled,
                         host.chatSettings,
-                        compactionProgress(toolsTokens));
+                        compactionProgress(toolsTokens, observation));
         if (!result.changed()) {
             host.emit(host.notice(
                     AgentEvent.Notice.Level.INFO,
@@ -345,6 +349,16 @@ public class AgentTurnExecutor implements AutoCloseable {
             final int toolsTokens,
             final ChatSettings settings,
             final BooleanSupplier cancelled) {
+        checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled, null);
+    }
+
+    private void checkRoundBudget(
+            final String sessionId,
+            final List<Message> messages,
+            final int toolsTokens,
+            final ChatSettings settings,
+            final BooleanSupplier cancelled,
+            final TurnObservation.State observation) {
         if (host.contextManager == null) {
             return;
         }
@@ -378,7 +392,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     false,
                     effectiveCancelled,
                     effectiveSettings,
-                    compactionProgress(toolsTokens));
+                    compactionProgress(toolsTokens, observation));
             if (compacted.changed()) {
                 messages.clear();
                 messages.addAll(compacted.messages());
@@ -496,12 +510,7 @@ public class AgentTurnExecutor implements AutoCloseable {
             final Supplier<String> queuedPrompt,
             final String explicitModel,
             final CanonicalKnowledgeAccess.Turn turn) {
-        return TurnObservation.run(
-                host.emitter,
-                sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId,
-                host.subagentId,
-                userMessage == null,
-                () -> doRunWithResources(
+        return runResult(
                         promptForBuilding,
                         userMessage,
                         agentName,
@@ -510,7 +519,36 @@ public class AgentTurnExecutor implements AutoCloseable {
                         cancelled,
                         queuedPrompt,
                         explicitModel,
-                        turn));
+                        turn)
+                .answer();
+    }
+
+    TurnObservation.Result runResult(
+            final String promptForBuilding,
+            final String userMessage,
+            final String agentName,
+            final String sessionId,
+            final List<Message> history,
+            final BooleanSupplier cancelled,
+            final Supplier<String> queuedPrompt,
+            final String explicitModel,
+            final CanonicalKnowledgeAccess.Turn turn) {
+        return TurnObservation.runResult(
+                host.emitter,
+                sessionId == null || sessionId.isBlank() ? host.sessionId : sessionId,
+                host.subagentId,
+                userMessage == null,
+                observation -> doRunWithResources(
+                        promptForBuilding,
+                        userMessage,
+                        agentName,
+                        sessionId,
+                        history,
+                        cancelled,
+                        queuedPrompt,
+                        explicitModel,
+                        turn,
+                        observation));
     }
 
     private String doRunWithResources(
@@ -522,7 +560,8 @@ public class AgentTurnExecutor implements AutoCloseable {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn) {
+            final CanonicalKnowledgeAccess.Turn turn,
+            final TurnObservation.State observation) {
         if (turn != null) {
             turn.check(host.systemPromptBuilder.knowledgeSelection(), sessionId);
         }
@@ -547,7 +586,8 @@ public class AgentTurnExecutor implements AutoCloseable {
                     cancelled,
                     queuedPrompt,
                     explicitModel,
-                    turn);
+                    turn,
+                    observation);
         } finally {
             try {
                 if (resources != null) {
@@ -571,7 +611,8 @@ public class AgentTurnExecutor implements AutoCloseable {
             final BooleanSupplier cancelled,
             final Supplier<String> queuedPrompt,
             final String explicitModel,
-            final CanonicalKnowledgeAccess.Turn turn) {
+            final CanonicalKnowledgeAccess.Turn turn,
+            final TurnObservation.State observation) {
         final var selectedKnowledge = host.systemPromptBuilder.knowledgeSelection();
         if (turn == null
                 && selectedKnowledge.canonicalRequired()
@@ -712,33 +753,44 @@ public class AgentTurnExecutor implements AutoCloseable {
                     useProfileModel,
                     runSettings,
                     runTuning,
-                    turn);
+                    turn,
+                    observation);
         } catch (final IOException e) {
-            if ("Cancelled".equals(e.getMessage())) {
+            if (cancelled.getAsBoolean() || "Cancelled".equals(e.getMessage())) {
                 // user interrupt surfaced through the stream/backoff paths: a normal end,
                 // not a failure - the transcript must not render it as an host.error
-                host.emit(new AgentEvent.TurnCancelled(
-                        host.currentSessionId, host.subagentId, host.subagentName, host.sessionWorkdir));
+                emitCancellation(sessionId, observation);
             } else {
-                host.emit(host.error(e.getMessage()));
+                observation.fail(TurnObservation.Failure.IO);
+                emitFailureAfterSubagents(sessionId, messages, turn, cancelled, observation, e.getMessage());
             }
             return null;
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             if (cancelled.getAsBoolean()) {
-                host.emit(new AgentEvent.TurnCancelled(
-                        host.currentSessionId, host.subagentId, host.subagentName, host.sessionWorkdir));
+                emitCancellation(sessionId, observation);
             } else {
-                host.emit(host.error("Interrupted"));
+                observation.fail(TurnObservation.Failure.INTERRUPTED);
+                deliveryBus.cancelAndAwait(sessionId);
+                emitObserved(observation, host.error("Interrupted"));
             }
             return null;
+        } catch (final TaskDispatchBudget.ReservationDenied e) {
+            observation.fail(TurnObservation.Failure.BUDGET_DENIED);
+            // A denied reservation can also revoke the worker lease. Cleanup must not
+            // turn that specific failure into a generic cancellation.
+            deliveryBus.cancelAndAwait(sessionId);
+            emitObserved(observation, host.error(e.getMessage()));
+            return null;
         } catch (final LlmProtocolException e) {
-            host.emit(host.error(e.getMessage()));
+            observation.fail(TurnObservation.Failure.PROVIDER_PROTOCOL);
+            emitFailureAfterSubagents(sessionId, messages, turn, cancelled, observation, e.getMessage());
             return null;
         } catch (final RuntimeException e) {
+            observation.failInternal(e);
             AgentLoop.LOGGER.log(SessionAwareLogRecord.of(
                     AgentLoop.LOGGER, host.currentSessionId, Level.SEVERE, "agent turn failed", e));
-            host.emit(host.error("unexpected failure: " + e));
+            emitFailureAfterSubagents(sessionId, messages, turn, cancelled, observation, "unexpected failure: " + e);
             return null;
         } finally {
             host.feedbackTiming.reset();
@@ -827,7 +879,8 @@ public class AgentTurnExecutor implements AutoCloseable {
             final boolean[] roundRefused,
             final Set<String> roundCoverage,
             final boolean[] roundMutatingBash,
-            final CanonicalKnowledgeAccess.Turn turn)
+            final CanonicalKnowledgeAccess.Turn turn,
+            final TurnObservation.State observation)
             throws InterruptedException {
         return host.toolCallCoordinator.execute(
                 calls,
@@ -852,7 +905,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                         roundMutatingBash,
                         turn),
                 host::awaitTool,
-                () -> checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled),
+                () -> checkRoundBudget(sessionId, messages, toolsTokens, settings, cancelled, observation),
                 () -> host.precisionDurationMarker.now(),
                 elapsedMs -> host.turnState.toolWallMs += elapsedMs,
                 () -> roundInformative[0]);
@@ -984,8 +1037,8 @@ public class AgentTurnExecutor implements AutoCloseable {
         final var deliveries = deliveryBus.drain(sessionId);
         for (final var delivery : deliveries) {
             var text = delivery.message();
-            if (delivery.result().budgetExhausted()) {
-                if (allowResume && deliveryBus.resume(sessionId, delivery)) {
+            if (delivery.result().budgetExhausted() && allowResume) {
+                if (deliveryBus.resume(sessionId, delivery)) {
                     text +=
                             "\nThe same child is continuing from retained progress. Wait for its next invocation outcome before finalizing.";
                 } else {
@@ -1038,24 +1091,69 @@ public class AgentTurnExecutor implements AutoCloseable {
             final CanonicalKnowledgeAccess.Turn turn,
             final BooleanSupplier cancelled,
             final boolean allowResume)
-            throws InterruptedException {
-        var changed = integrateSubagentDeliveries(sessionId, messages, turn, allowResume);
-        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        while (allowResume
-                && !cancelled.getAsBoolean()
-                && deliveryBus.hasActive(sessionId)
-                && System.nanoTime() < deadline) {
-            Thread.sleep(25);
-            changed |= integrateSubagentDeliveries(sessionId, messages, turn, true);
+            throws IOException, InterruptedException {
+        var waited = false;
+        var changed = false;
+        while (!cancelled.getAsBoolean()) {
+            final var version = deliveryBus.completionVersion();
+            // Check before draining so a completion between the two cannot be missed. Draining
+            // can re-admit a child when budget remains, so recheck active work afterwards too.
+            final var active = deliveryBus.hasActive(sessionId);
+            if (active && !waited) {
+                host.emit(host.status(AgentEvent.Status.WAITING_FOR_SUBAGENTS));
+                waited = true;
+            }
+            changed |= integrateSubagentDeliveries(sessionId, messages, turn, allowResume);
+            if (!active && !deliveryBus.hasActive(sessionId)) {
+                if (cancelled.getAsBoolean()) {
+                    break;
+                }
+                return changed || waited;
+            }
+            deliveryBus.awaitCompletion(version);
         }
-        changed |= integrateSubagentDeliveries(sessionId, messages, turn, allowResume && !cancelled.getAsBoolean());
-        if (deliveryBus.hasActive(sessionId)) {
-            messages.add(
-                    Message.user(
-                            "Delegated work is still running. Collect its outcome or continue independent work; do not finalize while it is unresolved."));
-            return true;
+        throw new IOException("Cancelled");
+    }
+
+    private void emitObserved(final TurnObservation.State observation, final AgentEvent event) {
+        if (observation != null) {
+            observation.observe(event);
         }
-        return changed;
+        host.emit(event);
+    }
+
+    private void emitCancellation(final String sessionId, final TurnObservation.State observation) {
+        deliveryBus.cancelAndAwait(sessionId);
+        emitObserved(
+                observation,
+                new AgentEvent.TurnCancelled(
+                        host.currentSessionId, host.subagentId, host.subagentName, host.sessionWorkdir));
+    }
+
+    private void emitFailureAfterSubagents(
+            final String sessionId,
+            final List<Message> messages,
+            final CanonicalKnowledgeAccess.Turn turn,
+            final BooleanSupplier cancelled,
+            final TurnObservation.State observation,
+            final String error) {
+        try {
+            awaitSubagentDeliveries(sessionId, messages, turn, cancelled, false);
+        } catch (final IOException stop) {
+            emitCancellation(sessionId, observation);
+            return;
+        } catch (final InterruptedException stop) {
+            Thread.currentThread().interrupt();
+            if (cancelled.getAsBoolean()) {
+                emitCancellation(sessionId, observation);
+                return;
+            }
+            deliveryBus.cancelAndAwait(sessionId);
+        } catch (final RuntimeException failure) {
+            // The transcript itself may be unavailable. Still stop the work before reporting failure.
+            deliveryBus.cancelAndAwait(sessionId);
+        }
+        emitObserved(observation, host.error(error));
     }
 
     String loop(
@@ -1069,7 +1167,16 @@ public class AgentTurnExecutor implements AutoCloseable {
             final ModelVariantConfiguration runTuning)
             throws IOException, InterruptedException {
         return loop(
-                sessionId, messages, prompt, cancelled, queuedPrompt, useProfileModel, runSettings, runTuning, null);
+                sessionId,
+                messages,
+                prompt,
+                cancelled,
+                queuedPrompt,
+                useProfileModel,
+                runSettings,
+                runTuning,
+                null,
+                null);
     }
 
     private String loop(
@@ -1081,7 +1188,8 @@ public class AgentTurnExecutor implements AutoCloseable {
             final boolean useProfileModel,
             final ChatSettings runSettings,
             final ModelVariantConfiguration runTuning,
-            final CanonicalKnowledgeAccess.Turn turn)
+            final CanonicalKnowledgeAccess.Turn turn,
+            final TurnObservation.State observation)
             throws IOException, InterruptedException {
         final var retryOnOverflow = host.configuration.llm().retryOnContextOverflow();
         // iteration window cap cascade: per-model behavior > per-provider tuning > global default;
@@ -1170,6 +1278,7 @@ public class AgentTurnExecutor implements AutoCloseable {
         // todo continuations remain, making large --todos-maxContinues values unreachable.
         windowLoop:
         while (!cancelled.getAsBoolean()) {
+            var delegationDrainedAtCap = false;
             // An unbounded window (maxIterations < 0) has no iteration budget: it runs until the turn
             // genuinely ends. A positive maxIterations bounds this window; every todo auto-continuation
             // starts a fresh window with a new maxIterations budget.
@@ -1202,7 +1311,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     final var directive = host.contextView.poll();
                     if (directive != null) {
                         toolDirectiveApplied = true;
-                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled);
+                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled, observation);
                     }
                 }
                 // zero-LLM DCP-style strategies (dedup, write superseding, host.error-input purge) run only at
@@ -1266,7 +1375,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                                 false,
                                 cancelled,
                                 runSettings,
-                                compactionProgress(toolsTokens));
+                                compactionProgress(toolsTokens, observation));
                     } else {
                         // speculative adoption first: a validated candidate avoids the synchronous
                         // stall; anything it cannot install falls back to the normal path below
@@ -1288,7 +1397,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                                         false,
                                         cancelled,
                                         runSettings,
-                                        compactionProgress(toolsTokens));
+                                        compactionProgress(toolsTokens, observation));
                     }
                     if (compacted.changed()) {
                         messages.clear();
@@ -1350,7 +1459,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                                 + "%)"));
                         // 1) one tighter forced pass (halved tail budget) - LLM-backed
                         final var recovery = host.contextManager.compactForRecovery(
-                                messages, cancelled, runSettings, compactionProgress(toolsTokens));
+                                messages, cancelled, runSettings, compactionProgress(toolsTokens, observation));
                         if (recovery.changed()) {
                             messages.clear();
                             messages.addAll(recovery.messages());
@@ -1523,81 +1632,80 @@ public class AgentTurnExecutor implements AutoCloseable {
                 try {
                     // Charge the main request once, including failures; internal stream retries share this charge.
                     iteration++;
-                    assistant = host.withContextCapture(
-                            sentPayload::set,
-                            () -> host.modelRoundProcessor.stream(
-                                    request,
-                                    usage,
-                                    cancelled,
-                                    host.pauseListener,
-                                    delta -> dispatch(delta, usage, finishReason, errorMessage),
-                                    new ModelRoundProcessor.Observer() {
-                                        @Override
-                                        public void begin() {
-                                            host.systemPromptBuilder
-                                                    .knowledgeSelection()
-                                                    .checkActive();
-                                            host.feedbackTiming.reset();
-                                            host.turnState.lastRequestProducedReasoning = false;
-                                            host.resetInlineSplitter();
-                                        }
+                    assistant = host.modelRoundProcessor.stream(
+                            request.withContext(new ChatCompletionRequest.Context(
+                                    observation == null ? null : observation.correlation(), sentPayload::set)),
+                            usage,
+                            cancelled,
+                            host.pauseListener,
+                            delta -> dispatch(delta, usage, finishReason, errorMessage),
+                            new ModelRoundProcessor.Observer() {
+                                @Override
+                                public void begin() {
+                                    host.systemPromptBuilder
+                                            .knowledgeSelection()
+                                            .checkActive();
+                                    host.feedbackTiming.reset();
+                                    host.turnState.lastRequestProducedReasoning = false;
+                                    host.resetInlineSplitter();
+                                }
 
-                                        @Override
-                                        public void resetText() {
-                                            usage[0] = io.yupiik.ia.agent.core.llm.Usage.EMPTY;
-                                            finishReason[0] = null;
-                                            errorMessage[0] = null;
-                                            host.feedbackTiming.reset();
-                                            host.turnState.lastRequestProducedReasoning = false;
-                                            // a retry is a fresh generation: rebuild the inline splitter (dropping the
-                                            // failed attempt's stale, possibly half-consumed carry) and drop the stale
-                                            // partial reasoning text + opaque blobs so nothing leaks into the persisted
-                                            // message's thinking / reasoningItems
-                                            host.resetInlineSplitter();
-                                            host.emit(textReset());
-                                        }
+                                @Override
+                                public void resetText() {
+                                    usage[0] = io.yupiik.ia.agent.core.llm.Usage.EMPTY;
+                                    finishReason[0] = null;
+                                    errorMessage[0] = null;
+                                    host.feedbackTiming.reset();
+                                    host.turnState.lastRequestProducedReasoning = false;
+                                    // a retry is a fresh generation: rebuild the inline splitter (dropping the
+                                    // failed attempt's stale, possibly half-consumed carry) and drop the stale
+                                    // partial reasoning text + opaque blobs so nothing leaks into the persisted
+                                    // message's thinking / reasoningItems
+                                    host.resetInlineSplitter();
+                                    host.emit(textReset());
+                                }
 
-                                        @Override
-                                        public void retrying(final String message, final Throwable cause) {
-                                            host.emit(host.notice(AgentEvent.Notice.Level.WARN, message, null, cause));
-                                        }
+                                @Override
+                                public void retrying(final String message, final Throwable cause) {
+                                    host.emit(host.notice(AgentEvent.Notice.Level.WARN, message, null, cause));
+                                }
 
-                                        @Override
-                                        public void malformedToolArguments() {
-                                            host.emit(
-                                                    host.notice(
-                                                            AgentEvent.Notice.Level.WARN,
-                                                            "Server rejected the request: malformed tool call arguments (parse_error.101). "
-                                                                    + "The arguments were kept as-is (repair failed or disabled); remove the "
-                                                                    + "corrupted call from the transcript or retry with the repair enabled."));
-                                        }
+                                @Override
+                                public void malformedToolArguments() {
+                                    host.emit(
+                                            host.notice(
+                                                    AgentEvent.Notice.Level.WARN,
+                                                    "Server rejected the request: malformed tool call arguments (parse_error.101). "
+                                                            + "The arguments were kept as-is (repair failed or disabled); remove the "
+                                                            + "corrupted call from the transcript or retry with the repair enabled."));
+                                }
 
-                                        @Override
-                                        public void toolCallPairingRejected() {
-                                            // Signalled by ModelRoundProcessor when it short-circuits a tool-pairing
-                                            // 400
-                                            // (instead of wasting the generic retry budget on the same broken history).
-                                            // The
-                                            // host.notice and the actual history repair are emitted/done by the
-                                            // catch(IOException)
-                                            // below, which runs on the rethrown 400 and stays the single emission
-                                            // point.
-                                        }
+                                @Override
+                                public void toolCallPairingRejected() {
+                                    // Signalled by ModelRoundProcessor when it short-circuits a tool-pairing
+                                    // 400
+                                    // (instead of wasting the generic retry budget on the same broken history).
+                                    // The
+                                    // host.notice and the actual history repair are emitted/done by the
+                                    // catch(IOException)
+                                    // below, which runs on the rethrown 400 and stays the single emission
+                                    // point.
+                                }
 
-                                        @Override
-                                        public void paused(final long millis) {
-                                            host.turnState.llmPausedMs += millis;
-                                        }
+                                @Override
+                                public void paused(final long millis) {
+                                    host.turnState.llmPausedMs += millis;
+                                }
 
-                                        @Override
-                                        public boolean claimToolOutputRepair() {
-                                            if (host.turnState.toolOutputRepairClaimed) {
-                                                return false;
-                                            }
-                                            host.turnState.toolOutputRepairClaimed = true;
-                                            return true;
-                                        }
-                                    }));
+                                @Override
+                                public boolean claimToolOutputRepair() {
+                                    if (host.turnState.toolOutputRepairClaimed) {
+                                        return false;
+                                    }
+                                    host.turnState.toolOutputRepairClaimed = true;
+                                    return true;
+                                }
+                            });
                     final var wallMs = (host.precisionDurationMarker.now() - llmStartNanos) / 1_000_000;
                     final var pausedMs = Math.max(0L, host.turnState.llmPausedMs - pausedBeforeMs);
                     requestActiveMs = Math.max(0L, wallMs - pausedMs);
@@ -1628,7 +1736,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     }
                     final var beforeOverflowContext = host.usageTracker.estimateContext(messages, toolsTokens);
                     final var compacted = host.contextManager.compactForOverflow(
-                            messages, cancelled, runSettings, compactionProgress(toolsTokens));
+                            messages, cancelled, runSettings, compactionProgress(toolsTokens, observation));
                     if (compacted.changed() && !compacted.messages().isEmpty()) {
                         messages.clear();
                         messages.addAll(compacted.messages());
@@ -1791,18 +1899,29 @@ public class AgentTurnExecutor implements AutoCloseable {
                         // the buffered thinking/answer: the other cancel exits (window budget, outer
                         // loop) host.emit TurnCancelled before returning, without it the transcript stays
                         // busy forever and the live thinking tail keeps animating after the interrupt
-                        host.emit(new AgentEvent.TurnCancelled(
-                                host.currentSessionId, host.subagentId, host.subagentName, host.sessionWorkdir));
-                        host.emitTurnMetrics(null, turnStartNanos);
+                        emitCancellation(sessionId, observation);
+                        host.emitTurnMetrics(null, turnStartNanos, observation);
                         return AgentLoop.str(assistant.content());
                     }
                     final var content = AgentLoop.str(assistant.content());
                     final var reason = finishReason[0];
-                    if (AgentLoop.isTruncation(reason)) {
-                        final var maxTruncationContinues =
-                                host.configuration.llm().truncationContinuesMax();
-                        if (host.configuration.llm().continueOnTruncation()
-                                && truncationContinues < maxTruncationContinues) {
+                    final var hasBudget = maxIterations < 0 || iteration < maxIterations;
+                    final var truncated = AgentLoop.isTruncation(reason);
+                    final var maxTruncationContinues = host.configuration.llm().truncationContinuesMax();
+                    final var maxEmptyRetries = host.configuration.llm().emptyCompletionRetriesMax();
+                    final var willRetry = truncated
+                            ? host.configuration.llm().continueOnTruncation()
+                                    && truncationContinues < maxTruncationContinues
+                            : content.isBlank() && emptyCompletionRetries < maxEmptyRetries;
+                    if (!willRetry && awaitSubagentDeliveries(sessionId, messages, turn, cancelled, hasBudget)) {
+                        if (!hasBudget) {
+                            delegationDrainedAtCap = true;
+                            break roundLoop;
+                        }
+                        continue roundLoop;
+                    }
+                    if (truncated) {
+                        if (willRetry) {
                             truncationContinues++;
                             host.emit(host.notice(
                                     AgentEvent.Notice.Level.WARN,
@@ -1838,13 +1957,13 @@ public class AgentTurnExecutor implements AutoCloseable {
                                                         + (truncationContinues == 1 ? "" : "s") + "."
                                                 : " Enable yca.llm.continueOnTruncation to auto-continue."),
                                 reason));
-                        host.emitTurnMetrics(content, turnStartNanos);
+                        host.emitTurnMetrics(content, turnStartNanos, observation);
                         return content;
                     }
                     if (content.isBlank()) {
                         final var cause = errorMessage[0] == null ? "" : "; provider error: " + errorMessage[0];
-                        final var maxRetries = host.configuration.llm().emptyCompletionRetriesMax();
-                        if (maxRetries > 0 && emptyCompletionRetries < maxRetries) {
+                        final var maxRetries = maxEmptyRetries;
+                        if (willRetry) {
                             emptyCompletionRetries++;
                             host.emit(host.notice(
                                     AgentEvent.Notice.Level.WARN,
@@ -1870,17 +1989,13 @@ public class AgentTurnExecutor implements AutoCloseable {
                                                 ? " (yca.llm.emptyCompletionRetriesMax is 0, no retry)"
                                                 : "; gave up after " + emptyCompletionRetries + " retries")
                                         + cause));
-                        host.emitTurnMetrics(content, turnStartNanos);
+                        host.emitTurnMetrics(content, turnStartNanos, observation);
                         return content;
                     }
                     // a real, non-truncated text reply is progress: empty-completion and truncation retries must
                     // not accumulate across productive rounds, only across consecutive stuck replies
                     emptyCompletionRetries = 0;
                     truncationContinues = 0;
-                    if (awaitSubagentDeliveries(
-                            sessionId, messages, turn, cancelled, maxIterations < 0 || iteration < maxIterations)) {
-                        continue roundLoop;
-                    }
                     if (host.tryTodoAutoContinue(messages, reason, toolsRanThisTurn, userInjected)) {
                         continue windowLoop;
                     }
@@ -1906,7 +2021,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     if (pending != null) {
                         host.emit(host.unfinishedTodosNotice(pending, reason));
                     }
-                    host.emitTurnMetrics(content, turnStartNanos);
+                    host.emitTurnMetrics(content, turnStartNanos, observation);
                     return content;
                 }
                 // an interrupt pressed while the model was generating must stop here: the flag is
@@ -1933,7 +2048,8 @@ public class AgentTurnExecutor implements AutoCloseable {
                         roundRefused,
                         roundCoverage,
                         roundMutatingBash,
-                        turn);
+                        turn,
+                        observation);
                 toolsRanThisTurn = true;
                 host.emitPhase(AgentEvent.Phase.TOOL_BATCH_COMPLETE);
                 // a doom-loop refusal is surfaced to the model as ONE strategy-change nudge (never as a
@@ -1963,9 +2079,14 @@ public class AgentTurnExecutor implements AutoCloseable {
                     } else {
                         host.noProgressRounds++;
                         if (host.noProgressRounds >= AgentLoop.NO_PROGRESS_ROUNDS_LIMIT) {
-                            host.emit(host.error("No progress: the model made " + AgentLoop.NO_PROGRESS_ROUNDS_LIMIT
-                                    + " consecutive tool calls returning the same results. Stopping the turn."));
-                            host.emitTurnMetrics(null, turnStartNanos);
+                            awaitSubagentDeliveries(sessionId, messages, turn, cancelled, false);
+                            observation.fail(TurnObservation.Failure.NO_PROGRESS);
+                            emitObserved(
+                                    observation,
+                                    host.error(
+                                            "No progress: the model made " + AgentLoop.NO_PROGRESS_ROUNDS_LIMIT
+                                                    + " consecutive tool calls returning the same results. Stopping the turn."));
+                            host.emitTurnMetrics(null, turnStartNanos, observation);
                             return null;
                         }
                     }
@@ -2000,14 +2121,18 @@ public class AgentTurnExecutor implements AutoCloseable {
                             continue roundLoop;
                         }
                         if (plateauStops && host.plateauRounds >= plateauCap) {
+                            awaitSubagentDeliveries(sessionId, messages, turn, cancelled, false);
+                            observation.fail(TurnObservation.Failure.EXPLORATION_PLATEAU);
                             persistStopNotice(
                                     sessionId,
                                     "Exploration plateau: the model made " + plateauCap
                                             + " consecutive read-only tool rounds re-covering only already-seen files/results.");
-                            host.emit(host.error("Exploration plateau: the model made " + plateauCap
-                                    + " consecutive read-only tool rounds re-covering only already-seen files/results."
-                                    + " Stopping the turn."));
-                            host.emitTurnMetrics(null, turnStartNanos);
+                            emitObserved(
+                                    observation,
+                                    host.error("Exploration plateau: the model made " + plateauCap
+                                            + " consecutive read-only tool rounds re-covering only already-seen files/results."
+                                            + " Stopping the turn."));
+                            host.emitTurnMetrics(null, turnStartNanos, observation);
                             return null;
                         }
                     }
@@ -2042,7 +2167,7 @@ public class AgentTurnExecutor implements AutoCloseable {
                     final var directive = host.contextView.poll();
                     if (directive != null) {
                         toolDirectiveApplied = true;
-                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled);
+                        applyToolDirective(sessionId, messages, directive, toolsTokens, cancelled, observation);
                     }
                 }
             }
@@ -2050,12 +2175,13 @@ public class AgentTurnExecutor implements AutoCloseable {
             // pending and auto-continuation is allowed, start a fresh window instead of stopping, so a
             // model that keeps calling tools is not capped by the per-window budget alone
             if (cancelled.getAsBoolean()) {
-                host.emit(new AgentEvent.TurnCancelled(
-                        host.currentSessionId, host.subagentId, host.subagentName, host.sessionWorkdir));
-                host.emitTurnMetrics(null, turnStartNanos);
+                emitCancellation(sessionId, observation);
+                host.emitTurnMetrics(null, turnStartNanos, observation);
                 return null;
             }
-            if (host.tryTodoAutoContinue(messages, "max_iterations", toolsRanThisTurn, userInjected)) {
+            if (!delegationDrainedAtCap
+                    && !awaitSubagentDeliveries(sessionId, messages, turn, cancelled, false)
+                    && host.tryTodoAutoContinue(messages, "max_iterations", toolsRanThisTurn, userInjected)) {
                 continue windowLoop;
             }
             // an unbounded window never exhausts its budget: reaching here means the loop was broken
@@ -2068,16 +2194,20 @@ public class AgentTurnExecutor implements AutoCloseable {
                                     + "): turn stopped; resume starts a fresh window."
                             : "Turn ended without an iteration cap; resume continues the remaining work.");
             host.turnState.iterationLimitReached = capReached;
-            host.emit(host.error(
-                    capReached
-                            ? "Maximum iterations reached (" + maxIterations + ")"
-                            : "Turn ended before completion"));
-            host.emitTurnMetrics(null, turnStartNanos);
+            if (capReached) {
+                observation.fail(TurnObservation.Failure.ITERATION_LIMIT);
+            }
+            emitObserved(
+                    observation,
+                    host.error(
+                            capReached
+                                    ? "Maximum iterations reached (" + maxIterations + ")"
+                                    : "Turn ended before completion"));
+            host.emitTurnMetrics(null, turnStartNanos, observation);
             return null;
         }
-        host.emit(new AgentEvent.TurnCancelled(
-                host.currentSessionId, host.subagentId, host.subagentName, host.sessionWorkdir));
-        host.emitTurnMetrics(null, turnStartNanos);
+        emitCancellation(sessionId, observation);
+        host.emitTurnMetrics(null, turnStartNanos, observation);
         return null;
     }
 

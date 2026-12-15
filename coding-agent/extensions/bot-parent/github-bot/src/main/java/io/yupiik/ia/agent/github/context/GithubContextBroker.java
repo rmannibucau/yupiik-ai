@@ -169,10 +169,7 @@ public final class GithubContextBroker implements AutoCloseable {
                         if (bytes >= 16L * 1024 * 1024) {
                             throw new IllegalArgumentException("Budget exhausted");
                         }
-                        response = new Response(
-                                true,
-                                fetch(json.fromString(Request.class, new String(request, StandardCharsets.UTF_8))),
-                                null);
+                        response = new Response(true, fetch(new String(request, StandardCharsets.UTF_8)), null);
                     } catch (final RuntimeException invalid) {
                         response = new Response(false, null, "Request unavailable or rejected");
                     }
@@ -210,7 +207,23 @@ public final class GithubContextBroker implements AutoCloseable {
         return Arrays.copyOf(buffer.array(), buffer.position());
     }
 
-    private Object fetch(final Request request) {
+    private Object fetch(final String payload) {
+        if (service != null
+                && json.fromString(Object.class, payload) instanceof Map<?, ?> args
+                && args.get("operation") instanceof String operation
+                && Set.of(
+                                "list_upstream_branches",
+                                "resolve_upstream",
+                                "refresh_upstream",
+                                "prepare_upstream",
+                                "operation_status",
+                                "cancel")
+                        .contains(operation)) {
+            @SuppressWarnings("unchecked")
+            final var scoped = (Map<String, Object>) args;
+            return service.call(scoped).get("body");
+        }
+        final var request = json.fromString(Request.class, payload);
         if (request == null) {
             throw new IllegalArgumentException("Invalid broker request");
         }

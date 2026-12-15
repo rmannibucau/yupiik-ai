@@ -15,10 +15,12 @@ import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.service.PrivateArtifacts;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
@@ -65,7 +67,9 @@ public final class ReportRunBudget implements ReportService.Budget {
                 invocation(run),
                 run.attempt(),
                 run.spec().taskRevision());
-        validate(context);
+        // Check the run and its generation from the same observation. Ledger, authority and
+        // subsequent publication checks are still fresh; no observation is cached across calls.
+        admitted(context, run);
         return context;
     }
 
@@ -88,28 +92,34 @@ public final class ReportRunBudget implements ReportService.Budget {
                 "Report exceeds the admitted task retention ceiling");
     }
 
+    @Override
+    public Map<String, Stylesheet> stylesheets(final ReportService.Context context) {
+        return admitted(context).spec().task().reports().stylesheets();
+    }
+
     private Run admitted(final ReportService.Context context) {
         final var run =
                 new CoordinatorRecords(journal, mapper).read().state().runs().get(context.runId());
-        require(run != null, "revoked", "Report run is unavailable");
-        require(enabled.getAsBoolean(), "revoked", "Report publication is disabled");
-        require(
+        return admitted(context, run);
+    }
+
+    private Run admitted(final ReportService.Context context, final Run run) {
+        ReportRevocation.require(run != null, ReportRevocation.Reason.RUN_UNAVAILABLE);
+        ReportRevocation.require(enabled.getAsBoolean(), ReportRevocation.Reason.REPORTS_DISABLED);
+        ReportRevocation.require(
                 run.spec().task() != null
                         && run.spec().task().reports() != null
                         && Boolean.TRUE.equals(run.spec().task().reports().enabled()),
-                "revoked",
-                "Admitted task does not enable reports");
-        require(
+                ReportRevocation.Reason.TASK_REPORTS_DISABLED);
+        ReportRevocation.require(
                 run.spec().taskId().equals(context.taskId())
                         && run.spec().taskRevision().equals(context.definitionRevision())
                         && invocation(run).equals(context.invocationId())
                         && Objects.equals(run.attempt(), context.attemptId()),
-                "revoked",
-                "Report attempt changed");
-        require(
+                ReportRevocation.Reason.ATTEMPT_MISMATCH);
+        ReportRevocation.require(
                 !run.cancelRequested() && run.claimsHeld() && run.status() == RunStatus.RUNNING,
-                "revoked",
-                "Report run is fenced");
+                ReportRevocation.Reason.RUN_FENCED);
         final var now = clock.instant();
         require(!now.isBefore(Instant.parse(run.spec().admittedAt())), "expired", "Report clock predates admission");
         require(

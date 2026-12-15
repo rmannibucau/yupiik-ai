@@ -21,18 +21,31 @@ import java.util.Map;
 public final class SandboxPolicyResolver {
     public SandboxConfiguration resolve(final SandboxConfiguration root, final TaskSandboxPolicy task) {
         final var layers = new ArrayList<SandboxPaths>();
-        layers.add(paths(root.filesystem(), task));
-        layers.add(paths(
-                new SandboxFilesystemConfiguration(
-                        List.of(
-                                task.workspace().toString(),
-                                task.taskDirectory().toString()),
-                        List.of(
-                                task.workspace().toString(),
-                                task.taskDirectory().toString()),
-                        List.of(),
-                        List.of()),
-                task));
+        if (task.privateTaskHome() != null) {
+            final var rootFs = root.filesystem();
+            // In owner-composed policies, workdir denotes the command workspace, not controller metadata.
+            layers.add(new SandboxPaths(
+                    withWorkspace(rootFs.allowRead(), task.workspace()),
+                    withWorkspace(rootFs.allowWrite(), task.workspace()),
+                    rootFs.denyRead(),
+                    rootFs.denyWrite(),
+                    task.workspace(),
+                    task.workspace(),
+                    task.scratch()));
+        } else {
+            layers.add(paths(root.filesystem(), task));
+            layers.add(paths(
+                    new SandboxFilesystemConfiguration(
+                            List.of(
+                                    task.workspace().toString(),
+                                    task.taskDirectory().toString()),
+                            List.of(
+                                    task.workspace().toString(),
+                                    task.taskDirectory().toString()),
+                            List.of(),
+                            List.of()),
+                    task));
+        }
         task.filesystem()
                 .forEach(fs -> layers.add(paths(
                         new SandboxFilesystemConfiguration(
@@ -43,6 +56,15 @@ public final class SandboxPolicyResolver {
                         task)));
         final var read = intersect(layers, "read");
         final var write = task.mode() == AgentMode.PLAN ? new ArrayList<String>() : intersect(layers, "write");
+        if (task.privateTaskHome() != null) {
+            for (final var roots : List.of(read, write)) {
+                for (final var rule : roots) {
+                    final var path = Path.of(rule);
+                    checkPrivateRoots(task, path);
+                    checkPrivateRoots(task, SandboxPaths.canonical(path));
+                }
+            }
+        }
         // Scratch is a trusted, freshly provisioned scope capability, not an inherited task grant.
         read.add(task.scratch().toString());
         write.add(task.scratch().toString());
@@ -81,6 +103,28 @@ public final class SandboxPolicyResolver {
                 // at Linux command launch. Never materialize values into a compiled/persistable config.
                 new SandboxEnvironmentConfiguration(List.of(), Map.of()),
                 new SandboxUnixConfiguration(List.of()));
+    }
+
+    private List<String> withWorkspace(final List<String> rules, final Path workspace) {
+        final var result = new ArrayList<String>();
+        result.add(workspace.toString());
+        if (rules != null) {
+            result.addAll(rules);
+        }
+        return result;
+    }
+
+    private void checkPrivateRoots(final TaskSandboxPolicy task, final Path path) {
+        if ((overlaps(path, task.privateTaskHome())
+                        && !path.startsWith(task.workspace())
+                        && !path.startsWith(task.scratch()))
+                || (overlaps(path, task.scratch().getParent()) && !path.startsWith(task.scratch()))) {
+            throw new IllegalArgumentException("Task filesystem grant overlaps private controller or scratch data");
+        }
+    }
+
+    private boolean overlaps(final Path left, final Path right) {
+        return left.startsWith(right) || right.startsWith(left);
     }
 
     public void requireNetworkSubset(final List<String> requested, final List<String> ceiling) {

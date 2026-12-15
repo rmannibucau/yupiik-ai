@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.yupiik.ai.mcp.client.McpOAuth.Credentials;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
@@ -30,6 +31,7 @@ import io.yupiik.ia.agent.core.configuration.BuiltinToolsConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.configuration.McpConfiguration;
+import io.yupiik.ia.agent.core.configuration.McpOAuthServerConfiguration;
 import io.yupiik.ia.agent.core.configuration.McpServerConfiguration;
 import io.yupiik.ia.agent.core.configuration.MetricsConfiguration;
 import io.yupiik.ia.agent.core.configuration.MetricsDisplayMode;
@@ -48,6 +50,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -62,6 +65,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -178,13 +182,25 @@ class McpManagerTest {
         }
     }
 
-    @Test
-    void startResetAndCall() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void startResetAndCall(final boolean keyHeaders) throws Exception {
         final var initializations = new AtomicInteger();
         server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/mcp", exchange -> {
+            final var headers = exchange.getRequestHeaders();
+            if (keyHeaders
+                    ? headers.containsKey("Authorization")
+                            || !"fixture-app".equals(headers.getFirst("x-api-key"))
+                            || !"test-user-key".equals(headers.getFirst("x-user-key"))
+                    : !"Bearer key".equals(headers.getFirst("Authorization"))) {
+                respond(exchange, 403, "{}", "application/json");
+                return;
+            }
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            if (body.contains("\"method\":\"initialize\"")) {
+            if (body.contains("\"method\":\"server/discover\"")) {
+                respond(exchange, 404, "{}", "application/json");
+            } else if (body.contains("\"method\":\"initialize\"")) {
                 initializations.incrementAndGet();
                 respond(
                         exchange,
@@ -223,7 +239,18 @@ class McpManagerTest {
         final var manager = new McpManager(
                 configuration(List.of(
                         new McpServerConfiguration(
-                                "test", null, List.of(), List.of(), null, url, "key", List.of(), true, List.of()),
+                                "test",
+                                null,
+                                List.of(),
+                                List.of(),
+                                null,
+                                url,
+                                keyHeaders ? null : "key",
+                                keyHeaders
+                                        ? List.of("x-api-key=" + "fixture-app", "x-user-key=test-user-key")
+                                        : List.of(),
+                                true,
+                                List.of()),
                         new McpServerConfiguration(
                                 "disabled",
                                 null,
@@ -276,7 +303,9 @@ class McpManagerTest {
         server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/mcp", exchange -> {
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            if (body.contains("\"method\":\"initialize\"")) {
+            if (body.contains("\"method\":\"server/discover\"")) {
+                respond(exchange, 404, "{}", "application/json");
+            } else if (body.contains("\"method\":\"initialize\"")) {
                 initializations.incrementAndGet();
                 respond(
                         exchange,
@@ -323,7 +352,9 @@ class McpManagerTest {
         server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/mcp", exchange -> {
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            if (body.contains("\"method\":\"initialize\"")) {
+            if (body.contains("\"method\":\"server/discover\"")) {
+                respond(exchange, 404, "{}", "application/json");
+            } else if (body.contains("\"method\":\"initialize\"")) {
                 try {
                     if (!initializeGate.await(5, TimeUnit.SECONDS)) {
                         respond(exchange, 500, "{}", "application/json");
@@ -558,7 +589,9 @@ class McpManagerTest {
         server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/mcp", exchange -> {
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            if (body.contains("\"method\":\"initialize\"")) {
+            if (body.contains("\"method\":\"server/discover\"")) {
+                respond(exchange, 404, "{}", "application/json");
+            } else if (body.contains("\"method\":\"initialize\"")) {
                 initializations.incrementAndGet();
                 try {
                     if (!initializeGate.await(5, TimeUnit.SECONDS)) {
@@ -600,14 +633,82 @@ class McpManagerTest {
         server.start();
     }
 
+    @Test
+    void configuredOAuthStartsOnlyWithLocalCredentialsAndLogoutDisconnects(@TempDir final Path home)
+            throws IOException {
+        Assumptions.assumeTrue(Files.getFileStore(home).supportsFileAttributeView("posix"));
+        final var calls = new AtomicInteger();
+        bootProbeServer(calls, new CountDownLatch(0));
+        final var url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        final var oauth = new McpOAuthServerConfiguration("trusted", url, "client", List.of(), true, List.of("probe"));
+        final var config = configuration(new McpConfiguration(true, List.of(), 5, List.of(oauth)), home.toString());
+        final var credentials = new McpOAuthFileStore(home, oauth, mapper);
+        try (final var manager = new McpManager(config, mapper, List.of(), null, null)) {
+            assertTrue(manager.tools().isEmpty());
+            assertEquals(0, calls.get());
+            assertEquals(
+                    McpManager.ServerState.LOGIN_REQUIRED,
+                    manager.serverStatuses().getFirst().state());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> manager.login(url, ignored -> {
+                        throw new AssertionError("must not open a browser for an unconfigured endpoint");
+                    }));
+
+            credentials.save(
+                    new Credentials(url, url, url, "client", "test-token", null, System.currentTimeMillis() + 120_000));
+            manager.reset("trusted");
+            assertEquals(1, calls.get());
+            assertEquals(
+                    List.of("trusted_probe"),
+                    manager.tools().stream().map(EmbeddedTool::name).toList());
+            assertTrue(manager.isReadOnly("trusted", "probe"));
+            assertTrue(manager.logout("trusted"));
+            manager.reset("trusted");
+            assertTrue(manager.tools().isEmpty());
+            assertEquals(1, calls.get());
+            assertEquals(
+                    McpManager.ServerState.LOGIN_REQUIRED,
+                    manager.serverStatuses().getFirst().state());
+        }
+    }
+
+    @Test
+    void publicRegistrationOnlyUsesCredentialsFromThePinnedIssuer(@TempDir final Path home) throws IOException {
+        Assumptions.assumeTrue(Files.getFileStore(home).supportsFileAttributeView("posix"));
+        final var calls = new AtomicInteger();
+        bootProbeServer(calls, new CountDownLatch(0));
+        final var url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        final var issuer = "https://auth.example.com";
+        final var oauth = new McpOAuthServerConfiguration(
+                "trusted", url, "client", List.of(), true, List.of(), null, List.of(), null, issuer, null);
+        final var config = configuration(new McpConfiguration(true, List.of(), 5, List.of(oauth)), home.toString());
+        final var store = new McpOAuthFileStore(home, oauth, mapper);
+        final var expires = System.currentTimeMillis() + 120_000;
+        try (final var manager = new McpManager(config, mapper, List.of(), null, null)) {
+            final var other = "https://other.example.com";
+            store.save(new Credentials(other, url, other + "/token", "client", "test-token", null, expires));
+            manager.reset("trusted");
+            assertEquals(0, calls.get());
+
+            store.save(new Credentials(issuer, url, issuer + "/token", "client", "test-token", null, expires));
+            manager.reset("trusted");
+            assertEquals(1, calls.get());
+        }
+    }
+
     private CodingAgentConfiguration configuration(final List<McpServerConfiguration> servers) {
         return configuration(servers, 10);
     }
 
     private CodingAgentConfiguration configuration(final List<McpServerConfiguration> servers, final int timeout) {
+        return configuration(new McpConfiguration(true, servers, timeout), baseline.storageHome());
+    }
+
+    private CodingAgentConfiguration configuration(final McpConfiguration mcp, final String storageHome) {
         final var base = baseline;
         return new CodingAgentConfiguration(
-                base.storageHome(),
+                storageHome,
                 base.home(),
                 base.workingDir(),
                 base.projectDir(),
@@ -622,7 +723,7 @@ class McpManagerTest {
                 base.optimize(),
                 base.permissions(),
                 base.sandbox(),
-                new McpConfiguration(true, servers, timeout),
+                mcp,
                 base.mavenRepositoryKnowledge(),
                 base.structuralCodeGraph(),
                 base.sessions(),

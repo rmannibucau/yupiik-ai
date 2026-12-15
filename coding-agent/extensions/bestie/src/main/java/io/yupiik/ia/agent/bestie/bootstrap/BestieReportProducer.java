@@ -13,6 +13,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
 import io.yupiik.ia.agent.bestie.report.ReportController;
+import io.yupiik.ia.agent.bestie.report.ReportRevocation;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
@@ -68,11 +69,20 @@ public class BestieReportProducer {
                 authority,
                 () -> {
                     final var resolved = configuration.resolve();
-                    return policy.revision().equals(resolved.snapshot().revision())
-                            && resolved.settings().reports() != null
-                            && Boolean.TRUE.equals(resolved.settings().reports().enabled());
+                    return reportEnabled(
+                            policy.revision(),
+                            resolved.snapshot().revision(),
+                            resolved.settings().reports() != null
+                                    && Boolean.TRUE.equals(
+                                            resolved.settings().reports().enabled()));
                 },
                 policy);
+    }
+
+    static boolean reportEnabled(final String pinned, final String live, final boolean enabled) {
+        ReportRevocation.require(pinned.equals(live), ReportRevocation.Reason.POLICY_REVISION_MISMATCH);
+        ReportRevocation.require(enabled, ReportRevocation.Reason.REPORTS_DISABLED);
+        return true;
     }
 
     @Bean

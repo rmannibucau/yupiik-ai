@@ -279,9 +279,7 @@ public final class BestieTuiEditor {
         final var modes = List.of("Structured fields (model-free)", "Advanced JSON import");
         return io.pick(
                         destination == BestieManagement.Page.SETTINGS
-                                ? form.title()
-                                        + ": author a COMPLETE replacement partial overlay; omitted overrides are"
-                                        + " reset. Never seed from redacted effective settings."
+                                ? form.title() + ": edit the saved partial overlay; omitted overrides are reset."
                                 : destination == BestieManagement.Page.TASKS
                                         ? form.title() + " - SAVE does not RUN"
                                         : form.title() + " - SAVE does not activate",
@@ -291,8 +289,14 @@ public final class BestieTuiEditor {
                         return completedFuture(Optional.empty());
                     }
                     if (mode.get().equals(modes.get(1))) {
-                        return io.readLine("Advanced JSON input (definition or complete overlay; Esc cancels): ")
-                                .thenApply(input -> input.map(text -> parse(mapper, text)));
+                        final var key = destination == BestieManagement.Page.SETTINGS ? "overlay" : "definition";
+                        final var current =
+                                "Saved draft: " + BestieTuiContribution.escape(mapper.toString(Map.of(key, existing)));
+                        return io.readLine("Advanced JSON input (definition or complete overlay; Esc cancels): "
+                                        + (existing.isEmpty() ? "" : current + "; blank keeps it: "))
+                                .thenApply(input -> input.map(text -> !existing.isEmpty() && text.isBlank()
+                                        ? Map.of(key, existing)
+                                        : parse(mapper, text)));
                     }
                     if (!mode.get().equals(modes.getFirst())) {
                         throw new IllegalArgumentException("Invalid editor selection");
@@ -304,9 +308,8 @@ public final class BestieTuiEditor {
                                 case SETTINGS -> SETTINGS;
                                 default -> throw new IllegalArgumentException("Not a definition/settings page");
                             };
-                    // Effective settings are redacted and are not the owner-authored partial overlay.
                     final var seed =
-                            destination == BestieManagement.Page.SETTINGS ? Map.<String, Object>of() : existing;
+                            destination == BestieManagement.Page.SETTINGS ? copy(existing.get("bestie")) : existing;
                     return editNode(io, page, schema, seed)
                             .thenApply(draft -> draft.map(value -> {
                                 final var data = object(value);
@@ -316,7 +319,11 @@ public final class BestieTuiEditor {
                                 if (destination == BestieManagement.Page.AUTOMATIONS) {
                                     return Map.<String, Object>of("definition", flattenAction(data));
                                 }
-                                return Map.<String, Object>of("overlay", Map.of("bestie", data));
+                                final var overlay = new LinkedHashMap<>(existing);
+                                if (!data.isEmpty() || overlay.containsKey("bestie")) {
+                                    overlay.put("bestie", data);
+                                }
+                                return Map.<String, Object>of("overlay", overlay);
                             }));
                 });
     }
@@ -516,8 +523,8 @@ public final class BestieTuiEditor {
                         path
                                 + (path.startsWith("configuration.")
                                         ? " changes (only set fields are updated; stored values stay hidden)."
-                                        : " fields (Esc discards entire draft). Redacted values must be re-entered or"
-                                                + " explicitly removed; no hidden value is copied."),
+                                        : " fields (Esc discards entire draft).")
+                                + fieldHelp(path),
                         options)
                 .thenCompose(selected -> {
                     if (selected.isEmpty()) {
@@ -525,7 +532,7 @@ public final class BestieTuiEditor {
                     }
                     final var index = options.indexOf(selected.get());
                     if (index == 0) {
-                        if (hasRedaction(draft)) {
+                        if (!path.startsWith("automations") && !path.startsWith("settings") && hasRedaction(draft)) {
                             return io.pick(
                                             "Draft still contains redacted values. Re-enter/remove them before review"
                                                     + " (Esc discards draft).",

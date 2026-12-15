@@ -20,7 +20,9 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.lang.reflect.ParameterizedType;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.BiPredicate;
 
@@ -31,6 +33,10 @@ public final class BestieConfigurationTestSupport implements AutoCloseable {
     private final BestieRuntimeConfiguration runtime;
 
     public BestieConfigurationTestSupport() {
+        this(Map.of());
+    }
+
+    public BestieConfigurationTestSupport(final Map<String, String> values) {
         container = ConfiguringContainer.of()
                 .register(new FusionModule() {
                     @Override
@@ -51,7 +57,9 @@ public final class BestieConfigurationTestSupport implements AutoCloseable {
                 })
                 .register(
                         new ProvidedInstanceBean<>(
-                                DefaultScoped.class, Configuration.class, () -> key -> Optional.empty()) {
+                                DefaultScoped.class,
+                                Configuration.class,
+                                () -> key -> Optional.ofNullable(values.get(key))) {
                             @Override
                             public int priority() {
                                 return 2000;
@@ -68,6 +76,12 @@ public final class BestieConfigurationTestSupport implements AutoCloseable {
         } catch (final RuntimeException | Error failure) {
             container.close();
             throw failure;
+        }
+    }
+
+    public ProviderManager providers() {
+        try (final var configuration = container.lookup(CodingAgentConfiguration.class)) {
+            return new ProviderManager(configuration.instance(), mapper.instance());
         }
     }
 

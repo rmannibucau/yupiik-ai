@@ -21,6 +21,7 @@ import io.yupiik.ia.agent.github.configuration.ContextConfiguration;
 import io.yupiik.ia.agent.github.configuration.WorkerOptions;
 import io.yupiik.ia.agent.github.execution.AttemptPreparation;
 import io.yupiik.ia.agent.github.model.TaskDocument;
+import io.yupiik.ia.agent.github.store.TaskStore;
 import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -55,6 +56,22 @@ public final class BrokerAttempt implements AutoCloseable {
             final Path attemptRoot,
             final Clock clock,
             final Duration lifetime)
+            throws IOException {
+        this(conf, source, github, json, task, home, attempt, attemptRoot, clock, lifetime, null);
+    }
+
+    public BrokerAttempt(
+            final ContextConfiguration conf,
+            final WorkerOptions.Source source,
+            final GitHubClient github,
+            final JsonMapper json,
+            final TaskDocument task,
+            final Path home,
+            final Path attempt,
+            final Path attemptRoot,
+            final Clock clock,
+            final Duration lifetime,
+            final TaskStore store)
             throws IOException {
         if (conf.advertised().isBlank()) {
             throw new IllegalArgumentException(
@@ -123,7 +140,8 @@ public final class BrokerAttempt implements AutoCloseable {
                     new ContextBudget(conf.maxRequests(), conf.maxResponseBytes()),
                     conf,
                     source,
-                    git);
+                    git,
+                    store);
             service = owned;
             http = new ContextHttpServer(conf, service, json);
         } catch (final RuntimeException failure) {

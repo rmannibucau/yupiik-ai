@@ -38,6 +38,55 @@ class FeedbackTranscriptTest {
     private static Path eventWorkdir;
 
     @Test
+    void unfinishedTodosNoticeDoesNotRepeatTheTimedAnswer() {
+        final var answer = "The streamed answer is complete.";
+        final var warning = "Turn ended with unfinished todos";
+        for (final var finalContent : List.of(answer, "The streamed answer")) {
+            final var transcript = transcript();
+            transcript.startUserTurn("hi");
+            feedback(transcript, "text", 1000);
+            transcript.onEvent(new AgentEvent.TextDelta(answer, "s", eventWorkdir));
+            transcript.onEvent(AgentEvent.Notice.warn(warning, "s", eventWorkdir));
+            transcript.onEvent(new AgentEvent.TurnDone(finalContent, "s", eventWorkdir));
+
+            final var md = transcript.markdown("", "");
+            assertEquals(1, FIRST_ASSISTANT_HEADER.split(md, -1).length - 1, md);
+            assertEquals(1, md.split(Pattern.quote(answer), -1).length - 1, md);
+            assertEquals(1, md.split(warning, -1).length - 1, md);
+            assertTrue(md.endsWith("**[1000] Assistant**\n\n" + answer + "\n\n> ⚠ warning: " + warning), md);
+        }
+    }
+
+    @Test
+    void finalContentAfterNoticeAddsOnlyTheUnstreamedSuffix() {
+        final var transcript = transcript();
+        transcript.startUserTurn("hi");
+        feedback(transcript, "text", 1000);
+        transcript.onEvent(new AgentEvent.TextDelta("Streamed first paragraph.", "s", eventWorkdir));
+        transcript.onEvent(AgentEvent.Notice.warn("careful", "s", eventWorkdir));
+        transcript.onEvent(new AgentEvent.TurnDone("Streamed first paragraph.\n\nFinal paragraph.", "s", eventWorkdir));
+
+        final var md = transcript.markdown("", "");
+        assertEquals(1, md.split("Streamed first paragraph", -1).length - 1, md);
+        assertEquals(1, md.split("Final paragraph", -1).length - 1, md);
+        assertTrue(md.indexOf("careful") < md.indexOf("Final paragraph"), md);
+    }
+
+    @Test
+    void identicalFinalTextInASeparateToolRoundIsNotSuppressed() {
+        final var transcript = transcript();
+        transcript.startUserTurn("hi");
+        feedback(transcript, "text", 1000);
+        transcript.onEvent(new AgentEvent.TextDelta("same answer", "s", eventWorkdir));
+        transcript.onEvent(AgentEvent.Notice.warn("careful", "s", eventWorkdir));
+        transcript.onEvent(new AgentEvent.ToolStarted("read", "{}", "s", eventWorkdir));
+        transcript.onEvent(new AgentEvent.TurnDone("same answer", "s", eventWorkdir));
+
+        final var md = transcript.markdown("", "");
+        assertEquals(2, md.split("same answer", -1).length - 1, md);
+    }
+
+    @Test
     void reasoningSwitchesKeepExactFlushedBytesAndFinalDoesNotRepeatTheResponse() {
         final var text = "Continuing the host lifecycle wiring (mid-flight). Add the HopServer import:";
         for (final var finalContent : List.of(text, text.substring(38))) {

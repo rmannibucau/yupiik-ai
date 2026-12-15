@@ -335,7 +335,9 @@ class BestieTuiEditorTest {
     @ValueSource(strings = {"tasks", "automations"})
     void editsAndRemovesExactManualOrScheduledDefinitionWithoutDispatch(final String page) throws Exception {
         try (final var fixture = new Fixture(home)) {
-            final var definition = page.equals("tasks") ? "{\"name\":\"before\",\"prompt\":\"retain\"}" : """
+            final var prompt = "First line\nSecond line";
+            final var definition =
+                    page.equals("tasks") ? "{\"name\":\"before\",\"prompt\":\"First line\\nSecond line\"}" : """
                 {"enabled":false,"trigger":{"type":"interval","anchor":"2030-01-01T00:00:00Z","interval":"PT1H"},
                  "action":{"type":"reminder","text":"retain"}}
                 """;
@@ -346,22 +348,30 @@ class BestieTuiEditorTest {
                     (page.equals("tasks") ? "Edit task" : "Edit automation") + " exact [changes/deletes data]",
                     STRUCTURED);
             if (page.equals("tasks")) {
-                edit.field("name", "after").field("prompt", "retain").add(DONE, "Close");
+                edit.field("name", "after").add(DONE, "Close");
             } else {
-                edit.field("enabled", "true")
-                        .add("Field trigger", SET, "interval")
-                        .add("Field anchor", SET, "Enter value manually", "2030-01-01T00:00:00Z")
-                        .field("interval", "PT2H")
-                        .add(DONE, "Field action", SET, "reminder")
-                        .field("text", "retain")
-                        .add(DONE, DONE);
+                edit.field("enabled", "true").add(DONE);
             }
-            final var edited = fixture.open(page, edit);
+            final var edited = fixture.open(page, edit, true);
             edit.confirm.complete(true);
             assertInstanceOf(ShellOutcome.Status.class, edited.join());
             assertEquals(
                     page.equals("tasks") ? "after" : true,
                     fixture.definition(page, "exact").get(page.equals("tasks") ? "name" : "enabled"));
+            if (page.equals("tasks")) {
+                assertEquals(
+                        prompt,
+                        object(fixture.commands.getFirst().input().get("definition"))
+                                .get("prompt"));
+                assertEquals(prompt, fixture.definition(page, "exact").get("prompt"));
+            } else {
+                assertEquals(
+                        Map.of("type", "reminder", "text", "retain"),
+                        fixture.definition(page, "exact").get("action"));
+                assertEquals(
+                        "PT1H",
+                        object(fixture.definition(page, "exact").get("trigger")).get("interval"));
+            }
             final var remove = new Script("Delete exact [changes/deletes data]");
             final var deleted = fixture.open(page, remove);
             assertTrue(fixture.pane.contains("DELETE hides this exact definition"));
@@ -452,32 +462,35 @@ class BestieTuiEditorTest {
     }
 
     @Test
-    void typedSettingsNeverCopyRedactedEffectiveValuesAndShowCompleteOverlayReplacement() throws Exception {
+    void typedSettingsKeepSavedOverlayValuesWithoutRevealingSecrets() throws Exception {
         try (final var fixture = new Fixture(home)) {
-            fixture.config.importOverlay(
-                    fixture.config.resolve().snapshot().revision(), "{\"provider\":{\"apiKey\":\"owner-secret\"}}");
+            fixture.config.importOverlay(fixture.config.resolve().snapshot().revision(), """
+                    {"provider":{"apiKey":"owner-secret"},"bestie":{"monitoring":{"refreshInterval":"PT7S"}}}
+                    """);
             final var script =
-                    new Script("Replace settings override [changes/deletes data]", STRUCTURED, "Field monitoring", SET);
-            script.field("refreshInterval", "PT4S").add(DONE, "Field reports", SET);
+                    new Script("Replace settings override [changes/deletes data]", STRUCTURED, "Field reports", SET);
             script.field("enabled", "false").field("maxReportBytes", "4096").add(DONE, DONE);
-            final var outcome = fixture.open("settings", script);
+            final var outcome = fixture.open("settings", script, true);
             assertTrue(fixture.pane.contains("COMPLETE partial overlay"));
             assertFalse(fixture.pane.contains("owner-secret"));
-            assertFalse(fixture.pane.contains("redacted&#62;"));
             script.confirm.complete(true);
             assertInstanceOf(ShellOutcome.Status.class, outcome.join());
             assertEquals(
                     servicesJson(
                             fixture,
                             Map.of(
+                                    "provider",
+                                    Map.of("apiKey", "<redacted>"),
                                     "bestie",
                                     Map.of(
                                             "monitoring",
-                                            Map.of("refreshInterval", "PT4S"),
+                                            Map.of("refreshInterval", "PT7S"),
                                             "reports",
                                             Map.of("enabled", false, "maxReportBytes", 4096L)))),
                     object(fixture.commands.getFirst().input().get("overlay")));
-            assertFalse(fixture.config.resolve().overlay().containsKey("provider"));
+            assertEquals(
+                    Map.of("apiKey", "owner-secret"),
+                    fixture.config.resolve().overlay().get("provider"));
             script.exhausted();
         }
     }
@@ -678,7 +691,17 @@ class BestieTuiEditorTest {
                     .add(DONE, "Field action", SET, "agent-task", "Field inline", SET)
                     .field("prompt", "literal prompt")
                     .field("mode", "PLAN")
-                    .add("Field skills", SET, "Add item", SET, "review", DONE, DONE, DONE, DONE);
+                    .add(
+                            "Field skills",
+                            SET,
+                            "Add item",
+                            SET,
+                            "Enter exact reference manually",
+                            "review",
+                            DONE,
+                            DONE,
+                            DONE,
+                            DONE);
             final var result = fixture.open("automations", script);
             script.confirm.complete(true);
             assertInstanceOf(ShellOutcome.Status.class, result.join());

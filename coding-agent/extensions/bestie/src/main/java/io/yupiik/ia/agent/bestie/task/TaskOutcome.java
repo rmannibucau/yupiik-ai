@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.task;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.ia.agent.core.agent.TurnFailureExcerpt;
 import java.util.List;
 import java.util.Objects;
 
@@ -19,9 +20,38 @@ public record TaskOutcome(
         List<Evidence> evidence,
         String checkpoint,
         String reason,
-        String nextEvaluation) {
+        String nextEvaluation,
+        TaskFailure failure,
+        List<String> failureExcerpt) {
+    public TaskOutcome(
+            final Status status,
+            final String summary,
+            final List<String> artifacts,
+            final List<Evidence> evidence,
+            final String checkpoint,
+            final String reason,
+            final String nextEvaluation,
+            final TaskFailure failure) {
+        this(status, summary, artifacts, evidence, checkpoint, reason, nextEvaluation, failure, null);
+    }
+
+    public TaskOutcome(
+            final Status status,
+            final String summary,
+            final List<String> artifacts,
+            final List<Evidence> evidence,
+            final String checkpoint,
+            final String reason,
+            final String nextEvaluation) {
+        this(status, summary, artifacts, evidence, checkpoint, reason, nextEvaluation, null);
+    }
+
     public TaskOutcome {
         Objects.requireNonNull(status, "status");
+        if (failure != null && status != Status.FAILED) {
+            throw new IllegalArgumentException("A failure classification requires a failed outcome");
+        }
+        failureExcerpt = failure == TaskFailure.TURN_INTERNAL ? TurnFailureExcerpt.validated(failureExcerpt) : null;
         artifacts = artifacts == null ? null : List.copyOf(artifacts);
         evidence = evidence == null ? null : List.copyOf(evidence);
     }

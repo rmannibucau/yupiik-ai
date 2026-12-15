@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.runtime;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.ia.agent.bestie.configuration.TaskSandboxFilesystem;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
@@ -40,8 +41,106 @@ public record WorkerSessionPin(
         List<SandboxCredentialGrant> credentials,
         WorkerRequestPolicy requestPolicy,
         boolean costBudgetDisabled,
-        TaskDefinition.Enrichment enrichment) {
+        TaskDefinition.Enrichment enrichment,
+        String compactionModel,
+        TaskSandboxFilesystem sandboxFilesystem) {
     public static final String KEY = "bestie.worker-session.v1";
+
+    public WorkerSessionPin(
+            final String providerId,
+            final String model,
+            final String endpoint,
+            final String providerDigest,
+            final String configurationDigest,
+            final String systemPrompt,
+            final String agentPrompt,
+            final String taskDirectory,
+            final String workspace,
+            final SandboxConfiguration sandbox,
+            final List<SandboxFilesystemConfiguration> filesystem,
+            final List<String> domains,
+            final List<String> tools,
+            final long inputUpperBound,
+            final int outputUpperBound,
+            final boolean repositoryControl,
+            final List<SandboxCredentialGrant> credentials,
+            final WorkerRequestPolicy requestPolicy,
+            final boolean costBudgetDisabled,
+            final TaskDefinition.Enrichment enrichment,
+            final String compactionModel) {
+        this(
+                providerId,
+                model,
+                endpoint,
+                providerDigest,
+                configurationDigest,
+                systemPrompt,
+                agentPrompt,
+                taskDirectory,
+                workspace,
+                sandbox,
+                filesystem,
+                domains,
+                tools,
+                inputUpperBound,
+                outputUpperBound,
+                repositoryControl,
+                credentials,
+                requestPolicy,
+                costBudgetDisabled,
+                enrichment,
+                compactionModel,
+                null);
+    }
+
+    public SandboxConfiguration effectiveSandbox() {
+        return sandboxFilesystem == null ? sandbox : sandboxFilesystem.apply(sandbox);
+    }
+
+    public WorkerSessionPin(
+            final String providerId,
+            final String model,
+            final String endpoint,
+            final String providerDigest,
+            final String configurationDigest,
+            final String systemPrompt,
+            final String agentPrompt,
+            final String taskDirectory,
+            final String workspace,
+            final SandboxConfiguration sandbox,
+            final List<SandboxFilesystemConfiguration> filesystem,
+            final List<String> domains,
+            final List<String> tools,
+            final long inputUpperBound,
+            final int outputUpperBound,
+            final boolean repositoryControl,
+            final List<SandboxCredentialGrant> credentials,
+            final WorkerRequestPolicy requestPolicy,
+            final boolean costBudgetDisabled,
+            final TaskDefinition.Enrichment enrichment) {
+        this(
+                providerId,
+                model,
+                endpoint,
+                providerDigest,
+                configurationDigest,
+                systemPrompt,
+                agentPrompt,
+                taskDirectory,
+                workspace,
+                sandbox,
+                filesystem,
+                domains,
+                tools,
+                inputUpperBound,
+                outputUpperBound,
+                repositoryControl,
+                credentials,
+                requestPolicy,
+                costBudgetDisabled,
+                enrichment,
+                null);
+    }
 
     public WorkerSessionPin(
             final String providerId,

@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -42,6 +43,48 @@ class ReadFileToolTest {
         assertTrue(result.output().contains("     1\tone"), result.output());
         assertTrue(result.output().contains("     3\tthree"), result.output());
         assertFalse(result.output().contains("more lines below"), result.output());
+    }
+
+    @Test
+    void detectsUnicodeBomsAndPreservesLineNumbers(@TempDir final Path root) throws IOException {
+        final var file = root.resolve("bom.txt");
+        final var tool = new ReadFileTool();
+        final var context = ToolContext.empty(root, new DisabledSandbox(root));
+        for (final var name : new String[] {"UTF-8", "UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE"}) {
+            Files.writeString(file, "\ufeffdéjà\r\nsecond", Charset.forName(name));
+            final var detected = tool.execute(Map.of("path", file.toString()), context);
+            assertTrue(detected.success(), name + ": " + detected.output());
+            assertEquals("     1\tdéjà\n     2\tsecond\n", detected.output(), name);
+        }
+    }
+
+    @Test
+    void supportsExplicitCharsetAndRejectsUnsupportedCharset(@TempDir final Path root) throws IOException {
+        final var file = root.resolve("legacy.txt");
+        Files.writeString(file, "prix 10 €", Charset.forName("windows-1252"));
+        final var tool = new ReadFileTool();
+        final var context = ToolContext.empty(root, new DisabledSandbox(root));
+        final var undecodable = tool.execute(Map.of("path", file.toString()), context);
+        assertFalse(undecodable.success(), undecodable.output());
+        assertTrue(undecodable.output().contains("`charset`"), undecodable.output());
+        final var decoded = tool.execute(Map.of("path", file.toString(), "charset", "windows-1252"), context);
+        assertTrue(decoded.success(), decoded.output());
+        assertEquals("     1\tprix 10 €\n", decoded.output());
+        final var invalid = tool.execute(Map.of("path", file.toString(), "charset", "not-a-charset"), context);
+        assertFalse(invalid.success(), invalid.output());
+        assertTrue(invalid.output().contains("unsupported charset"), invalid.output());
+    }
+
+    @Test
+    void explicitCharsetTakesPrecedenceOverAnIncompatibleBom(@TempDir final Path root) throws IOException {
+        final var file = root.resolve("bom.txt");
+        Files.writeString(file, "\ufefftext");
+        final var result = new ReadFileTool()
+                .execute(
+                        Map.of("path", file.toString(), "charset", "windows-1252"),
+                        ToolContext.empty(root, new DisabledSandbox(root)));
+        assertTrue(result.success(), result.output());
+        assertEquals("     1\tï»¿text\n", result.output());
     }
 
     @Test

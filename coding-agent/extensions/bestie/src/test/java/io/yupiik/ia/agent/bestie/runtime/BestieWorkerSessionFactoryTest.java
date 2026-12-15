@@ -19,8 +19,12 @@ import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
+import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
+import io.yupiik.ia.agent.bestie.configuration.BestieRuntimeConfiguration;
+import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
@@ -32,16 +36,21 @@ import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.worker.WorkerControl;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
+import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
+import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.configuration.MemoryConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.configuration.ProviderListConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxFilesystemConfiguration;
+import io.yupiik.ia.agent.core.configuration.SkillsConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
 import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
@@ -54,6 +63,7 @@ import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
+import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.sandbox.SandboxHttpTransport;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.sandbox.TaskSandboxPolicy;
@@ -108,6 +118,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -130,9 +141,11 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -275,6 +288,287 @@ class BestieWorkerSessionFactoryTest {
         }
     }
 
+    @Test
+    @Timeout(30)
+    void savedBuildRunsReuseManagedFilesButNotInvocationAuthority() throws Exception {
+        root = root.toRealPath();
+        final var home = Files.createDirectory(
+                root.resolve("controller"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var project = Files.createDirectory(root.resolve("project"));
+        final var taskRoot = home.resolve("tasks");
+        final var workspace = taskRoot.resolve("local-build/workspace");
+        final var scratchRoot = root.resolve("scratch");
+        final var controllerFile =
+                Files.writeString(Files.createDirectories(home.resolve("state")).resolve("owner-data"), "owner-only\n");
+        final var siblingFile = Files.writeString(
+                Files.createDirectories(taskRoot.resolve("sibling/workspace")).resolve("keep"), "sibling-only\n");
+        final var projectFile = Files.writeString(project.resolve("keep"), "project-only\n");
+        configuration = edit(
+                configuration,
+                CodingAgentConfiguration.class,
+                json -> json.substring(0, json.length() - 1).replace("\"maxIterations\":2", "\"maxIterations\":3")
+                        + ",\"storageHome\":" + mapper.toString(home.toString())
+                        + ",\"permissions\":{\"allow\":[\"write_file\"],\"deny\":[]}}");
+
+        final var profile = new BestieProductProfile(
+                root.resolve("ordinary"),
+                root.resolve("ordinary/configuration.json"),
+                home,
+                home.resolve("configuration.json"));
+        final var config = savedBuildConfiguration(profile);
+        final var saved = config.importOverlay(
+                "save-local-build", config.resolve().snapshot().revision(), """
+                {"bestie":{"projects":{"project":{}},"executionPolicies":{"local":{}},"tasks":{"local-build":{
+                  "name":"Local build","agent":"reviewer","project":"project","executionPolicy":"local",
+                  "prompt":"Maintain build.sh and README.md in the managed workspace.","mode":"BUILD","modelRef":"$p/m",
+                  "restrictions":{"tools":["read","write_file"],"integrations":[],"credentials":[]},
+                  "limits":{"maxDuration":"PT1M","maxInvocationDuration":"PT20S","maxModelRoundsPerInvocation":3,
+                    "maxRequests":3,"maxInputTokens":96000,"maxOutputTokens":3072,"maxToolCalls":4,
+                    "maxResultBytes":65536,"maxArtifactBytes":65536}}}}}
+                """);
+        assertFalse(Files.exists(workspace), "Saving is not execution or workspace provisioning");
+
+        final var clock = Clock.systemUTC();
+        final var providers = new ProviderManager(configuration, mapper);
+        final var toolNames = Set.of("read", "write_file");
+        final var backend = mapper.fromString(SandboxConfiguration.class, """
+            {"enabled":true,"helper":{"executable":"never-launch"},"trustedIntegrations":[],
+             "filesystem":{"allowRead":["/"],"allowWrite":["/"],"denyRead":[],"denyWrite":[]},
+             "network":{"allowedDomains":[]},"environment":{"inherit":[],"set":{}},
+             "macOs":{"experimental":false},"unix":{"socketBridges":[]}}
+            """);
+        final var tools =
+                List.<EmbeddedTool>of(new ReadFileTool(configuration), new WriteFileTool(), new EditFileTool());
+        canonicalKnowledge(configuration);
+        final var trusted = new BestieAdmissionAuthority.TrustedConfiguration(
+                taskRoot,
+                Map.of("project", project),
+                Map.of(
+                        "reviewer",
+                        new AgentConfiguration(
+                                "reviewer", "Local build fixture", List.of("read", "write_file", "edit_file"))),
+                Map.of(
+                        "local",
+                        new BestieAdmissionAuthority.ExecutionPolicy(
+                                backend, List.of(), Set.of("read", "write_file", "edit_file"), false, Set.of(), null)),
+                "Offline build fixture.",
+                knowledgePolicy,
+                Set.of());
+        final var core = offlineRuntime(providers, new Emitter() {
+            @Override
+            public <T> void emit(final T event) {}
+        });
+        final var credentials = BestieWorkerCredentials.unavailable(mapper);
+        final var transcripts = taskSources();
+        final var scratch = new BestieScratch(
+                new BestieConfiguration(BestieExecutionConfiguration.scratchOnly(scratchRoot.toString())));
+        final var previousSandbox = new AtomicReference<Sandbox>();
+        final var previousSession = new AtomicReference<String>();
+        final var script = "#!/bin/sh\nprintf '%s\\n' managed-build\n";
+        final var firstReadme = "# Local build\nRun `sh build.sh`.\n";
+        final var secondReadme = firstReadme + "Reused the existing script.\n";
+
+        for (final var rerun : List.of(false, true)) {
+            // Both are independent admissions from disk, never a continuation or a checkpoint replay.
+            final var catalog = new ConfigurationCatalog(savedBuildConfiguration(profile), mapper);
+            final var current = catalog.get();
+            assertEquals(saved.revision(), current.revision());
+            final var definition = current.tasks().get("local-build");
+            assertNotNull(definition);
+            assertNull(definition.definition().workspace());
+            assertEquals("BUILD", definition.definition().mode());
+
+            final var rounds = new AtomicInteger();
+            final var client = new ChatClient() {
+                @Override
+                public ChatClient forTask(final TaskDispatchBudget budget) {
+                    return new ChatClient(configuration, mapper, providers, clock, null) {
+                        @Override
+                        public Message stream(
+                                final ChatCompletionRequest request,
+                                final Consumer<PauseEvent> pauses,
+                                final Consumer<LlmStreamEvent> deltas,
+                                final BooleanSupplier cancelled) {
+                            assertEquals(
+                                    toolNames,
+                                    request.tools().stream()
+                                            .map(tool -> tool.function().name())
+                                            .collect(Collectors.toSet()));
+                            final var operation = reserveWire(
+                                    budget,
+                                    new ChatCompletionRequest(
+                                            "m",
+                                            request.messages(),
+                                            null,
+                                            false,
+                                            List.of(),
+                                            null,
+                                            128,
+                                            null,
+                                            Map.of()));
+                            budget.settle(operation, new Usage(1L, 1L, 2L));
+                            final var round = rounds.getAndIncrement();
+                            if (round == 0) {
+                                assertFalse(request.messages().stream().anyMatch(it -> "tool".equals(it.role())));
+                                return Message.assistant(
+                                        "",
+                                        rerun
+                                                ? List.of(
+                                                        localFileCall("read-build", "read", "build.sh", null),
+                                                        localFileCall("read-doc", "read", "README.md", null))
+                                                : List.of(
+                                                        localFileCall("write-build", "write_file", "build.sh", script),
+                                                        localFileCall(
+                                                                "write-doc", "write_file", "README.md", firstReadme)));
+                            }
+                            if (rerun && round == 1) {
+                                assertTrue(
+                                        localToolResult(request, "read-build").contains("managed-build"));
+                                assertTrue(localToolResult(request, "read-doc").contains("Run `sh build.sh`."));
+                                return Message.assistant(
+                                        "",
+                                        List.of(localFileCall("update-doc", "write_file", "README.md", secondReadme)));
+                            }
+                            if (rerun) {
+                                assertTrue(
+                                        localToolResult(request, "update-doc").contains("Wrote "));
+                            } else {
+                                assertTrue(
+                                        localToolResult(request, "write-build").contains("Wrote "));
+                                assertTrue(localToolResult(request, "write-doc").contains("Wrote "));
+                            }
+                            return Message.assistant("""
+                                {"status":"completed","summary":"Local build files checked","artifacts":[],"evidence":[]}
+                                """, List.of());
+                        }
+                    };
+                }
+            };
+            final var workers = new BestieWorkerComposition(
+                    core,
+                    client,
+                    configuration,
+                    providers,
+                    scratch,
+                    tools,
+                    mapper,
+                    knowledgeService,
+                    knowledgeAdapters.get(configuration),
+                    transcripts,
+                    syntheticQualification(configuration),
+                    credentials);
+            final var authority = new BestieAdmissionAuthority(
+                    catalog,
+                    () -> trusted,
+                    configuration,
+                    providers,
+                    knowledgeService,
+                    workers,
+                    mapper,
+                    clock,
+                    credentials);
+            final var admitted = authority.authorize(current, "local-build", definition.definition(), Map.of());
+            final var spec = new RunSpec(
+                    "local-build",
+                    definition.revision(),
+                    current.revision(),
+                    definition.definition(),
+                    Map.of(),
+                    admitted.content(),
+                    admitted.claims(),
+                    clock.instant().toString(),
+                    null,
+                    "agent-task",
+                    null);
+            authority.revalidate(spec);
+            assertEquals(List.of("workspace:" + workspace), spec.claims());
+            final var factory = workers.qualify(spec);
+            final var scopeRef = new AtomicReference<Sandbox>();
+            final var worker = new BestieTaskWorkerRuntime(
+                    (run, control) -> {
+                        final var scope = factory.openTask(run, control, transcripts);
+                        final var sandbox = scope.runtime().sandbox();
+                        scopeRef.set(sandbox);
+                        assertEquals(
+                                AgentMode.BUILD, scope.runtime().permissions().mode());
+                        assertNotEquals(previousSession.getAndSet(scope.sessionId()), scope.sessionId());
+                        assertEquals(scratchRoot, sandbox.tempDir().getParent());
+                        assertFalse(Files.exists(sandbox.tempDir().resolve("attempt-marker")));
+                        sandbox.requireWrite(sandbox.tempDir().resolve("attempt-marker"));
+                        assertDoesNotThrow(
+                                () -> Files.writeString(sandbox.tempDir().resolve("attempt-marker"), "current run"));
+                        for (final var outside : List.of(controllerFile, siblingFile, projectFile, scratchRoot)) {
+                            assertThrows(
+                                    SecurityException.class, () -> sandbox.requireRead(outside), outside.toString());
+                            assertThrows(
+                                    SecurityException.class, () -> sandbox.requireWrite(outside), outside.toString());
+                        }
+                        assertThrows(
+                                SecurityException.class,
+                                () -> sandbox.requireNetwork(URI.create("https://example.invalid")));
+                        final var previous = previousSandbox.get();
+                        if (previous != null) {
+                            assertNotEquals(previous.tempDir(), sandbox.tempDir());
+                            final var oldMarker = previous.tempDir().resolve("attempt-marker");
+                            assertThrows(SecurityException.class, () -> sandbox.requireRead(oldMarker));
+                            assertThrows(SecurityException.class, () -> sandbox.requireWrite(oldMarker));
+                        }
+                        return scope;
+                    },
+                    mapper);
+            final var operations = new CopyOnWriteArrayList<String>();
+            withControl(operations, rerun ? "run-second" : "run-first", control -> {
+                final var completion = worker.execute(spec, Map.of(), control);
+                assertEquals(TaskOutcome.Status.COMPLETED, completion.outcome().status());
+                assertEquals(Map.of(), completion.checkpoints());
+                assertTrue(completion.terminationQualified());
+                assertTrue(completion.effectsResolved());
+            });
+            assertEquals(rerun ? 3 : 2, rounds.get());
+            assertEquals(
+                    1, operations.stream().filter("resources_closed"::equals).count());
+            final var closed = scopeRef.get();
+            assertThrows(SecurityException.class, () -> closed.requireWrite(workspace.resolve("README.md")));
+            previousSandbox.set(closed);
+            assertEquals(script, Files.readString(workspace.resolve("build.sh")));
+            assertEquals(rerun ? secondReadme : firstReadme, Files.readString(workspace.resolve("README.md")));
+        }
+        assertEquals("owner-only\n", Files.readString(controllerFile));
+        assertEquals("sibling-only\n", Files.readString(siblingFile));
+        assertEquals("project-only\n", Files.readString(projectFile));
+    }
+
+    private BestieConfigurationService savedBuildConfiguration(final BestieProductProfile profile) {
+        return new BestieConfigurationService(
+                profile,
+                mapper,
+                new BestieRuntimeConfiguration(
+                        configuration.storageHome(),
+                        mapper.fromString(MemoryConfiguration.class, "{\"mode\":\"AUTO\"}"),
+                        new SkillsConfiguration(false, true, List.of())));
+    }
+
+    private ToolCall localFileCall(final String id, final String tool, final String path, final String content) {
+        return new ToolCall(
+                id,
+                "function",
+                new ToolCall.FunctionCall(
+                        tool,
+                        mapper.toString(
+                                content == null ? Map.of("path", path) : Map.of("path", path, "content", content))),
+                null);
+    }
+
+    private String localToolResult(final ChatCompletionRequest request, final String id) {
+        return request.messages().stream()
+                .filter(message -> "tool".equals(message.role()) && id.equals(message.toolCallId()))
+                .findFirst()
+                .orElseThrow()
+                .content()
+                .toString();
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"completed", "waiting", "nonzero", "network", "abrupt"})
     void offlineBashWorkerCompletionUsesActualCommandAndIndependentClosure(final String scenario) throws Exception {
@@ -344,32 +638,7 @@ class BestieWorkerSessionFactoryTest {
             @Override
             public <T> void emit(final T event) {}
         };
-        final var core = new SessionRuntimeFactory(
-                deliveryBus,
-                null,
-                null,
-                new ToolExecutionService(configuration, emitter, List.of()),
-                configuration,
-                null,
-                new InMemorySessionStore(Clock.systemUTC()),
-                null,
-                null,
-                providers,
-                null,
-                null,
-                null,
-                null,
-                mapper,
-                emitter,
-                Clock.systemUTC(),
-                new PrecisionDurationMarkerProvider(),
-                new BackoffSleeper(),
-                null,
-                null,
-                null,
-                null,
-                null,
-                null);
+        final var core = offlineRuntime(providers, emitter);
         final var factory = new BestieWorkerSessionFactory(
                 core,
                 source,
@@ -420,10 +689,40 @@ class BestieWorkerSessionFactoryTest {
                     "waiting".equals(scenario) ? Map.of("next", "fixture written") : Map.of(),
                     completion.checkpoints());
             assertEquals(2, rounds.get());
-            assertEquals(!"network".equals(scenario), completion.terminationQualified());
+            // Local process and proxy drainage qualify termination, not external effects.
+            assertTrue(completion.terminationQualified());
             assertEquals(Set.of("completed", "waiting").contains(scenario), completion.effectsResolved());
         });
-        assertEquals(!"network".equals(scenario), operations.contains("resources_closed"));
+        assertTrue(operations.contains("resources_closed"));
+    }
+
+    private SessionRuntimeFactory offlineRuntime(final ProviderManager providers, final Emitter emitter) {
+        return new SessionRuntimeFactory(
+                deliveryBus,
+                null,
+                null,
+                new ToolExecutionService(configuration, emitter, List.of()),
+                configuration,
+                null,
+                new InMemorySessionStore(Clock.systemUTC()),
+                null,
+                null,
+                providers,
+                null,
+                null,
+                null,
+                null,
+                mapper,
+                emitter,
+                Clock.systemUTC(),
+                new PrecisionDurationMarkerProvider(),
+                new BackoffSleeper(),
+                null,
+                null,
+                null,
+                null,
+                null,
+                null);
     }
 
     @ParameterizedTest
@@ -1038,6 +1337,11 @@ class BestieWorkerSessionFactoryTest {
         withControl(operations, request -> null, test);
     }
 
+    private void withControl(final List<String> operations, final String run, final Consumer<WorkerControl> test)
+            throws Exception {
+        withControl(operations, request -> null, request -> {}, run, "attempt-" + run, test);
+    }
+
     private void withControl(
             final List<String> operations,
             final Function<WorkerProtocol.Request, Object> reports,
@@ -1050,6 +1354,17 @@ class BestieWorkerSessionFactoryTest {
             final List<String> operations,
             final Function<WorkerProtocol.Request, Object> reports,
             final Consumer<WorkerProtocol.Request> beforeReply,
+            final Consumer<WorkerControl> test)
+            throws Exception {
+        withControl(operations, reports, beforeReply, "run", "attempt", test);
+    }
+
+    private void withControl(
+            final List<String> operations,
+            final Function<WorkerProtocol.Request, Object> reports,
+            final Consumer<WorkerProtocol.Request> beforeReply,
+            final String run,
+            final String attempt,
             final Consumer<WorkerControl> test)
             throws Exception {
         final var socket = root.resolve("c.sock");
@@ -1129,7 +1444,7 @@ class BestieWorkerSessionFactoryTest {
             });
             try (final var control = new WorkerControl(
                     mapper,
-                    new WorkerProtocol.Launch(1, socket.toString(), "credential", "boot", "run", "attempt", 1, 0),
+                    new WorkerProtocol.Launch(1, socket.toString(), "credential", "boot", run, attempt, 1, 0),
                     Clock.systemUTC())) {
                 control.register();
                 test.accept(control);
@@ -1160,9 +1475,9 @@ class BestieWorkerSessionFactoryTest {
                 List.<EmbeddedTool>of(new ArtifactOutputTool()),
                 List.<EmbeddedTool>of(new ArtifactOutputTool(), new NamedTool("artifact_output")))) {
             final var unsafe = factory(configuration, configuration, supplied);
-            rejected(unsafe, spec(pin, reportsTask(pin.tools(), true)), "externally supplied artifact tool");
+            rejected(unsafe, spec(pin, reportsTask(pin.tools(), true)), "externally supplied controller tool");
             final var noOutput = pin(unsafe, configuration, configuration, List.of());
-            rejected(unsafe, spec(noOutput, task(List.of())), "externally supplied artifact tool");
+            rejected(unsafe, spec(noOutput, task(List.of())), "externally supplied controller tool");
         }
     }
 
@@ -1179,7 +1494,6 @@ class BestieWorkerSessionFactoryTest {
                 "invalidAcknowledgment",
                 "transportFailure",
                 "missingReceipt",
-                "noGrant",
                 "notSelected",
                 "webfetch",
                 "executedWebfetch",
@@ -1243,6 +1557,17 @@ class BestieWorkerSessionFactoryTest {
                                 "m", request.messages(), null, false, List.of(), null, 128, null, Map.of()));
                 dispatch.get().settle(operation, new Usage(1L, 1L, 2L));
                 if (rounds.getAndIncrement() == 0) {
+                    if ("committed".equals(scenario)) {
+                        final var description = request.tools().stream()
+                                .map(tool -> tool.function())
+                                .filter(function -> "artifact_output".equals(function.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .description();
+                        assertTrue(description.contains("<details><summary>Label</summary>"));
+                        assertTrue(description.contains("https://github.com/OWNER/REPOSITORY/pull/NUMBER"));
+                        assertTrue(description.contains("65536 HTML bytes (UTF-8)"));
+                    }
                     final var calls = new ArrayList<ToolCall>();
                     calls.add(artifactCall("one", payload));
                     if ("failedThenCommitted".equals(scenario)) {
@@ -1374,9 +1699,6 @@ class BestieWorkerSessionFactoryTest {
                         assertNotEquals(
                                 PermissionMode.FULL_YOLO,
                                 scope.runtime().permissions().permissionMode());
-                        if (!"noGrant".equals(scenario)) {
-                            scope.runtime().permissions().grantSession("artifact_output");
-                        }
                         if ("executedWebfetch".equals(scenario)) {
                             scope.runtime().permissions().grantSession("webfetch");
                         }
@@ -1422,8 +1744,7 @@ class BestieWorkerSessionFactoryTest {
                             }
                             assertFalse(observed.toString().contains("private-controller-path-or-secret"));
                         }
-                        final var blocked = Set.of(
-                                        "noGrant", "notSelected", "htmlBytes", "htmlChars", "title", "summary", "key")
+                        final var blocked = Set.of("notSelected", "htmlBytes", "htmlChars", "title", "summary", "key")
                                 .contains(scenario);
                         assertEquals(blocked ? 0 : "failedThenCommitted".equals(scenario) ? 2 : 1, submissions.size());
                         if (!submissions.isEmpty()) {
@@ -2003,12 +2324,23 @@ class BestieWorkerSessionFactoryTest {
     }
 
     @Test
-    void rejectsTuningPayloadsVariantsAndModelOverridesEvenWhenPinned() {
+    void acceptsTypedTuningPresetsOnPinnedProviders() {
+        final var config =
+                mapper.fromString(CodingAgentConfiguration.class, CONFIGURATION.replace("\"outputTokens\":1024", """
+                        "outputTokens":1024,"tuning":{"defaultVariant":"custom",
+                        "variants":[{"name":"custom","temperature":0.4,"reasoningEffort":"medium"}]}
+                        """));
+        final var factory = factory(config, config, List.of());
+        final var pin = pin(factory, config, config, List.of());
+        assertEquals(pin, factory.preflight(spec(pin, task(List.of()))));
+    }
+
+    @Test
+    void rejectsRawTuningPayloadsAndModelOverridesEvenWhenPinned() {
         for (final var feature : List.of(
                 "\"tuning\":{\"providerSpecificOptions\":\"{}\"}",
                 "\"tuning\":{\"providerSpecificOptions\":\"{\\\"model\\\":\\\"other\\\"}\"}",
-                "\"tuning\":{\"variants\":[{\"name\":\"custom\"}]}",
-                "\"tuning\":{\"defaultVariant\":\"custom\"}",
+                "\"tuning\":{\"variants\":[{\"name\":\"custom\",\"extra\":\"{}\"}]}",
                 "\"models\":[{\"model\":\"m\",\"behavior\":{\"reasoningEffort\":\"high\"}}]")) {
             final var config = mapper.fromString(
                     CodingAgentConfiguration.class,

@@ -157,6 +157,7 @@ Code graph enrichment (`yca.structural-code-graph.model`) keeps its own explicit
 When unset, it follows the default provider's `backgroundModelOverrides.compact`, then the global chain.
 
 ==== Title model opt-in
+This option is for interactive sessions; Bestie task sessions use `<task name> - <UTC admission date>` and never send a title request.
 
 The additional `backgroundModelOverrides.title` field uses the same model-and-tuning object shape, but has no fallback chain.
 Title model resolution is enabled only when the effective provider explicitly sets `backgroundModelOverrides.title.name` to a concrete, non-blank model name other than `default` or `inherit` (case-insensitive).

@@ -23,12 +23,17 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
+import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
+import org.junit.jupiter.api.AutoClose;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,6 +41,14 @@ import org.junit.jupiter.api.io.TempDir;
 class BestieWorkerLauncherDiscoveryTest {
     @TempDir
     private Path root;
+
+    @AutoClose
+    private ArtifactTestSupport artifacts;
+
+    @BeforeEach
+    void artifacts() {
+        artifacts = new ArtifactTestSupport(root);
+    }
 
     @Test
     void lookupAndContainerCloseDoNotConstructLauncherDependencies() {
@@ -105,6 +118,17 @@ class BestieWorkerLauncherDiscoveryTest {
     private RuntimeContainer container(
             final AtomicInteger emitters, final AtomicInteger profiles, final AtomicInteger commandReads) {
         return ConfiguringContainer.of()
+                .register(new ProvidedInstanceBean<>(
+                        DefaultScoped.class,
+                        DiagnosticService.class,
+                        () -> new DiagnosticService(
+                                artifacts.journal(),
+                                artifacts.mapper(),
+                                artifacts.clock(),
+                                artifacts.scanner(),
+                                Duration.ofDays(1),
+                                8192,
+                                16384)))
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, BestieProductProfile.class, () -> {
                     profiles.incrementAndGet();
                     return new BestieProductProfile(

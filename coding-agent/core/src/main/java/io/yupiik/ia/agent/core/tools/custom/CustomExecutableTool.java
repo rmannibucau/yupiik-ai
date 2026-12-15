@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.core.tools.custom;
 
 import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
+import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.tools.SandboxIntegration;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -72,5 +73,9 @@ public final class CustomExecutableTool implements SandboxIntegration {
     @Override
     public ToolResult execute(final Map<String, Object> args, final ToolContext context) {
         return executor.execute(configuration, args, context);
+    }
+
+    public ToolResult executeControllerCommand(final ToolContext context, final SessionSandbox sandbox) {
+        return executor.executeControllerCommand(configuration, context, sandbox);
     }
 }

@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -70,6 +71,7 @@ public class ReadFileTool implements EmbeddedTool {
         return Schemas.object(
                 Map.of(
                         "path", str("File or directory path, absolute or relative to the working directory."),
+                        "charset", str(TextFileReader.CHARSET_DESCRIPTION),
                         "offset", Schemas.intProp("1-based line (or directory entry) to start from, default 1."),
                         "limit",
                                 Schemas.intProp(
@@ -96,7 +98,13 @@ public class ReadFileTool implements EmbeddedTool {
         }
         final var offset = (int) Math.max(1, optInt(args, "offset", 1));
         final var limit = (int) Math.min(10_000, optInt(args, "limit", 2000));
-        return renderLines(path, offset, offset + limit - 1);
+        final Charset charset;
+        try {
+            charset = TextFileReader.charset(arg(args, "charset"));
+        } catch (final IllegalArgumentException e) {
+            return ToolResult.error(e.getMessage());
+        }
+        return renderLines(path, offset, offset + limit - 1, charset);
     }
 
     /** Flat directory listing (opencode read parity): entries one per line, dirs end with '/', dirs first. */
@@ -204,7 +212,12 @@ public class ReadFileTool implements EmbeddedTool {
      * Shared with {@code read_symbol} so both tools render identical, correlated line numbers.
      */
     public static ToolResult renderLines(final Path path, final int fromLine, final int toLine) {
-        try (final var reader = Files.newBufferedReader(path)) {
+        return renderLines(path, fromLine, toLine, null);
+    }
+
+    private static ToolResult renderLines(
+            final Path path, final int fromLine, final int toLine, final Charset charset) {
+        try (final var reader = TextFileReader.open(path, charset)) {
             final var sb = new StringBuilder();
             var lineNumber = 0;
             var count = 0;
@@ -236,8 +249,8 @@ public class ReadFileTool implements EmbeddedTool {
                         .append(" to continue\n");
             }
             return ToolResult.ok(sb.toString());
-        } catch (final IOException | UncheckedIOException e) {
-            return ToolResult.error("Cannot read " + path + ": " + e.getMessage());
+        } catch (final IOException e) {
+            return ToolResult.error("Cannot read " + path + ": " + TextFileReader.errorMessage(e));
         }
     }
 }

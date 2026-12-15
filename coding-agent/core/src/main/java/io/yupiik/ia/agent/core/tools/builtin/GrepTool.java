@@ -29,12 +29,11 @@ import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
 import java.nio.file.FileSystems;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.PathMatcher;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
@@ -90,6 +89,7 @@ public class GrepTool implements EmbeddedTool {
                                         + "token is searched. A JSON array of paths is also accepted, each "
                                         + "element searched verbatim."),
                         "include", Schemas.str("Glob filter on file names, eg. `*.java`."),
+                        "charset", Schemas.str(TextFileReader.CHARSET_DESCRIPTION),
                         "literal",
                                 Schemas.bool(
                                         "Treat pattern as exact text instead of a regular expression, default false."),
@@ -104,6 +104,12 @@ public class GrepTool implements EmbeddedTool {
         final var pattern = arg(args, "pattern");
         if (pattern == null || pattern.isBlank()) {
             return ToolResult.error("pattern is required");
+        }
+        final Charset charset;
+        try {
+            charset = TextFileReader.charset(arg(args, "charset"));
+        } catch (final IllegalArgumentException e) {
+            return ToolResult.error(e.getMessage());
         }
         final var literal = optBool(args, "literal", false);
         final var flags = optBool(args, "ignoreCase", false) ? Pattern.CASE_INSENSITIVE : 0;
@@ -136,7 +142,7 @@ public class GrepTool implements EmbeddedTool {
             final var ignore = context.sandbox().enabled() ? null : FileIgnore.of(FileIgnore.gitRoot(base), null);
             try {
                 if (Files.isRegularFile(base)) {
-                    searchFile(base, regex, includeMatcher, matches, max, filesScanned);
+                    searchFile(base, charset, regex, matches, max, filesScanned);
                 } else if (!Files.exists(base)) {
                     errors.add("Cannot search " + base + ": no such file or directory");
                 } else {
@@ -161,7 +167,11 @@ public class GrepTool implements EmbeddedTool {
                             if (SandboxFiles.readable(context, file)
                                     && !skip(file, ignore)
                                     && (includeMatcher == null || includeMatcher.matches(file.getFileName()))) {
-                                searchFile(file, regex, includeMatcher, matches, max, filesScanned);
+                                try {
+                                    searchFile(file, charset, regex, matches, max, filesScanned);
+                                } catch (final IOException e) {
+                                    // Keep walking past unreadable or undecodable files.
+                                }
                             }
                             return matches.size() >= max ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
                         }
@@ -174,7 +184,7 @@ public class GrepTool implements EmbeddedTool {
                     });
                 }
             } catch (final IOException e) {
-                errors.add("Cannot search " + base + ": " + e.getMessage());
+                errors.add("Cannot search " + base + ": " + TextFileReader.errorMessage(e));
             }
             if (matches.size() >= max) {
                 capped[0] = true;
@@ -255,26 +265,28 @@ public class GrepTool implements EmbeddedTool {
 
     private static void searchFile(
             final Path file,
+            final Charset charset,
             final Pattern regex,
-            final PathMatcher includeMatcher,
             final List<String> matches,
             final int max,
-            final int[] filesScanned) {
-        try {
-            if (!Files.isRegularFile(file) || Files.size(file) > 2_000_000) {
-                return;
-            }
+            final int[] filesScanned)
+            throws IOException {
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        try (final var reader = TextFileReader.open(file, charset)) {
             filesScanned[0]++;
-            final var lines = Files.readAllLines(file, StandardCharsets.UTF_8);
-            for (var i = 0; i < lines.size() && matches.size() < max; i++) {
-                if (regex.matcher(lines.get(i)).find()) {
-                    final var text = lines.get(i).strip();
-                    matches.add(file + ":" + (i + 1) + ": "
+            final var matcher = regex.matcher("");
+            var lineNumber = 0L;
+            String line;
+            while (matches.size() < max && (line = reader.readLine()) != null) {
+                lineNumber++;
+                if (matcher.reset(line).find()) {
+                    final var text = line.strip();
+                    matches.add(file + ":" + lineNumber + ": "
                             + (text.length() > 300 ? text.substring(0, 300) + "..." : text));
                 }
             }
-        } catch (final IOException | RuntimeException e) {
-            // skip unreadable/binary
         }
     }
 }

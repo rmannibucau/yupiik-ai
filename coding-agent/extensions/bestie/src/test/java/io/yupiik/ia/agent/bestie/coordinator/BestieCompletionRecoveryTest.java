@@ -84,11 +84,23 @@ class BestieCompletionRecoveryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"completed", "waiting", "nonzero", "missing-cleanup", "uncertain-effects"})
+    @ValueSource(
+            strings = {
+                "completed",
+                "waiting",
+                "nonzero",
+                "missing-cleanup",
+                "uncertain-effects",
+                "independent-completed",
+                "independent-nonzero",
+                "independent-unsettled",
+                "independent-missing-cleanup"
+            })
     void restartProjectsAcceptedOutcomeWithoutRedispatch(final String mode) throws Exception {
         try (final var support = new ArtifactTestSupport(home)) {
             final var mapper = support.mapper();
-            final var catalog = catalog(mapper);
+            final var independent = mode.startsWith("independent-");
+            final var catalog = catalog(mapper, independent);
             final var dispatches = new AtomicInteger();
             final var clock = Clock.systemUTC();
             final var journal = support.journal();
@@ -122,12 +134,15 @@ class BestieCompletionRecoveryTest {
                         .get(admitted.id());
                 assertEquals(RunStatus.FINISHING, accepted.status(), "Completion must actually be durably accepted");
                 assertNotNull(accepted.outcome());
-                assertEquals(Map.of("checkpoint", "Resume from accepted checkpoint"), accepted.checkpoints());
+                assertEquals(
+                        independent ? Map.of() : Map.of("checkpoint", "Resume from accepted checkpoint"),
+                        accepted.checkpoints());
                 assertEquals(mode.equals("waiting"), accepted.nextEligible() != null);
                 assertEquals(
-                        !mode.equals("missing-cleanup"), owner.serviceGate().workerKnownClosed(accepted.attempt(), 1));
+                        !mode.endsWith("missing-cleanup"),
+                        owner.serviceGate().workerKnownClosed(accepted.attempt(), 1));
                 assertEquals(
-                        mode.equals("missing-cleanup") ? null : Integer.valueOf(mode.equals("nonzero") ? 7 : 0),
+                        mode.endsWith("missing-cleanup") ? null : Integer.valueOf(mode.endsWith("nonzero") ? 7 : 0),
                         owner.serviceGate().workerExitCode(accepted.attempt(), 1));
                 charged = new RunBudgetLedger(journal, clock).state(accepted.id());
                 assertEquals(1, charged.invocations());
@@ -154,15 +169,22 @@ class BestieCompletionRecoveryTest {
                         .get(accepted.id());
                 assertEquals(
                         switch (mode) {
-                            case "completed" -> RunStatus.SUCCEEDED;
+                            case "completed", "independent-completed" -> RunStatus.SUCCEEDED;
                             case "waiting" -> RunStatus.WAITING;
-                            case "nonzero" -> RunStatus.FAILED;
+                            case "nonzero", "independent-nonzero" -> RunStatus.FAILED;
                             default -> RunStatus.FINISHING;
                         },
                         observed.status());
                 assertEquals(
-                        mode.equals("waiting") || mode.equals("missing-cleanup") || mode.equals("uncertain-effects"),
+                        mode.equals("waiting")
+                                || mode.endsWith("missing-cleanup")
+                                || mode.equals("uncertain-effects")
+                                || mode.equals("independent-unsettled"),
                         observed.claimsHeld());
+                if (independent) {
+                    assertEquals("effects-unconfirmed", observed.reason());
+                    assertFalse(recovered.serviceGate().workerEffectsResolved(observed.attempt(), 1));
+                }
                 assertPreserved(accepted, observed);
                 assertEquals(charged, new RunBudgetLedger(restartedJournal, clock).state(accepted.id()));
                 assertEquals(1, dispatches.get());
@@ -275,17 +297,30 @@ class BestieCompletionRecoveryTest {
     }
 
     private CoordinatorModels.Catalog catalog(final JsonMapper mapper) {
+        return catalog(mapper, false);
+    }
+
+    private CoordinatorModels.Catalog catalog(final JsonMapper mapper, final boolean independent) {
         return new CoordinatorModels.Catalog(
                 "config-v1",
-                Map.of("audit", new CoordinatorModels.Task("task-v1", mapper.fromString(TaskDefinition.class, """
+                Map.of(
+                        "audit",
+                        new CoordinatorModels.Task(
+                                "task-v1",
+                                mapper.fromString(
+                                        TaskDefinition.class,
+                                        """
                     {"name":"Audit","agent":"auditor","project":"project","prompt":"Audit",
                      "executionPolicy":"audit","mode":"BUILD","modelRef":"model",
                      "restrictions":{"tools":["read","glob","grep"]},
                      "limits":{"maxDuration":"PT1H","maxInvocationDuration":"PT5M","maxModelRoundsPerInvocation":4,
                                "maxRequests":8,"maxInputTokens":1000,"maxOutputTokens":1000,"maxToolCalls":8,
                                "maxResultBytes":65536,"maxArtifactBytes":65536},
-                     "continuation":{"maxInvocations":3,"minDelay":"PT1M","defaultDelay":"PT2M"}}
-                    """))),
+                     %s}
+                    """.formatted(
+                                                        independent
+                                                                ? "\"independentRuns\":true"
+                                                                : "\"continuation\":{\"maxInvocations\":3,\"minDelay\":\"PT1M\",\"defaultDelay\":\"PT2M\"}")))),
                 Map.of());
     }
 

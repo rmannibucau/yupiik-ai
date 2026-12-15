@@ -26,6 +26,7 @@ import io.yupiik.ia.agent.github.configuration.AgentContextConfiguration;
 import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,6 +38,9 @@ public class GithubContextTool implements EmbeddedTool {
             "repositories",
             "request_repository",
             "prepare_source",
+            "list_upstream_branches",
+            "resolve_upstream",
+            "refresh_upstream",
             "operation_status",
             "cancel",
             "pull",
@@ -66,7 +70,7 @@ public class GithubContextTool implements EmbeddedTool {
 
     @Override
     public String description(final Path workdir) {
-        return "Read task-scoped GitHub context and request bounded source generations. prepare_source is asynchronous: retain operationId and query operation_status; pending is not failure. No upstream credentials or arbitrary URLs.";
+        return "Read task-scoped GitHub context and request bounded source generations. For a bound fix, list_upstream_branches accepts page and optional prefix, resolve_upstream accepts branch, and refresh_upstream accepts snapshotId. Fetch a resolved snapshot with the source helper. prepare_source is asynchronous: retain operationId and query operation_status; pending is not failure. No upstream credentials or arbitrary URLs.";
     }
 
     @Override
@@ -86,6 +90,31 @@ public class GithubContextTool implements EmbeddedTool {
 
     @Override
     public Map<String, Object> schema() {
+        final var properties = new LinkedHashMap<String, Object>();
+        properties.put("prefix", Map.of("type", List.of("string", "null")));
+        properties.put("branch", Map.of("type", List.of("string", "null")));
+        properties.put("snapshotId", Map.of("type", List.of("string", "null")));
+        properties.putAll(Map.of(
+                "operation",
+                Map.of("type", "string", "enum", OPERATIONS),
+                "repository",
+                Map.of("type", List.of("string", "null")),
+                "page",
+                Map.of("type", List.of("integer", "null")),
+                "depth",
+                Map.of("type", List.of("integer", "null")),
+                "tags",
+                Map.of("type", List.of("boolean", "null")),
+                "revision",
+                Map.of("type", List.of("string", "null"), "enum", Arrays.asList("HEAD", "BASE", "BASE...HEAD", null)),
+                "operationId",
+                Map.of("type", List.of("string", "null")),
+                "parentId",
+                Map.of(
+                        "type",
+                        List.of("string", "null"),
+                        "description",
+                        "Previously observed Discussion top-level comment ID for discussionReplies only.")));
         return Map.of(
                 "type",
                 "object",
@@ -94,27 +123,7 @@ public class GithubContextTool implements EmbeddedTool {
                 "required",
                 List.of("operation"),
                 "properties",
-                Map.of(
-                        "operation",
-                        Map.of("type", "string", "enum", OPERATIONS),
-                        "repository",
-                        Map.of("type", List.of("string", "null")),
-                        "page",
-                        Map.of("type", List.of("integer", "null")),
-                        "depth",
-                        Map.of("type", List.of("integer", "null")),
-                        "tags",
-                        Map.of("type", List.of("boolean", "null")),
-                        "revision",
-                        Map.of("type", List.of("string", "null"), "enum", Arrays.asList("HEAD", "BASE", null)),
-                        "operationId",
-                        Map.of("type", List.of("string", "null")),
-                        "parentId",
-                        Map.of(
-                                "type",
-                                List.of("string", "null"),
-                                "description",
-                                "Previously observed Discussion top-level comment ID for discussionReplies only.")));
+                properties);
     }
 
     @Override
@@ -122,11 +131,23 @@ public class GithubContextTool implements EmbeddedTool {
         if (args == null
                 || !(args.get("operation") instanceof String operation)
                 || !OPERATIONS.contains(operation)
-                || !Set.of("operation", "repository", "page", "depth", "tags", "revision", "operationId", "parentId")
+                || !Set.of(
+                                "operation",
+                                "repository",
+                                "page",
+                                "depth",
+                                "tags",
+                                "revision",
+                                "operationId",
+                                "parentId",
+                                "prefix",
+                                "branch",
+                                "snapshotId")
                         .containsAll(args.keySet())) {
             return ToolResult.error("Invalid context arguments.");
         }
-        for (final var field : List.of("repository", "operationId", "revision", "parentId")) {
+        for (final var field :
+                List.of("repository", "operationId", "revision", "parentId", "prefix", "branch", "snapshotId")) {
             if (args.get(field) != null && !(args.get(field) instanceof String)) {
                 return ToolResult.error("Invalid context arguments.");
             }
@@ -144,7 +165,8 @@ public class GithubContextTool implements EmbeddedTool {
             }
         }
         if ((args.get("tags") != null && !(args.get("tags") instanceof Boolean))
-                || (args.get("revision") != null && !List.of("HEAD", "BASE").contains(args.get("revision")))) {
+                || (args.get("revision") != null
+                        && !List.of("HEAD", "BASE", "BASE...HEAD").contains(args.get("revision")))) {
             return ToolResult.error("Invalid context arguments.");
         }
         return ContextClient.execute(name(), configuration, json, args, context, sources);

@@ -15,6 +15,7 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.framework.build.api.metadata.BeanMetadata;
 import io.yupiik.fusion.http.server.api.Request;
 import io.yupiik.fusion.http.server.api.Response;
+import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.internal.parser.BufferProvider;
 import io.yupiik.fusion.json.internal.parser.JsonParser;
@@ -51,6 +52,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
 /**
@@ -83,7 +85,7 @@ public class BestieForegroundEndpoints {
             "remember",
             "profile");
     private final BestieForegroundChat chat;
-    private final BestieAccessCapabilities capabilities;
+    private final BiPredicate<String, String> permits;
     private final BestieWebSecurity security;
     private final JsonMapper mapper;
     private final Supplier<Map<String, Object>> projects;
@@ -91,7 +93,7 @@ public class BestieForegroundEndpoints {
     /** Proxy construction only; all real instances go through a validated constructor. */
     protected BestieForegroundEndpoints() {
         chat = null;
-        capabilities = null;
+        permits = null;
         security = null;
         mapper = null;
         projects = null;
@@ -107,7 +109,7 @@ public class BestieForegroundEndpoints {
                 new BestieForegroundChat(
                         new BestieForegroundReceipts(Objects.requireNonNull(journal), Objects.requireNonNull(mapper)),
                         runtimeLookup(Objects.requireNonNull(container))),
-                capabilities,
+                capabilities::permits,
                 mapper,
                 () -> projects(container));
     }
@@ -217,27 +219,32 @@ public class BestieForegroundEndpoints {
             final BestieForegroundChat chat, final BestieAccessCapabilities capabilities, final JsonMapper mapper) {
         return new BestieForegroundEndpoints(
                 chat,
-                capabilities,
+                capabilities::permits,
                 mapper,
                 () -> Map.of("mode", "legacy", "providers", List.of(), "personas", List.of()));
     }
 
     private BestieForegroundEndpoints(
             final BestieForegroundChat chat,
-            final BestieAccessCapabilities capabilities,
+            final BiPredicate<String, String> permits,
             final JsonMapper mapper,
             final Supplier<Map<String, Object>> projects) {
         this.mapper = Objects.requireNonNull(mapper);
         this.chat = Objects.requireNonNull(chat);
-        this.capabilities = Objects.requireNonNull(capabilities);
+        this.permits = Objects.requireNonNull(permits);
         this.projects = Objects.requireNonNull(projects);
-        security = new BestieWebSecurity(capabilities, List.of(), mapper);
+        security = new BestieWebSecurity(null, List.of(), mapper);
+    }
+
+    public Endpoint forListener(final BiPredicate<String, String> authority) {
+        final var delegate = new BestieForegroundEndpoints(chat, authority, mapper, projects);
+        return Endpoint.of(request -> request.path().startsWith(PREFIX), delegate::handle);
     }
 
     @HttpMatcher(path = PREFIX, pathMatching = HttpMatcher.PathMatching.STARTS_WITH)
     @BeanMetadata(name = ENDPOINT_GROUP_KEY, value = ENDPOINT_GROUP)
     public CompletionStage<Response> handle(final Request request) {
-        final var denied = security.reject(request);
+        final var denied = security.rejectManagement(request, permits);
         if (denied != null) {
             return completedFuture(denied);
         }
@@ -251,7 +258,7 @@ public class BestieForegroundEndpoints {
             try {
                 final var catalog = projects.get();
                 return completedFuture(
-                        capabilities.permits(request.header("authorization"), "manage")
+                        permits.test(request.header("authorization"), "manage")
                                 ? response(200, catalog)
                                 : error(401, "unauthorized"));
             } catch (final RuntimeException unavailable) {
@@ -273,7 +280,7 @@ public class BestieForegroundEndpoints {
             return completedFuture(error(405, "explicit-post-required"));
         }
         final var authorization = request.header("authorization");
-        if (!capabilities.permits(authorization, "manage")) {
+        if (!permits.test(authorization, "manage")) {
             return completedFuture(error(401, "unauthorized"));
         }
         if (Long.parseLong(request.header("content-length")) > MAX_BODY) {
@@ -282,7 +289,7 @@ public class BestieForegroundEndpoints {
         return body(request)
                 .thenApply(text -> {
                     // Do not trust authentication performed before a delayed request body.
-                    if (!capabilities.permits(authorization, "manage")) {
+                    if (!permits.test(authorization, "manage")) {
                         return error(401, "unauthorized");
                     }
                     final var owner = ownerBinding(authorization);
@@ -336,7 +343,7 @@ public class BestieForegroundEndpoints {
                     final var requestId = data.requestId();
                     final var result = inspection
                             ? chat.inspect(requestId, input)
-                            : chat.send(requestId, input, owner, () -> capabilities.permits(authorization, "manage"));
+                            : chat.send(requestId, input, owner, () -> permits.test(authorization, "manage"));
                     return response("rejected".equals(result.status()) ? 400 : 200, result.jsonValue());
                 })
                 .exceptionally(this::failure);
@@ -445,6 +452,10 @@ public class BestieForegroundEndpoints {
     }
 
     private CompletableFuture<String> body(final Request request) {
+        return boundedBody(request, MAX_BODY);
+    }
+
+    static CompletableFuture<String> boundedBody(final Request request, final int limit) {
         final var result = new CompletableFuture<String>();
         final var subscription = new AtomicReference<Flow.Subscription>();
         result.orTimeout(5, TimeUnit.SECONDS).whenComplete((value, failure) -> {
@@ -469,7 +480,7 @@ public class BestieForegroundEndpoints {
                 if (result.isDone()) {
                     return;
                 }
-                if (value.remaining() > MAX_BODY - bytes.size()) {
+                if (value.remaining() > limit - bytes.size()) {
                     result.completeExceptionally(new IllegalArgumentException("Request too large"));
                     return;
                 }

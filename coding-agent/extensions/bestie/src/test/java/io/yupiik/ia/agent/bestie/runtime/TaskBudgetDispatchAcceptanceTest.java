@@ -21,6 +21,7 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.coordinator.ResultSanitizer;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.execution.BestieTaskSpending;
+import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
@@ -104,6 +105,13 @@ class TaskBudgetDispatchAcceptanceTest {
             assertEquals(1, h.wire.size(), "10 settled micros plus 64256 reserved micros exceed daily cash");
             assertTrue(h.result(second).contains("budget-exhausted"), h.result(second));
             h.journal.checkpoint();
+            final var history = new BudgetDenialHistory(new BestieJournal(root.resolve("journal")), h.mapper);
+            final var denied = history.recent().receipts().getFirst();
+            assertEquals(second, denied.runId());
+            assertEquals("daily-money-limit", denied.limit());
+            assertEquals(10L, denied.used());
+            assertEquals(64265L, denied.cap());
+            assertEquals(64256L, denied.requested());
             assertEquals(
                     h.ledger.state(first),
                     new RunBudgetLedger(new BestieJournal(root.resolve("journal")), h.clock).state(first));

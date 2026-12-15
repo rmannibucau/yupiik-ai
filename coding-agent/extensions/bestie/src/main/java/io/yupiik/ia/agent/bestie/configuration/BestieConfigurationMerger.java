@@ -8,7 +8,12 @@ package io.yupiik.ia.agent.bestie.configuration;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
+import static io.yupiik.ia.agent.bestie.task.TaskValidationService.MAX_REPORT_STYLESHEETS;
+import static io.yupiik.ia.agent.bestie.task.TaskValidationService.isExactModelRef;
+import static io.yupiik.ia.agent.bestie.task.TaskValidationService.validateReportStylesheets;
 
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -54,6 +59,7 @@ public final class BestieConfigurationMerger {
             "retention",
             "monitoring",
             "reports",
+            "management",
             "learning");
     // Only schema-owned objects merge. Opaque maps (headers, tool options, etc.) replace.
     private static final Set<String> OBJECTS = Set.of(
@@ -223,6 +229,8 @@ public final class BestieConfigurationMerger {
                                             "bestie.monitoring",
                                             "bestie.reports",
                                             "bestie.reports.http",
+                                            "bestie.management",
+                                            "bestie.management.chat",
                                             "bestie.inheritance",
                                             "bestie.projects",
                                             "bestie.executionPolicies",
@@ -259,6 +267,7 @@ public final class BestieConfigurationMerger {
         }
         final var bestie = object(document.get("bestie"));
         unknown(bestie, BESTIE_KEYS);
+        BestieManagementChatConfiguration.from(bestie);
         if (bestie.containsKey("customTools")) {
             final var customTools = object(bestie.get("customTools"));
             unknown(customTools, Set.of("enabled"));
@@ -355,7 +364,8 @@ public final class BestieConfigurationMerger {
                                 "trustMode",
                                 "enabled",
                                 "allowOutputDisclosure",
-                                "allowedModelRefs")));
+                                "allowedModelRefs",
+                                "exactArgv")));
         if (bestie.containsKey("learning")) {
             final var learning = object(bestie.get("learning"));
             unknown(
@@ -378,6 +388,16 @@ public final class BestieConfigurationMerger {
 
     /** Document shape and strict JSON types; cross-setting invariants are validated on typed records. */
     private void validateSettingsShape(final Map<String, Object> bestie) {
+        object(bestie.getOrDefault("tasks", Map.of())).values().forEach(task -> {
+            compactionModelRef(object(task));
+            reportStylesheets(object(task));
+        });
+        object(bestie.getOrDefault("automations", Map.of())).values().forEach(automation -> {
+            if (object(automation).get("action") instanceof Map<?, ?> action) {
+                compactionModelRef(action);
+                reportStylesheets(action);
+            }
+        });
         shape(bestie, "foreground", Set.of("defaultProject", "dataPolicy", "allowCustomProjectDir"));
         final var foreground = object(bestie.getOrDefault("foreground", Map.of()));
         for (final var key : List.of("defaultProject", "dataPolicy")) {
@@ -418,7 +438,19 @@ public final class BestieConfigurationMerger {
                         "maxStoredReports",
                         "retention",
                         "http"));
-        shape(object(bestie.getOrDefault("reports", Map.of())), "http", Set.of("enabled", "host", "port"));
+        final var reports = object(bestie.getOrDefault("reports", Map.of()));
+        final var reportHttp = object(reports.getOrDefault("http", Map.of()));
+        unknown(
+                reportHttp,
+                Set.of(
+                        "enabled",
+                        "host",
+                        "port",
+                        "maxFailedAuthChecksPerMinute",
+                        "maxConcurrentAuthChecks",
+                        "managementEnabled"));
+        positiveReportAuthLimit(reportHttp, "maxFailedAuthChecksPerMinute");
+        positiveReportAuthLimit(reportHttp, "maxConcurrentAuthChecks");
         final var learning = object(bestie.getOrDefault("learning", Map.of()));
         shape(learning, "schedule", Set.of("enabled", "trigger"));
         shape(
@@ -470,6 +502,59 @@ public final class BestieConfigurationMerger {
                 object(bestie.getOrDefault("dataPolicies", Map.of())).values()) {
             unknown(object(policy), Set.of("allowedModelRefs"));
         }
+    }
+
+    private static void compactionModelRef(final Map<?, ?> definition) {
+        final var value = definition.get("compactionModelRef");
+        if (value != null && !(value instanceof String ref && (ref.isBlank() || isExactModelRef(ref)))) {
+            throw new IllegalArgumentException(
+                    "Bestie compactionModelRef must be blank or an exact $providerId/model reference");
+        }
+    }
+
+    private static void reportStylesheets(final Map<?, ?> definition) {
+        if (!(definition.get("reports") instanceof Map<?, ?> reports) || reports.get("stylesheets") == null) {
+            return;
+        }
+        validateReportStylesheetApprovals(reports.get("stylesheets"));
+    }
+
+    static void validateReportStylesheetApprovals(final Object approvals) {
+        if (!(approvals instanceof Map<?, ?> entries) || entries.size() > MAX_REPORT_STYLESHEETS) {
+            throw new IllegalArgumentException(
+                    "Bestie reports.stylesheets must be an object with at most eight entries");
+        }
+        final var stylesheets = new LinkedHashMap<String, Stylesheet>();
+        entries.forEach((key, value) -> {
+            if (!(key instanceof String url)) {
+                throw new IllegalArgumentException("Bestie reports.stylesheets.url must be a string");
+            }
+            if (!(value instanceof Map<?, ?> stylesheet)
+                    || stylesheet.keySet().stream().anyMatch(field -> !"css".equals(field) && !"auto".equals(field))
+                    || !(stylesheet.get("css") instanceof String css)
+                    || (stylesheet.containsKey("auto") && !(stylesheet.get("auto") instanceof Boolean))) {
+                throw new IllegalArgumentException(
+                        "Bestie reports.stylesheets entries require CSS and optional boolean auto");
+            }
+            stylesheets.put(url, new Stylesheet(css, (Boolean) stylesheet.get("auto")));
+        });
+        validateReportStylesheets(stylesheets);
+    }
+
+    private static void positiveReportAuthLimit(final Map<String, Object> http, final String key) {
+        if (!http.containsKey(key)) {
+            return;
+        }
+        if (http.get(key) instanceof Number number) {
+            try {
+                if (new BigDecimal(number.toString()).intValueExact() > 0) {
+                    return;
+                }
+            } catch (final ArithmeticException ignored) {
+                // Fractional or outside the range of an int.
+            }
+        }
+        throw new IllegalArgumentException("Bestie reports.http." + key + " must be a positive integer");
     }
 
     private static void booleanField(final Map<String, Object> parent, final String key) {

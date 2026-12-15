@@ -416,8 +416,12 @@ class BestieTuiContributionTest {
         final var selections = new ArrayDeque<String>(List.of(
                 "Refresh observation (model-free)",
                 "Search this bounded projection",
-                "Open Runs",
-                "Inspect diagnostics for run1"));
+                "Open Diagnostics",
+                "Load diagnostics by run ID",
+                "Inspect diagnostics for run1",
+                "Filter loaded events (optional)",
+                "Filter loaded events (optional)"));
+        final var diagnosticFilters = new ArrayDeque<>(List.of("missing reason", ""));
         final var renders = new ArrayList<String>();
         final var ports = new LinkedHashMap<String, BestieManagement.Port>();
         for (final var page : List.of("activity", "runs", "diagnostics")) {
@@ -431,32 +435,43 @@ class BestieTuiContributionTest {
                             "1",
                             "partial",
                             "Recorded only",
-                            List.of(new BestieManagement.Row(
-                                    page.equals("runs") ? "run1" : "observation",
-                                    "1",
-                                    "Safe metadata",
-                                    page.equals("activity")
-                                            ? Map.of(
-                                                    "budgets",
-                                                    Map.of(
-                                                            "learning",
+                            page.equals("diagnostics") && target.isEmpty()
+                                    ? List.of()
+                                    : List.of(new BestieManagement.Row(
+                                            page.equals("runs") ? "run1" : "observation",
+                                            "1",
+                                            "Safe metadata",
+                                            page.equals("activity")
+                                                    ? Map.of(
+                                                            "budgets",
                                                             Map.of(
-                                                                    "sources",
+                                                                    "learning",
                                                                     Map.of(
-                                                                            "status",
-                                                                            "last-recorded",
-                                                                            "freshness",
-                                                                            "stale",
-                                                                            "items",
-                                                                            List.of(Map.of(
-                                                                                    "sourceId",
-                                                                                    "safe-source-reference",
-                                                                                    "contentRevision",
-                                                                                    "observed-chunk-revision",
-                                                                                    "state",
-                                                                                    "waiting-for-stable-source"))))))
-                                            : Map.of(),
-                                    List.of())),
+                                                                            "sources",
+                                                                            Map.of(
+                                                                                    "status",
+                                                                                    "last-recorded",
+                                                                                    "freshness",
+                                                                                    "stale",
+                                                                                    "items",
+                                                                                    List.of(
+                                                                                            Map.of(
+                                                                                                    "sourceId",
+                                                                                                    "safe-source-reference",
+                                                                                                    "contentRevision",
+                                                                                                    "observed-chunk-revision",
+                                                                                                    "state",
+                                                                                                    "waiting-for-stable-source"))))))
+                                                    : page.equals("runs")
+                                                            ? Map.of(
+                                                                    "admittedAt", "2026-12-03T00:00:00Z",
+                                                                    "expiresAt", "2026-12-03T00:30:00Z",
+                                                                    "reason", "worker-failed")
+                                                            : Map.of(
+                                                                    "phase", "provider",
+                                                                    "outcome", "failed",
+                                                                    "detail", "Check the selected provider in Bestie."),
+                                            List.of())),
                             List.of()));
                 }
 
@@ -471,6 +486,14 @@ class BestieTuiContributionTest {
         final var io = new ShellIO() {
             @Override
             public CompletionStage<Optional<String>> readLine(final String prompt) {
+                if (prompt.startsWith("Enter an exact run ID")) {
+                    assertTrue(prompt.contains("Enter on blank to browse Runs"));
+                    return CompletableFuture.completedFuture(Optional.of(""));
+                }
+                if (prompt.startsWith("Filter loaded events")) {
+                    assertTrue(prompt.contains("Enter on blank shows all loaded events"));
+                    return CompletableFuture.completedFuture(Optional.of(diagnosticFilters.removeFirst()));
+                }
                 return CompletableFuture.completedFuture(Optional.of("no match"));
             }
 
@@ -525,9 +548,9 @@ class BestieTuiContributionTest {
                 .open(new ShellEnv(frontend, io, null, null))
                 .toCompletableFuture()
                 .join();
-        assertEquals(List.of("activity:", "activity:", "runs:", "diagnostics:run1"), reads);
-        assertEquals(4, authorizations.get());
-        assertEquals(5, renders.size());
+        assertEquals(List.of("activity:", "activity:", "diagnostics:", "runs:", "diagnostics:run1"), reads);
+        assertEquals(5, authorizations.get());
+        assertEquals(8, renders.size());
         assertTrue(renders.getFirst().contains("safe-source-reference"));
         assertTrue(renders.getFirst().contains("observed-chunk-revision"));
         assertTrue(renders.getFirst().contains("waiting-for-stable-source"));
@@ -536,6 +559,17 @@ class BestieTuiContributionTest {
         assertTrue(renders.getFirst().contains("model-free explicit remember action"));
         assertTrue(renders.getFirst().contains("an unrelated active prompt keeps its existing pin"));
         assertFalse(renders.get(2).contains("Safe metadata"));
+        assertTrue(renders.get(3).contains("Open Runs"));
+        assertTrue(renders.get(5).contains("## Safe metadata"));
+        assertTrue(renders.get(5).contains("Check the selected provider in Bestie."));
+        assertTrue(renders.get(6).contains("No loaded events match"));
+        assertFalse(renders.get(6).contains("## Safe metadata"));
+        assertTrue(renders.getLast().contains("## Safe metadata"));
+        assertTrue(renders.getLast().contains("Check the selected provider in Bestie."));
+        assertTrue(renders.stream()
+                .anyMatch(render -> render.contains("2026-12-03T00&#58;00&#58;00Z")
+                        && render.contains("2026-12-03T00&#58;30&#58;00Z")
+                        && render.contains("worker-failed")));
     }
 
     @Test

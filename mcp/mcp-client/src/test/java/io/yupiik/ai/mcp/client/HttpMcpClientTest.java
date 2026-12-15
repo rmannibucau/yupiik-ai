@@ -89,7 +89,9 @@ class HttpMcpClientTest {
         server.createContext("/mcp", exchange -> {
             final var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             final var contentType = sse ? "text/event-stream" : "application/json";
-            if (body.contains("\"method\":\"initialize\"")) {
+            if (body.contains("\"method\":\"server/discover\"")) {
+                RemoteMcpTestServer.empty(exchange, 404);
+            } else if (body.contains("\"method\":\"initialize\"")) {
                 respond(
                         exchange,
                         200,

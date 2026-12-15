@@ -18,6 +18,7 @@ import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
+import java.util.Map;
 import java.util.function.BiPredicate;
 import org.junit.jupiter.api.Test;
 
@@ -51,6 +52,7 @@ class TaskJsonModelsTest {
             final var task = mapper.fromString(TaskDefinition.class, """
                 {"name":"Audit","agent":"auditor","skills":["review"],"project":"project",
                  "prompt":"Inspect the authorized scope","executionPolicy":"audit","mode":"BUILD",
+                 "modelRef":"$local/main","compactionModelRef":"$local/small",
                  "knowledge":{"scopes":[],"references":[{"kind":"skill","id":"review","required":false}],
                               "providerExceptions":[{"sourceId":"source","policyId":"policy","policyRevision":"revision","allowedModelRefs":["model"]}]},
                  "limits":{"maxDuration":"PT1H","maxRequests":12,"maxInputTokens":96000,"maxOutputTokens":12000,
@@ -58,6 +60,18 @@ class TaskJsonModelsTest {
                  "reports":{"enabled":true,"required":true,"maxReportBytes":5242880,"retention":"P3D"}}
                 """);
             assertEquals(task, mapper.fromString(TaskDefinition.class, mapper.toString(task)));
+            assertEquals(new TaskDefinition.Reports(true, true, 5242880L, "P3D"), task.reports());
+            assertFalse(mapper.toString(task.reports()).contains("stylesheets"));
+            assertEquals("$local/small", task.withDefaultLimits().compactionModelRef());
+            assertNull(mapper.fromString(TaskDefinition.class, "{}").compactionModelRef());
+            final var optOut = mapper.fromString(TaskDefinition.class, "{\"compactionModelRef\":\"\"}");
+            assertEquals(
+                    "",
+                    mapper.fromString(TaskDefinition.class, mapper.toString(optOut))
+                            .compactionModelRef());
+            // JSON decoding must not change the identity or deadline of an already pinned run.
+            assertNull(task.limits().maxInvocationDuration());
+            assertEquals("PT15M", task.withDefaultLimits().limits().maxInvocationDuration());
             assertTrue(task.knowledge().scopes().isEmpty());
             assertFalse(task.knowledge().references().getFirst().required());
             assertThrows(
@@ -86,6 +100,26 @@ class TaskJsonModelsTest {
                 """);
             assertEquals(automation, mapper.fromString(AutomationDefinition.class, mapper.toString(automation)));
             assertEquals(12L, automation.action().inputs().get("limit").integerValue());
+            assertNull(automation.action().compactionModelRef());
+            final var inline = mapper.fromString(AutomationDefinition.Action.class, """
+                {"type":"agent-task","compactionModelRef":"$local/small",
+                 "reports":{"enabled":true,"stylesheets":{
+                   "https://cdn.example.com/Report.css":{"css":"p{color:red}","auto":true},
+                   "https://cdn.example.com/other.css":{"css":"p{color:blue}"}
+                 }}}
+                """);
+            assertEquals("$local/small", inline.compactionModelRef());
+            assertEquals(
+                    Map.of(
+                            "https://cdn.example.com/Report.css",
+                                    new TaskDefinition.Reports.Stylesheet("p{color:red}", true),
+                            "https://cdn.example.com/other.css",
+                                    new TaskDefinition.Reports.Stylesheet("p{color:blue}", null)),
+                    inline.reports().stylesheets());
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () -> inline.reports().stylesheets().clear());
+            assertEquals(inline, mapper.fromString(AutomationDefinition.Action.class, mapper.toString(inline)));
             final var outcome = mapper.fromString(TaskOutcome.class, """
                 {"status":"waiting","summary":"Await feedback","artifacts":["evidence"],
                  "evidence":[{"reference":"evidence","qualification":"agent-reported"}],

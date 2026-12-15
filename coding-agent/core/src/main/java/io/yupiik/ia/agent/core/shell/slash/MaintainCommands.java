@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.shell.slash;
 
+import io.yupiik.ai.mcp.client.McpOAuth;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
@@ -23,6 +24,7 @@ import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
+import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -37,6 +39,7 @@ import java.util.regex.Pattern;
 @ApplicationScoped
 public class MaintainCommands implements SlashCommandSet {
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final String MCP_USAGE = "status|reset [server]|login <server>|logout <server>";
 
     @Override
     public String title() {
@@ -47,13 +50,13 @@ public class MaintainCommands implements SlashCommandSet {
     private final McpManager mcpManager;
     private final MavenRepositoryKnowledgeService mavenKnowledgeService;
 
-    /** /mcp completion: `reset` then completes the server names, the other forms are a closed set. */
+    /** /mcp completion: actions first, then server names for actions that accept one. */
     private static final ArgCompletion MCP_COMPLETION = (arg, token, env) -> {
         final var previous = ArgCompletion.previousToken(arg);
-        if ("reset".equals(previous)) {
+        if ("reset".equals(previous) || "login".equals(previous) || "logout".equals(previous)) {
             return ArgCompletion.fuzzyResult("server", env.servers(), token);
         }
-        return ArgCompletion.fuzzyResult("option", List.of("status", "reset"), token);
+        return ArgCompletion.fuzzyResult("option", List.of("status", "reset", "login", "logout"), token);
     };
 
     public MaintainCommands(
@@ -104,11 +107,11 @@ public class MaintainCommands implements SlashCommandSet {
                 SlashCommand.of(
                         new SlashCommandSpec(
                                 "/mcp",
-                                "status|reset [server]",
-                                "show MCP server status, or reset (reconnect) a single server or all of them",
+                                MCP_USAGE,
+                                "show or reset MCP servers, or sign in or out of a configured OAuth server",
                                 SlashGroup.MAINTAIN),
                         MCP_COMPLETION,
-                        SlashAction.sync(this::mcp)),
+                        this::mcpAction),
                 SlashCommand.of(
                         new SlashCommandSpec(
                                 "/session-housekeeping",
@@ -273,9 +276,53 @@ public class MaintainCommands implements SlashCommandSet {
         }
     }
 
-    private ShellOutcome mcp(final String arg, final ShellEnv env) {
+    private CompletionStage<ShellOutcome> mcpAction(final String arg, final ShellEnv env) {
+        final var value = arg == null ? "" : arg.strip();
+        final var parts = WHITESPACE.split(value, 2);
+        if ("login".equalsIgnoreCase(parts[0]) || "logout".equalsIgnoreCase(parts[0])) {
+            if (parts.length != 2 || WHITESPACE.matcher(parts[1]).find()) {
+                return CompletableFuture.completedStage(ShellOutcome.status("usage: /mcp " + MCP_USAGE));
+            }
+            final var server = parts[1];
+            return CompletableFuture.supplyAsync(() -> mcpOAuth(server, "login".equalsIgnoreCase(parts[0]), env));
+        }
+        return CompletableFuture.completedStage(mcp(value));
+    }
+
+    private ShellOutcome mcpOAuth(final String server, final boolean login, final ShellEnv env) {
         try {
-            final var value = arg == null ? "" : arg.strip();
+            if (!login) {
+                return ShellOutcome.status(
+                        mcpManager.logout(server)
+                                ? "Removed local MCP OAuth credentials for '" + server + "'."
+                                : "No local MCP OAuth credentials for '" + server + "'.");
+            }
+            final var connected = mcpManager.login(server, uri -> {
+                final var url = uri.toASCIIString();
+                env.frontend().status("Waiting for MCP authorization. Open: " + url);
+                env.frontend().openExternalUrl(url);
+            });
+            return ShellOutcome.status(
+                    connected
+                            ? "MCP OAuth login complete for '" + server + "'."
+                            : "MCP OAuth credentials saved for '" + server
+                                    + "', but reconnect failed. Check /mcp status.");
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ShellOutcome.error("MCP OAuth login interrupted");
+        } catch (final McpOAuth.EndpointFailure e) {
+            return ShellOutcome.error(e.getMessage());
+        } catch (final IOException | RuntimeException e) {
+            // Discovery and token exchange failures can contain server-controlled text and secrets.
+            return ShellOutcome.error(
+                    login
+                            ? "MCP OAuth login failed. Check that the server is enabled in trusted configuration and that authorization completed."
+                            : "MCP OAuth logout failed. Check trusted configuration and local credential file permissions.");
+        }
+    }
+
+    private ShellOutcome mcp(final String value) {
+        try {
             if (value.isBlank() || value.equalsIgnoreCase("status")) {
                 final var rows = mcpManager.serverStatuses().stream()
                         .map(status -> List.of(
@@ -287,7 +334,7 @@ public class MaintainCommands implements SlashCommandSet {
             }
             final var parts = WHITESPACE.split(value, 2);
             if (!parts[0].equalsIgnoreCase("reset")) {
-                return ShellOutcome.status("usage: /mcp status|reset [server]");
+                return ShellOutcome.status("usage: /mcp " + MCP_USAGE);
             }
             if (parts.length > 1 && !parts[1].isBlank()) {
                 final var server = parts[1].strip();

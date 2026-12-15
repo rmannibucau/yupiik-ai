@@ -7339,7 +7339,7 @@ class TuiCommandRenderTest {
         }
 
         @Test
-        void wheelScrollsTheToolOutputOverlayNotTheTranscript() throws Exception {
+        void wheelAndBoundaryKeysScrollTheToolOutputOverlayNotTheTranscript() throws Exception {
             final var shellRegistry = testRegistry();
             final var command = command(shellRegistry, stubAgentLoop(), true, newUsageTracker());
             uiThread = new Thread(command, "tui-tool-wheel-test");
@@ -7368,16 +7368,15 @@ class TuiCommandRenderTest {
 
             // prove the transcript really scrolls, otherwise the "does not move" guard below is void:
             // scrolled to the very top, the clickable tool block is visible again
-            for (int i = 0; i < 5; i++) {
-                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.PAGE_UP));
-            }
+            final var ctrlHome = KeyEvent.ofKey(KeyCode.HOME, KeyModifiers.CTRL);
+            final var ctrlEnd = KeyEvent.ofKey(KeyCode.END, KeyModifiers.CTRL);
+            tuiRef.get().dispatch(ctrlHome);
             awaitText("transcript line 0");
             awaitText("✓ bash"); // the block is above the transcript lines: both at the top
-            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.PAGE_DOWN));
+            tuiRef.get().dispatch(ctrlEnd);
+            awaitText("transcript line 59");
             awaitTextGone("transcript line 0");
-            for (int i = 0; i < 5; i++) {
-                tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.PAGE_UP));
-            }
+            tuiRef.get().dispatch(ctrlHome);
             awaitText("transcript line 0");
 
             // open the tool output overlay: a wheel during a modal must scroll the modal only
@@ -7390,8 +7389,16 @@ class TuiCommandRenderTest {
             // the modal scrolled ...
             awaitTextGone("tool line 0");
 
-            // ... and the transcript did not: a leaked wheel would have moved it down by 15 rows,
-            // so once the modal is closed the first transcript line must still be on screen
+            tuiRef.get().dispatch(ctrlHome);
+            awaitText("tool line 0");
+            tuiRef.get().dispatch(ctrlEnd);
+            awaitText("tool line 59");
+            awaitTextGone("tool line 0");
+            // End lands on the last full page, and relative scrolling still works from there.
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.UP));
+            awaitTextGone("tool line 59");
+
+            // Neither the wheel nor Ctrl+End moved the transcript behind the modal.
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
             awaitTextGone("full output");
             awaitText("transcript line 0");

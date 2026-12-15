@@ -24,11 +24,10 @@ import java.util.stream.Collectors;
 
 /**
  * Runtime adapter, not a runtime factory. New integrations retain {@link BoundAccess} explicitly.
- * The scoped resolver remains a fail-closed compatibility boundary until ALL runtime, prompt,
- * tool and child paths accept explicit access.
+ * The registered resolver always fails closed: runtime, prompt, tool and child paths must
+ * receive explicit access rather than resolve ambient authority.
  */
 public final class BestieKnowledgeAdapter implements AutoCloseable {
-    private final ScopedValue<BoundAccess> scope = ScopedValue.newInstance();
     private final BestieKnowledgeService knowledge;
     private final KnowledgeRecords records;
     private final Clock clock;
@@ -73,23 +72,6 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
         return access;
     }
 
-    /**
-     * Compatibility only: lexical scope does NOT propagate through executor tasks. Keep resolver
-     * guards until callers explicitly pass bound access through every prompt/tool/child boundary.
-     */
-    public <T, X extends Throwable> T withPin(
-            final BestieKnowledgeService.Pin pin,
-            final Path workdir,
-            final String session,
-            final String turn,
-            final KnowledgePolicy runtimePolicy,
-            final BestieKnowledgeService.HumanInstruction validatedRemember,
-            final ScopedValue.CallableOp<T, X> operation)
-            throws X {
-        return ScopedValue.where(scope, bind(pin, workdir, session, turn, runtimePolicy, validatedRemember))
-                .call(operation);
-    }
-
     /** Persist at evidence boundaries, conservatively including uncited selected knowledge. */
     public LearningSources.Exposure exposure() {
         return current().exposure();
@@ -101,8 +83,7 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
     }
 
     private BoundAccess current() {
-        require(scope.isBound(), "not-ready: Bestie canonical knowledge pin is not bound");
-        return scope.get();
+        throw new IllegalArgumentException("not-ready: explicit Bestie canonical knowledge access is required");
     }
 
     @Override
@@ -165,6 +146,11 @@ public final class BestieKnowledgeAdapter implements AutoCloseable {
                     documents(selected.workdir()).size()
                             == selected.pin().documents().size(),
                     "Canonical knowledge snapshot requires refresh after revocation");
+        }
+
+        public boolean permitsCompaction(final KnowledgePolicy.Destination destination) {
+            checkActive();
+            return knowledge.permitsCompaction(selected.pin(), destination, clock.instant(), selected.runtimePolicy());
         }
 
         /**

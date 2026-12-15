@@ -228,6 +228,10 @@ public class SubagentRunner {
                         identityOf(state)),
                 parentContext.knowledgeSelection(),
                 state.childSessionId());
+        if (!subagentRegistry.beginWork(state, invocation)) {
+            return;
+        }
+        var submitted = false;
         try {
             final var parentKnowledge = parentContext.knowledgeSelection().canonicalRequired()
                     ? parentContext.knowledgeSelection()
@@ -246,30 +250,35 @@ public class SubagentRunner {
                     : child.knowledge();
             try {
                 executor.execute(() -> {
-                    SubagentRegistry.SubagentResult result;
                     try {
-                        result = runSubagent(
-                                state,
-                                parentSnapshotStore,
-                                parentContext,
-                                parentCancelled,
-                                childKnowledge,
-                                child,
-                                histories,
-                                retained);
-                        // A registry outcome is not resource-closure proof. In particular, a failed
-                        // history/sandbox close must retain the parent's child ownership debt.
-                        if (child != null) {
-                            child.completed();
+                        SubagentRegistry.SubagentResult result;
+                        try {
+                            result = runSubagent(
+                                    state,
+                                    parentSnapshotStore,
+                                    parentContext,
+                                    parentCancelled,
+                                    childKnowledge,
+                                    child,
+                                    histories,
+                                    retained);
+                            // A registry outcome is not resource-closure proof. In particular, a failed
+                            // history/sandbox close must retain the parent's child ownership debt.
+                            if (child != null) {
+                                child.completed();
+                            }
+                        } catch (final Exception e) {
+                            final var wasCancelled = state.isCancelled() || parentCancelled.getAsBoolean();
+                            result = wasCancelled
+                                    ? SubagentRegistry.SubagentResult.cancelled("")
+                                    : SubagentRegistry.SubagentResult.error("Subagent failed: " + e.getMessage(), "");
                         }
-                    } catch (final Exception e) {
-                        final var wasCancelled = state.isCancelled() || parentCancelled.getAsBoolean();
-                        result = wasCancelled
-                                ? SubagentRegistry.SubagentResult.cancelled("")
-                                : SubagentRegistry.SubagentResult.error("Subagent failed: " + e.getMessage(), "");
+                        publish(state, invocation, result, parentContext);
+                    } finally {
+                        subagentRegistry.endWork(state);
                     }
-                    publish(state, invocation, result, parentContext);
                 });
+                submitted = true;
             } catch (final RuntimeException schedulingFailure) {
                 if (child != null) {
                     child.completed();
@@ -283,6 +292,10 @@ public class SubagentRunner {
                     SubagentRegistry.SubagentResult.error(
                             "Subagent could not be authorized or scheduled: " + e.getMessage(), ""),
                     parentContext);
+        } finally {
+            if (!submitted) {
+                subagentRegistry.endWork(state);
+            }
         }
     }
 

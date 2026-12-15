@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.configuration.McpOAuthServerConfiguration;
 import java.io.IOException;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
@@ -90,10 +91,18 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
 
     @Override
     public Collection<String> values() {
-        if (mapper == null || rawConfiguration == null) {
-            return List.of();
-        }
         final var out = new ArrayList<String>();
+        if (configuration != null
+                && configuration.mcp() != null
+                && configuration.mcp().oauthServers() != null) {
+            configuration.mcp().oauthServers().stream()
+                    .map(McpOAuthServerConfiguration::clientSecret)
+                    .filter(secret -> secret != null && !secret.isBlank())
+                    .forEach(out::add);
+        }
+        if (mapper == null || rawConfiguration == null) {
+            return out;
+        }
         final var visitor = new Visitor(out, headerNames, mapper);
         for (final var file : files()) {
             visitor.visit(file);
@@ -239,7 +248,9 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
                     .replace("_", "")
                     .replace("-", "")
                     .replace(".", "");
-            if (headerNames.contains(key.toLowerCase(Locale.ROOT).trim())) {
+            if (compact.endsWith("clientsecret")) {
+                out.add(value); // keep the entire secret, including spaces, for nested and flat config
+            } else if (headerNames.contains(key.toLowerCase(Locale.ROOT).trim())) {
                 addToken(value); // a known secret header: keep only the credential part
             } else if (CODEX_TOKEN_KEYS.contains(compact)) {
                 out.add(value); // a Codex auth token (access/refresh/id/api-key/agent private key)

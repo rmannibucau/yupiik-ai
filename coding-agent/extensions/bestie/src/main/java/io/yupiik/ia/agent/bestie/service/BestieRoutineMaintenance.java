@@ -12,9 +12,7 @@ import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -49,6 +47,15 @@ public final class BestieRoutineMaintenance implements Runnable {
         this.rules = Objects.requireNonNull(rules);
     }
 
+    public Instant nextDeadline() {
+        lock.lock();
+        try {
+            return completed == null ? Instant.MIN : completed.plus(INTERVAL);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Override
     public void run() {
         lock.lock();
@@ -60,28 +67,22 @@ public final class BestieRoutineMaintenance implements Runnable {
             final var currentRules = Objects.requireNonNull(rules.get());
             reports.retain();
             runs.maintain(currentRules, 128);
-            // Alternate priority so a full closed descendant group cannot permanently starve
-            // the other category. Both charge attempted/reserved writes, including interruptions.
-            if (foregroundFirst) {
-                final var remaining =
-                        250 - foreground.maintain(currentRules, 250).rewritten();
-                if (remaining > 0) {
-                    sessions.maintain(currentRules, 128, remaining);
-                }
-            } else {
-                final var remaining =
-                        250 - sessions.maintain(currentRules, 128, 250).rewritten();
-                if (remaining > 0) {
-                    foreground.maintain(currentRules, remaining);
-                }
+            // These are the only candidate kinds for the two session sweepers. This fresh
+            // observation can prove both sweeps empty, but never authorizes session work.
+            // If either kind exists, keep the full owner checks and their own fresh views.
+            if (journal.snapshot().entries().stream()
+                    .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
+                            && (entry.kind().equals("task-transcript-time")
+                                    || entry.kind().equals("foreground")))) {
+                maintainSessions(currentRules);
+                // Expiry gets the first pass; a retained transcript may then change representation.
+                sessions.compressRetained(currentRules);
+                foreground.compressRetained(currentRules);
             }
             // With an empty owner manifest every ordinary PUT remains protected. Storage owns
             // backup expiry metadata itself, including durable exclusions after clock rollback.
             // Never guess eligibility for sessions, knowledge, runs, or safety/accounting receipts.
-            journal.retain(
-                    UUID.randomUUID().toString(), journal.snapshot().revision(), currentRules, now, List.of(), 128);
-            final var preparations =
-                    journal.purgePreparations(journal.snapshot().revision(), 128);
+            final var preparations = journal.maintainStorage(currentRules, now, 128);
             if (!preparations.blocked().isEmpty()) {
                 throw new BestieJournal.JournalException(
                         "reconciliation-required", "Controlled preparation cleanup is held");
@@ -90,6 +91,23 @@ public final class BestieRoutineMaintenance implements Runnable {
             foregroundFirst = !foregroundFirst;
         } finally {
             lock.unlock();
+        }
+    }
+
+    private void maintainSessions(final RetentionRules currentRules) {
+        // Alternate priority so a full closed descendant group cannot permanently starve
+        // the other category. Both charge attempted/reserved writes, including interruptions.
+        if (foregroundFirst) {
+            final var remaining = 250 - foreground.maintain(currentRules, 250).rewritten();
+            if (remaining > 0) {
+                sessions.maintain(currentRules, 128, remaining);
+            }
+        } else {
+            final var remaining =
+                    250 - sessions.maintain(currentRules, 128, 250).rewritten();
+            if (remaining > 0) {
+                foreground.maintain(currentRules, remaining);
+            }
         }
     }
 }

@@ -83,6 +83,17 @@ class LinuxSandboxAcceptanceTest {
     private Path scratch;
     private LinuxSandbox backend;
 
+    @Test
+    void proxyDrainClosesIncompleteConnectAndUnlinksListener() throws Exception {
+        final var path = root.resolve("proxy-test.sock");
+        try (final var proxy = new SandboxProxy(path, new SandboxDestinations(List.of("example.com")));
+                final var client = SocketChannel.open(UnixDomainSocketAddress.of(path))) {
+            client.write(ByteBuffer.wrap("CONNECT ".getBytes(StandardCharsets.US_ASCII)));
+            proxy.closeAndVerify();
+            assertFalse(Files.exists(path));
+        }
+    }
+
     @BeforeEach
     void prerequisites() throws Exception {
         assumeTrue("Linux".equals(System.getProperty("os.name")), "Linux backend only");

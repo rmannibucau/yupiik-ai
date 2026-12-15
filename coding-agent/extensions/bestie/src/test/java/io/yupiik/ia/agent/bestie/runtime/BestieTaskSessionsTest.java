@@ -102,6 +102,8 @@ class BestieTaskSessionsTest {
             assertFalse(registration.historical());
             assertFalse(registration.inherited().independentWitness());
             assertEquals(session.id(), registration.inherited().session());
+            final var title = "PR status - " + fixture.spec.admittedAt().substring(0, 10);
+            assertEquals(title, fixture.store.title(session.id()));
             assertTrue(Files.size(fixture.store.path(session.id())) == 0);
             assertTrue(fixture.records
                     .latest("task-transcript-owner", session.id(), BestieTaskTranscriptPurge.Ownership.class)
@@ -120,6 +122,7 @@ class BestieTaskSessionsTest {
             assertEquals(
                     "private task evidence",
                     fixture.store.load(session.id()).getFirst().content());
+            assertEquals(title, fixture.store.summary(session.id()));
             assertTrue(current.policy().bindings().stream()
                     .anyMatch(binding ->
                             binding.policyId().equals(LearningSources.SOURCE_BINDING_PREFIX + session.sourceId())));
@@ -135,9 +138,11 @@ class BestieTaskSessionsTest {
             assertThrows(
                     IllegalArgumentException.class,
                     () -> session.evidenceAppender(session.id()).accept(fixture.entry("assistant", "late")));
+            fixture.clock.set(fixture.clock.millis() + Duration.ofDays(1).toMillis());
             try (final var second = fixture.open()) {
                 assertNotEquals(session.id(), second.id());
                 assertNotEquals(session.sourceId(), second.sourceId());
+                assertEquals(title, fixture.store.title(second.id()));
             }
         }
     }
@@ -1146,8 +1151,9 @@ class BestieTaskSessionsTest {
                     24000,
                     clock.instant());
             bound = adapter.bind(pin, root, "admitted", "invocation", policy, null);
-            final var task =
-                    mapper.fromString(TaskDefinition.class, "{\"project\":\"" + root + "\",\"modelRef\":\"$p/m\"}");
+            final var task = mapper.fromString(
+                    TaskDefinition.class,
+                    mapper.toString(Map.of("project", root.toString(), "modelRef", "$p/m", "name", "PR status")));
             spec = new RunSpec(
                     "task",
                     "1",

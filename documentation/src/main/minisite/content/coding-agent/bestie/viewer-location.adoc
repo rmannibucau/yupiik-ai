@@ -35,7 +35,7 @@ The production owner report adapter maps `reportId`, `servingStatus` and `viewer
 Only an exactly bound, ready location for a currently published report can produce a link, and the URL path must identify that same report.
 Deleted and expired reports never link even if the viewer is currently ready.
 Discovery cannot read reports, list report metadata, mutate Bestie state or admit work.
-The daemon viewer requires a report username and password through HTTP Basic; standalone still requires explicit owner pairing and memory-only report credentials.
+The daemon app uses vault account sign-in and a revocable tab session; standalone still requires explicit owner pairing and memory-only report credentials.
 Both viewers render report content in an opaque sandboxed iframe.
 The existing report authorization, exact-origin checks, content security policy and access-time expiry remain in force.
 Location discovery does not imply execution completion, privacy erasure or termination.

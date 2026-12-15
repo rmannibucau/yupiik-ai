@@ -21,6 +21,7 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieAdmissionTestDefaults;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
@@ -188,15 +189,24 @@ class BestieWorkerProducerTest {
                 awaitRegistration(process, registered, diagnostic, 20);
                 awaitCompletion(process, diagnostic, 10);
                 assertEquals(
-                        mode.equals("completed") ? 0 : 1,
+                        mode.equals("cancelled") ? 1 : 0,
                         process.exitValue(),
                         () -> "Execution phase: unexpected worker exit\n" + readFailure(diagnostic));
-                if (mode.equals("completed")) {
+                if (!mode.equals("cancelled")) {
                     assertNotNull(completed.get(), "Real worker must complete its actual session, not just exit");
                     assertTrue(completed.get().terminationQualified());
                     assertTrue(completed.get().effectsResolved());
+                    if (mode.equals("failed")) {
+                        assertEquals(
+                                "failed", completed.get().outcome().status().toJsonString());
+                        assertEquals(
+                                "invalid-completion", completed.get().outcome().reason());
+                    } else {
+                        assertEquals(
+                                "completed", completed.get().outcome().status().toJsonString());
+                    }
                 } else {
-                    assertNull(completed.get(), "Failure/cancellation must never emit a successful outcome");
+                    assertNull(completed.get(), "Cancellation must never emit an outcome");
                 }
                 assertEquals(process.pid(), seenPid.get(), "Controller tracks its exact spawned worker");
                 launcher.reconcileClosures();
@@ -879,11 +889,12 @@ class BestieWorkerProducerTest {
                     null);
             authority.instance().revalidate(spec);
             Files.writeString(root.resolve("agent.txt"), "Changed owner instructions.");
-            assertTrue(assertThrows(
-                            IllegalArgumentException.class,
-                            () -> authority.instance().revalidate(spec))
-                    .getMessage()
-                    .contains("trusted runtime configuration changed"));
+            assertEquals(
+                    AdmissionRejection.Reason.CONFIGURATION_CHANGED,
+                    assertThrows(
+                                    AdmissionRejection.class,
+                                    () -> authority.instance().revalidate(spec))
+                            .reason());
             assertFalse(Files.exists(root.resolve("bestie/sessions")));
             assertFalse(Files.exists(root.resolve("bestie/control")));
         }
@@ -1077,11 +1088,12 @@ class BestieWorkerProducerTest {
                 final var session = mapper.instance()
                         .fromString(WorkerSessionPin.class, spec.pins().get(WorkerSessionPin.KEY));
                 if (!override.isEmpty()) {
-                    assertTrue(assertThrows(
-                                    IllegalArgumentException.class,
-                                    () -> authority.instance().revalidate(spec))
-                            .getMessage()
-                            .contains("trusted runtime configuration changed"));
+                    assertEquals(
+                            AdmissionRejection.Reason.CONFIGURATION_CHANGED,
+                            assertThrows(
+                                            AdmissionRejection.class,
+                                            () -> authority.instance().revalidate(spec))
+                                    .reason());
                     assertEquals(0, fixture.secretLookups.get());
                     System.out.println("changed-launch-rejected");
                     return;
@@ -1509,7 +1521,7 @@ class BestieWorkerProducerTest {
                 final var catalog = container.lookup(ConfigurationCatalog.class)) {
             final var definitions = catalog.instance().get();
             final var failure = assertThrows(
-                    IllegalArgumentException.class,
+                    AdmissionRejection.class,
                     () -> authority
                             .instance()
                             .authorize(
@@ -1517,7 +1529,7 @@ class BestieWorkerProducerTest {
                                     "review",
                                     definitions.tasks().get("review").definition(),
                                     Map.of()));
-            assertTrue(failure.getMessage().contains("exact worker route qualification unavailable"));
+            assertEquals(AdmissionRejection.Reason.WORKER_NOT_QUALIFIED, failure.reason());
             assertFalse(Files.exists(root.resolve("bestie/sessions")));
             assertFalse(Files.exists(root.resolve("bestie/control")));
         }

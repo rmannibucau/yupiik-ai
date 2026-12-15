@@ -8,11 +8,13 @@ package io.yupiik.ia.agent.bestie.report;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.service.PrivateArtifacts;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
 import io.yupiik.ia.agent.bestie.storage.RetentionAccounting;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +28,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -188,10 +191,9 @@ public final class ReportService {
                     .findFirst();
             if (duplicate.isPresent()) {
                 final var entry = duplicate.orElseThrow();
-                if (!entry.kind().equals(KIND)
-                        || state.exclusions().contains(entry.digests().getFirst())) {
-                    throw new JournalException("revoked", "Publication is unavailable");
-                }
+                ReportRevocation.require(entry.kind().equals(KIND), ReportRevocation.Reason.PUBLICATION_UNAVAILABLE);
+                ReportRevocation.require(
+                        !state.exclusions().contains(entry.digests().getFirst()), ReportRevocation.Reason.INPUT_PURGED);
                 final var previous = decode(entry).metadata();
                 final var lineageId = digest(("dependencies:" + transactionId).getBytes(StandardCharsets.UTF_8));
                 final var previousParents = state.entries().stream()
@@ -226,11 +228,11 @@ public final class ReportService {
             // Only a new publication interprets an explicit duration relative to now. Replays compare
             // the original request identity instead; elapsed time must not turn it into a new request.
             final var remaining = Duration.between(now(), Instant.ofEpochMilli(expiresNoLaterThan));
-            if (remaining.isNegative()
-                    || remaining.isZero()
-                    || shorterRetention != null && shorterRetention.compareTo(remaining) > 0) {
-                throw new JournalException("expired", "Report output expiry cannot extend its admitted ceiling");
+            if (remaining.isNegative() || remaining.isZero()) {
+                throw new JournalException("expired", "Report output admission has expired");
             }
+            // Staging takes time. An explicit duration is still bounded by the fixed admission fence,
+            // but crossing that fence with the requested duration does not make the admission expired.
             budget.validatePublication(context, owned.length, age.compareTo(remaining) > 0 ? remaining : age);
             final var active = listInternal(state);
             if (active.size() >= policy.maxStoredReports()
@@ -259,7 +261,7 @@ public final class ReportService {
                     .substring(0, 48);
             try (final var reservation = budget.reservePublication(
                     context, owned.length + (long) policy.maxReportBytes(), reportId, expectedRevision)) {
-                final var html = sanitizer.sanitize(owned, policy.maxReportBytes());
+                final var html = sanitizer.sanitize(owned, policy.maxReportBytes(), budget.stylesheets(context));
                 final var instant = now();
                 final var expiry = Math.min(instant.plus(age).toEpochMilli(), expiresNoLaterThan);
                 if (instant.toEpochMilli() >= expiry) {
@@ -303,6 +305,88 @@ public final class ReportService {
             return listInternal(journal.snapshot());
         } finally {
             lock.unlock();
+        }
+    }
+
+    /** Management order, based on the admitted run rather than the report publication time. */
+    public List<Reference> listByRunStart(final String target) {
+        return index(target, false).stream().map(IndexedReport::reference).toList();
+    }
+
+    /** Latest still-published report for an exact task, ordered by the producing run's admission. */
+    public Reference latestPublishedForTask(final String taskId) {
+        return index("", true).stream()
+                .filter(item -> item.run() != null && taskId.equals(item.run().taskId()))
+                .map(IndexedReport::reference)
+                .findFirst()
+                .orElse(null);
+    }
+
+    /** Add attribution only for the authenticated browser index; keep the existing reference fields. */
+    public List<BrowserIndexEntry> browserIndex() {
+        return index("", true).stream()
+                .map(item -> {
+                    final var report = item.reference();
+                    final var run = item.run();
+                    return new BrowserIndexEntry(
+                            report.reportId(),
+                            report.context(),
+                            report.title(),
+                            report.summary(),
+                            report.publishedAt(),
+                            report.expiresAt(),
+                            report.publishedBytes(),
+                            report.status(),
+                            report.warnings(),
+                            run == null ? null : run.source(),
+                            run == null ? null : run.automationId());
+                })
+                .toList();
+    }
+
+    private List<IndexedReport> index(final String target, final boolean publishedOnly) {
+        lock.lock();
+        try {
+            if (!target.isEmpty()) {
+                return listInternal(journal.snapshot(), publishedOnly).stream()
+                        .filter(report -> target.equals(report.reportId()))
+                        .map(report -> new IndexedReport(report, null))
+                        .toList();
+            }
+            final var view = journal.readView(Set.of(), Set.of("coordinator"));
+            final var reports = listInternal(view.snapshot(), publishedOnly);
+            final var runIds = reports.stream()
+                    .map(Reference::context)
+                    .filter(Objects::nonNull)
+                    .map(Context::runId)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+            final var sources = runIds.isEmpty()
+                    ? Map.<String, CoordinatorRecords.RunIndexSource>of()
+                    : new CoordinatorRecords(journal, mapper).reportIndexSources(view, runIds);
+            return reports.stream()
+                    .map(report -> {
+                        final var context = report.context();
+                        final var run =
+                                context == null || context.runId() == null ? null : sources.get(context.runId());
+                        // Attempts and invocations may have advanced since publication; the admission identity cannot.
+                        final var matched = run != null
+                                && Objects.equals(context.taskId(), run.taskId())
+                                && Objects.equals(context.definitionRevision(), run.taskRevision());
+                        return new IndexedReport(report, matched ? run : null);
+                    })
+                    .sorted(Comparator.comparing(
+                                    IndexedReport::admittedAt, Comparator.nullsLast(Comparator.reverseOrder()))
+                            .thenComparing(item -> item.reference().reportId()))
+                    .toList();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private record IndexedReport(Reference reference, CoordinatorRecords.RunIndexSource run) {
+        private Instant admittedAt() {
+            return run == null ? null : run.admittedAt();
         }
     }
 
@@ -361,11 +445,11 @@ public final class ReportService {
                 return null;
             }
             if (state.exclusions().contains(entry.digests().getFirst())) {
-                throw new JournalException("revoked", "Publication is unavailable");
+                throw new ReportRevocation(ReportRevocation.Reason.INPUT_PURGED);
             }
             final var metadata = decode(entry).metadata();
             if (!metadata.context().equals(context)) {
-                throw new JournalException("revoked", "Publication belongs to a different attempt");
+                throw new ReportRevocation(ReportRevocation.Reason.PUBLICATION_ATTEMPT_MISMATCH);
             }
             // Apply the same durable expiry fence as listing/content, without repairing projections.
             final var result = reference(entry, metadata, now(), state, retentionAge());
@@ -381,6 +465,11 @@ public final class ReportService {
 
     /** A fresh authorization check belongs in the adapter before EACH call, even for a cached ID. */
     public byte[] content(final String reportId) {
+        return readContent(reportId).html();
+    }
+
+    /** Read one immutable envelope for both the HTML and its effective expiry. */
+    public Content readContent(final String reportId) {
         PrivateArtifacts.identifier(reportId);
         lock.lock();
         try {
@@ -389,31 +478,54 @@ public final class ReportService {
             if (state.exclusions().contains(entry.digests().getFirst())) {
                 throw new JournalException("expired", "Report content is no longer available");
             }
-            final var publication = decode(entry);
-            final var now = now();
-            if (!reference(entry, publication.metadata(), now, state, retentionAge())
-                    .status()
-                    .equals("published")) {
+            final var age = retentionAge();
+            final var envelope = readEnvelope(entry);
+            final var reference = reference(entry, readMetadata(envelope), now(), state, age);
+            if (!reference.status().equals("published")) {
                 journal.purge("expire-" + reportId, state.revision(), Set.copyOf(entry.digests()));
                 materialize();
                 throw new JournalException("expired", "Report content is expired or clock is unsafe");
             }
-            // readBlob rechecks exclusions, so a concurrent journal purge cannot be bypassed by a cache.
-            return decode(entry).html();
+            final var html = new byte[envelope.remaining()];
+            envelope.get(html);
+            return new Content(html, reference.expiresAt());
         } finally {
             lock.unlock();
         }
     }
 
+    /** Read only the requested report; preserve the first expiry observation and later tombstone. */
+    public Reference status(final String reportId) {
+        PrivateArtifacts.identifier(reportId);
+        lock.lock();
+        try {
+            final var state = journal.snapshot();
+            final var entry = find(state, reportId);
+            if (state.exclusions().contains(entry.digests().getFirst())) {
+                return tombstone(state, entry);
+            }
+            final var age = retentionAge();
+            final var reference = reference(entry, readMetadata(readEnvelope(entry)), now(), state, age);
+            if (reference.status().equals("expired")) {
+                persistExpiry(entry, reference, state.revision());
+            }
+            return reference;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public record Content(byte[] html, long expiresAt) {}
+
     /** Pins/evidence holds NEVER extend report bytes. Independent run/effect receipts are untouched. */
     public int retain() {
         lock.lock();
         try {
-            final var before = journal.snapshot().exclusions();
-            materialize(); // also reconciles deletion interrupted after journal exclusion
-            return (int) journal.snapshot().exclusions().stream()
-                    .filter(d -> !before.contains(d))
-                    .count();
+            // Materialization takes its baseline after acquiring the projection fence. It also
+            // reconciles deletion interrupted after journal exclusion, even without new expiry.
+            final var excluded = new int[1];
+            withProjectionFence(() -> excluded[0] = materializeProjection(true));
+            return excluded[0];
         } finally {
             lock.unlock();
         }
@@ -537,34 +649,47 @@ public final class ReportService {
     }
 
     private List<Reference> listInternal(final BestieJournal.Snapshot state) {
+        return listInternal(state, false);
+    }
+
+    private List<Reference> listInternal(final BestieJournal.Snapshot state, final boolean publishedOnly) {
         final var now = now();
         final var currentAge = retentionAge();
         final var result = new ArrayList<Reference>();
         for (final var entry : state.entries()) {
             if (entry.operation() == BestieJournal.Operation.PUT && entry.kind().equals(KIND)) {
                 if (state.exclusions().contains(entry.digests().getFirst())) {
-                    final var expired = state.entries().stream()
-                            .anyMatch(e -> e.operation() == BestieJournal.Operation.PURGE_INTENT
-                                    && e.transactionId().equals("expire-" + entry.entityId())
-                                    && e.digests().contains(entry.digests().getFirst()));
-                    result.add(new Reference(
-                            entry.entityId(), null, null, null, 0, 0, 0, expired ? "expired" : "deleted", List.of()));
-                } else {
-                    final var reference = reference(entry, decode(entry).metadata(), now, state, currentAge);
-                    if (reference.status().equals("expired")) {
-                        // Persist the fence when expiry/unsafe rollback is first observed. A restart with
-                        // an earlier wall clock must never resurrect bytes already observed expired.
-                        journal.purge(
-                                "expire-" + entry.entityId(),
-                                journal.snapshot().revision(),
-                                Set.copyOf(entry.digests()));
-                        files.delete(reportPath(reference));
+                    if (!publishedOnly) {
+                        result.add(tombstone(state, entry));
                     }
-                    result.add(reference);
+                } else {
+                    final var reference = reference(entry, readMetadata(readEnvelope(entry)), now, state, currentAge);
+                    if (reference.status().equals("expired")) {
+                        persistExpiry(entry, reference, journal.snapshot().revision());
+                    }
+                    if (!publishedOnly || reference.status().equals("published")) {
+                        result.add(reference);
+                    }
                 }
             }
         }
         return List.copyOf(result);
+    }
+
+    private Reference tombstone(final BestieJournal.Snapshot state, final BestieJournal.Entry entry) {
+        final var transactionId = "expire-" + entry.entityId();
+        final var digest = entry.digests().getFirst();
+        final var expired = state.entries().stream()
+                .anyMatch(e -> e.operation() == BestieJournal.Operation.PURGE_INTENT
+                        && e.transactionId().equals(transactionId)
+                        && e.digests().contains(digest));
+        return new Reference(entry.entityId(), null, null, null, 0, 0, 0, expired ? "expired" : "deleted", List.of());
+    }
+
+    private void persistExpiry(final BestieJournal.Entry entry, final Reference reference, final long revision) {
+        // A restart with an earlier wall clock must never resurrect bytes observed expired.
+        journal.purge("expire-" + entry.entityId(), revision, Set.copyOf(entry.digests()));
+        files.delete(reportPath(reference));
     }
 
     private Reference reference(
@@ -604,8 +729,12 @@ public final class ReportService {
     }
 
     private void materialize() {
+        withProjectionFence(() -> materializeProjection(false));
+    }
+
+    private void withProjectionFence(final Runnable writer) {
         if (materializing) {
-            materializeProjection();
+            writer.run();
             return;
         }
         // No journal lock is held here. Canonical writers can purge while this fence is held;
@@ -613,14 +742,14 @@ public final class ReportService {
         files.withWriterFence(Path.of("state", "reports.lock"), () -> {
             materializing = true;
             try {
-                materializeProjection();
+                writer.run();
             } finally {
                 materializing = false;
             }
         });
     }
 
-    private void materializeProjection() {
+    private int materializeProjection(final boolean countExclusions) {
         final var state = journal.snapshot();
         final var references = listInternal(state);
         // Read models deliberately contain no HTML or title/summary copies. Purgeable metadata lives in
@@ -656,6 +785,17 @@ public final class ReportService {
                 throw new JournalException("observability-failed", "Report projection cleanup is pending");
             }
         }
+        // Expired references with context were still live in our initial snapshot, so listInternal
+        // fenced them in this sweep. Read the resulting exclusions afresh, including dependencies.
+        // Already-excluded references have no context and require only projection reconciliation.
+        if (countExclusions
+                && references.stream()
+                        .anyMatch(r -> r.context() != null && r.status().equals("expired"))) {
+            return (int) journal.snapshot().exclusions().stream()
+                    .filter(d -> !state.exclusions().contains(d))
+                    .count();
+        }
+        return 0;
     }
 
     private Path reportPath(final Reference report) {
@@ -691,17 +831,27 @@ public final class ReportService {
     }
 
     private Publication decode(final BestieJournal.Entry entry) {
-        final var bytes = ByteBuffer.wrap(journal.readBlob(entry.digests().getFirst()));
+        final var bytes = readEnvelope(entry);
+        final var metadata = readMetadata(bytes);
+        final var html = new byte[bytes.remaining()];
+        bytes.get(html);
+        return new Publication(metadata, html);
+    }
+
+    private ByteBuffer readEnvelope(final BestieJournal.Entry entry) {
+        // PUT receipts are immutable. Resolve the digest in the snapshot, then recheck its live
+        // committed reference and exclusions under the journal fence while reading verified bytes.
+        return ByteBuffer.wrap(journal.readBlob(entry.digests().getFirst()));
+    }
+
+    private Metadata readMetadata(final ByteBuffer bytes) {
         final var length = bytes.getInt();
         if (length < 1 || length > 16384 || length > bytes.remaining()) {
             throw new JournalException("reconciliation-required", "Invalid committed report envelope");
         }
         final var json = new byte[length];
         bytes.get(json);
-        final var metadata = mapper.fromBytes(Metadata.class, json);
-        final var html = new byte[bytes.remaining()];
-        bytes.get(html);
-        return new Publication(metadata, html);
+        return mapper.fromBytes(Metadata.class, json);
     }
 
     private Instant now() {
@@ -750,6 +900,10 @@ public final class ReportService {
 
     /** Runtime-owned shared artifact ledger. Reservations include staged/rejected/temporary bytes. */
     public interface Budget {
+        default Map<String, Stylesheet> stylesheets(final Context context) {
+            return Map.of();
+        }
+
         Reservation reserve(Context context, long temporaryByteCeiling, int reports);
 
         default void validatePublication(final Context context, final long rawBytes, final Duration retention) {
@@ -808,6 +962,20 @@ public final class ReportService {
             warnings = List.copyOf(warnings);
         }
     }
+
+    @JsonModel
+    public record BrowserIndexEntry(
+            String reportId,
+            Context context,
+            String title,
+            String summary,
+            long publishedAt,
+            long expiresAt,
+            long publishedBytes,
+            String status,
+            List<String> warnings,
+            String source,
+            String automationId) {}
 
     @JsonModel
     public record Metadata(

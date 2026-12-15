@@ -138,7 +138,10 @@ public final class CustomToolWorkerProcess {
                 try (final var control = new WorkerControl(mapper, launch, Clock.systemUTC())) {
                     final var registration = control.register();
                     final var executable = List.of(
-                                    "effects-executable", "effects-business-failure", "effects-failed-previous")
+                                    "effects-executable",
+                                    "effects-business-failure",
+                                    "effects-failed-previous",
+                                    "effects-snap-failure")
                             .contains(mode);
                     final var revision = executable
                             ? BestieCustomTools.selection(registration.spec(), mapper)
@@ -150,7 +153,14 @@ public final class CustomToolWorkerProcess {
                         control.reserveTool();
                         final var result = control.invokeCustom(
                                 new WorkerCustomToolProtocol.Invocation(id, "mail", revision, Map.of()));
-                        if (executable) {
+                        if ("effects-snap-failure".equals(mode) && "first".equals(id)) {
+                            if (!"SNAP_CONFINEMENT".equals(result.code())
+                                    || !Integer.valueOf(27).equals(result.exitCode())
+                                    || result.output() != null
+                                    || result.success()) {
+                                throw new IllegalStateException("Fixture must receive only the bounded launcher hint");
+                            }
+                        } else if (executable) {
                             final var success = !"effects-business-failure".equals(mode)
                                     && !("effects-failed-previous".equals(mode) && "first".equals(id));
                             if (result.code() != null

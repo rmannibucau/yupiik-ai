@@ -20,7 +20,10 @@ const input = async (label: string, value: string) => { await act(async () => {
   element.dispatchEvent(new Event('input', { bubbles: true }));
 }); };
 const draft = () => JSON.parse(container.querySelector<HTMLTextAreaElement>('[aria-label="JSON input"]')!.value);
-const suggestions = () => [...container.querySelectorAll('datalist option')].map(item => (item as HTMLOptionElement).value);
+const browseButton = () => container.querySelector<HTMLButtonElement>('[aria-label="Browse Secret reference choices"]');
+const browse = () => act(async () => browseButton()!.click());
+const options = () => [...container.querySelectorAll<HTMLElement>('[aria-label="Secret reference choices"] [role="option"]')];
+const suggestions = () => options().map(item => item.textContent);
 beforeEach(() => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   container = document.createElement('div'); document.body.append(container); root = createRoot(container);
@@ -33,15 +36,19 @@ it('loads names only on explicit request and preserves unrelated restrictions in
     calls.push(`${init?.method ?? 'GET'} ${url}`);
     expect(url).toBe('/api/bestie/secrets/names');
     return Response.json({ status: 'available', revision: 'catalog-7', rows: [
-      { id: 'TOKEN', fields: {} }, { id: 'TOKEN' }, { id: 'bad.name' }, { id: 'ALPHA' },
+      { id: 'TOKEN', fields: { preview: 'ignored-preview' } }, { id: 'TOKEN' }, { id: 'bad.name' }, { id: 'ALPHA' },
     ] });
   }) as typeof fetch);
   await act(async () => root.render(<Draft initial={'{"definition":{"restrictions":{"tools":["bash"]},"continuation":{"maxInvocations":2}}}'} />));
   expect(calls).toHaveLength(0);
+  expect(browseButton()).toBeNull();
   await click('Refresh secret name suggestions');
   expect(calls).toEqual(['GET /api/bestie/secrets/names']);
+  await input('Environment variable', 'GH_TOKEN'); await browse();
   expect(suggestions()).toEqual(['${secrets.ALPHA}', '${secrets.TOKEN}']);
-  await input('Environment variable', 'GH_TOKEN'); await input('Secret reference', '${secrets.TOKEN}');
+  await act(async () => options()[1].click());
+  expect(draft().definition.restrictions).toEqual({ tools: ['bash'] });
+  expect(container.textContent).not.toContain('ignored-preview');
   await click('Add environment reference to draft');
   expect(draft()).toEqual({ definition: { restrictions: { tools: ['bash'], environment: { GH_TOKEN: '${secrets.TOKEN}' } }, continuation: { maxInvocations: 2 } } });
   expect(calls).toHaveLength(1); // No mutation or unlock, including on draft edits.
@@ -58,8 +65,11 @@ it.each(['locked', 'unavailable'])('clears stale suggestions when %s metadata re
       : { status, revision: status, rows: [] });
   }) as typeof fetch);
   await act(async () => root.render(<Draft />));
-  await click('Refresh secret name suggestions'); expect(suggestions()).toEqual(['${secrets.TOKEN}']);
-  await click('Refresh secret name suggestions'); expect(suggestions()).toEqual([]);
+  await click('Refresh secret name suggestions'); await browse(); expect(suggestions()).toEqual(['${secrets.TOKEN}']);
+  await act(async () => options()[0].click());
+  await click('Refresh secret name suggestions'); await browse(); expect(suggestions()).toEqual([]);
+  expect(container.textContent).toContain('Choices unavailable');
+  expect(container.querySelector<HTMLInputElement>('input[aria-label="Secret reference"]')!.value).toBe('${secrets.TOKEN}');
   expect(container.textContent).toContain('this form never unlocks'); expect(calls).toBe(2);
 });
 

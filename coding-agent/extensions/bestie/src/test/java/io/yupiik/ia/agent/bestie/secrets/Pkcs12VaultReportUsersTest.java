@@ -80,7 +80,7 @@ class Pkcs12VaultReportUsersTest {
                 store.getKey("bestie-catalog-v1", "synthetic".toCharArray()).getEncoded();
         assertFalse(new String(payload, StandardCharsets.ISO_8859_1).contains("report-password"));
         try (final var input = new DataInputStream(new ByteArrayInputStream(payload))) {
-            assertEquals(2, input.readInt());
+            assertEquals(3, input.readInt());
             input.readUTF();
             final int secrets = input.readInt();
             assertEquals(2, secrets);
@@ -94,10 +94,14 @@ class Pkcs12VaultReportUsersTest {
             assertEquals(600_000, input.readInt());
             final var firstSalt = input.readNBytes(16);
             final var firstHash = input.readNBytes(32);
+            assertEquals("VIEWER", input.readUTF());
+            final var firstRevision = input.readUTF();
             assertEquals("alice", input.readUTF());
             assertEquals(600_000, input.readInt());
             assertFalse(Arrays.equals(firstSalt, input.readNBytes(16)));
             assertFalse(Arrays.equals(firstHash, input.readNBytes(32)));
+            assertEquals("VIEWER", input.readUTF());
+            assertFalse(firstRevision.equals(input.readUTF()));
             assertEquals(-1, input.read());
         }
         try (final var reopened = vault(directory)) {
@@ -116,8 +120,10 @@ class Pkcs12VaultReportUsersTest {
         final var directory = directory();
         try (final var observer = vault(directory)) {
             observer.createReportUser("reader", "old-password");
-            assertTrue(observer.verifyReportUser("reader", "old-password"));
+            final var oldIdentity = observer.authenticateReportUser("reader", "old-password");
+            assertEquals(Pkcs12Vault.ReportRole.VIEWER, oldIdentity.role());
             runWriter(directory);
+            assertFalse(observer.currentReportIdentity(oldIdentity));
             assertFalse(observer.verifyReportUser("reader", "old-password"));
             assertTrue(observer.verifyReportUser("reader", "new-password"));
             runWriter(directory);
@@ -131,6 +137,78 @@ class Pkcs12VaultReportUsersTest {
         try (final var reopened = vault(directory)) {
             assertFalse(reopened.verifyReportUser("reader", "new-password"));
             assertTrue(reopened.verifyReportUser("other", "other-password"));
+        }
+    }
+
+    @Test
+    void warmedCredentialsTrackCrossInstanceRemovalAndRecreationImmediately() throws Exception {
+        final var directory = directory();
+        try (final var observer = vault(directory);
+                final var writer = vault(directory)) {
+            writer.createReportUser("reader", "old-password");
+            final var viewer = observer.authenticateReportUser("reader", "old-password");
+            assertEquals(Pkcs12Vault.ReportRole.VIEWER, viewer.role());
+            writer.changeReportUserRole("reader", Pkcs12Vault.ReportRole.ADMIN, viewer.revision());
+            assertFalse(observer.currentReportIdentity(viewer));
+            final var admin = observer.authenticateReportUser("reader", "old-password");
+            assertEquals(Pkcs12Vault.ReportRole.ADMIN, admin.role());
+            assertThrows(
+                    SecurityException.class,
+                    () -> writer.changeReportUserRole("reader", Pkcs12Vault.ReportRole.VIEWER, viewer.revision()));
+
+            writer.removeReportUser("reader");
+            assertFalse(observer.currentReportIdentity(admin));
+            assertFalse(observer.verifyReportUser("reader", "old-password"));
+
+            writer.createReportUser("reader", "new-password");
+            assertFalse(observer.verifyReportUser("reader", "old-password"));
+            assertTrue(observer.verifyReportUser("reader", "new-password"));
+            assertTrue(observer.verifyReportUser("reader", "new-password"));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("try") // Verify denial after explicit close; the resource still needs cleanup on test failure.
+    void warmProofCannotBypassExplicitLockOrUnsafeFence() throws Exception {
+        final var directory = directory();
+        final var unlockAvailable = new AtomicBoolean(true);
+        final var authorityChecksBeforeDenial = new AtomicInteger(Integer.MAX_VALUE);
+        try (final var vault = new Pkcs12Vault(
+                directory,
+                (policy, purpose) -> unlockAvailable.get()
+                        ? CompletableFuture.completedFuture("synthetic".toCharArray())
+                        : CompletableFuture.failedFuture(new SecurityException()),
+                new VaultUnlock.Policy(false),
+                () -> {
+                    if (authorityChecksBeforeDenial.getAndDecrement() <= 0) {
+                        throw new SecurityException();
+                    }
+                })) {
+            vault.createReportUser("reader", "password");
+            assertTrue(vault.verifyReportUser("reader", "password"));
+            assertTrue(vault.verifyReportUser("reader", "password"));
+
+            // Admit before unlock, but deny the fresh authority check under the file lock.
+            authorityChecksBeforeDenial.set(1);
+            assertThrows(SecurityException.class, () -> vault.verifyReportUser("reader", "password"));
+            authorityChecksBeforeDenial.set(Integer.MAX_VALUE);
+            assertTrue(vault.verifyReportUser("reader", "password"));
+
+            final var fence = directory.resolve("vault.lock");
+            Files.setPosixFilePermissions(fence, PosixFilePermissions.fromString("rw-r--r--"));
+            assertThrows(SecurityException.class, () -> vault.verifyReportUser("reader", "password"));
+            Files.setPosixFilePermissions(fence, PosixFilePermissions.fromString("rw-------"));
+            assertTrue(vault.verifyReportUser("reader", "password"));
+            assertTrue(vault.verifyReportUser("reader", "password"));
+
+            unlockAvailable.set(false);
+            vault.lock();
+            assertFalse(vault.isUnlocked());
+            assertThrows(SecurityException.class, () -> vault.verifyReportUser("reader", "password"));
+            unlockAvailable.set(true);
+            assertTrue(vault.verifyReportUser("reader", "password"));
+            vault.close();
+            assertThrows(SecurityException.class, () -> vault.verifyReportUser("reader", "password"));
         }
     }
 

@@ -10,6 +10,8 @@ import static java.util.stream.Collectors.toSet;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection.Reason;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
@@ -22,7 +24,7 @@ import io.yupiik.ia.agent.core.configuration.SandboxFilesystemConfiguration;
 import io.yupiik.ia.agent.core.sandbox.SandboxPolicyResolver;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.io.IOException;
-import java.io.UncheckedIOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -34,6 +36,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 /**
  * Model-free production admission for sandbox-adapted builtin workers. The trusted snapshot
@@ -41,6 +44,7 @@ import java.util.function.Supplier;
  * prompt loaders are used. Changes conservatively block existing runs rather than refreshing pins.
  */
 public final class BestieAdmissionAuthority implements AdmissionAuthority {
+    private static final Logger LOGGER = Logger.getLogger(BestieAdmissionAuthority.class.getName());
     private final Supplier<CoordinatorModels.Catalog> catalog;
     private final Supplier<TrustedConfiguration> trusted;
     private final CodingAgentConfiguration configuration;
@@ -116,15 +120,16 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
             final String taskId,
             final TaskDefinition task,
             final Map<String, TaskDefinition.Value> inputs) {
-        require(catalog.get().revision().equals(definitions.revision()), "configuration changed during admission");
+        require(catalog.get().revision().equals(definitions.revision()), Reason.CONFIGURATION_CHANGED);
         final var settings = trusted.get();
-        final var session = resolve(settings, taskId, task, true);
-        final var references = validation.normalizeKnowledge(task);
+        final var resolved = resolve(settings, taskId, task, true);
+        final var session = resolved.worker();
+        final var references = checked(Reason.INVALID_TASK, () -> validation.normalizeKnowledge(task));
         final var metadata = new HashMap<String, TaskValidationService.KnowledgeItem>();
         references.forEach(
                 ref -> metadata.put(ref.id(), new TaskValidationService.KnowledgeItem(ref.kind(), "available")));
         final var bindings = bindings(settings, task, metadata);
-        final var validated = validation.validate(taskId, task, inputs, bindings);
+        final var validated = checked(Reason.INVALID_TASK, () -> validation.validate(taskId, task, inputs, bindings));
         final var required = references.stream()
                 .filter(ref -> !Boolean.FALSE.equals(ref.required()))
                 .map(TaskDefinition.Reference::id)
@@ -137,18 +142,20 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                 session.providerId(), session.providerDigest(), session.model());
         require(
                 knowledge.permits(settings.knowledgePolicy(), destination, KnowledgePolicy.Use.REUSE, clock.instant()),
-                "runtime disclosure denied");
+                Reason.KNOWLEDGE_DISCLOSURE_DENIED);
         final var id = "bestie-worker-" + UUID.randomUUID();
-        final var selected = knowledge.pin(
-                UUID.randomUUID().toString(),
-                id,
-                task.project(),
-                task.prompt(),
-                destination,
-                required,
-                optional,
-                24000,
-                clock.instant());
+        final var selected = checked(
+                Reason.KNOWLEDGE_UNAVAILABLE,
+                () -> knowledge.pin(
+                        UUID.randomUUID().toString(),
+                        id,
+                        task.project(),
+                        task.prompt(),
+                        destination,
+                        required,
+                        optional,
+                        24000,
+                        clock.instant()));
         metadata.clear();
         selected.documents()
                 .forEach(document -> metadata.put(
@@ -156,13 +163,18 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                         new TaskValidationService.KnowledgeItem(
                                 document.kind().name().toLowerCase(java.util.Locale.ROOT), "available")));
         final var actualBindings = bindings(settings, task, metadata);
-        validation.validate(taskId, task, validated.inputs(), actualBindings);
+        checked(
+                Reason.KNOWLEDGE_UNAVAILABLE,
+                () -> validation.validate(taskId, task, validated.inputs(), actualBindings));
         final var content = new HashMap<>(Map.of(
                 WorkerSessionPin.KEY, mapper.toString(session),
                 BestieWorkerSessionFactory.KNOWLEDGE_PIN_KEY, selected.id(),
                 BestieWorkerComposition.POLICY_PIN_KEY, mapper.toString(settings.knowledgePolicy())));
-        if (customTools != null) {
-            content.put(BestieCustomTools.PIN, mapper.toString(customTools.select(task)));
+        if (resolved.custom() != null) {
+            content.put(BestieCustomTools.PIN, mapper.toString(resolved.custom()));
+        }
+        if (resolved.command() != null) {
+            content.put(BestieCustomTools.COMMAND_PIN, mapper.toString(resolved.command()));
         }
         final var claims = new ArrayList<String>();
         claims.add("workspace:" + session.workspace());
@@ -170,27 +182,29 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
             // Durable disclosure: ledger token fields are unused, not observed zero usage.
             content.put(WorkerRequestPolicy.TOKEN_USAGE_PIN, "UNQUALIFIED");
         }
-        session.credentials()
+        (resolved.command() == null ? session.credentials() : resolved.command().grants())
                 .forEach(grant -> claims.add("credential-local-trust-output-disclosure:" + grant.reference() + ":"
                         + grant.revision() + ":" + grant.fingerprint() + ":" + grant.environment()));
-        workers.qualify(new CoordinatorModels.RunSpec(
-                taskId,
-                "preflight",
-                definitions.revision(),
-                task,
-                validated.inputs(),
-                content,
-                claims,
-                clock.instant().toString(),
-                null,
-                "agent-task",
-                null));
+        checked(
+                Reason.WORKER_NOT_QUALIFIED,
+                () -> workers.qualify(new CoordinatorModels.RunSpec(
+                        taskId,
+                        "preflight",
+                        definitions.revision(),
+                        task,
+                        validated.inputs(),
+                        content,
+                        claims,
+                        clock.instant().toString(),
+                        null,
+                        "agent-task",
+                        null)));
         return new Pin(actualBindings, content, claims);
     }
 
     @Override
     public void revalidate(final CoordinatorModels.RunSpec spec) {
-        require("agent-task".equals(spec.action()), "agent task action required");
+        require("agent-task".equals(spec.action()), Reason.INVALID_TASK);
         // Validate the live catalog, but its edit revision is not revocation authority for an
         // admitted specification: schedule pause/removal and unrelated edits only affect new work.
         // Resolve the retained task against current trusted dependencies below, without refreshing pins.
@@ -199,13 +213,16 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         final var current = resolve(settings, spec.taskId(), spec.task(), false);
         final var retained =
                 mapper.fromString(WorkerSessionPin.class, spec.pins().get(WorkerSessionPin.KEY));
-        require(current.equals(retained), "trusted runtime configuration changed");
+        require(current.worker().equals(retained), Reason.CONFIGURATION_CHANGED);
+        require(
+                Objects.equals(current.command(), BestieCustomTools.controllerCommand(spec, mapper)),
+                Reason.CONFIGURATION_CHANGED);
         require(
                 settings.knowledgePolicy()
                         .equals(mapper.fromString(
                                 KnowledgePolicy.class, spec.pins().get(BestieWorkerComposition.POLICY_PIN_KEY))),
-                "runtime policy changed");
-        require(spec.claims().contains("workspace:" + current.workspace()), "physical workspace claim missing");
+                Reason.CONFIGURATION_CHANGED);
+        require(spec.claims().contains("workspace:" + current.worker().workspace()), Reason.WORKSPACE_NOT_ALLOWED);
         final var required = validation.normalizeKnowledge(spec.task()).stream()
                 .filter(reference -> !Boolean.FALSE.equals(reference.required()))
                 .toList();
@@ -215,7 +232,7 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                 final var document = liveKnowledge.get(reference.id());
                 require(
                         document != null && document.state() == BestieKnowledgeService.State.ACTIVE,
-                        "not-ready: required knowledge no longer has current active support");
+                        Reason.KNOWLEDGE_UNAVAILABLE);
             }
         }
         // Loads the ORIGINAL durable knowledge pin and checks all current authority constraints.
@@ -226,7 +243,10 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         workers.revalidateAuthority(spec);
     }
 
-    private WorkerSessionPin resolve(
+    private record ResolvedSession(
+            WorkerSessionPin worker, BestieCustomTools.Selection custom, BestieCustomTools.ControllerCommand command) {}
+
+    private ResolvedSession resolve(
             final TrustedConfiguration settings,
             final String taskId,
             final TaskDefinition task,
@@ -235,66 +255,97 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         final var agent = settings.agents().get(task.agent());
         final var policy = settings.executionPolicies().get(task.executionPolicy());
         final var project = settings.projects().get(task.project());
-        require(
-                agent != null && policy != null && project != null,
-                "trusted agent/project/execution policy unavailable");
-        require(agent.name().equals(task.agent()), "agent identity changed");
-        require(task.instructions() == null || task.instructions().isEmpty(), "instruction references unsupported");
+        require(agent != null && agent.name().equals(task.agent()), Reason.AGENT_UNAVAILABLE);
+        require(project != null, Reason.PROJECT_UNAVAILABLE);
+        require(policy != null, Reason.EXECUTION_POLICY_UNAVAILABLE);
+        require(task.instructions() == null || task.instructions().isEmpty(), Reason.INSTRUCTIONS_UNSUPPORTED);
         require(
                 task.knowledge() == null
                         || ((task.knowledge().scopes() == null
                                         || task.knowledge().scopes().isEmpty())
                                 && (task.knowledge().providerExceptions() == null
                                         || task.knowledge().providerExceptions().isEmpty())),
-                "custom knowledge scopes/exceptions unsupported");
+                Reason.KNOWLEDGE_OVERRIDES_UNSUPPORTED);
         final var restrictions = task.restrictions();
-        require(restrictions != null && restrictions.tools() != null, "explicit tool ceiling required");
+        require(restrictions != null && restrictions.tools() != null, Reason.TOOL_CEILING_REQUIRED);
         final var grants = credentials.select(
                 restrictions.credentials(), restrictions.environment(), policy.credentials(), task.modelRef());
-        require(grants.isEmpty() || restrictions.tools().contains("bash"), "credentials require command capability");
+        final var controllerCommand = !grants.isEmpty() && !restrictions.tools().contains("bash");
+        require(!controllerCommand || customTools != null, Reason.COMMAND_CAPABILITY_REQUIRED);
         require(
                 policy.sandbox().environment() != null
                         && policy.sandbox().environment().inherit().isEmpty()
                         && policy.sandbox().environment().set().isEmpty(),
-                "worker pins cannot retain literal or inherited command credentials");
+                Reason.UNSAFE_WORKER_ENVIRONMENT);
         require(
                 task.reports() == null
                         || !Boolean.TRUE.equals(task.reports().enabled())
                         || restrictions.tools().contains("artifact_output"),
-                "worker report publication requires the admitted artifact_output capability");
+                Reason.REPORT_CAPABILITY_REQUIRED);
         final var domains =
                 restrictions.network() == null || restrictions.network().allowedDomains() == null
                         ? List.<String>of()
                         : restrictions.network().allowedDomains();
-        new SandboxPolicyResolver()
-                .requireNetworkSubset(domains, policy.sandbox().network().allowedDomains());
+        check(
+                Reason.NETWORK_NOT_ALLOWED,
+                () -> new SandboxPolicyResolver()
+                        .requireNetworkSubset(
+                                domains, policy.sandbox().network().allowedDomains()));
         require(
                 policy.tools().containsAll(restrictions.tools())
                         && agent.tools() != null
                         && agent.tools().containsAll(restrictions.tools()),
-                "tool exceeds trusted ceiling");
-        require(task.modelRef() != null, "explicit provider/model required");
+                Reason.TOOL_NOT_ALLOWED);
+        if (task.reports() != null
+                && Boolean.TRUE.equals(task.reports().required())
+                && configuration.permissions() != null
+                && configuration.permissions().isDenied("artifact_output")) {
+            final var denial = Reason.REPORT_OUTPUT_DENIED;
+            LOGGER.warning(() -> "REPORT_ADMISSION_REJECTED code=" + denial.code() + " detail=" + denial.detail());
+            throw new AdmissionRejection(denial);
+        }
+        require(task.modelRef() != null, Reason.ROUTE_UNAVAILABLE);
         final var provider = providers.providers().stream()
                 .filter(p -> task.modelRef().startsWith("$" + p.id() + "/"))
                 .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("unsupported-capability: exact route unavailable"));
+                .orElseThrow(() -> new AdmissionRejection(Reason.ROUTE_UNAVAILABLE));
         final var model = task.modelRef().substring(provider.id().length() + 2);
         if (policy.requestPolicy() != null) {
-            policy.requestPolicy().checkRoute(provider, model);
-            policy.requestPolicy().checkTask(task);
+            check(Reason.ROUTE_UNAVAILABLE, () -> policy.requestPolicy().checkRoute(provider, model));
+            check(
+                    Reason.REQUEST_LIMITS_UNSUPPORTED,
+                    () -> policy.requestPolicy().checkTask(task));
         }
-        final var root = real(settings.taskRoot());
-        final var taskDirectory = directory(root.resolve(taskId), prepare);
+        final Path taskDirectory;
+        try {
+            final var root = prepare
+                    ? BestieTaskDirectories.provisionTaskRoot(settings.taskRoot())
+                    : BestieTaskDirectories.validateTaskRoot(settings.taskRoot());
+            final var scratch = root.resolve(taskId);
+            taskDirectory = prepare
+                    ? BestieTaskDirectories.provisionScratch(scratch)
+                    : BestieTaskDirectories.validateScratch(scratch);
+        } catch (final IOException | UnsupportedOperationException failure) {
+            throw new AdmissionRejection(Reason.TASK_SCRATCH_UNAVAILABLE);
+        }
         final var projectDirectory = real(project);
         final var workspace = task.workspace() == null
-                ? directory(taskDirectory.resolve("workspace"), prepare)
-                : real(Path.of(task.workspace().path()));
+                ? managedWorkspace(taskDirectory.resolve("workspace"), prepare)
+                : real(checked(
+                        Reason.WORKSPACE_UNAVAILABLE,
+                        () -> Path.of(task.workspace().path())));
+        require(task.workspace() == null || workspace.startsWith(projectDirectory), Reason.WORKSPACE_NOT_ALLOWED);
+        require(Files.isDirectory(workspace), Reason.WORKSPACE_UNAVAILABLE);
+        require(!taskDirectory.startsWith(workspace), Reason.WORKSPACE_NOT_ALLOWED);
+        final var custom = customTools == null ? null : customTools.select(task);
+        // An exact credential and a selected custom executable must not share a Bash-capable task.
         require(
-                task.workspace() == null || workspace.startsWith(projectDirectory),
-                "workspace outside trusted project");
-        require(Files.isDirectory(workspace), "workspace directory required");
-        require(!taskDirectory.startsWith(workspace), "workspace exposes controller task directory");
-        return new WorkerSessionPin(
+                custom == null
+                        || custom.descriptors().isEmpty()
+                        || controllerCommand
+                        || grants.stream().noneMatch(grant -> grant.exactArgv() != null),
+                Reason.COMMAND_CAPABILITY_REQUIRED);
+        final var worker = new WorkerSessionPin(
                 provider.id(),
                 model,
                 provider.baseUrl(),
@@ -311,12 +362,40 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                 provider.contextWindow(),
                 provider.outputTokens(),
                 policy.repositoryControl(),
-                grants,
+                controllerCommand ? List.of() : grants,
                 policy.requestPolicy(),
                 settings.costBudgetDisabledProviders().contains(provider.id())
                         && (policy.requestPolicy() == null
                                 || !policy.requestPolicy().countOnly()),
-                task.enrichment());
+                task.enrichment(),
+                compactionModel(
+                        settings, task, provider.id(), digest(provider), policy.requestPolicy(), grants.isEmpty()),
+                policy.sandboxFilesystem());
+        return new ResolvedSession(
+                worker, custom, controllerCommand ? customTools.selectCommand(task, worker, custom, grants) : null);
+    }
+
+    private String compactionModel(
+            final TrustedConfiguration settings,
+            final TaskDefinition task,
+            final String providerId,
+            final String providerDigest,
+            final WorkerRequestPolicy requestPolicy,
+            final boolean noCommandCredentials) {
+        final var reference = task.compactionModelRef();
+        final var prefix = "$" + providerId + "/";
+        if (reference == null
+                || !reference.startsWith(prefix)
+                || reference.equals(task.modelRef())
+                || !noCommandCredentials
+                || (requestPolicy != null && requestPolicy.countOnly())) {
+            return null;
+        }
+        final var model = reference.substring(prefix.length());
+        final var destination = BestieWorkerSessionFactory.knowledgeDestination(providerId, providerDigest, model);
+        return knowledge.permits(settings.knowledgePolicy(), destination, KnowledgePolicy.Use.REUSE, clock.instant())
+                ? model
+                : null;
     }
 
     private TaskValidationService.Bindings bindings(
@@ -327,7 +406,10 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                 settings.agents().keySet(),
                 settings.projects().keySet(),
                 settings.executionPolicies().keySet(),
-                Set.of(task.modelRef()),
+                java.util.stream.Stream.of(task.modelRef(), task.compactionModelRef())
+                        .filter(java.util.Objects::nonNull)
+                        .filter(ref -> !ref.isBlank())
+                        .collect(toSet()),
                 settings.conflicts(),
                 Set.of(),
                 Map.of(),
@@ -341,32 +423,54 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                 : BestieConfigurationFingerprint.digest(mapper, value);
     }
 
-    private static Path directory(final Path path, final boolean prepare) {
+    private static Path managedWorkspace(final Path path, final boolean prepare) {
         try {
             if (prepare) {
-                Files.createDirectories(path);
+                try {
+                    Files.createDirectory(path);
+                } catch (final FileAlreadyExistsException ignored) {
+                    // The canonical-path and directory checks also apply to existing entries.
+                }
             }
             final var physical = real(path);
-            require(physical.equals(path), "task directory aliases unsupported");
+            require(physical.equals(path), Reason.WORKSPACE_NOT_ALLOWED);
             return physical;
         } catch (final IOException failure) {
-            throw new UncheckedIOException("Task directory unavailable", failure);
+            throw new AdmissionRejection(Reason.WORKSPACE_UNAVAILABLE);
         }
     }
 
     private static Path real(final Path path) {
         try {
-            require(path.isAbsolute(), "absolute trusted path required");
+            require(path.isAbsolute(), Reason.WORKSPACE_UNAVAILABLE);
             return path.toRealPath();
         } catch (final IOException failure) {
-            throw new UncheckedIOException("Worker path unavailable", failure);
+            throw new AdmissionRejection(Reason.WORKSPACE_UNAVAILABLE);
         }
     }
 
-    private static void require(final boolean condition, final String reason) {
+    private static void require(final boolean condition, final Reason reason) {
         if (!condition) {
-            throw new IllegalArgumentException("unsupported-capability: " + reason);
+            throw new AdmissionRejection(reason);
         }
+    }
+
+    /** Translate a specific preflight check, never inspect or forward its exception text or cause. */
+    private static <T> T checked(final Reason reason, final Supplier<T> check) {
+        try {
+            return check.get();
+        } catch (final AdmissionRejection rejected) {
+            throw rejected;
+        } catch (final IllegalArgumentException rejected) {
+            throw new AdmissionRejection(reason);
+        }
+    }
+
+    private static void check(final Reason reason, final Runnable check) {
+        checked(reason, () -> {
+            check.run();
+            return null;
+        });
     }
 
     /** Expanded literal owner configuration, supplied afresh for each admission/revalidation. */
@@ -409,7 +513,17 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
             Set<String> tools,
             boolean repositoryControl,
             Set<String> credentials,
-            WorkerRequestPolicy requestPolicy) {
+            WorkerRequestPolicy requestPolicy,
+            io.yupiik.ia.agent.bestie.configuration.TaskSandboxFilesystem sandboxFilesystem) {
+        public ExecutionPolicy(
+                final SandboxConfiguration sandbox,
+                final List<SandboxFilesystemConfiguration> filesystem,
+                final Set<String> tools,
+                final boolean repositoryControl,
+                final Set<String> credentials,
+                final WorkerRequestPolicy requestPolicy) {
+            this(sandbox, filesystem, tools, repositoryControl, credentials, requestPolicy, null);
+        }
         /** Existing owner compositions remain hard-qualified. */
         public ExecutionPolicy(
                 final SandboxConfiguration sandbox,

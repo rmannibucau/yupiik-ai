@@ -24,4 +24,22 @@ public record BestieReportHttpConfiguration(
         String host,
 
         @Property(documentation = "Port for the local viewer. Defaults to 6062; use 0 to choose an available port.")
-        Integer port) {}
+        Integer port,
+
+        @Property(documentation = "Maximum failed daemon report authentication checks per minute. Defaults to 60.")
+        Integer maxFailedAuthChecksPerMinute,
+
+        @Property(documentation = "Maximum simultaneous daemon report authentication checks. Defaults to 60.")
+        Integer maxConcurrentAuthChecks,
+
+        @Property(documentation = "Allow vault Admins to manage Bestie on the daemon report listener. Off by default.")
+        Boolean managementEnabled) {
+    public BestieReportHttpConfiguration(
+            final Boolean enabled,
+            final String host,
+            final Integer port,
+            final Integer maxFailedAuthChecksPerMinute,
+            final Integer maxConcurrentAuthChecks) {
+        this(enabled, host, port, maxFailedAuthChecksPerMinute, maxConcurrentAuthChecks, null);
+    }
+}

@@ -42,7 +42,15 @@ public final class ResultSanitizer {
                                         .toList(),
                         value.checkpoint(),
                         text(value.reason()),
-                        value.nextEvaluation());
+                        value.nextEvaluation(),
+                        value.failure(),
+                        value.failureExcerpt() != null
+                                        && value.failureExcerpt()
+                                                .equals(value.failureExcerpt().stream()
+                                                        .map(this::text)
+                                                        .toList())
+                                ? value.failureExcerpt()
+                                : null);
         final var checkpoints = new LinkedHashMap<String, String>();
         completion.checkpoints().forEach((id, content) -> checkpoints.put(id, text(content)));
         return new WorkerProtocol.Completion(

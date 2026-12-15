@@ -80,7 +80,9 @@ public class AutomationValidationService {
                             action.continuation(),
                             action.reports(),
                             action.conflicts(),
-                            action.delivery());
+                            action.delivery(),
+                            null,
+                            action.compactionModelRef());
                     resolved = tasks.validate(id, task, inputs, context.bindings());
                 }
             }
@@ -100,6 +102,7 @@ public class AutomationValidationService {
                 || action.workspace() != null
                 || action.restrictions() != null
                 || action.modelRef() != null
+                || action.compactionModelRef() != null
                 || action.fallbackModelRefs() != null
                 || action.knowledge() != null
                 || action.limits() != null

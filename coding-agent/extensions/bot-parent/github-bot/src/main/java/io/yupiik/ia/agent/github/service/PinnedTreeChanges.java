@@ -43,7 +43,7 @@ final class PinnedTreeChanges {
     Map<String, String> modes(final String root, final List<String> paths, final Set<String> deletions) {
         sha(root);
         if (paths.isEmpty() || paths.size() > 100) {
-            throw new IllegalArgumentException("Expected 1 to 100 changed paths");
+            throw new UnsupportedChange("Expected 1 to 100 changed paths");
         }
         final var modes = new HashMap<String, String>();
         for (final var path : paths) {
@@ -57,20 +57,20 @@ final class PinnedTreeChanges {
                         // A missing ancestor cannot hide a symlink or gitlink in the pinned tree.
                         // Git's create-tree operation safely creates these new regular directories.
                         if (deletions.contains(path)) {
-                            throw new IllegalArgumentException("Deletion requires an existing regular file");
+                            throw new UnsupportedChange("Deletion requires an existing regular file");
                         }
                         break;
                     }
                     if (!"040000".equals(entry.mode()) || !"tree".equals(entry.type())) {
-                        throw new IllegalArgumentException("Changed path cannot traverse non-directory ancestors");
+                        throw new UnsupportedChange("Changed path cannot traverse non-directory ancestors");
                     }
                     tree = sha(entry.sha());
                 } else if (entry == null) {
                     if (deletions.contains(path)) {
-                        throw new IllegalArgumentException("Deletion requires an existing regular file");
+                        throw new UnsupportedChange("Deletion requires an existing regular file");
                     }
                 } else if (!List.of("100644", "100755").contains(entry.mode()) || !"blob".equals(entry.type())) {
-                    throw new IllegalArgumentException("Changes must target regular files only");
+                    throw new UnsupportedChange("Changes must target regular files only");
                 } else {
                     modes.put(path, entry.mode());
                 }
@@ -81,7 +81,7 @@ final class PinnedTreeChanges {
 
     private Map<String, RestResponses.TreeEntry> directory(final String oid) {
         if (directories.size() >= DIRECTORY_LIMIT) {
-            throw new IllegalArgumentException("Changed directory query budget exceeded");
+            throw new UnsupportedChange("Changed directory query budget exceeded");
         }
         final var response = github.get(prefix + "/git/trees/" + oid, RestResponses.Tree.class);
         if (!oid.equals(sha(response.sha()))
@@ -126,5 +126,11 @@ final class PinnedTreeChanges {
             throw new IllegalStateException("Expected canonical full tree entry SHA-1");
         }
         return oid;
+    }
+
+    static final class UnsupportedChange extends IllegalArgumentException {
+        private UnsupportedChange(final String diagnostic) {
+            super(diagnostic);
+        }
     }
 }

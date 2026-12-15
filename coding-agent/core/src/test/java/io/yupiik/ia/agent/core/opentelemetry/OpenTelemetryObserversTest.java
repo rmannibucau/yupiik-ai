@@ -119,8 +119,10 @@ class OpenTelemetryObserversTest {
                 "otel.exporter.otlp.compression", "none",
                 "otel.service.name", "observer-test",
                 "otel.resource.attributes", "deployment.environment.name=test",
-                "otel.bsp.schedule.delay", "10",
-                "otel.blrp.schedule.delay", "10",
+                // Drain spans and logs at Stop so periodic flushes cannot contend with fixture writes
+                // to the non-blocking batch queues. Metrics still have to export before Stop.
+                "otel.bsp.schedule.delay", "60000",
+                "otel.blrp.schedule.delay", "60000",
                 "otel.metric.export.interval", "100"));
         final var clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
         final var vault = new SecretVault();

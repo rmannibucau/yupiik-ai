@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.core.configuration.HttpClientConfiguration;
 import io.yupiik.ia.agent.core.configuration.MemoryConfiguration;
 import io.yupiik.ia.agent.core.configuration.MemoryMode;
+import io.yupiik.ia.agent.core.configuration.SandboxConfiguration;
 import io.yupiik.ia.agent.core.configuration.SkillsConfiguration;
 import java.lang.reflect.ParameterizedType;
 import java.math.BigDecimal;
@@ -48,6 +49,30 @@ class BestieTypedConfigurationTest {
 
     @TempDir
     Path directory;
+
+    @Test
+    void taskFilesystemDefaultsToAppendAndOverridePreservesGlobalDenials() {
+        final var mapper = support.mapper();
+        final var global = mapper.fromString(SandboxConfiguration.class, """
+                {"filesystem":{"allowRead":["/global"],"allowWrite":["/global-write"],
+                "denyRead":["/global-private"],"denyWrite":["/global-protected"]},
+                "network":{"allowedDomains":["example.org:443"]},"enabled":true}
+                """);
+        final var append = mapper.fromString(TaskSandboxFilesystem.class, """
+                {"allowRead":["/java"],"denyWrite":["/java"]}
+                """).apply(global);
+        assertEquals(List.of("/global", "/java"), append.filesystem().allowRead());
+        assertEquals(List.of("/global-write"), append.filesystem().allowWrite());
+        final var override = mapper.fromString(TaskSandboxFilesystem.class, """
+                {"overrideGlobal":true,"allowRead":["/java"],"denyWrite":["/java"]}
+                """).apply(global);
+        assertEquals(List.of("/java"), override.filesystem().allowRead());
+        assertEquals(List.of(), override.filesystem().allowWrite());
+        assertEquals(List.of("/global-private"), override.filesystem().denyRead());
+        assertEquals(
+                List.of("/global-protected", "/java"), override.filesystem().denyWrite());
+        assertEquals(global.network(), override.network());
+    }
 
     @Test
     void generatedCodecBindsProviderOverridesFromJson() {

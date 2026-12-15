@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { configureWebTransport } from '@shared/api/transport';
 import { ManagementPage } from './BestiePages';
+import { KnowledgeForm } from './KnowledgeForm';
 import type { Action, Command, View } from './management';
 
 let container: HTMLDivElement;
@@ -22,7 +23,7 @@ const edit = async (label: string, value: string) => { await act(async () => {
 }); };
 const check = async (label?: string) => { await act(async () => {
   (label ? container.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!
-    : [...container.querySelectorAll<HTMLInputElement>('[role=dialog] input[type=checkbox]')].at(-1)!).click();
+    : [...container.querySelectorAll<HTMLInputElement>('.bestie-management-editor input[type=checkbox]')].at(-1)!).click();
 }); };
 const mount = async () => { await act(async () => root.render(<ManagementPage page="knowledge" />)); };
 beforeEach(() => { (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true; container = document.createElement('div'); document.body.append(container); root = createRoot(container); });
@@ -95,9 +96,21 @@ it('suggests owner-global and visible project scopes without selecting either au
   await mount(); await click('Remember knowledge');
   const scope = container.querySelector<HTMLInputElement>('[aria-label="Knowledge scope"]')!;
   expect(scope.value).toBe('');
-  const options = document.getElementById(scope.getAttribute('list')!)!.querySelectorAll('option');
-  expect([...options].map(option => option.value)).toEqual(['owner-global', 'docs']);
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Browse Knowledge scope choices"]')!.click());
+  const options = container.querySelectorAll<HTMLElement>('[aria-label="Knowledge scope choices"] [role="option"]');
+  expect([...options].map(option => option.textContent)).toEqual(['owner-global', 'docs']);
+  await act(async () => options[1].click());
+  expect(scope.value).toBe('docs');
   await edit('Knowledge scope', 'archived');
   expect(scope.value).toBe('archived');
-  expect(container.textContent).toContain('Not in the current suggestions');
+  expect(container.textContent).toContain('this value has been kept');
+});
+
+it('distinguishes an empty configuration projection from a field without suggestions', async () => {
+  await act(async () => root.render(<KnowledgeForm action="ACCEPT" value={{ modelRef: '$stored/model' }} change={vi.fn()} choices={{ dataPolicy: [] }} />));
+  expect(container.querySelector('[aria-label="Browse Exact configured model reference choices"]')).toBeNull();
+  expect(container.querySelector<HTMLInputElement>('[aria-label="Exact configured model reference"]')!.value).toBe('$stored/model');
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Browse Configured data policy choices"]')!.click());
+  expect(container.querySelector('[aria-label="Configured data policy choices"]')).not.toBeNull();
+  expect(container.textContent).toContain('No configured choices');
 });

@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.io.ByteArrayOutputStream;
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -116,18 +118,9 @@ class RunBudgetLedgerTest {
         ledger.settleRequest("second-observed", "soft", "second", inputTarget ? 60 : 1, inputTarget ? 1 : 60);
         final var reloaded = new RunBudgetLedger(new BestieJournal(home), clock);
         assertFalse(reloaded.state("soft").tokenBudgetRemaining());
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(
-                                BestieJournal.JournalException.class,
-                                () -> reloaded.reserveRequest("third", "soft", "third", 0, 0))
-                        .code());
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(
-                                BestieJournal.JournalException.class,
-                                () -> reloaded.beginInvocation("continue-again", "soft"))
-                        .code());
+        final var limit = inputTarget ? "run-input-token-limit" : "run-output-token-limit";
+        assertDenial(limit, 100L, 100L, null, () -> reloaded.reserveRequest("third", "soft", "third", 0, 0));
+        assertDenial(limit, 100L, 100L, null, () -> reloaded.beginInvocation("continue-again", "soft"));
         assertEquals(2, reloaded.state("soft").requests().size());
         assertEquals(2, reloaded.state("soft").invocations());
     }
@@ -150,12 +143,12 @@ class RunBudgetLedgerTest {
                 new RunBudgetLedger.Reservation(2, 0, true),
                 ledger.state("soft").requests().get("second"));
         assertFalse(ledger.state("soft").tokenBudgetRemaining());
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(
-                                BestieJournal.JournalException.class,
-                                () -> ledger.reserveRequest("third", "soft", "third", 0, 0))
-                        .code());
+        assertDenial(
+                "run-input-token-limit",
+                null,
+                Long.MAX_VALUE,
+                null,
+                () -> ledger.reserveRequest("third", "soft", "third", 0, 0));
     }
 
     @Test
@@ -275,8 +268,18 @@ class RunBudgetLedgerTest {
         ledger.beginInvocation("begin-a", "a");
         ledger.reserveRequest("reserve-a", "a", "op", Long.MAX_VALUE, Long.MAX_VALUE);
         openDailyRun(ledger, "b");
-        assertDailyDenied(ledger, "b", 1, 0);
-        assertDailyDenied(ledger, "b", 0, 1);
+        assertDenial(
+                "daily-input-token-limit",
+                Long.MAX_VALUE,
+                Long.MAX_VALUE,
+                1L,
+                () -> ledger.reserveRequest("reserve-b", "b", "op", 1, 0));
+        assertDenial(
+                "daily-output-token-limit",
+                Long.MAX_VALUE,
+                Long.MAX_VALUE,
+                1L,
+                () -> ledger.reserveRequest("reserve-b", "b", "op", 0, 1));
         assertEquals(0, ledger.state("b").requests().size());
     }
 
@@ -313,8 +316,10 @@ class RunBudgetLedgerTest {
         openDailyRun(ledger, "a");
         openDailyRun(ledger, "b");
         ledger.reserveRequest("reserve-a", "a", "op", 80, 40);
-        assertDailyDenied(ledger, "b", 21, 0);
-        assertDailyDenied(ledger, "b", 0, 11);
+        assertDenial(
+                "daily-input-token-limit", 80L, 100L, 21L, () -> ledger.reserveRequest("reserve-b", "b", "op", 21, 0));
+        assertDenial(
+                "daily-output-token-limit", 40L, 50L, 11L, () -> ledger.reserveRequest("reserve-b", "b", "op", 0, 11));
         ledger.settleRequest("settle-a", "a", "op", 50, 20);
         ledger.reserveRequest("reserve-b", "b", "op", 50, 30);
         ledger.settleRequest("settle-a", "a", "op", 50, 20);
@@ -330,7 +335,7 @@ class RunBudgetLedgerTest {
         assertDailyDenied(ledger, "c", 1, 0);
         ledger.reserveRequest("reserve-c", "c", "op", 0, 0);
         openDailyRun(ledger, "d");
-        assertDailyDenied(ledger, "d", 0, 0); // Settling never refunds a transport attempt.
+        assertDenial("daily-request-limit", 3L, 3L, 1L, () -> ledger.reserveRequest("reserve-d", "d", "op", 0, 0));
     }
 
     @Test
@@ -419,8 +424,12 @@ class RunBudgetLedgerTest {
                     try {
                         concurrent.reserveRequest("reserve-" + runId, runId, "op", 10, 5);
                         return true;
-                    } catch (final BestieJournal.JournalException denied) {
+                    } catch (final RunBudgetLedger.BudgetDenied denied) {
                         assertEquals("budget-exhausted", denied.code());
+                        assertEquals("daily-request-limit", denied.limit());
+                        assertEquals(5L, denied.used());
+                        assertEquals(5L, denied.cap());
+                        assertEquals(1L, denied.requested());
                         return false;
                     }
                 });
@@ -510,26 +519,25 @@ class RunBudgetLedgerTest {
         final var resumed = new RunBudgetLedger(
                 new BestieJournal(directory.resolve("state")), Clock.fixed(now.plusSeconds(60), ZoneOffset.UTC));
         resumed.beginInvocation("invoke2", "run1");
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(
-                                BestieJournal.JournalException.class,
-                                () -> resumed.reserveRequest("reserve2", "run1", "provider2", 30, 20))
-                        .code());
+        assertDenial(
+                "run-input-token-limit",
+                80L,
+                100L,
+                30L,
+                () -> resumed.reserveRequest("reserve2", "run1", "provider2", 30, 20));
+        assertDenial(
+                "run-output-token-limit",
+                40L,
+                50L,
+                20L,
+                () -> resumed.reserveRequest("reserve2", "run1", "provider2", 20, 20));
         assertEquals(1, resumed.state("run1").requests().size());
         resumed.settleRequest("usage1", "run1", "provider1", 50, 20);
         resumed.reserveRequest("reserve2", "run1", "provider2", 50, 30);
         assertEquals(2, resumed.state("run1").requests().size());
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(
-                                BestieJournal.JournalException.class,
-                                () -> resumed.reserveRequest("reserve3", "run1", "provider3", 0, 0))
-                        .code());
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(BestieJournal.JournalException.class, () -> resumed.beginInvocation("invoke3", "run1"))
-                        .code());
+        assertDenial(
+                "run-request-limit", 2L, 2L, 1L, () -> resumed.reserveRequest("reserve3", "run1", "provider3", 0, 0));
+        assertDenial("run-invocation-limit", 2L, 2L, 1L, () -> resumed.beginInvocation("invoke3", "run1"));
         assertEquals(
                 "invalid-definition",
                 assertThrows(
@@ -552,7 +560,7 @@ class RunBudgetLedgerTest {
         final var expired = new RunBudgetLedger(journal, Clock.fixed(now.plusSeconds(10), ZoneOffset.UTC));
         assertEquals(
                 "expired",
-                assertThrows(BestieJournal.JournalException.class, () -> expired.reserveToolCall("tool", "r"))
+                assertThrowsExactly(BestieJournal.JournalException.class, () -> expired.reserveToolCall("tool", "r"))
                         .code());
         assertEquals(
                 "reconciliation-required",
@@ -594,10 +602,7 @@ class RunBudgetLedgerTest {
                 UnsupportedOperationException.class,
                 () -> ledger.state("r").requests().clear());
         ledger.reserveToolCall("tool", "r");
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(BestieJournal.JournalException.class, () -> ledger.reserveToolCall("tool2", "r"))
-                        .code());
+        assertDenial("run-tool-call-limit", 1L, 1L, 1L, () -> ledger.reserveToolCall("tool2", "r"));
     }
 
     @Test
@@ -623,11 +628,58 @@ class RunBudgetLedgerTest {
                         .code());
         ledger.beginInvocation("invoke", "r");
         ledger.reserveRequest("request", "r", "op", Long.MAX_VALUE, Long.MAX_VALUE);
-        assertEquals(
-                "budget-exhausted",
-                assertThrows(
-                                BestieJournal.JournalException.class,
-                                () -> ledger.reserveRequest("request2", "r", "op2", 1, 1))
-                        .code());
+        assertDenial(
+                "run-input-token-limit",
+                Long.MAX_VALUE,
+                Long.MAX_VALUE,
+                1L,
+                () -> ledger.reserveRequest("request2", "r", "op2", 1, 1));
+    }
+
+    @Test
+    void moneyDenialsReflectPinnedPricesAndDoNotCommitTheAttempt() {
+        final var journal = new BestieJournal(directory.resolve("state"));
+        final var ledger = dailyLedger(now, "UTC", 10, 1000, 500);
+        openDailyRun(ledger, "a");
+        openDailyRun(ledger, "b");
+        pinPrice(ledger, "a", 60, 100, 2);
+        pinPrice(ledger, "b", 100, 100, 3);
+        final var receipt = ledger.reserveRequest("reserve-a", "a", "op", 20, 10);
+        final var before = journal.snapshot();
+        assertDenial("run-money-limit", 60L, 60L, 2L, () -> ledger.reserveRequest("reserve-a-next", "a", "next", 0, 1));
+        assertDenial("daily-money-limit", 60L, 100L, 42L, () -> ledger.reserveRequest("reserve-b", "b", "op", 0, 14));
+        assertEquals(receipt, ledger.reserveRequest("reserve-a", "a", "op", 20, 10));
+        assertEquals(before, journal.snapshot());
+        ledger.settleRequest("settle-a", "a", "op", 19, 10);
+        ledger.reserveRequest("reserve-b", "b", "op", 0, 14);
+        assertDenial(
+                "daily-money-limit", 100L, 100L, 3L, () -> ledger.reserveRequest("reserve-b-next", "b", "next", 1, 0));
+    }
+
+    @Test
+    void unrepresentableRequestedMoneyStillDeniesWithKnownUsageAndCap() {
+        final var ledger = dailyLedger(now, "UTC", 10, 1000, 500);
+        openDailyRun(ledger, "a");
+        pinPrice(ledger, "a", Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE);
+        assertDenial(
+                "run-money-limit", 0L, Long.MAX_VALUE, null, () -> ledger.reserveRequest("reserve-a", "a", "op", 1, 1));
+    }
+
+    private void pinPrice(
+            final RunBudgetLedger ledger, final String run, final long runCap, final long dailyCap, final long rate) {
+        ledger.pinMonetaryLimits(
+                "price-" + run,
+                run,
+                new RunBudgetLedger.MonetaryLimits("USD", runCap, dailyCap, rate, "2026-12-01T00:00:00Z", "qualified"));
+    }
+
+    private void assertDenial(
+            final String limit, final Long used, final long cap, final Long requested, final Executable attempt) {
+        final var denied = assertThrows(RunBudgetLedger.BudgetDenied.class, attempt);
+        assertEquals("budget-exhausted", denied.code());
+        assertEquals(limit, denied.limit());
+        assertEquals(used, denied.used());
+        assertEquals(cap, denied.cap());
+        assertEquals(requested, denied.requested());
     }
 }

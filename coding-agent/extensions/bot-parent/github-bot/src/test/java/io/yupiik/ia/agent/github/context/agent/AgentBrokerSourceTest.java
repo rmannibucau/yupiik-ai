@@ -451,6 +451,21 @@ class AgentBrokerSourceTest {
     }
 
     @Test
+    void materializesTheWholeCheckoutAndThenRefusesSparseExpansion() throws Exception {
+        final var workspace = temporary.resolve("materialize");
+        final var head = fixture(workspace);
+        final var repo = workspace.resolve("repository");
+        assertFalse(Files.exists(repo.resolve("docs/guide.txt")));
+        final var result = cli(workspace, head, "materialize");
+        assertEquals(0, result.exit(), result.error());
+        assertEquals("guide\n", Files.readString(repo.resolve("docs/guide.txt")));
+        assertEquals("space\n", Files.readString(repo.resolve("docs with spaces/guide.txt")));
+        assertEquals(head, git(repo, "rev-parse", "HEAD").strip());
+        assertEquals("", git(repo, "status", "--porcelain"));
+        assertNotEquals(0, cli(workspace, head, "expand", "docs").exit());
+    }
+
+    @Test
     void refusesModifiedUntrackedIgnoredAndSymlinkCollisionsWithoutResetOrCleanup() throws Exception {
         for (final var kind : List.of("modified", "untracked", "ignored", "symlink")) {
             final var workspace = temporary.resolve(kind);

@@ -45,6 +45,64 @@ class TaskOutcomeCodecTest {
     }
 
     @Test
+    void workerConvertsInvalidResponseToFixedFailureWithoutModelContent() {
+        try (final var support = new ArtifactTestSupport(root)) {
+            final var raw = """
+                    {"status":"done","summary":"private model content","artifacts":[],"evidence":[]}
+                    """;
+            final var completion = BestieTaskCompletion.decodeOrFailure(support.mapper(), raw, 65536, Map.of());
+            assertEquals(TaskOutcome.Status.FAILED, completion.outcome().status());
+            assertEquals("invalid-completion", completion.outcome().reason());
+            assertEquals(TaskFailure.OUTCOME_STATUS, completion.outcome().failure());
+            assertEquals(
+                    "Invalid task completion response", completion.outcome().summary());
+            assertTrue(completion.checkpoints().isEmpty());
+            assertEquals(
+                    TaskOutcome.Status.COMPLETED,
+                    BestieTaskCompletion.decodeOrFailure(
+                                    support.mapper(), raw.replace("\"done\"", "\"completed\""), 65536, Map.of())
+                            .outcome()
+                            .status());
+        }
+    }
+
+    @Test
+    void failuresHaveSafeDistinctReasonsAndRoundTripIndependentlyOfModelProse() {
+        try (final var support = new ArtifactTestSupport(root)) {
+            final var mapper = support.mapper();
+            final var base = """
+                    {"status":"completed","summary":"private payload","artifacts":[],"evidence":[]}
+                    """.strip();
+            final var cases = Map.of(
+                    "",
+                    TaskFailure.MISSING_OUTPUT,
+                    "not-json private payload",
+                    TaskFailure.INVALID_JSON,
+                    "[]",
+                    TaskFailure.EXPECTED_OBJECT,
+                    base.replace("\"artifacts\":[]", "\"artifacts\":[\"private payload\"]"),
+                    TaskFailure.ARTIFACTS,
+                    base.replace("\"evidence\":[]", "\"evidence\":[{}]"),
+                    TaskFailure.EVIDENCE,
+                    base.replace("\"summary\":", "\"checkpoint\":\"missing\",\"summary\":"),
+                    TaskFailure.CHECKPOINT_DANGLING,
+                    base.replace("\"summary\":", "\"failure\":\"TURN_INTERNAL\",\"summary\":"),
+                    TaskFailure.OUTCOME_FIELDS,
+                    base.replace("completed", "waiting"),
+                    TaskFailure.CHECKPOINT_REQUIRED);
+            cases.forEach((input, reason) -> {
+                final var outcome = BestieTaskCompletion.decodeOrFailure(mapper, input, 65536, Map.of())
+                        .outcome();
+                assertEquals(reason, outcome.failure());
+                final var encoded = mapper.toString(outcome);
+                assertFalse(encoded.contains("private payload"));
+                assertEquals(outcome, mapper.fromString(TaskOutcome.class, encoded));
+            });
+            assertNull(mapper.fromString(TaskOutcome.class, base).failure());
+        }
+    }
+
+    @Test
     void unknownNullAndMissingStatusesFailClosedAtTheCodecBoundary() {
         try (final var support = new ArtifactTestSupport(root)) {
             final var mapper = support.mapper();

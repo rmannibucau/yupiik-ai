@@ -64,3 +64,23 @@ The real topology probe is explicitly gated by both `github.bot.docker.live=true
 It builds a Python probe image, checks direct public/metadata/DNS-based access failures, rejects an unlisted CONNECT authority, and performs a verified TLS request through the allowed CONNECT tunnel.
 It requires image pulls and public access to `api.github.com` and is not part of ordinary unit tests.
 Run this test on the actual deployment host before relying on its firewall configuration.
+
+== Brokered pull request fixes
+
+The `fix` command uses credential-free execution; only the dispatcher can publish to the existing pull request.
+With broker source mode, the checkout starts detached at the pinned PR head, with no merge or rebase prepared.
+The agent can discover branches in the PR's actual upstream repository and fetch immutable snapshots into local refs.
+Deepening a snapshot preserves its commit; refreshing a branch can return a new snapshot.
+The broker does not grant arbitrary remotes, write credentials, or permission to change the PR target.
+
+Ordinary fixes still submit file changes relative to the original PR head and do not require rewrite permission.
+To enable publication of a replay, configure `github.fix.enabled`, allow the head repository in `github.fix.repositories`, set `github.fix.replayEnabled=true`, and list the exact bot-managed heads in `github.fix.replayHeadRefs` (for example `bot-fork/repository:refs/heads/bot/topic`).
+Do not grant replay on heads maintained by people or other automation.
+Only a version 1 linear replay against the actual target tip is accepted; unsupported histories, omitted commits, or trees that cannot be reconstructed must be reported as failures.
+The server-side update checks the original head SHA and never falls back to an unconditional force update.
+
+The dispatcher checks the upstream tip both before and after the write because the head lease cannot lock an upstream ref.
+If the write outcome is uncertain, it reads back the head and never sends another rewrite for that attempt.
+An unexpected head requires operator reconciliation.
+A deterministic pre-write rejection is terminal even if the status comment cannot be delivered.
+Before enabling replay on a deployment, verify the server's forced exact-head lease against a disposable, explicitly managed PR head; the offline tests simulate the GitHub mutation and read-back.

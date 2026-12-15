@@ -20,6 +20,30 @@ import org.junit.jupiter.api.io.TempDir;
 
 class ReportOutputServiceTest {
     @Test
+    void publishesPrivateRepositoryLabelAndCanonicalPullRequestLink(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var budget = ledger(new AtomicLong(), new AtomicBoolean());
+            final var reports = support.reports(directory.resolve("bestie"), budget);
+            final var output = new ReportOutputService(reports, budget, support.clock());
+            final var context = new ReportService.Context("task", "run", "inv", "attempt", "v1");
+            final var limits = new ReportOutputService.OutputContext(
+                    true, "/reports", ReportService.MEDIA_TYPE, 4096, 16384, 5, 2000, null, "http-disabled");
+            try (final var attempt = output.admit(context, directory.resolve("stage"), limits)) {
+                final var stage = attempt.write("result.html", """
+                        <p>acme/demo.repo</p>
+                        <a href="https://github.com/acme/demo.repo/pull/42">Review PR</a>
+                        """.getBytes(StandardCharsets.UTF_8));
+                final var receipt =
+                        attempt.publish("publication", 0, stage.id(), "Pull request review", "1 item", null);
+                final var html = new String(reports.content(receipt.reportId()), StandardCharsets.UTF_8);
+                assertTrue(html.contains("<p>acme/demo.repo</p>"));
+                assertTrue(html.contains("href=\"https://github.com/acme/demo.repo/pull/42\""));
+                assertEquals("1 item", receipt.summary());
+            }
+        }
+    }
+
+    @Test
     void absoluteAdmissionSurvivesClockAdvanceInsidePublicationAndElapsedDefaultReplay(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var reserved = new AtomicLong();

@@ -32,20 +32,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Bounded metadata join only. Never uses recovery-capable learner/ledger APIs or resolves a provider. */
 public final class BestieActivityBudgetSummary implements Supplier<Map<String, Object>> {
-    private static final Set<String> KINDS = Set.of(
-            "learner-attempt",
-            "learner-assessed",
-            BestieLearningObservation.KIND,
-            BestieLearningSourceObservation.KIND,
-            "learning-cadence",
-            "coordinator",
-            "run-budget",
-            "run-budget-daily",
-            "run-budget-money");
+    private static final int MAX_RECORDS_PER_KIND = 64;
+    private static final long MAX_BLOB_BYTES = 1024 * 1024;
+    private static final long MAX_SECTION_BYTES = 4 * MAX_BLOB_BYTES;
     private final BestieJournal journal;
     private final JsonMapper mapper;
     private final Clock clock;
@@ -92,28 +86,30 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
         final var config = resolved;
         try {
             journal.inspect(inspection -> {
-                final var snapshot = inspection.snapshot();
-                result.put("revision", snapshot.revision());
-                // No prefix totals: later entries could replace an earlier reservation or policy.
-                if (snapshot.entries().size() > 512) {
-                    throw new IllegalStateException("entry-bound");
-                }
-                final var latest = new LinkedHashMap<String, BestieJournal.Entry>();
-                for (final var entry : snapshot.entries()) {
-                    if (entry.operation() == BestieJournal.Operation.PUT && KINDS.contains(entry.kind())) {
-                        latest.put(entry.kind() + ":" + entry.entityId(), entry);
-                    }
-                }
-                final var reader = new Metadata(inspection, latest);
-                result.put("learning", section(() -> learning(reader, config)));
-                result.put("tasks", section(() -> tasks(reader)));
-                result.put("schedules", section(() -> schedules(reader, config)));
+                result.put("revision", inspection.snapshot().revision());
+                // Seven independent read budgets fit inside the inspection's shared limits.
+                final var learning = metadataSection(inspection, reader -> learning(reader, config));
+                learning.put("assessment", metadataSection(inspection, this::assessments));
+                learning.put("assessmentReceipts", metadataSection(inspection, this::assessmentReceipts));
+                learning.put("sources", metadataSection(inspection, this::sourceFreshness));
+                result.put("learning", learning);
+                result.put("tasks", metadataSection(inspection, this::tasks));
+                final var schedules = metadataSection(inspection, reader -> schedules(reader, config));
+                schedules.put("learningCadence", metadataSection(inspection, this::cadence));
+                result.put("schedules", schedules);
                 return null;
             });
         } catch (final RuntimeException unavailable) {
-            result.put("learning", unknown("journal-unavailable-or-entry-bound"));
-            result.put("tasks", unknown("journal-unavailable-or-entry-bound"));
-            result.put("schedules", unknown("journal-unavailable-or-entry-bound"));
+            final var reason = "journal-unavailable-or-entry-bound";
+            final var learning = unknown(reason);
+            learning.put("assessment", unknown(reason));
+            learning.put("assessmentReceipts", unknown(reason));
+            learning.put("sources", unknown(reason));
+            result.put("learning", learning);
+            result.put("tasks", unknown(reason));
+            final var schedules = unknown(reason);
+            schedules.put("learningCadence", unknown(reason));
+            result.put("schedules", schedules);
         }
         result.put("configuredMaxWorkerSlots", configuredMaxWorkers);
         result.put("workerLimitStatus", "distribution-configured-not-runtime-acknowledged");
@@ -209,15 +205,12 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
         }
         result.put("capacityReasons", capacityReasons);
         result.put("capacityStatus", "partial-budget-observations-only; consent-route-and-source-capacity-unknown");
-        result.put("assessment", section(() -> assessments(reader)));
-        result.put("assessmentReceipts", section(() -> assessmentReceipts(reader)));
-        result.put("sources", section(() -> sourceFreshness(reader)));
         return result;
     }
 
     private Map<String, Object> sourceFreshness(final Metadata reader) {
-        final var entry = reader.latest.get(
-                BestieLearningSourceObservation.KIND + ":" + BestieLearningSourceObservation.ENTITY_ID);
+        final var entry =
+                reader.latest(BestieLearningSourceObservation.KIND, BestieLearningSourceObservation.ENTITY_ID);
         if (entry == null) {
             return unknown("source-observation-not-recorded");
         }
@@ -381,7 +374,7 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
 
     private Map<String, Object> assessments(final Metadata reader) {
         // Select before reading: excluded/unreadable latest evidence never revives older samples.
-        final var entry = reader.latest.get(BestieLearningObservation.KIND + ":" + BestieLearningObservation.ENTITY_ID);
+        final var entry = reader.latest(BestieLearningObservation.KIND, BestieLearningObservation.ENTITY_ID);
         if (entry == null) {
             return unknown("learning-observation-not-recorded");
         }
@@ -608,27 +601,26 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
             }
         }
         result.put("records", pending);
-        final var cadence = reader.one("learning-cadence");
-        if (cadence != null) {
-            final var state = reader.json(cadence);
-            if (number(state.get("version")) != 1) {
-                throw new IllegalStateException("unsupported-cadence-format");
-            }
-            result.put(
-                    "learningCadence",
-                    fields(
-                            "asOf",
-                            Instant.ofEpochMilli(number(state.get("observedAtEpochMilli")))
-                                    .toString(),
-                            "nextEligible",
-                            Instant.ofEpochMilli(number(state.get("nextEligibleEpochMilli")))
-                                    .toString(),
-                            "status",
-                            "last-recorded-cadence-not-scheduled-occurrence"));
-        } else {
-            result.put("learningCadence", unknown("not-recorded"));
-        }
         return result;
+    }
+
+    private Map<String, Object> cadence(final Metadata reader) {
+        final var cadence = reader.one("learning-cadence");
+        if (cadence == null) {
+            return unknown("not-recorded");
+        }
+        final var state = reader.json(cadence);
+        if (number(state.get("version")) != 1) {
+            throw new IllegalStateException("unsupported-cadence-format");
+        }
+        return fields(
+                "asOf",
+                Instant.ofEpochMilli(number(state.get("observedAtEpochMilli"))).toString(),
+                "nextEligible",
+                Instant.ofEpochMilli(number(state.get("nextEligibleEpochMilli")))
+                        .toString(),
+                "status",
+                "last-recorded-cadence-not-scheduled-occurrence");
     }
 
     private Map<String, CoordinatorModels.Automation> taskAutomations() {
@@ -993,13 +985,10 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
 
     private final class Metadata {
         private final BestieJournal.Inspection inspection;
-        private final Map<String, BestieJournal.Entry> latest;
-        private int reads;
         private long bytes;
 
-        private Metadata(final BestieJournal.Inspection inspection, final Map<String, BestieJournal.Entry> latest) {
+        private Metadata(final BestieJournal.Inspection inspection) {
             this.inspection = inspection;
-            this.latest = latest;
         }
 
         private long revision() {
@@ -1007,33 +996,51 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
         }
 
         private List<BestieJournal.Entry> entries(final String kind) {
-            final var entries = latest.values().stream()
-                    .filter(entry -> entry.kind().equals(kind))
-                    .toList();
-            if (entries.size() > 64) {
-                throw new IllegalStateException("metadata-record-bound");
+            return entries(kind, MAX_RECORDS_PER_KIND);
+        }
+
+        private List<BestieJournal.Entry> entries(final String kind, final int limit) {
+            final var latest = new LinkedHashMap<String, BestieJournal.Entry>();
+            for (final var entry : inspection.snapshot().entries()) {
+                if (entry.operation() == BestieJournal.Operation.PUT
+                        && entry.kind().equals(kind)) {
+                    // Bound distinct entities, not updates. Never fall back to older versions of excluded records.
+                    latest.put(entry.entityId(), entry);
+                    if (latest.size() > limit) {
+                        throw new IllegalStateException("metadata-record-bound");
+                    }
+                }
             }
-            return entries;
+            return List.copyOf(latest.values());
+        }
+
+        private BestieJournal.Entry latest(final String kind, final String entityId) {
+            for (final var entry : inspection.snapshot().entries().reversed()) {
+                if (entry.operation() == BestieJournal.Operation.PUT
+                        && entry.kind().equals(kind)
+                        && entry.entityId().equals(entityId)) {
+                    return entry;
+                }
+            }
+            return null;
         }
 
         private BestieJournal.Entry one(final String kind) {
-            final var entries = entries(kind);
-            if (entries.size() > 1) {
-                throw new IllegalStateException("unexpected-singleton-metadata");
-            }
+            final var entries = entries(kind, 1);
             return entries.isEmpty() ? null : entries.getFirst();
         }
 
         private byte[] bytes(final BestieJournal.Entry entry) {
-            if (++reads > 128 || bytes >= 4 * 1024 * 1024) {
-                throw new IllegalStateException("metadata-read-bound");
-            }
-            // Inspection itself caps a single blob at 8 MiB: even an oversized last read stays below 32 MiB.
-            final var content = inspection.readBlob(entry.digests().getFirst());
-            bytes = Math.addExact(bytes, content.length);
-            if (content.length > 1024 * 1024 || bytes > 4 * 1024 * 1024) {
+            final var digest = entry.digests().getFirst();
+            final var size = inspection.blobSize(digest);
+            if (size > MAX_BLOB_BYTES || size > MAX_SECTION_BYTES - bytes) {
                 throw new IllegalStateException("metadata-byte-bound");
             }
+            final var content = inspection.readBlob(digest);
+            if (content.length != size) {
+                throw new IllegalStateException("metadata-size-changed");
+            }
+            bytes += content.length;
             return content;
         }
 
@@ -1084,6 +1091,11 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
         private boolean exhausted(final Long ceiling) {
             return ceiling != null && Math.addExact(consumed, reserved) >= nonnegative(ceiling);
         }
+    }
+
+    private Map<String, Object> metadataSection(
+            final BestieJournal.Inspection inspection, final Function<Metadata, Map<String, Object>> read) {
+        return section(() -> read.apply(new Metadata(inspection)));
     }
 
     private static Map<String, Object> section(final Supplier<Map<String, Object>> read) {

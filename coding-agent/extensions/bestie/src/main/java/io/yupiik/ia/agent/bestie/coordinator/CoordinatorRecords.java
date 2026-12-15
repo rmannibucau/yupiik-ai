@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.coordinator;
 
+import static io.yupiik.ia.agent.bestie.service.DiagnosticService.RUN_DIAGNOSTIC_SOURCE;
 import static java.util.stream.Collectors.toSet;
 import static java.util.stream.Collectors.toUnmodifiableSet;
 
@@ -18,13 +19,19 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunView;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Schedule;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.State;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.TerminalTransition;
+import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory;
+import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory.Receipt;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService;
+import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.runtime.BestieConfigurationFingerprint;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.task.ControllerBudgetDenial;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
+import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -33,6 +40,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -49,16 +57,83 @@ public final class CoordinatorRecords {
     }
 
     public Loaded read() {
-        final var view = journal.readView(Set.of("coordinator", "run-retention", "run-content"));
+        return readForPublish().loaded();
+    }
+
+    Publication readForPublish() {
+        final var view = journal.readView(Set.of("run-retention", "run-content"), Set.of("coordinator"));
         final var snapshot = view.snapshot();
-        // Take the defensive content copy once, then resolve references only within this observation.
         final var blobs = new HashMap<String, byte[]>();
         view.content().forEach((entry, bytes) -> blobs.put(entry.digests().getFirst(), bytes));
+        return prepare(snapshot, blobs::get);
+    }
+
+    /** Decode coordinator state from the caller's single coherent journal observation. */
+    public Loaded read(final BestieJournal.Snapshot snapshot, final Function<String, byte[]> observed) {
+        return prepare(snapshot, observed).loaded();
+    }
+
+    /** Index attribution comes only from the latest committed admission, without loading run content. */
+    public Map<String, RunIndexSource> reportIndexSources(final BestieJournal.ReadView view, final Set<String> runIds) {
+        final var state = indexState(view);
+        if (state == null) {
+            return Map.of();
+        }
+        final var fenced = privacy(view.snapshot());
+        final var sources = new HashMap<String, RunIndexSource>();
+        for (final var id : runIds) {
+            final var run = state.runs().get(id);
+            if (run == null || !id.equals(run.id()) || fenced.contains(id) || run.spec() == null) {
+                continue;
+            }
+            final var spec = run.spec();
+            String source = null;
+            String automationId = null;
+            if ("manual".equals(run.source())) {
+                source = "manual";
+            } else if ("scheduled".equals(run.source())) {
+                // Only the immutable admission pin identifies the historical automation.
+                final var pin = spec.pins().get("bestie.automation.id");
+                try {
+                    TaskValidationService.identifier(pin, "automationId");
+                    source = "scheduled";
+                    automationId = pin;
+                } catch (final TaskValidationService.ValidationException invalidPin) {
+                    // The run date still applies when automation attribution is unknown.
+                }
+            }
+            sources.put(
+                    id,
+                    new RunIndexSource(
+                            spec.taskId(),
+                            spec.taskRevision(),
+                            source,
+                            automationId,
+                            admissionTime(spec.admittedAt())));
+        }
+        return Map.copyOf(sources);
+    }
+
+    private SeparatedCommit indexState(final BestieJournal.ReadView view) {
+        for (final var entry : view.content().entrySet()) {
+            if (entry.getKey().kind().equals("coordinator")) {
+                final var state = mapper.fromBytes(SeparatedCommit.class, entry.getValue());
+                requireVersion(state);
+                return state;
+            }
+        }
+        return null;
+    }
+
+    public record RunIndexSource(
+            String taskId, String taskRevision, String source, String automationId, Instant admittedAt) {}
+
+    private Publication prepare(final BestieJournal.Snapshot snapshot, final Function<String, byte[]> observed) {
         final Function<String, byte[]> content = digest -> {
             if (snapshot.exclusions().contains(digest)) {
                 throw new BestieJournal.JournalException("revoked", "Content has been purged");
             }
-            final var bytes = blobs.get(digest);
+            final var bytes = observed.apply(digest);
             if (bytes == null) {
                 throw new BestieJournal.JournalException("not-ready", "Coordinator content is unavailable");
             }
@@ -107,15 +182,18 @@ public final class CoordinatorRecords {
                         runs.put(id, privacyRedact(runs.get(id)));
                     }
                 });
-                return new Loaded(
+                final var loaded = new Loaded(
                         snapshot.revision(),
                         new State(runs, state.schedules(), state.receipts()),
                         true,
                         state.terminals(),
                         Integer.valueOf(2).equals(state.contentVersion()) ? state.isolatedRuns() : Set.of());
+                return new Publication(loaded, snapshot, state, retention, privacy);
             }
         }
-        return new Loaded(snapshot.revision(), new State(Map.of(), Map.of(), Map.of()), false, Map.of(), Set.of());
+        final var loaded =
+                new Loaded(snapshot.revision(), new State(Map.of(), Map.of(), Map.of()), false, Map.of(), Set.of());
+        return new Publication(loaded, snapshot, null, retention, privacy);
     }
 
     /**
@@ -140,6 +218,20 @@ public final class CoordinatorRecords {
         if (prior != null) {
             requireVersion(prior);
         }
+        publish(snapshot, prior, retention(snapshot), privacy(snapshot), next);
+    }
+
+    /** Reuse one validated update read; journal commits still recover and compare revisions under the writer lock. */
+    void publish(final Publication observed, final Commit next) {
+        publish(observed.snapshot(), observed.prior(), observed.retention(), observed.privacy(), next);
+    }
+
+    private void publish(
+            final BestieJournal.Snapshot snapshot,
+            final SeparatedCommit prior,
+            final Map<String, ContentRetention> retention,
+            final Set<String> privacy,
+            final Commit next) {
         // Earlier envelopes still embedded worker-authored reason/qualification text.
         // Rewriting them does not qualify their historical blobs for physical deletion.
         final var isolatedRuns = new HashSet<>(
@@ -149,11 +241,9 @@ public final class CoordinatorRecords {
         next.runs().keySet().stream()
                 .filter(id -> prior == null || !prior.runs().containsKey(id))
                 .forEach(isolatedRuns::add);
-        final var retention = retention(snapshot);
-        final var privacy = privacy(snapshot);
         final var runs = new HashMap<String, Run>();
         final var contents = new HashMap<String, String>();
-        long revision = expectedRevision;
+        long revision = snapshot.revision();
         for (final var run : next.runs().values()) {
             if (privacy.contains(run.id())) {
                 runs.put(run.id(), privacyRedact(run));
@@ -178,7 +268,8 @@ public final class CoordinatorRecords {
                                     ? null
                                     : outcome.evidence().stream()
                                             .map(TaskOutcome.Evidence::qualification)
-                                            .toList());
+                                            .toList(),
+                            outcome.failureExcerpt());
             final var bytes =
                     mapper.toBytes(new RunContent(run.id(), run.generation(), summary, run.checkpoints(), text));
             final String digest;
@@ -221,6 +312,12 @@ public final class CoordinatorRecords {
                         && entry.kind().equals("run-privacy-fence"))
                 .map(BestieJournal.Entry::entityId)
                 .collect(toUnmodifiableSet());
+    }
+
+    private static boolean runPrivacyRoot(final BestieJournal.Entry entry) {
+        return entry.kind().equals("run-content")
+                || entry.kind().equals("coordinator-retention-content")
+                || entry.kind().equals(RUN_DIAGNOSTIC_SOURCE);
     }
 
     /**
@@ -300,7 +397,7 @@ public final class CoordinatorRecords {
         final var roots = new ArrayList<BestieJournal.Entry>();
         snapshot.entries().stream()
                 .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
-                        && (entry.kind().equals("run-content") || entry.kind().equals("coordinator-retention-content"))
+                        && runPrivacyRoot(entry)
                         && entry.entityId().equals(runId))
                 .forEach(roots::add);
         // Historical mixed generations are migrated, not blindly purged. Inventory their downstream
@@ -382,7 +479,7 @@ public final class CoordinatorRecords {
         final var copySnapshot = snapshot;
         final var copies = snapshot.entries().stream()
                 .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
-                        && (entry.kind().equals("run-content") || entry.kind().equals("coordinator-retention-content"))
+                        && runPrivacyRoot(entry)
                         && affected.contains(entry.entityId())
                         && !snapshotExcludes(entry, copySnapshot))
                 .toList();
@@ -465,7 +562,7 @@ public final class CoordinatorRecords {
         return retention(snapshot, journal::readBlob);
     }
 
-    private Map<String, ContentRetention> retention(
+    public Map<String, ContentRetention> retention(
             final BestieJournal.Snapshot snapshot, final Function<String, byte[]> content) {
         final var result = new HashMap<String, ContentRetention>();
         for (final var entry : snapshot.entries()) {
@@ -547,7 +644,8 @@ public final class CoordinatorRecords {
                                             ? null
                                             : outcome.evidence().stream()
                                                     .map(TaskOutcome.Evidence::qualification)
-                                                    .toList());
+                                                    .toList(),
+                                    outcome.failureExcerpt());
                     final var content = new RunContent(
                             run.id(),
                             run.generation(),
@@ -671,7 +769,8 @@ public final class CoordinatorRecords {
                                                 .toList(),
                                 outcome.checkpoint(),
                                 null,
-                                outcome.nextEvaluation()),
+                                outcome.nextEvaluation(),
+                                outcome.failure()),
                 Map.of());
     }
 
@@ -709,7 +808,9 @@ public final class CoordinatorRecords {
                         evidence,
                         outcome.checkpoint(),
                         text == null ? outcome.reason() : text.reason(),
-                        outcome.nextEvaluation());
+                        outcome.nextEvaluation(),
+                        outcome.failure(),
+                        text == null ? outcome.failureExcerpt() : text.failureExcerpt());
         return replaceContent(run, replaced, checkpoints);
     }
 
@@ -777,7 +878,211 @@ public final class CoordinatorRecords {
                         .toList());
     }
 
+    /** Bounded management projection; only an explicitly selected run loads optional detail evidence. */
+    public Observation observeRuns(final String target, final int limit) {
+        return observeRuns(target, "", limit);
+    }
+
+    /** Select by task before applying the admission-time order and limit. */
+    public Observation latestRunForTask(final String taskId) {
+        if (taskId.isEmpty()) {
+            throw new IllegalArgumentException("Task identity required");
+        }
+        return observeRuns("", taskId, 1);
+    }
+
+    private Observation observeRuns(final String target, final String taskId, final int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("Run limit must be positive");
+        }
+        final var view = journal.readView(Set.of(), Set.of("coordinator"));
+        final var revision = view.snapshot().revision();
+        final var state = indexState(view);
+        if (state == null) {
+            // The latest-only view omits purged bytes. Distinguish revoked state from no state at all.
+            final var latest = view.snapshot().entries().reversed().stream()
+                    .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                            && entry.kind().equals("coordinator"))
+                    .findFirst();
+            if (latest.isPresent()
+                    && latest.get().digests().stream().anyMatch(view.snapshot().exclusions()::contains)) {
+                throw new BestieJournal.JournalException("revoked", "Content has been purged");
+            }
+            return new Observation(revision, false, List.of(), List.of());
+        }
+        final var fenced = privacy(view.snapshot());
+        if (!target.isEmpty()) {
+            final var run = state.runs().get(target);
+            final var privacyFenced = fenced.contains(target);
+            return new Observation(
+                    revision,
+                    true,
+                    run == null || !target.equals(run.id())
+                            ? List.of()
+                            : List.of(view(run, privacyFenced, privacyFenced ? null : detail(state, run, revision))),
+                    List.of());
+        }
+        final var order = Comparator.comparing(RunOrder::admittedAt, Comparator.nullsLast(Comparator.reverseOrder()))
+                .thenComparing(item -> item.run().id());
+        final var newest = new PriorityQueue<>(order.reversed());
+        for (final var run : state.runs().values()) {
+            if (!taskId.isEmpty() && !taskId.equals(run.spec().taskId())) {
+                continue;
+            }
+            final var item = new RunOrder(run, admissionTime(run.spec().admittedAt()));
+            if (newest.size() < limit) {
+                newest.add(item);
+            } else if (order.compare(item, newest.element()) < 0) {
+                newest.remove();
+                newest.add(item);
+            }
+        }
+        return new Observation(
+                revision,
+                true,
+                newest.stream()
+                        .sorted(order)
+                        .map(item -> view(item.run(), fenced.contains(item.run().id())))
+                        .toList(),
+                List.of());
+    }
+
+    private RunDetail detail(final SeparatedCommit state, final Run run, final long revision) {
+        try {
+            return journal.inspect(inspection -> {
+                if (inspection.snapshot().revision() != revision) {
+                    return null;
+                }
+                final var outcome = retainedOutcome(inspection, state, run);
+                return new RunDetail(
+                        outcome == null
+                                ? null
+                                : new CoordinatorModels.WorkerOutcome(
+                                        outcome.status(), outcome.summary(), outcome.reason()),
+                        outcome == null ? null : outcome.failureExcerpt(),
+                        reportPublicationStatus(inspection, run),
+                        budgetDenials(inspection, run.id()));
+            });
+        } catch (final BestieJournal.JournalException unavailable) {
+            // Optional evidence must not hide the independently committed run state.
+            return null;
+        }
+    }
+
+    private List<Receipt> budgetDenials(final BestieJournal.Inspection inspection, final String runId) {
+        try {
+            return new BudgetDenialHistory(journal, mapper).read(inspection, runId);
+        } catch (final RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private TaskOutcome retainedOutcome(
+            final BestieJournal.Inspection inspection, final SeparatedCommit state, final Run run) {
+        final var digest = state.contents().get(run.id());
+        if (digest == null || run.outcome() == null || !Integer.valueOf(2).equals(state.contentVersion())) {
+            return null; // Never fall back to inline legacy or historical worker text.
+        }
+        final var snapshot = inspection.snapshot();
+        final var committed = snapshot.entries().reversed().stream()
+                .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                        && entry.kind().equals("coordinator"))
+                .findFirst()
+                .orElseThrow();
+        if (snapshot.exclusions().contains(digest)
+                || snapshot.entries().stream()
+                        .noneMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
+                                && entry.kind().equals("run-content")
+                                && entry.entityId().equals(run.id())
+                                && entry.sequence() < committed.sequence()
+                                && digest.equals(entry.digests().getFirst())
+                                && entry.digests().stream().noneMatch(snapshot.exclusions()::contains))) {
+            return null;
+        }
+        try {
+            final var fence = retention(snapshot, inspection::readBlob).get(run.id());
+            if (fence != null && (fence.redacted() || fence.generation() != run.generation())) {
+                return null;
+            }
+            final var content = mapper.fromBytes(RunContent.class, inspection.readBlob(digest));
+            if (!run.id().equals(content.runId()) || run.generation() != content.generation()) {
+                return null;
+            }
+            return withContent(run, content.summary(), Map.of(), content.outcomeText())
+                    .outcome();
+        } catch (final RuntimeException unavailable) {
+            // Missing, malformed or fenced content cannot supply any detail text.
+            return null;
+        }
+    }
+
+    /** The report PUT immediately follows the exact controller reservation in the journal CAS chain. */
+    private String reportPublicationStatus(final BestieJournal.Inspection inspection, final Run run) {
+        if (run.attempt() == null || run.invocation() < 1) {
+            return null;
+        }
+        final var entries = inspection.snapshot().entries();
+        for (int i = 1; i < entries.size(); i++) {
+            final var publication = entries.get(i);
+            final var reservation = entries.get(i - 1);
+            if (publication.operation() != BestieJournal.Operation.PUT
+                    || !publication.kind().equals("report")
+                    || reservation.operation() != BestieJournal.Operation.PUT
+                    || !reservation.kind().equals("run-report-budget")
+                    || !reservation.entityId().equals(run.id())
+                    || reservation.sequence() + 1 != publication.sequence()) {
+                continue;
+            }
+            try {
+                final var charge = mapper.fromBytes(
+                        ReportRunBudget.Charge.class,
+                        inspection.readBlob(reservation.digests().getFirst()));
+                final var context = charge.context();
+                if (charge.reports() == 1
+                        && charge.bytes() > 0
+                        && publication.entityId().equals(charge.reportId())
+                        && context != null
+                        && run.id().equals(context.runId())
+                        && run.spec().taskId().equals(context.taskId())
+                        && run.spec().taskRevision().equals(context.definitionRevision())
+                        && run.attempt().equals(context.attemptId())
+                        && ("g" + run.generation() + "-i" + run.invocation()).equals(context.invocationId())) {
+                    return "publication-recorded";
+                }
+            } catch (final RuntimeException unavailable) {
+                // A missing reservation is not publication evidence. Another publication may qualify.
+            }
+        }
+        return null;
+    }
+
+    private record RunDetail(
+            CoordinatorModels.WorkerOutcome workerOutcome,
+            List<String> failureExcerpt,
+            String reportPublicationStatus,
+            List<Receipt> budgetDenials) {}
+
+    private record RunOrder(Run run, Instant admittedAt) {}
+
+    private static Instant admissionTime(final String value) {
+        try {
+            return value == null ? null : Instant.parse(value);
+        } catch (final DateTimeParseException unknown) {
+            return null;
+        }
+    }
+
     public RunView view(final Run run) {
+        return view(run, false);
+    }
+
+    private RunView view(final Run run, final boolean privacyFenced) {
+        return view(run, privacyFenced, null);
+    }
+
+    private RunView view(final Run run, final boolean privacyFenced, final RunDetail detail) {
+        final var denial = ControllerBudgetDenial.fromCode(run.reason());
+        final var invocationLimit = denial == ControllerBudgetDenial.INVOCATION_LIMIT;
         return new RunView(
                 run.id(),
                 run.spec().taskId(),
@@ -787,12 +1092,32 @@ public final class CoordinatorRecords {
                 run.generation(),
                 run.invocation(),
                 run.claimsHeld(),
-                run.cancelRequested(),
+                privacyFenced || run.cancelRequested(),
                 run.spec().admittedAt(),
                 run.spec().budget().expiresAt(),
                 run.nextEligible(),
-                run.reason());
+                run.reason(),
+                run.outcome() == null ? null : run.outcome().failure(),
+                detail == null ? null : detail.failureExcerpt(),
+                detail == null ? null : detail.workerOutcome(),
+                detail == null ? null : detail.reportPublicationStatus(),
+                denial == null
+                        ? null
+                        : new CoordinatorModels.BudgetDenial(
+                                denial.code(),
+                                denial.detail(),
+                                invocationLimit ? (long) run.invocation() : null,
+                                invocationLimit ? (long) run.spec().budget().maxInvocations() : null),
+                detail == null ? null : detail.budgetDenials());
     }
+
+    /** Operation-local inputs to publication, never a cache or a substitute for journal CAS. */
+    record Publication(
+            Loaded loaded,
+            BestieJournal.Snapshot snapshot,
+            SeparatedCommit prior,
+            Map<String, ContentRetention> retention,
+            Set<String> privacy) {}
 
     /** Trusted controller data; public management responses use observe(), not this raw state. */
     public record Loaded(
@@ -826,9 +1151,9 @@ public final class CoordinatorRecords {
         }
     }
 
-    /** Worker-authored prose, never an independent controller disposition or safety receipt. */
+    /** Retention-controlled worker output, never a controller disposition or safety receipt. */
     @JsonModel
-    public record OutcomeText(String reason, List<String> qualifications) {
+    public record OutcomeText(String reason, List<String> qualifications, List<String> failureExcerpt) {
         public OutcomeText {
             qualifications = qualifications == null ? null : List.copyOf(qualifications);
         }

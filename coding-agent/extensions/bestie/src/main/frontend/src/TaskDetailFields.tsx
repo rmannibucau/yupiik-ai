@@ -1,4 +1,5 @@
-import { useId, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import { ReferencePicker, ReferenceMultiPicker, type ChoiceStatus } from './ReferencePicker';
 import { CustomToolFields } from './CustomToolFields';
 import { TaskEnvironmentFields } from './TaskEnvironmentFields';
 import specs from '../../resources/META-INF/bestie/form-spec.json';
@@ -17,13 +18,15 @@ const inputTypes = ['string', 'integer', 'boolean'] as const;
 const defaultKeys = { string: 'stringValue', integer: 'integerValue', boolean: 'booleanValue' } as const;
 const defaultValueKeys: readonly string[] = Object.values(defaultKeys);
 const detailFields = Object.fromEntries(specs.tasks.detailFields.map(field => [field.id, field]));
-const scalarSections = ['limits', 'continuation', 'reports', 'delivery'];
+const stylesheetPath = 'reports.stylesheets';
 
 /** Form controls edit only their own paths in the same definition used by the advanced JSON editor. */
-export function TaskDetailFields({ definition, change, choices = {}, createDataPolicy, invalidate }: {
+export function TaskDetailFields({ definition, change, choices = {}, choiceStatus, createDataPolicy, invalidate, protectedTask }: {
   definition: Fields; change: Change; choices?: Record<string, string[]>;
-  createDataPolicy?: (select: (id: string) => void) => void;
+  choiceStatus?: ChoiceStatus;
+  createDataPolicy?: (select: (id: string) => void, trigger: HTMLButtonElement) => void;
   invalidate?: () => void;
+  protectedTask?: Fields;
 }) {
   const section = (key: string, render: RenderFields) => <details key={key}>
     <summary>{detailFields[key].label}</summary>
@@ -32,20 +35,35 @@ export function TaskDetailFields({ definition, change, choices = {}, createDataP
   </details>;
   const list = (path: string, value: unknown, update: (value: string[] | undefined) => void) => {
     const field = detailFields[path];
-    return <StringList key={path} label={field.label} value={value} suggestions={field.choiceKey ? choices[field.choiceKey] : undefined} change={update} />;
+    return <ReferenceMultiPicker key={path} label={field.label} value={value} ordered={path === 'fallbackModelRefs'}
+      suggestions={field.choiceKey ? choices[field.choiceKey] : undefined} status={field.choiceKey ? choiceStatus : undefined} change={update} />;
   };
   const scalar = (path: string, value: unknown, update: (value: unknown) => void, overrides?: ScalarOverrides) =>
-    <MetadataScalar key={path} path={path} value={value} change={update} choices={choices} invalidate={invalidate} {...overrides} />;
+    <MetadataScalar key={path} path={path} value={value} change={update} choices={choices} choiceStatus={choiceStatus} invalidate={invalidate} {...overrides} />;
   const objectFields = (path: string, fields: Fields, update: Change) => specs.tasks.detailFields
-    .filter(field => field.id.startsWith(`${path}.`) && !field.id.slice(path.length + 1).includes('.'))
+    .filter(field => field.id.startsWith(`${path}.`) && !field.id.slice(path.length + 1).includes('.') && field.id !== stylesheetPath)
     .map(field => {
       const key = field.id.slice(path.length + 1);
+      const observed = protectedTask?.[path];
+      if (isObject(observed) && observed[key] === '<redacted>') { return null; }
       return scalar(field.id, fields[key], value => update(key, value));
     });
+  const reportFields: RenderFields = (fields, update) => <>
+    {objectFields('reports', fields, update)}
+    {fields.enabled === true && (!isObject(protectedTask?.reports) || protectedTask.reports.stylesheets !== '<redacted>') &&
+      <ReportStylesheets value={fields.stylesheets} change={value => update('stylesheets', value)} />}
+  </>;
+  if (protectedTask) {
+    return <>{['limits', 'continuation', 'reports', 'enrichment'].filter(path => protectedTask[path] !== '<redacted>')
+      .map(path => path === 'enrichment'
+        ? <details key={path}><summary>Enrichment</summary>{objectEditor(definition[path], value => change(path, value), (fields, update) => objectFields(path, fields, update))}</details>
+        : section(path, path === 'reports' ? reportFields : (fields, update) => objectFields(path, fields, update)))}</>;
+  }
   return <>
     {list('fallbackModelRefs', definition.fallbackModelRefs, value => change('fallbackModelRefs', value))}
     {section('inputs', (fields, update) => <Inputs fields={fields} update={update} invalidate={invalidate} />)}
     {section('restrictions', (fields, update) => <>
+      <p>Tool choices come from the selected execution policy and, when selected, the agent. To publish reports, explicitly allow <code>artifact_output</code> in the agent, execution policy, and task tool lists.</p>
       {['tools', 'integrations', 'credentials', 'gitGrants'].map(key => list(`restrictions.${key}`, fields[key], value => update(key, value)))}
       <fieldset><legend>Filesystem restrictions</legend>
         {objectEditor(fields.filesystem, value => update('filesystem', value), (fs, set) => <>
@@ -63,28 +81,29 @@ export function TaskDetailFields({ definition, change, choices = {}, createDataP
         render={(row, set, edit) => <>
           <Scalar label="Scope kind" value={row.kind} options={['owner-global', 'project']} change={kind => edit(setField(kind === 'owner-global' && row.kind === 'project'
             ? setField(row, 'id', undefined) : row, 'kind', kind))} />
-          {row.kind === 'project' && <Scalar label="Scope project ID" value={row.id} suggestions={choices.project} change={value => set('id', value)} />}
+          {row.kind === 'project' && <Scalar label="Scope project ID" value={row.id} suggestions={choices.project} status={choiceStatus} change={value => set('id', value)} />}
         </>} />
       <Rows label="Knowledge reference" value={fields.references} change={value => update('references', value)} initial={{ kind: 'skill' }}
         render={(row, set) => <>
           <Scalar label="Reference kind" value={row.kind} options={['skill', 'instruction', 'memory']} change={value => set('kind', value)} />
-          <Scalar label="Knowledge entry ID" value={row.id} suggestions={choices[`knowledge.references.${String(row.kind)}`] ?? choices['knowledge.references.id']} change={value => set('id', value)} />
+          <Scalar label="Knowledge entry ID" value={row.id} suggestions={choices[`knowledge.references.${String(row.kind)}`]} status={choiceStatus} change={value => set('id', value)} />
           <Scalar label="Knowledge reference required" kind="boolean" unsetLabel="Default (required)" value={row.required} change={value => set('required', value)} />
         </>} />
       <Rows label="Provider exception" value={fields.providerExceptions} change={value => update('providerExceptions', value)} initial={{ allowedModelRefs: [] }}
         render={(row, set, replace) => <>
-          <Scalar label="Knowledge source ID" value={row.sourceId} suggestions={choices['knowledge.providerExceptions.sourceId']} change={value => set('sourceId', value)} />
+          <Scalar label="Knowledge source ID" value={row.sourceId} suggestions={choices['knowledge.providerExceptions.sourceId']} status={choiceStatus} change={value => set('sourceId', value)} />
           {scalar('knowledge.providerExceptions[].policyId', row.policyId, value => {
             if (value !== row.policyId) { replace(setField(setField(row, 'policyId', value), 'policyRevision', undefined)); }
           })}
-          {createDataPolicy && <><button type="button" onClick={() => createDataPolicy(id =>
-            replace(setField({ ...row, policyId: id }, 'policyRevision', undefined)))}>Create data policy</button>
+          {createDataPolicy && <><button type="button" onClick={event => createDataPolicy(id =>
+            replace(setField({ ...row, policyId: id }, 'policyRevision', undefined)), event.currentTarget)}>Create data policy</button>
             <small>A new policy needs its own exact revision. The previous policy revision is not reused.</small></>}
           {scalar('knowledge.providerExceptions[].policyRevision', row.policyRevision, value => set('policyRevision', value))}
           {list('knowledge.providerExceptions[].allowedModelRefs', row.allowedModelRefs, value => set('allowedModelRefs', value))}
         </>} />
     </>)}
-    {scalarSections.map(path => section(path, (fields, update) => objectFields(path, fields, update)))}
+    {['limits', 'continuation', 'reports', 'delivery'].map(path =>
+      section(path, path === 'reports' ? reportFields : (fields, update) => objectFields(path, fields, update)))}
     <details><summary>Conflicts and enrichment</summary>
       <p>Shared conflict keys prevent concurrent runs. Enrichment also requires the matching tool in the task restrictions and owner policy.</p>
       {list('conflicts', definition.conflicts, value => change('conflicts', value))}
@@ -95,13 +114,13 @@ export function TaskDetailFields({ definition, change, choices = {}, createDataP
 
 type RenderFields = (fields: Fields, set: Change, replace: (fields: Fields) => void) => ReactNode;
 type ScalarOverrides = Pick<Parameters<typeof Scalar>[0], 'suggestions' | 'unsetLabel' | 'kind' | 'keepEmptyString'>;
-function MetadataScalar({ path, value, change, choices, invalidate, ...overrides }: ScalarOverrides & {
-  path: string; value: unknown; change: (value: unknown) => void; choices?: Record<string, string[]>; invalidate?: () => void;
+function MetadataScalar({ path, value, change, choices, choiceStatus, invalidate, ...overrides }: ScalarOverrides & {
+  path: string; value: unknown; change: (value: unknown) => void; choices?: Record<string, string[]>; choiceStatus?: ChoiceStatus; invalidate?: () => void;
 }) {
   const field = detailFields[path];
   return <div><Scalar label={field.label} value={value} change={change} options={field.options}
     kind={field.type === 'INTEGER' ? 'integer' : field.type === 'BOOLEAN' ? 'boolean' : 'string'}
-    invalidate={invalidate} {...overrides} suggestions={overrides.suggestions ?? (field.choiceKey ? choices?.[field.choiceKey] : undefined)} />
+    invalidate={invalidate} {...overrides} status={field.choiceKey ? choiceStatus : undefined} suggestions={overrides.suggestions ?? (field.choiceKey ? choices?.[field.choiceKey] : undefined)} />
     {field.help && <small>{field.help}</small>}</div>;
 }
 function objectEditor(value: unknown, change: (value: Fields | undefined) => void, render: RenderFields) {
@@ -109,6 +128,58 @@ function objectEditor(value: unknown, change: (value: Fields | undefined) => voi
   const fields = value ?? {};
   const replace = (next: Fields) => change(Object.keys(next).length ? next : undefined);
   return render(fields, (key, item) => replace(setField(fields, key, item)), replace);
+}
+
+const maxStylesheets = 8;
+const maxStylesheetChars = 4096;
+function exactStylesheetUrl(value: string) {
+  // Match the server's URL grammar without canonicalizing the exact lookup key.
+  const url = /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\/(?:[A-Za-z0-9_@.+-]+\/)*[A-Za-z0-9_@.+-]+\.css$/;
+  return value.length <= 240 && !value.includes('/../') && !value.includes('/./') && url.test(value);
+}
+
+function ReportStylesheets({ value, change }: { value: unknown; change: (value: Fields | undefined) => void }) {
+  const [url, setUrl] = useState('');
+  const [newCss, setNewCss] = useState('');
+  const cssField = detailFields[`${stylesheetPath}.*.css`];
+  const autoField = detailFields[`${stylesheetPath}.*.auto`];
+  return <fieldset>
+    <legend>{detailFields[stylesheetPath].label}</legend>
+    <p>{detailFields[stylesheetPath].help}</p>
+    <p>{cssField.help}</p>
+    <p>{autoField.help}</p>
+    {objectEditor(value, change, (stylesheets, set) => {
+      const entries = Object.entries(stylesheets);
+      const error = !url ? undefined : !exactStylesheetUrl(url) ? 'Enter an exact HTTPS .css URL (up to 240 characters) with a lowercase dotted hostname, no port, user information, query, fragment, or dot segments.'
+        : Object.hasOwn(stylesheets, url) ? 'This exact URL is already listed.' : undefined;
+      return <>
+        {entries.map(([key, entry]) => <fieldset key={key}>
+          <legend>{key}</legend>
+          {isObject(entry) && typeof entry.css === 'string' && (entry.auto === undefined || typeof entry.auto === 'boolean') ? <>
+            <label>{cssField.label}<textarea aria-label={`${cssField.label} for ${key}`} value={entry.css} maxLength={maxStylesheetChars}
+              ref={element => element?.setCustomValidity(typeof entry.css === 'string' && entry.css.trim() && entry.css.length <= maxStylesheetChars
+                ? '' : 'Enter a local CSS copy of up to 4,096 characters.')}
+              onChange={event => {
+                const css = event.target.value;
+                if (css.length <= maxStylesheetChars) { set(key, { ...entry, css }); }
+              }} /></label>
+            <label><input type="checkbox" aria-label={`${autoField.label}: ${key}`} checked={entry.auto === true}
+              onChange={event => set(key, { ...entry, auto: event.target.checked })} />{autoField.label}</label>
+          </> : unsupported}
+          <button type="button" onClick={() => set(key, undefined)}>Remove stylesheet {key}</button>
+        </fieldset>)}
+        {entries.length < maxStylesheets ? <>
+          <label>New stylesheet URL<input aria-label="New stylesheet URL" inputMode="url" value={url} aria-invalid={!!error}
+            onChange={event => setUrl(event.target.value)} /></label>
+          {error && <p role="status">{error}</p>}
+          <label>New local CSS copy<textarea aria-label="New local CSS copy" value={newCss} maxLength={maxStylesheetChars}
+            onChange={event => setNewCss(event.target.value)} /></label>
+          <button type="button" disabled={!url || !!error || !newCss.trim() || newCss.length > maxStylesheetChars}
+            onClick={() => { set(url, { css: newCss, auto: false }); setUrl(''); setNewCss(''); }}>Add stylesheet</button>
+        </> : <p>Remove a stylesheet before adding another (maximum {maxStylesheets}).</p>}
+      </>;
+    })}
+  </fieldset>;
 }
 
 function Inputs({ fields, update, invalidate }: { fields: Fields; update: Change; invalidate?: () => void }) {
@@ -186,44 +257,11 @@ function Rows({ label, value, initial, change, render }: {
   </fieldset>;
 }
 
-function StringList({ label, value, change, suggestions }: {
-  label: string; value: unknown; change: (value: string[] | undefined) => void; suggestions?: string[];
-}) {
-  if (value !== undefined && (!Array.isArray(value) || !value.every(item => typeof item === 'string' && item.length && !/[\r\n]/.test(item)))) {
-    return <div>{label}{unsupported}</div>;
-  }
-  const items = value as string[] | undefined;
-  const available = [...new Set(suggestions)].filter(item => item && !/[\r\n]/.test(item) && !items?.includes(item));
-  return <div>
-    <label>{label} (one per line)<ListText label={label} value={items} change={change} /></label>
-    {!!items?.length && <ul aria-label={`${label} selected values`}>{items.map((item, index) => <li key={index}>
-      {item}{suggestions && !suggestions.includes(item) && <small> (not in the current suggestions)</small>}
-      <button type="button" aria-label={`Remove ${item} from ${label}`} onClick={() => change(items.filter((_, i) => i !== index))}>Remove</button>
-    </li>)}</ul>}
-    {!!available.length && <Scalar label={`Add from ${label.toLowerCase()} suggestions`} value={undefined} options={available}
-      unsetLabel="Select a suggestion" change={item => { if (typeof item === 'string') { change([...(items ?? []), item]); } }} />}
-    {value === undefined ? <button type="button" onClick={() => change([])}>Set {label.toLowerCase()} to empty</button>
-      : <button type="button" onClick={() => change(undefined)}>Unset {label.toLowerCase()}</button>}
-  </div>;
-}
-
-function ListText({ label, value, change }: { label: string; value: string[] | undefined; change: (value: string[]) => void }) {
-  const text = value?.join('\n') ?? '';
-  const [draft, setDraft] = useState<{ text: string; normalized: string }>();
-  return <textarea aria-label={label} placeholder={value === undefined ? 'Not set' : 'Empty list'}
-    value={draft?.normalized === text ? draft.text : text} onBlur={() => setDraft(undefined)} onChange={event => {
-      const next = event.target.value.split('\n').filter(Boolean);
-      setDraft({ text: event.target.value, normalized: next.join('\n') });
-      change(next);
-    }} />;
-}
-
-function Scalar({ label, value, change, kind = 'string', options, suggestions, unsetLabel = 'Not set', keepEmptyString = false, invalidate }: {
+function Scalar({ label, value, change, kind = 'string', options, suggestions, status, unsetLabel = 'Not set', keepEmptyString = false, invalidate }: {
   label: string; value: unknown; change: (value: string | number | boolean | undefined) => void;
-  kind?: typeof inputTypes[number]; options?: readonly string[]; suggestions?: string[]; unsetLabel?: string; keepEmptyString?: boolean;
+  kind?: typeof inputTypes[number]; options?: readonly string[]; suggestions?: string[]; status?: ChoiceStatus; unsetLabel?: string; keepEmptyString?: boolean;
   invalidate?: () => void;
 }) {
-  const list = useId();
   const [invalid, setInvalid] = useState<{ text: string; base: unknown }>();
   if (value !== undefined && (kind === 'integer' ? !Number.isSafeInteger(value) : typeof value !== kind)) { return <div>{label}{unsupported}</div>; }
   const text = value === undefined ? '' : String(value);
@@ -251,9 +289,6 @@ function Scalar({ label, value, change, kind = 'string', options, suggestions, u
     }} />{pending !== undefined && <small>Enter a whole number in the safe integer range (±9,007,199,254,740,991).</small>}</label>;
   }
   const onText = (next: string) => change(next || keepEmptyString ? next : undefined);
-  return <label>{label}{keepEmptyString ? <textarea aria-label={label} value={text} onChange={event => onText(event.target.value)} />
-    : <input aria-label={label} list={suggestions?.length ? list : undefined} value={text} onChange={event => onText(event.target.value)} />}
-    {!!suggestions?.length && <datalist id={list}>{[...new Set(suggestions)].map(item => <option key={item} value={item} />)}</datalist>}
-    {suggestions && text && !suggestions.includes(text) && <small>Not in the current suggestions; this value has been kept.</small>}
-  </label>;
+  return keepEmptyString ? <label>{label}<textarea aria-label={label} value={text} onChange={event => onText(event.target.value)} /></label>
+    : <ReferencePicker label={label} value={text} suggestions={suggestions} status={status} change={onText} />;
 }

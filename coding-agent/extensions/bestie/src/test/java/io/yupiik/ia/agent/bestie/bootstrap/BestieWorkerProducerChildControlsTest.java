@@ -22,6 +22,7 @@ import io.yupiik.fusion.framework.api.main.ArgsConfigSource;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.runtime.BestieWorkerComposition;
@@ -140,11 +141,12 @@ class BestieWorkerProducerChildControlsTest {
             final var definitions = catalog.instance().get();
             final var task = definitions.tasks().get("review").definition();
             if (List.of("subclass", "named", "missing").contains(kind)) {
-                assertTrue(assertThrows(
-                                IllegalArgumentException.class,
-                                () -> authority.instance().authorize(definitions, "review", task, Map.of()))
-                        .getMessage()
-                        .contains("unsupported tool implementation"));
+                assertEquals(
+                        AdmissionRejection.Reason.WORKER_NOT_QUALIFIED,
+                        assertThrows(
+                                        AdmissionRejection.class,
+                                        () -> authority.instance().authorize(definitions, "review", task, Map.of()))
+                                .reason());
             } else {
                 final var pin = authority.instance().authorize(definitions, "review", task, Map.of());
                 assertEquals(

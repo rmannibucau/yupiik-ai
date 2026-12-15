@@ -20,6 +20,7 @@ import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
+import io.yupiik.ia.agent.bestie.storage.RetentionAccounting.Disposition;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import java.io.IOException;
@@ -111,6 +112,70 @@ class BestieRunRetentionTest {
                                             view, RULES, support.clock().instant())));
             assertEquals(0, held.reclaimableBytes());
             assertTrue(held.pendingCleanupBytes() > 0);
+        }
+    }
+
+    @Test
+    void planningClassifiesAllContentVersionsUsingLatestAccounting(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var run = disposableRun("versioned-plan");
+            records(support).publish(revision(support), terminalCommit(run));
+            deliver(support, run.id());
+            final var history = support.journal()
+                    .commit("historical-version", revision(support), "run-content", run.id(), new byte[] {1});
+            final var ledger = new RunBudgetLedger(support.journal(), support.clock());
+            ledger.open("open", run.id(), new RunBudgetLedger.Limits("2099-01-01T00:00:00Z", 2, 2, 1000, 1000, 10));
+            ledger.beginInvocation("invocation", run.id());
+            ledger.reserveRequest("request", run.id(), "reservation", 10, 10);
+            final var retention = owner(support, 1000);
+            assertTrue(retention.currentHolds().runs().contains(run.id()));
+            ledger.settleRequest("settle", run.id(), "reservation", 5, 5);
+            assertFalse(retention.currentHolds().runs().contains(run.id()));
+            final var claims = support.journal()
+                    .inspect(view -> retention.planRetention(view, RULES, TERMINAL.plus(Duration.ofDays(7))));
+            final var reclaimable = claims.stream()
+                    .filter(claim -> claim.disposition() == Disposition.RECLAIMABLE)
+                    .toList();
+            assertEquals(2, reclaimable.size());
+            assertTrue(
+                    reclaimable.stream().anyMatch(claim -> claim.transactionId().equals(history.transactionId())));
+        }
+    }
+
+    @Test
+    void excludedLatestDeliveryNeverRevivesOlderReceipt(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var run = disposableRun("revoked-delivery");
+            records(support).publish(revision(support), terminalCommit(run));
+            deliver(support, run.id());
+            final var retention = owner(support, 1000);
+            assertFalse(retention.currentHolds().runs().contains(run.id()));
+            final var entry = support.journal()
+                    .commit(
+                            "later-delivery",
+                            revision(support),
+                            "inbox-content",
+                            PrivateArtifacts.transactionKey("run-inbox", run.id()),
+                            new byte[] {1});
+            support.journal()
+                    .purge(
+                            "exclude-latest-delivery",
+                            entry.sequence(),
+                            Set.of(entry.digests().getFirst()));
+            assertTrue(retention.currentHolds().runs().contains(run.id()));
+            support.clock().set(TERMINAL.plus(Duration.ofDays(7)).toEpochMilli());
+            final var result = retention.maintain(RULES, 128);
+            assertEquals(0, result.fencedRuns());
+            assertEquals(0, result.reclaimedBytes());
+            final var incompleteHolds = new BestieRunRetention.Holds(result.revision(), Set.of());
+            assertEquals(0, retention.retain(RULES, incompleteHolds, 128).fencedRuns());
+            assertTrue(
+                    support
+                            .journal()
+                            .inspect(view -> retention.planRetention(
+                                    view, RULES, support.clock().instant()))
+                            .stream()
+                            .anyMatch(claim -> claim.reason().equals("run-safety-pin-delivery-held")));
         }
     }
 

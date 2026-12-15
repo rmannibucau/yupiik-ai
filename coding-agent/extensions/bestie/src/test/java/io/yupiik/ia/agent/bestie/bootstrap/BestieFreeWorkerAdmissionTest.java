@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieAdmissionTestDefaults;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.execution.BestieTaskSpending;
@@ -36,6 +37,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -95,7 +97,7 @@ class BestieFreeWorkerAdmissionTest {
     void finiteTaskTokenCeilingFailsClosed() throws Exception {
         configure();
         edit("\"maxRequests\":4,\"maxInputTokens\":9223372036854775807", "\"maxRequests\":4,\"maxInputTokens\":32000");
-        assertAdmissionDenied("hard token policy");
+        assertAdmissionDenied(AdmissionRejection.Reason.REQUEST_LIMITS_UNSUPPORTED);
     }
 
     @Test
@@ -123,14 +125,14 @@ class BestieFreeWorkerAdmissionTest {
     void missingPolicyRetainsHardQualifiedDefaultEvenWithFreeMoney() throws Exception {
         configure();
         edit(",\"requestPolicy\":" + policy(), "");
-        assertAdmissionDenied("exact worker route qualification unavailable");
+        assertAdmissionDenied(AdmissionRejection.Reason.WORKER_NOT_QUALIFIED);
     }
 
     @Test
     void wrongLiteralModelCannotBorrowFreeConsent() throws Exception {
         configure();
         edit("\"model\":\"m\",\"endpoint\"", "\"model\":\"alias\",\"endpoint\"");
-        assertAdmissionDenied("route changed");
+        assertAdmissionDenied(AdmissionRejection.Reason.ROUTE_UNAVAILABLE);
     }
 
     @Test
@@ -141,6 +143,15 @@ class BestieFreeWorkerAdmissionTest {
     }
 
     private void assertAdmissionDenied(final String reason) throws Exception {
+        assertAdmissionDenied(failure -> assertTrue(messages(failure).contains(reason), messages(failure)));
+    }
+
+    private void assertAdmissionDenied(final AdmissionRejection.Reason reason) throws Exception {
+        assertAdmissionDenied(failure -> assertEquals(
+                reason, assertInstanceOf(AdmissionRejection.class, failure).reason()));
+    }
+
+    private void assertAdmissionDenied(final Consumer<RuntimeException> assertion) throws Exception {
         try (final var container = container()) {
             priceFingerprint(container);
             try (final var authority = container.lookup(AdmissionAuthority.class);
@@ -155,7 +166,7 @@ class BestieFreeWorkerAdmissionTest {
                                         "review",
                                         definitions.tasks().get("review").definition(),
                                         Map.of()));
-                assertTrue(messages(failure).contains(reason), messages(failure));
+                assertion.accept(failure);
                 assertFalse(Files.exists(root.resolve("bestie/sessions")));
             }
         }

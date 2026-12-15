@@ -38,4 +38,34 @@ public record McpConfiguration(
                                 + "notification writes. Defaults to 60. A standard-input/output request shares one deadline across writing and "
                                 + "reading its reply; discovery pages also share a deadline. Values at or below `0` use 60 seconds for that "
                                 + "transport.")
-        int callTimeoutSeconds) {}
+        int callTimeoutSeconds,
+
+        @Property(
+                defaultValue = "java.util.List.of()",
+                documentation =
+                        "Streamable HTTP servers that require explicit OAuth login. Set only in trusted configuration.")
+        List<McpOAuthServerConfiguration> oauthServers,
+
+        @Property(
+                defaultValue = "20",
+                documentation =
+                        "Maximum duration in seconds for each MCP OAuth HTTP exchange, including the response body.")
+        int oauthHttpTimeoutSeconds,
+
+        @Property(
+                defaultValue = "262144",
+                documentation = "Maximum size in bytes of an MCP OAuth metadata, registration, or token response body.")
+        int oauthMaxResponseBytes) {
+    public McpConfiguration(
+            final boolean enabled, final List<McpServerConfiguration> servers, final int callTimeoutSeconds) {
+        this(enabled, servers, callTimeoutSeconds, List.of());
+    }
+
+    public McpConfiguration(
+            final boolean enabled,
+            final List<McpServerConfiguration> servers,
+            final int callTimeoutSeconds,
+            final List<McpOAuthServerConfiguration> oauthServers) {
+        this(enabled, servers, callTimeoutSeconds, oauthServers, 20, 262144);
+    }
+}

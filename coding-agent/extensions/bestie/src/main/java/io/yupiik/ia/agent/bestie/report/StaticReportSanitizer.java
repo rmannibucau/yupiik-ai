@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.report;
 
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -17,9 +18,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Base64;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
@@ -36,9 +40,14 @@ import javax.swing.text.html.parser.ParserDelegator;
  * images and controller-owned CSP, not on the parser understanding active or foreign content.
  */
 public final class StaticReportSanitizer {
-    public static final String CSP = "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; "
+    private static final String DOCUMENT_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; "
             + "img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; "
             + "base-uri 'none'; form-action 'none'";
+    public static final String CSP = "sandbox; " + DOCUMENT_CSP;
+    private static final String CSP_META_PREFIX =
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"";
+    private static final String DOCUMENT_HEAD = CSP_META_PREFIX + escape(DOCUMENT_CSP) + "\">";
+    private static final String LEGACY_HEAD = CSP_META_PREFIX + escape(CSP) + "\"></head><body>";
     private static final Set<String> ELEMENTS = Set.of(
             "div",
             "span",
@@ -51,6 +60,8 @@ public final class StaticReportSanitizer {
             "h6",
             "pre",
             "code",
+            "details",
+            "summary",
             "blockquote",
             "ul",
             "ol",
@@ -73,8 +84,13 @@ public final class StaticReportSanitizer {
             "a",
             "img");
     private static final Set<String> VOID = Set.of("img", "br", "hr");
+    private static final Set<String> DISCLOSURE = Set.of("details", "summary");
+    private static final Pattern LEADING_DISCLOSURE =
+            Pattern.compile("\\s*<details(?=[\\s/>])", Pattern.CASE_INSENSITIVE);
     private static final Set<String> HIDDEN = Set.of("script", "style", "title", "textarea");
     private static final Pattern FRAGMENT = Pattern.compile("#[A-Za-z][A-Za-z0-9_-]{0,63}");
+    private static final Pattern GITHUB_PULL = Pattern.compile(
+            "https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}/pull/[1-9][0-9]{0,18}");
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z][A-Za-z0-9_-]{0,63}");
     private static final Pattern SPAN = Pattern.compile("(?:[1-9]|[1-9][0-9])");
     private static final Pattern SECRET =
@@ -86,6 +102,7 @@ public final class StaticReportSanitizer {
     private static final Pattern LENGTH = Pattern.compile("(?:0|[0-9]{1,3}(?:\\.[0-9]{1,2})?(?:px|em|rem|%))");
     private static final Pattern DECLARATIONS = Pattern.compile(";");
     private static final Pattern WORDS = Pattern.compile(" +");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     // Absolute ceiling even when the caller supplies a larger storage quota.
     private static final int MAX_INPUT_BYTES = 8 * 1024 * 1024;
     private static final int MAX_IMAGE_BYTES = 262144;
@@ -95,8 +112,19 @@ public final class StaticReportSanitizer {
     public StaticReportSanitizer(final SecretCheck secretCheck) {
         this.secretCheck = Objects.requireNonNull(secretCheck);
     }
+    /** Normalize the exact old sanitizer head for delivery without modifying the stored report. */
+    public static String forDelivery(final byte[] storedHtml) {
+        final var html = new String(storedHtml, StandardCharsets.UTF_8);
+        return html.startsWith(LEGACY_HEAD)
+                ? DOCUMENT_HEAD + "</head><body>" + html.substring(LEGACY_HEAD.length())
+                : html;
+    }
 
     public byte[] sanitize(final byte[] input, final int maxBytes) {
+        return sanitize(input, maxBytes, Map.of());
+    }
+
+    public byte[] sanitize(final byte[] input, final int maxBytes, final Map<String, Stylesheet> stylesheets) {
         if (maxBytes < 1 || input.length > maxBytes || input.length > MAX_INPUT_BYTES) {
             throw rejected("report-too-large");
         }
@@ -109,18 +137,19 @@ public final class StaticReportSanitizer {
                     .toString();
             checkSecrets(decoded);
             final var renderer = new Renderer(Math.min(maxBytes, MAX_INPUT_BYTES));
-            try (final var reader = new StringReader(discardInstructions(decoded))) {
+            final var markup = discardInstructions(decoded);
+            // Swing ignores unknown opening tags before an HTML body has been established.
+            try (final var reader =
+                    new StringReader(LEADING_DISCLOSURE.matcher(markup).lookingAt() ? "<body>" + markup : markup)) {
                 new ParserDelegator().parse(reader, renderer, true);
             }
             renderer.finish();
             final var sanitized = renderer.output.toString();
             checkSecrets(renderer.text.toString());
             checkSecrets(sanitized);
-            final var result =
-                    ("<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\""
-                                    + " content=\""
-                                    + escape(CSP) + "\"></head><body>" + sanitized + "</body></html>")
-                            .getBytes(StandardCharsets.UTF_8);
+            final var result = (DOCUMENT_HEAD + renderer.resourceMetadata(stylesheets) + "</head><body>" + sanitized
+                            + "</body></html>")
+                    .getBytes(StandardCharsets.UTF_8);
             if (result.length > Math.min(maxBytes, MAX_INPUT_BYTES)) {
                 throw rejected("report-too-large");
             }
@@ -159,6 +188,8 @@ public final class StaticReportSanitizer {
         private final StringBuilder output = new StringBuilder();
         private final StringBuilder text = new StringBuilder();
         private final Deque<String> stack = new ArrayDeque<>();
+        private final Map<String, String> resources = new LinkedHashMap<>();
+        private boolean omittedResources;
         private int nodes;
         private int images;
         private int hidden;
@@ -169,23 +200,38 @@ public final class StaticReportSanitizer {
 
         @Override
         public void handleStartTag(final HTML.Tag tag, final MutableAttributeSet attributes, final int position) {
-            event(() -> {
-                if (stack.size() >= 64) {
-                    throw rejected("report-structure-too-large");
-                }
-                final var name = tag.toString();
-                stack.push(name);
-                if (HIDDEN.contains(name)) {
-                    hidden++;
-                }
-                open(name, attributes, true);
-            });
+            event(() -> start(tag.toString(), attributes));
         }
 
         @Override
         public void handleSimpleTag(final HTML.Tag tag, final MutableAttributeSet attributes, final int position) {
-            // Unknown/HTML5 tags (including their end tags) are never promoted to output tags.
-            event(() -> open(tag.toString(), attributes, VOID.contains(tag.toString())));
+            event(() -> {
+                final var name = tag.toString();
+                // Swing emits both sides of these HTML5 elements as simple-tag events.
+                if (DISCLOSURE.contains(name)) {
+                    if ("true".equals(attributes.getAttribute(HTML.Attribute.ENDTAG))) {
+                        open(name, attributes, false);
+                        close(name);
+                    } else if (name.equals("details") || "details".equals(stack.peek())) {
+                        start(name, attributes);
+                    } else {
+                        open(name, attributes, false);
+                    }
+                } else {
+                    open(name, attributes, VOID.contains(name));
+                }
+            });
+        }
+
+        private void start(final String name, final MutableAttributeSet attributes) {
+            if (stack.size() >= 64) {
+                throw rejected("report-structure-too-large");
+            }
+            stack.push(name);
+            if (HIDDEN.contains(name)) {
+                hidden++;
+            }
+            open(name, attributes, true);
         }
 
         @Override
@@ -242,19 +288,68 @@ public final class StaticReportSanitizer {
                 if (value instanceof String string) {
                     checkSecrets(string);
                 }
+                switch (name) {
+                    case "link" -> {
+                        final var rel = value(attributes, HTML.Attribute.REL);
+                        if (rel != null
+                                && WHITESPACE
+                                        .splitAsStream(rel.toLowerCase(Locale.ROOT))
+                                        .anyMatch("stylesheet"::equals)) {
+                            final var href = value(attributes, HTML.Attribute.HREF);
+                            resource("Stylesheet", ReportStylesheets.validUrl(href) ? href : "");
+                        } else if (value(attributes, HTML.Attribute.HREF) != null) {
+                            resource("External resource hint", "");
+                        }
+                    }
+                    case "script" -> resource("Script", "");
+                    case "style" -> resource("Embedded stylesheet", "");
+                    case "frame", "iframe", "object", "embed", "audio", "video", "source" ->
+                        resource("Embedded content", "");
+                    default -> {}
+                }
             }
             if (!render || hidden != 0 || !ELEMENTS.contains(name)) {
                 return;
             }
+            if (DISCLOSURE.contains(name)) {
+                // Always closed by default, with no supplied attributes or event handlers.
+                append("<" + name + ">");
+                return;
+            }
             final var src = name.equals("img") ? rasterOrNull(attributes) : null;
             if (name.equals("img") && src == null) {
+                if (value(attributes, HTML.Attribute.SRC) != null) {
+                    resource("Unsupported image", "");
+                }
                 return;
             }
             append("<" + name);
             attribute("id", matching(attributes, HTML.Attribute.ID, IDENTIFIER));
-            attribute("style", css(value(attributes, HTML.Attribute.STYLE)));
+            final var classes = value(attributes, HTML.Attribute.CLASS);
+            if (classes != null && classes.length() <= 256) {
+                final var safeClasses = WHITESPACE
+                        .splitAsStream(classes.strip())
+                        .filter(token -> IDENTIFIER.matcher(token).matches())
+                        .limit(8)
+                        .collect(java.util.stream.Collectors.joining(" "));
+                if (!safeClasses.isEmpty()) {
+                    attribute("class", safeClasses);
+                }
+            }
+            final var inline = value(attributes, HTML.Attribute.STYLE);
+            if (inline != null && inline.toLowerCase(Locale.ROOT).contains("url(")) {
+                resource("Inline CSS resource", "");
+            }
+            attribute("style", css(inline));
             if (name.equals("a")) {
-                attribute("href", matching(attributes, HTML.Attribute.HREF, FRAGMENT));
+                final var pull = matching(attributes, HTML.Attribute.HREF, GITHUB_PULL);
+                if (pull == null || pull.contains("/./") || pull.contains("/../")) {
+                    attribute("href", matching(attributes, HTML.Attribute.HREF, FRAGMENT));
+                } else {
+                    attribute("href", pull);
+                    attribute("target", "_blank");
+                    attribute("rel", "noopener noreferrer");
+                }
             } else if (name.equals("td") || name.equals("th")) {
                 attribute("colspan", matching(attributes, HTML.Attribute.COLSPAN, SPAN));
                 attribute("rowspan", matching(attributes, HTML.Attribute.ROWSPAN, SPAN));
@@ -271,6 +366,41 @@ public final class StaticReportSanitizer {
         private String rasterOrNull(final MutableAttributeSet attributes) {
             final var src = value(attributes, HTML.Attribute.SRC);
             return src == null ? null : raster(src);
+        }
+
+        private void resource(final String kind, final String url) {
+            final var label = url.isEmpty() ? kind : kind + ": " + url;
+            if (resources.containsKey(label)) {
+                return;
+            }
+            if (resources.size() >= 32) {
+                omittedResources = true;
+                return;
+            }
+            resources.put(label, url);
+        }
+
+        private String resourceMetadata(final Map<String, Stylesheet> stylesheets) {
+            final var tags = new StringBuilder();
+            resources.forEach((label, url) -> {
+                final var copy = url.isEmpty() ? null : stylesheets.get(url);
+                final var css = copy == null ? null : ReportStylesheets.sanitize(copy.css());
+                tags.append("<meta name=\"bestie-report-resource\" content=\"")
+                        .append(escape(label))
+                        .append('"');
+                if (css != null) {
+                    checkSecrets(css);
+                    tags.append(" data-css=\"").append(escape(css)).append('"');
+                    if (Boolean.TRUE.equals(copy.auto())) {
+                        tags.append(" data-auto=\"true\"");
+                    }
+                }
+                tags.append('>');
+            });
+            if (omittedResources) {
+                tags.append("<meta name=\"bestie-report-resource\" content=\"Additional resources omitted\">");
+            }
+            return tags.toString();
         }
 
         private void close(final String name) {
@@ -352,7 +482,31 @@ public final class StaticReportSanitizer {
         return value != null && pattern.matcher(value).matches() ? value : null;
     }
 
-    private static String css(final String source) {
+    static boolean supportsElement(final String name) {
+        return ELEMENTS.contains(name);
+    }
+
+    /** Model-facing syntax for the Bestie report controller, not an authorization decision. */
+    public static String reportGuidance() {
+        return "Supported HTML elements: " + String.join(", ", new TreeSet<>(ELEMENTS)) + ". "
+                + "Use <details><summary>Label</summary><p>Content</p></details> for a closed-by-default disclosure. "
+                + "Put summary first and directly inside details; attributes (including open) are stripped from both. "
+                + "Use id and class tokens starting with an ASCII letter, then letters, digits, _ or - (up to 64 characters). "
+                + "Links support #id or an exact https://github.com/OWNER/REPOSITORY/pull/NUMBER URL without query or fragment. "
+                + "The controller sets target and rel on PR links. Table cells support colspan and rowspan (1-99). "
+                + "Images accept only bounded base64 data:image/png or data:image/jpeg with optional alt text; no remote images. "
+                + "Inline style supports literal color, background-color, border-color, font-family, font-size, font-style, "
+                + "font-weight, text-align, text-decoration, white-space, word-wrap, border-width, border-style, "
+                + "border-radius, border-collapse, border-spacing, display, flex-wrap, gap, width, min-width, max-width, "
+                + "margin, padding and their individual sides. Use nonnegative lengths (0, px, em, rem or %), "
+                + "hex or basic named colors and generic font families (serif, sans-serif, monospace). "
+                + "No CSS functions, variables, URLs, background shorthand, positioning or grid. "
+                + "An exact task-configured HTTPS stylesheet link can identify an owner-supplied local CSS copy; "
+                + "it is never fetched. Otherwise use inline styles only. "
+                + "Do not include credentials, scripts, event handlers, forms, frames, SVG, MathML or remote resources.";
+    }
+
+    static String css(final String source) {
         if (source == null || source.length() > 4096) {
             return null;
         }
@@ -380,7 +534,9 @@ public final class StaticReportSanitizer {
                         case "font-family" ->
                             Set.of("serif", "sans-serif", "monospace").contains(value);
                         case "font-size", "border-width" -> lengths(value, 1);
-                        case "padding", "border-spacing" -> lengths(value, property.equals("padding") ? 4 : 2);
+                        case "padding", "margin", "border-radius" -> lengths(value, 4);
+                        case "border-spacing" -> lengths(value, 2);
+                        case "margin-left", "margin-right", "margin-top", "margin-bottom", "gap" -> lengths(value, 1);
                         case "padding-left", "padding-right", "padding-top", "padding-bottom" -> lengths(value, 1);
                         case "font-style" ->
                             Set.of("normal", "italic", "oblique").contains(value);
@@ -400,6 +556,10 @@ public final class StaticReportSanitizer {
                             Set.of("none", "solid", "dashed", "dotted", "double")
                                     .contains(value);
                         case "border-collapse" -> Set.of("collapse", "separate").contains(value);
+                        case "display" ->
+                            Set.of("block", "inline-block", "flex").contains(value);
+                        case "flex-wrap" -> Set.of("nowrap", "wrap").contains(value);
+                        case "width", "max-width", "min-width" -> lengths(value, 1);
                         default -> false;
                     };
             if (allowed) {

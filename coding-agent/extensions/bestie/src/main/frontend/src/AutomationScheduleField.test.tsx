@@ -75,8 +75,10 @@ it('uses the selected timezone across midnight and removes an empty weekday rest
 it('allows literal timezone IDs outside suggestions and disables only the unsupported shortcut', async () => {
   await act(async () => root.render(<Draft trigger={{ type: 'daily' }} />));
   expect(button('Use current time in selected timezone').disabled).toBe(true);
-  const list = document.getElementById(zoneInput().getAttribute('list')!);
-  expect(list?.querySelector('option[value="UTC"]')).not.toBeNull();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Browse IANA timezone choices"]')!);
+  const options = [...container.querySelectorAll<HTMLElement>('[aria-label="IANA timezone choices"] [role="option"]')];
+  await click(options.find(option => option.textContent === 'UTC')!);
+  expect(draft().definition.trigger.timezone).toBe('UTC');
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(zoneInput(), 'Server/Only');
     zoneInput().dispatchEvent(new Event('input', { bubbles: true }));
@@ -96,7 +98,8 @@ it('keeps budget timezones omitted until chosen and preserves unrelated settings
   expect(taskZone.placeholder).toMatch(/^Suggested: /);
   expect(taskZone.value).toBe('');
   expect(draft()).toEqual({ overlay });
-  await click(taskZone.parentElement!.querySelector('button')!);
+  const taskUtc = [...taskZone.closest('[role="group"]')!.querySelectorAll('button')].find(item => item.textContent === 'Use UTC')!;
+  await click(taskUtc);
   expect(draft().overlay.bestie).toEqual({
     learning: { budgetTimezone: 'Europe/Paris' }, execution: { dailyLimits: { requests: 10, timezone: 'UTC' } },
   });

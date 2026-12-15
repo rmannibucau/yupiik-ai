@@ -10,9 +10,13 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.cli.Command;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
+import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.location.BestieViewerLifecycle;
 import io.yupiik.ia.agent.bestie.service.BestieController;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
+import java.time.Clock;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +32,8 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
     private final Conf options;
     private final BestieController controller;
     private final BestieViewerLifecycle viewer;
+    private final BestieServeWake wake;
+    private final Clock clock;
     private final ReentrantLock lifecycle = new ReentrantLock();
     private final CountDownLatch stopped = new CountDownLatch(1);
     private final AtomicBoolean started = new AtomicBoolean();
@@ -37,11 +43,25 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
             final Conf options,
             final BestieController controller,
             final BestieManagement.Owner owner,
-            final BestieViewerLifecycle viewer) {
+            final BestieViewerLifecycle viewer,
+            final BestieProductProfile profile,
+            final Clock clock) {
         this.options = Objects.requireNonNull(options);
         this.controller = Objects.requireNonNull(controller);
         this.viewer = Objects.requireNonNull(viewer);
+        this.clock = Objects.requireNonNull(clock);
         Objects.requireNonNull(owner); // creation validates private-home local owner authority
+        final var journal = profile.home().resolve("state/journal");
+        this.wake = new BestieServeWake(
+                List.of(
+                        profile.baseConfiguration(),
+                        profile.overlay(),
+                        profile.home().resolve(".configuration-pair.intent"),
+                        journal.resolve("checkpoint.pending"),
+                        journal.resolve("restore.pending"),
+                        journal.resolve("journal.bin"),
+                        journal.resolve("blobs")),
+                new BestieJournal(journal)::snapshot);
         if (options.intervalMillis() < 100 || options.intervalMillis() > 60000) {
             throw new IllegalArgumentException("Controller interval must be between 100 and 60000 milliseconds");
         }
@@ -66,7 +86,8 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
                 lifecycle.unlock();
             }
             while (!closed.get()) {
-                controller.tick();
+                final var now = clock.instant();
+                wake.poll(now, System.nanoTime(), (changed, fallback) -> controller.daemonTick(now, changed, fallback));
                 if (stopped.await(options.intervalMillis(), TimeUnit.MILLISECONDS)) {
                     break;
                 }
@@ -102,6 +123,6 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
 
     @RootConfiguration("bestie.serve")
     public record Conf(
-            @Property(defaultValue = "1000", documentation = "Bounded model-free controller polling interval.")
+            @Property(defaultValue = "1000", documentation = "Bounded controller wake-probe interval in milliseconds.")
             long intervalMillis) {}
 }

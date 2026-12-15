@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.ui;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.management.BestieActivity;
 import io.yupiik.ia.agent.bestie.management.BestieDefinitions;
@@ -120,7 +121,10 @@ public final class BestieUiComposition {
         if (diagnostics != null) {
             pages.put("diagnostics", services.readOnly(services.diagnostics(diagnostics)));
         }
-        pages.put("activity", new BestieActivityPage(services.activity(activity), pages.get("runs")));
+        pages.put(
+                "activity",
+                new BestieActivityPage(
+                        services.activity(activity), pages.get("runs"), new BudgetDenialHistory(journal, mapper)));
         return new BestieManagement(pages);
     }
 
@@ -151,7 +155,10 @@ public final class BestieUiComposition {
         pages.put("inbox", services.inbox(inbox));
         pages.put("reports", services.reports(reports, viewer));
         pages.put("diagnostics", services.diagnostics(diagnostics));
-        pages.put("activity", new BestieActivityPage(services.activity(activity), pages.get("runs")));
+        pages.put(
+                "activity",
+                new BestieActivityPage(
+                        services.activity(activity), pages.get("runs"), new BudgetDenialHistory(journal, mapper)));
         return new BestieManagement(pages);
     }
 
@@ -206,7 +213,10 @@ public final class BestieUiComposition {
         pages.put("settings", services.configuration(configuration, "settings"));
         pages.put("inbox", services.inbox(inbox));
         pages.put("diagnostics", services.diagnostics(diagnostics));
-        pages.put("activity", new BestieActivityPage(services.activity(activity), pages.get("runs")));
+        pages.put(
+                "activity",
+                new BestieActivityPage(
+                        services.activity(activity), pages.get("runs"), new BudgetDenialHistory(journal, mapper)));
         return new BestieManagement(pages);
     }
 }

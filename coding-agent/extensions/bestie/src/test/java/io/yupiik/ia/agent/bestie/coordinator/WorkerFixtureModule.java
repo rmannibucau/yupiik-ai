@@ -62,12 +62,16 @@ public final class WorkerFixtureModule implements FusionModule {
                                 throw new IllegalStateException("Immutable pin changed");
                             }
                             final var request = control.reserveRequest(100, 20);
+                            final var fixture = spec.pins().getOrDefault("fixture", "complete");
+                            if (fixture.equals("drain-exit-unsettled")) {
+                                resourcesClosed(control, false);
+                                throw new IllegalStateException("Fixture stops with an unsettled reservation");
+                            }
                             if (spec.pins().getOrDefault("fixture", "complete").equals("crash-after-reservation")) {
                                 Runtime.getRuntime().halt(7);
                             }
                             control.settleRequest(request, 10, 5);
                             control.reserveTool();
-                            final var fixture = spec.pins().getOrDefault("fixture", "complete");
                             if (fixture.startsWith("report")) {
                                 final var submission =
                                         new io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol.Submission(

@@ -109,6 +109,12 @@ public final class BestieSettingsValidation {
             if (http.port() != null && (http.port() < 0 || http.port() > 65535)) {
                 throw invalid("Report port must be between zero and 65535; zero selects an available port");
             }
+            if (http.maxFailedAuthChecksPerMinute() != null && http.maxFailedAuthChecksPerMinute() < 1) {
+                throw invalid("reports.http.maxFailedAuthChecksPerMinute must be positive");
+            }
+            if (http.maxConcurrentAuthChecks() != null && http.maxConcurrentAuthChecks() < 1) {
+                throw invalid("reports.http.maxConcurrentAuthChecks must be positive");
+            }
         }
     }
 

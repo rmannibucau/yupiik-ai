@@ -69,6 +69,7 @@ import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.runtime.StatusReporter;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
+import io.yupiik.ia.agent.core.session.InMemorySessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SessionStore;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
@@ -1672,7 +1673,7 @@ class AgentLoopTest {
             assertEquals(1, requests.size(), "child recovery shares the exhausted parent cap");
             assertEquals(1, replies.size());
             assertEquals(0, resumes.get(), "no child is readmitted without parent budget to process its outcome");
-            assertTrue(events.stream()
+            assertFalse(events.stream()
                     .anyMatch(e -> e instanceof AgentEvent.SubagentInvocationChanged changed
                             && "taken_over".equals(changed.state())));
             assertTrue(events.stream()
@@ -1890,24 +1891,89 @@ class AgentLoopTest {
         }
 
         @Test
+        void lastRoundWaitsAndRecordsPartialChildWithoutResumingIt() throws Exception {
+            final var waiting = new CountDownLatch(1);
+            final var requests = new ArrayList<List<Message>>();
+            final var replies = new ArrayDeque<>(
+                    List.of(new ScriptedReply("", "stop", false), new ScriptedReply("candidate", "stop", false)));
+            final var session = new InMemorySessionStore(Clock.systemUTC());
+            final var resumes = new AtomicInteger();
+            try (final var registry = new SubagentRegistry(baseline, null);
+                    final var bus = waitingBus(registry, waiting)) {
+                final var loop = recoveryLoop(chatClient(replies, requests), bus, session);
+                final var child = registry.start("s1", "verify", "verifier").orElseThrow();
+                registry.retain(child.id(), child.invocation(), resumes::incrementAndGet, () -> {});
+                final var result = EXECUTOR.submit(() -> loop.run("do it", null, "s1", null, Cancellations.NEVER));
+                try {
+                    assertTrue(waiting.await(5, TimeUnit.SECONDS));
+                    assertFalse(result.isDone());
+                    assertFalse(session.load("s1").stream().anyMatch(m -> "system".equals(m.role())));
+                    registry.complete(child.id(), child.invocation(), partial("verification needs a follow-up"));
+                    assertNull(result.get(5, TimeUnit.SECONDS));
+                    assertTrue(loop.iterationLimitReached());
+                    assertEquals(1, child.invocation());
+                    final var history = session.load("s1");
+                    assertTrue(history.get(history.size() - 2).content() instanceof String text
+                            && text.contains("verification needs a follow-up")
+                            && text.contains("resumable=\"true\""));
+                    assertEquals("system", history.getLast().role());
+                } finally {
+                    result.cancel(true);
+                    loop.close();
+                }
+            }
+            assertEquals(0, resumes.get());
+            assertEquals(2, requests.size());
+            assertTrue(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.Status status
+                            && AgentEvent.Status.WAITING_FOR_SUBAGENTS.equals(status.message())));
+            assertTrue(events.stream()
+                    .anyMatch(e -> e instanceof AgentEvent.Error error
+                            && error.message().contains("Maximum iterations reached (2)")));
+            assertFalse(events.stream().anyMatch(AgentEvent.TurnDone.class::isInstance));
+        }
+
+        @Test
         void cancellationInterruptsFinalizationWaitWithoutAnotherModelRequest() throws Exception {
             final var waiting = new CountDownLatch(1);
+            final var cancelling = new CountDownLatch(1);
             final var cancelled = new AtomicBoolean();
             final var requests = new ArrayList<List<Message>>();
             final var replies = new ArrayDeque<>(List.of(new ScriptedReply("candidate", "stop", false)));
             try (final var registry = new SubagentRegistry(baseline, null);
-                    final var bus = waitingBus(registry, waiting)) {
+                    final var bus = new SubagentDeliveryBus(registry) {
+                        @Override
+                        public boolean hasActive(final String sessionId) {
+                            final var active = super.hasActive(sessionId);
+                            if (active) {
+                                (cancelled.get() ? cancelling : waiting).countDown();
+                            }
+                            return active;
+                        }
+                    }) {
                 final var loop = recoveryLoop(chatClient(replies, requests), bus);
                 try {
-                    registry.start("s1", "slow verification", "verifier").orElseThrow();
+                    final var child = registry.start("s1", "slow verification", "verifier")
+                            .orElseThrow();
+                    assertTrue(registry.beginWork(child, child.invocation()));
+                    var workerFinished = false;
                     final var result = EXECUTOR.submit(() -> loop.run("do it", null, "s1", null, cancelled::get));
                     try {
                         assertTrue(waiting.await(5, TimeUnit.SECONDS));
                         assertFalse(result.isDone());
                         cancelled.set(true);
+                        assertTrue(cancelling.await(5, TimeUnit.SECONDS));
+                        assertTrue(child.isCancelled());
+                        assertFalse(child.isDone());
+                        assertFalse(result.isDone());
+                        registry.endWork(child);
+                        workerFinished = true;
                         result.get(5, TimeUnit.SECONDS);
                     } finally {
                         cancelled.set(true);
+                        if (!workerFinished) {
+                            registry.endWork(child);
+                        }
                         result.cancel(true);
                     }
                 } finally {
@@ -1939,20 +2005,13 @@ class AgentLoopTest {
         }
 
         private AgentLoop recoveryLoop(final ChatClient client, final SubagentDeliveryBus bus) {
+            return recoveryLoop(client, bus, noSessionStore());
+        }
+
+        private AgentLoop recoveryLoop(
+                final ChatClient client, final SubagentDeliveryBus bus, final SessionStore session) {
             return loop(
-                    client,
-                    null,
-                    baseline,
-                    noContextManager(),
-                    noSessionStore(),
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    "s1",
-                    bus);
+                    client, null, baseline, noContextManager(), session, null, null, null, null, null, null, "s1", bus);
         }
     }
 
@@ -1962,7 +2021,13 @@ class AgentLoopTest {
                     ParentRecoveryScenario.storageHome,
                     true,
                     true,
-                    Map.of("yca.subagents.maxContinues", "1", "yca.llm.maxConcurrent", "0")));
+                    Map.of(
+                            "yca.subagents.maxContinues",
+                            "1",
+                            "yca.llm.maxConcurrent",
+                            "0",
+                            "yca.llm.maxIterations",
+                            "2")));
         }
     }
 

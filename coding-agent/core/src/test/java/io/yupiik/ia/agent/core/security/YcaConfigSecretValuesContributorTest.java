@@ -94,7 +94,9 @@ class YcaConfigSecretValuesContributorTest {
                         "Authorization": "Bearer global-bearer-token",
                         "X-Custom": "not-a-secret-header"
                       }
-                    }
+                    },
+                    "mcp": {"oauthServers": [{"clientId": "public-client-id", "clientSecret": "global oauth secret"}]},
+                    "mcp.oauthServers.1.clientSecret": "flat oauth secret"
                   }
                 }
                 """);
@@ -113,6 +115,9 @@ class YcaConfigSecretValuesContributorTest {
             assertTrue(values.contains("global-bearer-token"), "Authorization token: " + values);
             // the global file is harvested even though a local file exists (reads both files)
             assertTrue(values.contains("global-bearer-token"), "global header harvested despite local file: " + values);
+            assertTrue(values.contains("global oauth secret"));
+            assertTrue(values.contains("flat oauth secret"));
+            assertFalse(values.contains("public-client-id"));
             // non-secret header value must NOT be harvested
             assertFalse(values.contains("not-a-secret-header"), "non-secret header must be ignored: " + values);
             // scheme prefix alone must not be a secret

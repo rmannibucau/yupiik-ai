@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.core.tools.custom;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
+import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolDiagnosticException;
 import io.yupiik.ia.agent.core.tools.ToolResult;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -37,6 +39,8 @@ import java.util.concurrent.atomic.AtomicLong;
 @ApplicationScoped
 public class CustomToolExecutor {
     private static final String INPUT = "CUSTOM_TOOL_INPUT";
+    private static final int STDERR_PREFIX_BYTES = 512;
+    private static final String SNAP_SIGNATURE = "cannot set privileged capabilities: Operation not permitted";
     private final JsonMapper mapper;
     private final ProcessService processes;
 
@@ -51,6 +55,20 @@ public class CustomToolExecutor {
 
     public ToolResult execute(
             final CustomToolConfiguration config, final Map<String, Object> args, final ToolContext context) {
+        return execute(config, args, context, null);
+    }
+
+    /** Public so the application-scoped executor proxy dispatches to the injected instance. */
+    public ToolResult executeControllerCommand(
+            final CustomToolConfiguration config, final ToolContext context, final SessionSandbox sandbox) {
+        return execute(config, Map.of(), context, Objects.requireNonNull(sandbox));
+    }
+
+    private ToolResult execute(
+            final CustomToolConfiguration config,
+            final Map<String, Object> args,
+            final ToolContext context,
+            final SessionSandbox controllerSandbox) {
         try {
             checkCancelled(context);
             if (!config.enabled()
@@ -63,7 +81,7 @@ public class CustomToolExecutor {
                     || config.maxOutputBytes() > 16777216) {
                 throw failure("INVOCATION_FAILED", "invalid executable configuration");
             }
-            final var input = input(args, config.maxInputBytes());
+            final var input = controllerSandbox == null ? input(args, config.maxInputBytes()) : null;
             final var binary = trustedPath(config.binary());
             final var directory =
                     config.directory() == null || config.directory().isBlank()
@@ -78,7 +96,13 @@ public class CustomToolExecutor {
             final var builder = new ProcessBuilder(command).directory(directory.toFile());
             final var environment = builder.environment();
             environment.clear();
-            if (config.environment() != null) {
+            if (controllerSandbox != null) {
+                if (!config.readonly()
+                        || !config.environment().inherit().isEmpty()
+                        || !config.environment().set().isEmpty()) {
+                    throw failure("INVOCATION_FAILED", "invalid controller command configuration");
+                }
+            } else if (config.environment() != null) {
                 for (final var name : config.environment().inherit()) {
                     if (INPUT.equals(name)) {
                         throw failure("INVOCATION_FAILED", "reserved input environment variable");
@@ -93,9 +117,18 @@ public class CustomToolExecutor {
                 }
                 environment.putAll(config.environment().set());
             }
-            environment.put(INPUT, input);
+            if (controllerSandbox == null) {
+                environment.put(INPUT, input);
+            }
             checkCancelled(context);
-            return invoke(builder, config, context);
+            if (controllerSandbox == null) {
+                return invoke(builder, config, context, null);
+            }
+            try (final var handle = controllerSandbox.launchControllerCommand(builder)) {
+                return invoke(builder, config, context, handle.process());
+            } catch (final IOException failed) {
+                throw failure("INVOCATION_FAILED", "could not launch sandboxed executable");
+            }
         } catch (final ToolDiagnosticException failure) {
             throw failure;
         } catch (final RuntimeException | StackOverflowError failure) {
@@ -109,25 +142,45 @@ public class CustomToolExecutor {
     }
 
     private ToolResult invoke(
-            final ProcessBuilder builder, final CustomToolConfiguration config, final ToolContext context) {
-        Process process = null;
+            final ProcessBuilder builder,
+            final CustomToolConfiguration config,
+            final ToolContext context,
+            final Process sandboxedProcess) {
+        Process process = sandboxedProcess;
         final var descendants = new HashMap<Long, ProcessHandle>();
         final var readers = Executors.newVirtualThreadPerTaskExecutor();
         final var overflow = new AtomicBoolean();
         final var bytes = new AtomicLong();
         final var stdout = new ByteArrayOutputStream(Math.min(config.maxOutputBytes(), 8192));
+        final var stderrPrefix = new ByteArrayOutputStream(Math.min(config.maxOutputBytes(), STDERR_PREFIX_BYTES));
         final var started = nanoTime();
         final var budget = TimeUnit.SECONDS.toNanos(config.timeoutSeconds());
         try {
-            process = builder.start();
-            // Retain ownership even if tracking itself fails.
-            processes.track(process);
+            if (sandboxedProcess == null) {
+                process = builder.start();
+                // Retain ownership even if tracking itself fails.
+                processes.track(process);
+            }
             process.getOutputStream().close(); // input is supplied only through the reserved environment variable
             final var running = process;
             final var out = CompletableFuture.runAsync(
-                    () -> drain(running.getInputStream(), stdout, bytes, overflow, config.maxOutputBytes()), readers);
+                    () -> drain(
+                            running.getInputStream(),
+                            stdout,
+                            bytes,
+                            overflow,
+                            config.maxOutputBytes(),
+                            config.maxOutputBytes()),
+                    readers);
             final var err = CompletableFuture.runAsync(
-                    () -> drain(running.getErrorStream(), null, bytes, overflow, config.maxOutputBytes()), readers);
+                    () -> drain(
+                            running.getErrorStream(),
+                            stderrPrefix,
+                            bytes,
+                            overflow,
+                            config.maxOutputBytes(),
+                            STDERR_PREFIX_BYTES),
+                    readers);
             final var complete = CompletableFuture.allOf(out, err, process.onExit());
             while (true) {
                 checkCancelled(context);
@@ -137,7 +190,7 @@ public class CustomToolExecutor {
                 if (nanoTime() - started >= budget) {
                     throw failure("TIMEOUT", "process exceeded its execution deadline");
                 }
-                if (process.isAlive()) {
+                if (sandboxedProcess == null && process.isAlive()) {
                     process.descendants().forEach(child -> descendants.put(child.pid(), child));
                 }
                 try {
@@ -156,6 +209,12 @@ public class CustomToolExecutor {
             }
             final var exit = process.exitValue();
             if (exit != 0) {
+                // This is a diagnostic hint, not proof of process identity or absence of side effects.
+                // Never include any bytes from the child in the exception.
+                final var stderr = stderrPrefix.toString(StandardCharsets.US_ASCII);
+                if (stderr.equals(SNAP_SIGNATURE) || stderr.startsWith(SNAP_SIGNATURE + "\n")) {
+                    throw failure("SNAP_CONFINEMENT", "process exited with status " + exit);
+                }
                 throw failure("EXIT_NONZERO", "process exited with status " + exit);
             }
             try {
@@ -194,7 +253,8 @@ public class CustomToolExecutor {
         } catch (final IOException | ExecutionException failed) {
             throw failure("INVOCATION_FAILED", "could not invoke executable or read its output");
         } finally {
-            cleanup(process, descendants, readers);
+            // The Linux command handle, not ProcessService, owns the namespace and egress teardown.
+            cleanup(sandboxedProcess == null ? process : null, descendants, readers);
         }
     }
 
@@ -293,7 +353,8 @@ public class CustomToolExecutor {
             final ByteArrayOutputStream capture,
             final AtomicLong bytes,
             final AtomicBoolean overflow,
-            final int limit) {
+            final int limit,
+            final int captureLimit) {
         // The invocation owns these streams. In particular, do not close a pipe on overflow:
         // that could SIGPIPE the leader before ProcessService snapshots and kills its children.
         try {
@@ -307,8 +368,9 @@ public class CustomToolExecutor {
                     overflow.set(true);
                     continue;
                 }
-                if (capture != null) {
-                    capture.write(buffer, 0, count);
+                final var remaining = captureLimit - capture.size();
+                if (remaining > 0) {
+                    capture.write(buffer, 0, Math.min(count, remaining));
                 }
             }
         } catch (final IOException failed) {

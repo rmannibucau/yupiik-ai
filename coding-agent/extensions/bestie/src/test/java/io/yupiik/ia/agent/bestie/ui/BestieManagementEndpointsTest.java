@@ -6,22 +6,30 @@
  */
 package io.yupiik.ia.agent.bestie.ui;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.yupiik.fusion.http.server.api.Request;
+import io.yupiik.fusion.http.server.api.Response;
 import io.yupiik.fusion.httpserver.jre.JreHttpServer;
 import io.yupiik.fusion.httpserver.jre.JreHttpServerConfiguration;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.management.BestieRuns;
 import io.yupiik.ia.agent.bestie.web.BestieAccessCapabilities;
 import io.yupiik.ia.agent.bestie.web.BestieWebSecurity;
 import io.yupiik.ia.agent.web.WebEndpointDispatcher;
+import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -30,11 +38,143 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BestieManagementEndpointsTest {
+    @Test
+    void admissionResponsesExposeOnlyTypedDetails(@TempDir final Path home) throws Exception {
+        try (final var support = new UiTestSupport(home);
+                final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage"))) {
+            final var reason = AdmissionRejection.Reason.NETWORK_NOT_ALLOWED;
+            final var sensitive = "network-not-allowed: token=private-value /private/workspace";
+            final var port = new BestieManagement.Port() {
+                @Override
+                public CompletionStage<BestieManagement.View> read(
+                        final BestieManagement.Owner owner, final String target) {
+                    throw new AssertionError("Unexpected read");
+                }
+
+                @Override
+                public CompletionStage<BestieManagement.Result> mutate(
+                        final BestieManagement.Owner owner, final BestieManagement.Command command) {
+                    return switch (command.requestId()) {
+                        case "typed" -> throw new AdmissionRejection(reason);
+                        case "wrapped" ->
+                            CompletableFuture.failedFuture(new CompletionException(new AdmissionRejection(reason)));
+                        case "raw" -> CompletableFuture.failedFuture(new IllegalArgumentException(sensitive));
+                        default -> throw new IllegalStateException(sensitive);
+                    };
+                }
+            };
+            final var endpoint = new BestieManagementEndpoints(
+                            new BestieManagement(Map.of("tasks", port, "runs", port)),
+                            capabilities,
+                            new BestieManagement.Owner("owner"),
+                            support.mapper())
+                    .endpoints()
+                    .getFirst();
+            final var token = "Bearer " + capabilities.pair(capabilities.createPairing());
+            final var expected =
+                    Map.of("error", "admission-rejected", "reasonCode", reason.code(), "detail", reason.detail());
+            for (final var action : List.of("tasks/actions/RUN", "runs/actions/RESUME")) {
+                for (final var id : List.of("typed", "wrapped", "raw", "unknown")) {
+                    final var response = endpoint.handle(admissionRequest(action, token, id))
+                            .toCompletableFuture()
+                            .join();
+                    assertEquals("unknown".equals(id) ? 503 : 400, response.status(), () -> action + "/" + id);
+                    assertEquals(
+                            switch (id) {
+                                case "typed", "wrapped" -> expected;
+                                case "raw" -> Map.of("error", "invalid-command");
+                                default -> Map.of("error", "operation-status-unknown-reload-do-not-replay");
+                            },
+                            parse(support.mapper(), responseText(response)));
+                }
+            }
+        }
+    }
+
+    private Request admissionRequest(final String action, final String token, final String requestId) {
+        final var bytes = ("""
+                {"target":"subject","expectedRevision":"1","targetRevision":"1",
+                "requestId":"%s","consent":true,"input":{}}
+                """.formatted(requestId)).getBytes(StandardCharsets.UTF_8);
+        final Flow.Publisher<ByteBuffer> body = subscriber -> {
+            subscriber.onSubscribe(new Flow.Subscription() {
+                @Override
+                public void request(final long count) {}
+
+                @Override
+                public void cancel() {}
+            });
+            subscriber.onNext(ByteBuffer.wrap(bytes));
+            subscriber.onComplete();
+        };
+        final var headers = Map.of(
+                "authorization",
+                token,
+                "content-type",
+                "application/json",
+                "content-length",
+                Integer.toString(bytes.length));
+        return (Request) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] {Request.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "method" -> "POST";
+                    case "path" -> "/api/bestie/" + action;
+                    case "query" -> "";
+                    case "header" -> headers.get(args[0]);
+                    case "fullBody" ->
+                        Proxy.newProxyInstance(
+                                getClass().getClassLoader(),
+                                new Class<?>[] {method.getReturnType()},
+                                (bodyProxy, bodyMethod, bodyArgs) -> {
+                                    if (!"subscribe".equals(bodyMethod.getName())) {
+                                        throw new AssertionError(bodyMethod.getName());
+                                    }
+                                    return bodyMethod.invoke(body, bodyArgs);
+                                });
+                    default -> throw new AssertionError(method.getName());
+                });
+    }
+
+    private String responseText(final Response response) throws Exception {
+        final var result = new CompletableFuture<String>();
+        final var bytes = new ByteArrayOutputStream();
+        response.body().subscribe(new Flow.Subscriber<>() {
+            @Override
+            public void onSubscribe(final Flow.Subscription subscription) {
+                subscription.request(Long.MAX_VALUE);
+            }
+
+            @Override
+            public void onNext(final ByteBuffer buffer) {
+                final var chunk = new byte[buffer.remaining()];
+                buffer.get(chunk);
+                bytes.writeBytes(chunk);
+            }
+
+            @Override
+            public void onError(final Throwable failure) {
+                result.completeExceptionally(failure);
+            }
+
+            @Override
+            public void onComplete() {
+                result.complete(bytes.toString(StandardCharsets.UTF_8));
+            }
+        });
+        return result.get(5, TimeUnit.SECONDS);
+    }
+
     @Test
     void ownerCanPreviewAndSaveAProviderInTemporaryConfiguration(@TempDir final Path directory) throws Exception {
         final var shared = Files.createDirectory(directory.resolve("shared"));
@@ -44,18 +184,30 @@ class BestieManagementEndpointsTest {
         final var baseline = """
                 {"agents":[{"name":"reader","tools":["read_file","agent_only"]}],
                  "bestie":{"executionPolicies":{"local-policy":{"tools":["read_file","policy_only"]}},
-                 "tasks":{"weekly-digest":{}}}}
+                 "tasks":{"weekly-digest":{"name":"Digest","prompt":"Draft line one\\nDraft line two"}}}}
                 """;
         Files.writeString(baseFile, baseline);
         try (final var support = new UiTestSupport(home);
-                final var configuration = new BestieConfigurationTestSupport();
+                final var configuration = new BestieConfigurationTestSupport(Map.of(
+                        "yca.provider.providers.length", "3",
+                        "yca.provider.providers.0.id", "test",
+                        "yca.provider.providers.0.model", "main+variant",
+                        "yca.provider.providers.0.backgroundModelOverrides.compact.name", "tiny",
+                        "yca.provider.providers.1.id", "local",
+                        "yca.provider.providers.1.compaction.mode", "no_llm",
+                        "yca.provider.providers.2.id", "external",
+                        "yca.provider.providers.2.backgroundModelOverrides.compact.name", "$test/tiny"));
                 final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage", "configure"));
                 final var client = HttpClient.newHttpClient()) {
             final var service = configuration.service(new BestieProductProfile(shared, baseFile, home, overlay));
             final var owner = new BestieManagement.Owner("owner");
+            final var pages = new BestieServicePages(support.mapper(), support.journal());
             final var adapter = new BestieManagementEndpoints(
-                    new BestieManagement(
-                            Map.of(BestieTaskChoices.PAGE, new BestieTaskChoices(owner, service::resolve))),
+                    new BestieManagement(Map.of(
+                            "tasks",
+                            pages.configuration(service, "tasks"),
+                            BestieTaskChoices.PAGE,
+                            new BestieTaskChoices(owner, service::resolve, configuration.providers()))),
                     capabilities,
                     owner,
                     support.mapper(),
@@ -73,6 +225,25 @@ class BestieManagementEndpointsTest {
                 final var paired = capabilities.exchange(capabilities.createConfigurationPairing());
                 final var choices = "/api/bestie/task-choices";
                 final var access = paired.accessCapability();
+                final var taskPath = "/api/bestie/tasks/weekly-digest";
+                final var observedTask = send(client, origin, taskPath, access, null, origin);
+                assertEquals(200, observedTask.statusCode(), observedTask.body());
+                assertFalse(observedTask.body().contains("Draft line one"));
+                assertEquals(
+                        401,
+                        send(client, origin, taskPath + "/draft", null, null, origin)
+                                .statusCode());
+                assertEquals(
+                        401,
+                        send(client, origin, taskPath + "/draft", paired.configurationCapability(), null, origin)
+                                .statusCode());
+                final var taskDraft = send(client, origin, taskPath + "/draft", access, null, origin);
+                assertEquals(200, taskDraft.statusCode(), taskDraft.body());
+                final var draftInput =
+                        object(parse(support.mapper(), taskDraft.body()).get("input"));
+                assertEquals(
+                        "Draft line one\nDraft line two",
+                        object(draftInput.get("definition")).get("prompt"));
                 assertEquals(
                         401, send(client, origin, choices, null, null, origin).statusCode());
                 assertEquals(
@@ -97,6 +268,32 @@ class BestieManagementEndpointsTest {
                 assertTrue(narrowed.body().contains("read_file"));
                 assertFalse(narrowed.body().contains("policy_only"));
                 assertFalse(narrowed.body().contains("agent_only"));
+                final var background = send(
+                        client,
+                        origin,
+                        choices + "/local-policy?agent=reader&modelRef=%24test%2Fmain%2Bvariant",
+                        access,
+                        null,
+                        origin);
+                assertEquals(200, background.statusCode(), background.body());
+                assertTrue(background.body().contains("Compaction: $test/main+variant"), background.body());
+                assertTrue(
+                        background.body().contains("\"suggestedCompactionModelRef\":\"$test/tiny\""),
+                        background.body());
+                assertTrue(background.body().contains("Session title: generated locally"), background.body());
+                final var crossProvider =
+                        send(client, origin, choices + "?modelRef=%24external%2Fmain", access, null, origin);
+                assertTrue(crossProvider.body().contains("uses a different provider"), crossProvider.body());
+                assertFalse(crossProvider.body().contains("suggestedCompactionModelRef"), crossProvider.body());
+                assertFalse(send(client, origin, choices + "?modelRef=%24test%2Ftiny", access, null, origin)
+                        .body()
+                        .contains("suggestedCompactionModelRef"));
+                assertTrue(send(client, origin, choices + "?modelRef=%24local%2Fmain", access, null, origin)
+                        .body()
+                        .contains("Compaction: local, no model call"));
+                assertTrue(send(client, origin, choices + "?modelRef=%24missing%2Fmain", access, null, origin)
+                        .body()
+                        .contains("Select an exact task model on a configured provider"));
                 assertEquals(
                         narrowed.body(),
                         send(client, origin, choices + "/local-policy?agent=reader", access, null, origin)

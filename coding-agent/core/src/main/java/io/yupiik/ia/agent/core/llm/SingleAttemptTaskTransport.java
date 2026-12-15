@@ -23,6 +23,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -48,6 +49,16 @@ import javax.net.ssl.SSLSocket;
  * authenticator, redirects or TLS early data.
  */
 public final class SingleAttemptTaskTransport implements AutoCloseable {
+    static final class InvalidResponse extends IOException {
+        InvalidResponse(final String message) {
+            super(message);
+        }
+
+        InvalidResponse(final String message, final Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     private static final int MAX_HEADERS = 32768;
     private static final int MAX_BODY = 8 * 1024 * 1024;
     private static final Pattern STATUS = Pattern.compile("HTTP/1\\.[01] [2-5][0-9][0-9]( .*)?");
@@ -209,7 +220,7 @@ public final class SingleAttemptTaskTransport implements AutoCloseable {
         final var raw = readHeaders(input);
         final var lines = LINES.split(raw, -1);
         if (!STATUS.matcher(lines[0]).matches()) {
-            throw new IOException("Unsupported task response status");
+            throw new InvalidResponse("Unsupported task response status");
         }
         final var status = Integer.parseInt(lines[0].substring(9, 12));
         final var headers = new LinkedHashMap<String, List<String>>();
@@ -220,24 +231,27 @@ public final class SingleAttemptTaskTransport implements AutoCloseable {
             }
             final var colon = line.indexOf(':');
             if (colon <= 0 || Character.isWhitespace(line.charAt(0))) {
-                throw new IOException("Malformed task response header");
+                throw new InvalidResponse("Malformed task response header");
             }
             final var name = line.substring(0, colon).toLowerCase(Locale.ROOT);
             final var value = line.substring(colon + 1).trim();
-            if (headers.putIfAbsent(name, List.of(value)) != null) {
-                throw new IOException("Duplicate task response header");
+            // Preserve each cookie field separately; joining would change its syntax (e.g. Expires).
+            if ("set-cookie".equals(name) || "set-cookie2".equals(name)) {
+                headers.computeIfAbsent(name, ignored -> new ArrayList<>()).add(value);
+            } else if (headers.putIfAbsent(name, List.of(value)) != null) {
+                throw new InvalidResponse("Duplicate task response header");
             }
         }
         if (headers.containsKey("content-encoding")
                 && !headers.get("content-encoding").equals(List.of("identity"))) {
-            throw new IOException("Unsupported task response framing/encoding");
+            throw new InvalidResponse("Unsupported task response framing/encoding");
         }
         final byte[] bytes;
         if (headers.containsKey("transfer-encoding")) {
             if (headers.containsKey("content-length")
                     || !"chunked"
                             .equalsIgnoreCase(headers.get("transfer-encoding").getFirst())) {
-                throw new IOException("Unsupported task transfer encoding");
+                throw new InvalidResponse("Unsupported task transfer encoding");
             }
             bytes = readChunks(input, cancelled);
         } else {
@@ -263,10 +277,10 @@ public final class SingleAttemptTaskTransport implements AutoCloseable {
             }
             length = Integer.parseInt(values.getFirst());
         } catch (final NumberFormatException invalid) {
-            throw new IOException("Task response requires a single Content-Length", invalid);
+            throw new InvalidResponse("Task response requires a single Content-Length", invalid);
         }
         if (length > MAX_BODY) {
-            throw new IOException("Task response exceeds byte ceiling");
+            throw new InvalidResponse("Task response exceeds byte ceiling");
         }
         return readExact(input, length);
     }
@@ -279,16 +293,16 @@ public final class SingleAttemptTaskTransport implements AutoCloseable {
             int next;
             while ((next = input.read()) != '\r') {
                 if (next < 0 || line.length() >= 8) {
-                    throw new IOException("Malformed task response chunk size");
+                    throw new InvalidResponse("Malformed task response chunk size");
                 }
                 line.append((char) next);
             }
             if (input.read() != '\n' || !CHUNK_LENGTH.matcher(line).matches()) {
-                throw new IOException("Malformed task response chunk size");
+                throw new InvalidResponse("Malformed task response chunk size");
             }
             final var size = Long.parseLong(line.toString(), 16);
             if (size > MAX_BODY - body.size()) {
-                throw new IOException("Task response exceeds byte ceiling");
+                throw new InvalidResponse("Task response exceeds byte ceiling");
             }
             if (size == 0) {
                 requireCrlf(input); // Trailers are not used as accounting evidence.
@@ -297,12 +311,12 @@ public final class SingleAttemptTaskTransport implements AutoCloseable {
             body.writeBytes(readExact(input, (int) size));
             requireCrlf(input);
         }
-        throw new IOException("Task response exceeds chunk count ceiling");
+        throw new InvalidResponse("Task response exceeds chunk count ceiling");
     }
 
     private void requireCrlf(final InputStream input) throws IOException {
         if (input.read() != '\r' || input.read() != '\n') {
-            throw new IOException("Malformed task response chunk framing");
+            throw new InvalidResponse("Malformed task response chunk framing");
         }
     }
 
@@ -343,7 +357,7 @@ public final class SingleAttemptTaskTransport implements AutoCloseable {
                 throw new EOFException("Missing task response headers");
             }
             if (value > 126 || (value < 32 && value != '\r' && value != '\n' && value != '\t')) {
-                throw new IOException("Unsupported task response header bytes");
+                throw new InvalidResponse("Unsupported task response header bytes");
             }
             bytes.write(value);
             end = (end << 8) | value;
@@ -351,7 +365,7 @@ public final class SingleAttemptTaskTransport implements AutoCloseable {
                 return bytes.toString(StandardCharsets.US_ASCII);
             }
         }
-        throw new IOException("Task response headers exceed byte ceiling");
+        throw new InvalidResponse("Task response headers exceed byte ceiling");
     }
 
     private void checkCancelled(final BooleanSupplier cancelled) throws IOException {

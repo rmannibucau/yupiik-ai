@@ -103,18 +103,17 @@ class BestiePublicationReadBatchingTest {
     }
 
     @Test
-    void everyLookupAndForgetValidateUnselectedBlobsAndDetectTampering() throws Exception {
+    void everyLookupAndForgetValidateSelectedBlobsAndDetectTampering() throws Exception {
         try (final var support = new ArtifactTestSupport(home)) {
             final var records = new KnowledgeRecords(support.journal(), support.mapper());
             final var knowledge = new BestieKnowledgeService(records);
             KnowledgePublicationTestSupport.publish(
                     records, "item", "item", publication("item", document("item", Map.of())), Set.of());
-            final var other =
-                    records.commit("other", records.revision(), "unknown-kind", "other", Map.of("value", "original"));
+            final var selected = records.entries("canonical-publication").getLast();
             final var revision = records.revision();
             assertNotNull(knowledge.publication("item"));
             final var blob =
-                    home.resolve("journal/blobs").resolve(other.digests().getFirst());
+                    home.resolve("journal/blobs").resolve(selected.digests().getFirst());
             Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-r-----"));
             assertReadFailures(knowledge, revision, "not-ready");
             Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-------"));
@@ -125,7 +124,7 @@ class BestiePublicationReadBatchingTest {
     }
 
     @Test
-    void lookupStillDecodesOnlyVisitedPublicationsButValidatesAllBlobBytes() throws Exception {
+    void lookupDecodesOnlyVisitedPublicationsButValidatesSelectedBlobBytes() throws Exception {
         try (final var support = new ArtifactTestSupport(home)) {
             final var records = new KnowledgeRecords(support.journal(), support.mapper());
             final var knowledge = new BestieKnowledgeService(records);

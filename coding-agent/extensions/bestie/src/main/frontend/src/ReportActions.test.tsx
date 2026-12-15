@@ -16,7 +16,7 @@ const click = async (label: string) => { await act(async () => {
   const button = [...container.querySelectorAll('button')].find(value => value.textContent === label);
   expect(button).toBeDefined(); button!.click();
 }); };
-const authorize = async () => { await act(async () => { container.querySelector<HTMLInputElement>('[role=dialog] input[type=checkbox]')!.click(); }); };
+const authorize = async () => { await act(async () => { container.querySelector<HTMLInputElement>('.bestie-management-editor input[type=checkbox]')!.click(); }); };
 const mount = async () => { await act(async () => { root.render(<ManagementPage page="reports" />); }); };
 beforeEach(() => { (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true; container = document.createElement('div'); document.body.append(container); root = createRoot(container); });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); configureWebTransport(); vi.restoreAllMocks(); });

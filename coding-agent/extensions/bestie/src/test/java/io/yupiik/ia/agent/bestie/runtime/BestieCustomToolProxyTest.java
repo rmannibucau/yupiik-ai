@@ -65,6 +65,14 @@ class BestieCustomToolProxyTest {
             final var diagnostic = assertThrows(ToolDiagnosticException.class, () -> exit.execute(Map.of(), context));
             assertEquals("EXIT_NONZERO: process exited with status 27", diagnostic.getMessage());
             assertEquals(diagnostic.getMessage(), diagnostic.detail());
+            final var snap = new BestieCustomToolProxy(
+                    descriptor(), invocation -> new WorkerCustomToolProtocol.Result(null, "SNAP_CONFINEMENT", 27));
+            final var hint = assertThrows(ToolDiagnosticException.class, () -> snap.execute(Map.of(), context));
+            assertEquals(
+                    "SNAP_CONFINEMENT: process reported a possible Snap launcher confinement failure (exit status 27)"
+                            + "; check executable compatibility with the controller service sandbox",
+                    hint.getMessage());
+            assertEquals(hint.getMessage(), hint.detail());
             final var malicious = new BestieCustomToolProxy(
                     descriptor(), invocation -> new WorkerCustomToolProtocol.Result(null, "secret-stderr", 27));
             assertEquals(

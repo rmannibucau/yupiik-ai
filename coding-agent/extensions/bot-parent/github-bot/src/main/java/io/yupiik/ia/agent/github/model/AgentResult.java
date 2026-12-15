@@ -57,6 +57,9 @@ public record AgentResult(
         @Property(documentation = "Advisory issue or Discussion assessment, validated before publication.")
         Assessment assessment,
 
+        @Property(documentation = "Versioned linear replay proposal for an existing pull request fix.")
+        Replay replay,
+
         @JsonOthers @Property(documentation = "Unknown agent evidence preserved for diagnostics.")
         Map<String, Object> evidence) {
 
@@ -77,7 +80,86 @@ public record AgentResult(
             final List<String> tests,
             final BigDecimal reviewId,
             final Map<String, Object> evidence) {
-        this(schemaVersion, taskId, summary, failure, prUrl, review, strictSolve, tests, reviewId, null, evidence);
+        this(
+                schemaVersion,
+                taskId,
+                summary,
+                failure,
+                prUrl,
+                review,
+                strictSolve,
+                tests,
+                reviewId,
+                null,
+                null,
+                evidence);
+    }
+
+    public AgentResult(
+            final BigDecimal schemaVersion,
+            final String taskId,
+            final String summary,
+            final String failure,
+            final String prUrl,
+            final Review review,
+            final StrictSolve strictSolve,
+            final List<String> tests,
+            final BigDecimal reviewId,
+            final Assessment assessment,
+            final Map<String, Object> evidence) {
+        this(
+                schemaVersion,
+                taskId,
+                summary,
+                failure,
+                prUrl,
+                review,
+                strictSolve,
+                tests,
+                reviewId,
+                assessment,
+                null,
+                evidence);
+    }
+
+    @JsonModel
+    public record Replay(
+            @Property(documentation = "Replay manifest version, currently 1.")
+            Integer version,
+
+            @Property(documentation = "Original pinned PR head SHA.")
+            String originalHead,
+
+            @Property(documentation = "Task-scoped broker snapshot ID for the actual PR target.")
+            String snapshot,
+
+            @Property(documentation = "Every original PR commit in oldest-first order.")
+            List<ReplayCommit> commits,
+
+            @Property(documentation = "Optional test outcomes for the resulting checkout; absent means none reported.")
+            List<ReviewCheck> tests) {
+        public Replay {
+            commits = reviewList(commits);
+            tests = tests == null ? List.of() : reviewList(tests);
+        }
+    }
+
+    @JsonModel
+    public record ReplayCommit(
+            @Property(documentation = "Original commit SHA.")
+            String original,
+
+            @Property(documentation = "Replayed commit subject.")
+            String title,
+
+            @Property(documentation = "Expected tree SHA of the replayed commit.")
+            String tree,
+
+            @Property(documentation = "Complete regular file changes relative to the preceding replay tree.")
+            List<Change> changes) {
+        public ReplayCommit {
+            changes = reviewList(changes);
+        }
     }
 
     @JsonModel

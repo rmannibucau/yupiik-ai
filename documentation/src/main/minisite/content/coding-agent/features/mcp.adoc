@@ -22,6 +22,77 @@ If a subprocess dies or an HTTP connection becomes stale, use `/mcp status` to i
 Use `/mcp reset [server]` to reconnect one server, or omit the name to reconnect all servers without restarting the session.
 Both commands are available in the CLI and TUI.
 
+== Sign in to an OAuth server
+
+Configure the trusted streamable HTTP endpoint in the `yca.mcp.oauthServers` list in global configuration, not in both OAuth and ordinary server lists.
+For example, the following properties configure a server named `example`:
+
+[source,properties]
+----
+yca.mcp.oauthServers.length=1
+yca.mcp.oauthServers.0.name=example
+yca.mcp.oauthServers.0.url=https://mcp.example.com/mcp
+----
+
+Run `/mcp login example` in the CLI or TUI and open the authorization URL in a browser on the same machine as YCA.
+YCA receives the OAuth callback on a temporary loopback listener and reconnects the server after sign-in.
+Use `/mcp status` to check that the server connected and its tools were discovered.
+YCA stores credentials in the `mcp-oauth` directory under its storage home using private POSIX file permissions and refreshes the access token when the authorization server issues a refresh token.
+Use `/mcp logout example` to disconnect and remove local credentials; to revoke authorization on the server, use the provider's account settings.
+
+=== Choose an OAuth client registration method
+
+* For a pre-registered public client, set `yca.mcp.oauthServers.0.clientId` and leave `clientSecret` unset.
+Set `issuer` to the exact HTTPS authorization-server identifier that registered the client.
+Older configurations without `issuer` can only reuse a pre-registered ID if the existing credentials already record its issuer.
+Set `redirectUri` if the registration requires a fixed callback URL.
+* For a pre-registered confidential client, set `clientId`, `clientSecret`, `issuer`, and `redirectUri` to the registered values.
+Keep the global configuration owner-readable only and out of version control; the secret is sent using `client_secret_basic` only to the token endpoint on the pinned issuer origin.
+* If the authorization server supports OAuth Client ID Metadata Documents (CIMD), configure `clientMetadataDocument` and `redirectUri` as described below, without `clientId`, `clientSecret`, or `issuer`.
+* If no pre-registered client is configured and the authorization server cannot use a metadata document, YCA attempts public dynamic client registration if the authorization server advertises it.
+Dynamic registration is a compatibility fallback deprecated by MCP 2026-07-28.
+
+=== Publish a Client ID Metadata Document
+
+Choose a public HTTPS URL with a document path on a host you control and a fixed loopback callback URL.
+Generate the JSON on stdout and save it to a file:
+
+[source,bash]
+----
+yca mcp client-metadata-document \
+  --mcp-client-metadata-document-url https://clients.example.com/yca.json \
+  --mcp-client-metadata-document-redirects http://127.0.0.1:53682/callback \
+  > yca.json
+----
+
+The command only prints JSON; it does not host, upload, or register the document.
+Serve the file as `application/json` at the exact HTTPS URL passed to the command, without requiring authentication or an HTTP redirect.
+The authorization server fetches the document at that URL, which also serves as the public client ID.
+For `redirectUri`, use an exact callback listed in the document: YCA supports HTTP on `127.0.0.1` or `localhost` with a fixed port and no query or fragment.
+
+[source,properties]
+----
+yca.mcp.oauthServers.0.clientMetadataDocument=https://clients.example.com/yca.json
+yca.mcp.oauthServers.0.redirectUri=http://127.0.0.1:53682/callback
+----
+
+After publishing and configuring the URL, run `/mcp login example` as usual.
+
+=== Other connection settings
+
+For a provider that uses API-key headers instead, put the server in `yca.mcp.servers`, not in `oauthServers`, and specify the required headers as `NAME=VALUE` entries in `headers`.
+Leave `apiKey` unset when using custom key headers instead of Bearer authentication: `apiKey` sets the `Authorization: Bearer` header.
+YCA uses the Bearer challenge's scopes first, then configured `yca.mcp.oauthServers.0.scopes`, then the protected resource's advertised scopes.
+If none are supplied, YCA leaves the scope to the authorization server's defaults.
+If the server reports insufficient scope, run `/mcp login example` again to review the request for additional permissions in the browser.
+YCA never replays the failed tool call after sign-in.
+YCA limits repeated scope upgrades for the same operation to three completed grants in the current session, unless that operation succeeds.
+Set `yca.mcp.oauthServers.0.resource` if the OAuth resource is on the same origin but uses a parent path of the tool endpoint.
+Set `yca.mcp.oauthServers.0.trustedOrigins` only if a provider explicitly documents that a different HTTPS origin hosts its OAuth metadata or endpoints.
+The global `yca.mcp.oauthHttpTimeoutSeconds` (default `20`) bounds each OAuth HTTP exchange, including the response body.
+The global `yca.mcp.oauthMaxResponseBytes` (default `262144`) bounds each OAuth metadata, registration, and token response body.
+Do not put access or refresh tokens in these settings.
+
 == Advise against repeating exhausted-quota calls
 
 Each configured server supports `yca.mcp.servers.<index>.avoidOnErrorPatterns`, a list of Java regular expressions.

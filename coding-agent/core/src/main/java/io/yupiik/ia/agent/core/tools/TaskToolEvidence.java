@@ -59,31 +59,13 @@ import java.util.concurrent.locks.ReentrantLock;
  * resources, providers, descendants and any effects outside this boundary.</p>
  */
 public final class TaskToolEvidence implements AutoCloseable {
-    private static final ScopedValue<CommandReceipt> COMMAND_RECEIPT = ScopedValue.newInstance();
-
-    private static final class CommandReceipt {
-        private final ToolContext context;
-        private final Thread owner = Thread.currentThread();
-        private boolean completed;
-
-        private CommandReceipt(final ToolContext context) {
-            this.context = context;
-        }
-    }
-
-    /** Observe the sandbox-owned handle on the executing Bash stack, after successful cleanup. */
-    public static void recordBashCompletion(final ToolContext context, final Sandbox.Command command) {
-        if (!COMMAND_RECEIPT.isBound()) {
-            return;
-        }
-        final var receipt = COMMAND_RECEIPT.get();
-        if (receipt.owner != Thread.currentThread()
-                || receipt.context != context
-                || context.sandbox().getClass() != SessionSandbox.class) {
-            return;
+    /** Validate the sandbox-owned handle on the executing Bash stack, after successful cleanup. */
+    private static boolean completedBashEffects(final ToolContext context, final Sandbox.Command command) {
+        if (context.sandbox().getClass() != SessionSandbox.class) {
+            return false;
         }
         final var policy = context.sandbox().taskPolicy();
-        receipt.completed = policy != null
+        return policy != null
                 && policy.credentials().isEmpty()
                 && (LinuxSandbox.completedOfflineEffects(command)
                         || LinuxSandbox.completedMediatedGitLocalEffects(command, policy.git()));
@@ -142,10 +124,15 @@ public final class TaskToolEvidence implements AutoCloseable {
         var didReturn = false;
         var completed = false;
         try {
-            final var localCommand =
-                    new CommandReceipt(ToolExecutionService.builtinIdentity(type, BashTool.class) ? context : null);
-            // Mask any enclosing invocation even when this invocation is not Bash.
-            final var result = ScopedValue.where(COMMAND_RECEIPT, localCommand).call(() -> tool.execute(args, context));
+            final var commandCompleted = new boolean[1];
+            // Only the trusted Bash implementation receives this invocation-local callback.
+            final var result = ToolExecutionService.builtinIdentity(type, BashTool.class)
+                    ? ((BashTool) tool)
+                            .executeWithCompletion(
+                                    args,
+                                    context,
+                                    handle -> commandCompleted[0] = completedBashEffects(context, handle))
+                    : tool.execute(args, context);
             didReturn = true;
             // Metadata alone is not authority: arbitrary tools cannot manufacture a completion receipt.
             // Core cannot depend on the optional Bestie module. Match its final adapter in our loader.
@@ -166,7 +153,7 @@ public final class TaskToolEvidence implements AutoCloseable {
                             || result.success()
                                     && (localWrite
                                             || localChildControl
-                                            || localCommand.completed
+                                            || commandCompleted[0]
                                                     && !context.isCancelled()
                                                     && !context.isCallCancelled()
                                                     && !Thread.currentThread().isInterrupted()));

@@ -149,8 +149,7 @@ class BestieLearningStagingCoherentReadTest {
     }
 
     @Test
-    void everyCallValidatesSelectedAndUnselectedLiveBlobsIncludingMissingContent(@TempDir final Path directory)
-            throws Exception {
+    void everyCallValidatesSelectedLiveBlobsIncludingMissingContent(@TempDir final Path directory) throws Exception {
         for (final var selected : List.of(false, true)) {
             for (final var missing : List.of(false, true)) {
                 try (final var fixture =
@@ -164,7 +163,8 @@ class BestieLearningStagingCoherentReadTest {
                                     "unselected",
                                     "live",
                                     new byte[] {1});
-                    assertFalse(fixture.staging.debt().isEmpty());
+                    final var expected = fixture.staging.debt();
+                    assertFalse(expected.isEmpty());
                     final var blob = fixture.blob(entry.digests().getFirst());
                     final var original = Files.readAllBytes(blob);
                     if (missing) {
@@ -172,11 +172,17 @@ class BestieLearningStagingCoherentReadTest {
                     } else {
                         Files.write(blob, new byte[] {2});
                     }
-                    assertThrows(BestieJournal.JournalException.class, fixture.staging::debt);
-                    assertThrows(BestieJournal.JournalException.class, () -> oldDebt(fixture.records));
-                    assertThrows(
-                            BestieJournal.JournalException.class,
-                            () -> new BestieLearningStaging(fixture.freshRecords(), fixture.support.mapper()).debt());
+                    final var reopened = new BestieLearningStaging(fixture.freshRecords(), fixture.support.mapper());
+                    if (selected) {
+                        assertThrows(BestieJournal.JournalException.class, fixture.staging::debt);
+                        assertThrows(BestieJournal.JournalException.class, () -> oldDebt(fixture.records));
+                        assertThrows(BestieJournal.JournalException.class, reopened::debt);
+                    } else {
+                        assertEquals(expected, fixture.staging.debt());
+                        assertEquals(expected, oldDebt(fixture.records));
+                        assertEquals(expected, reopened.debt());
+                    }
+                    assertThrows(BestieJournal.JournalException.class, fixture.journal::verifyIntegrity);
                     if (!missing) {
                         Files.write(blob, original);
                         assertEquals(oldDebt(fixture.records), fixture.staging.debt(), "Fresh validation after repair");

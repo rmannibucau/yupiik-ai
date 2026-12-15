@@ -24,6 +24,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class WorkerDispatchBudget implements TaskDispatchBudget {
     private final ProviderConfiguration provider;
     private final WorkerSessionPin pin;
+    private final String model;
     private final Accounting accounting;
     private final Runnable authorizeDispatch;
     private final WorkerRouteQualification qualification;
@@ -53,6 +54,16 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
             final WorkerControl control,
             final Runnable authorizeDispatch,
             final WorkerRouteQualification qualification) {
+        this(provider, pin, control, authorizeDispatch, qualification, false);
+    }
+
+    WorkerDispatchBudget(
+            final ProviderConfiguration provider,
+            final WorkerSessionPin pin,
+            final WorkerControl control,
+            final Runnable authorizeDispatch,
+            final WorkerRouteQualification qualification,
+            final boolean compaction) {
         this(
                 provider,
                 pin,
@@ -94,7 +105,8 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
                     }
                 },
                 authorizeDispatch,
-                qualification);
+                qualification,
+                compaction);
     }
 
     /** Trusted accounting boundary; production uses the authenticated WorkerControl constructor. */
@@ -117,8 +129,19 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
             final Accounting accounting,
             final Runnable authorizeDispatch,
             final WorkerRouteQualification qualification) {
+        this(provider, pin, accounting, authorizeDispatch, qualification, false);
+    }
+
+    WorkerDispatchBudget(
+            final ProviderConfiguration provider,
+            final WorkerSessionPin pin,
+            final Accounting accounting,
+            final Runnable authorizeDispatch,
+            final WorkerRouteQualification qualification,
+            final boolean compaction) {
         this.provider = Objects.requireNonNull(provider);
         this.pin = Objects.requireNonNull(pin);
+        this.model = Objects.requireNonNull(compaction ? pin.compactionModel() : pin.model());
         this.accounting = Objects.requireNonNull(accounting);
         this.authorizeDispatch = Objects.requireNonNull(authorizeDispatch);
         this.qualification = qualification;
@@ -126,7 +149,7 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
             throw new IllegalArgumentException("Positive dispatch bounds required");
         }
         if (pin.countOnly()) {
-            pin.requestPolicy().checkRoute(provider, pin.model());
+            pin.requestPolicy().checkRoute(provider, model);
         }
     }
 
@@ -199,7 +222,7 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
                 || !pin.providerId().equals(actual.id())
                 || !pin.endpoint().equals(actual.baseUrl())
                 || flavor != expectedFlavor()
-                || !pin.model().equals(request.model())
+                || !model.equals(request.model())
                 || request.maxTokens() == null
                 || request.maxTokens() <= 0
                 || request.maxTokens() > pin.outputUpperBound()

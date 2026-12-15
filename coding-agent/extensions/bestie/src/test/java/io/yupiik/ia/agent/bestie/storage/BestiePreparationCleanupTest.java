@@ -16,12 +16,69 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordingFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BestiePreparationCleanupTest {
+    @Test
+    void noOpStorageMaintenanceDoesNotReadUnrelatedContentOrAdvanceRevision(@TempDir final Path home) throws Exception {
+        final var journalHome = home.resolve("journal");
+        final var journal = new BestieJournal(journalHome);
+        final var content = "unrelated safety authority".getBytes(UTF_8);
+        final var receipt = journal.commit("safety", 0, "safety", "receipt", content);
+        final var blob = journalHome.resolve("blobs").resolve(receipt.digests().getFirst());
+        final var recordingPath = home.resolve("maintenance.jfr");
+        try (final var recording = new Recording()) {
+            recording.enable("jdk.FileRead").withThreshold(Duration.ZERO).withoutStackTrace();
+            recording.start();
+            final var result = journal.maintainStorage(RetentionRules.defaults(), Instant.EPOCH, 128);
+            assertEquals(1, result.revision());
+            assertTrue(result.deleted().isEmpty());
+            assertTrue(result.blocked().isEmpty());
+            recording.stop();
+            recording.dump(recordingPath);
+        }
+        assertEquals(
+                0L,
+                RecordingFile.readAllEvents(recordingPath).stream()
+                        .filter(event -> blob.toString().equals(event.getString("path")))
+                        .mapToLong(event -> event.getLong("bytesRead"))
+                        .sum());
+
+        Files.writeString(blob, "corrupt");
+        final var result = journal.maintainStorage(RetentionRules.defaults(), Instant.EPOCH, 128);
+        assertEquals(1, result.revision());
+        assertTrue(result.deleted().isEmpty());
+        assertTrue(result.blocked().isEmpty());
+        assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
+    }
+
+    @Test
+    void storageMaintenanceCleansPreparationsAfterBackupExpiryWithoutRemovingItsSource(@TempDir final Path home)
+            throws Exception {
+        final var journal = new BestieJournal(home);
+        final var source = journal.commit("live", 0, "safety", "receipt", "live safety".getBytes(UTF_8));
+        final var rules = RetentionRules.defaults();
+        final var backup = journal.createBackup(
+                "backup", 1, "copy", Set.copyOf(source.digests()), Instant.EPOCH, rules, Duration.ofSeconds(1));
+        final var orphan = prepare(home, "uncommitted bytes");
+        final var result = journal.maintainStorage(rules, Instant.EPOCH.plusSeconds(1), 128);
+        assertEquals(Set.of(orphan.getFileName().toString()), result.deleted());
+        assertTrue(result.blocked().isEmpty());
+        assertFalse(Files.exists(orphan));
+        final var after = journal.snapshot();
+        assertEquals(result.revision(), after.revision());
+        assertTrue(after.exclusions().containsAll(backup.digests()));
+        assertArrayEquals(
+                "live safety".getBytes(UTF_8), journal.readBlob(source.digests().getFirst()));
+    }
+
     @Test
     void orphanFinalNamesAreOwnedBeforeIntentAndExcludedBeforeRestartValidation(@TempDir final Path home)
             throws Exception {

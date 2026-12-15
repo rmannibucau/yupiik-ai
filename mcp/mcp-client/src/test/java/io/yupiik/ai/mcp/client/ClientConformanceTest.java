@@ -63,7 +63,7 @@ class ClientConformanceTest {
 
     @Test
     void genericFailuresKeepCredentialsOutOfDiagnosticDetail(final JsonMapper mapper) throws Exception {
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             final var message = request(mapper, exchange);
             if ("initialize".equals(message.get("method"))) {
                 result(mapper, exchange, message.get("id"), Map.of("protocolVersion", "2025-06-18"));
@@ -174,7 +174,7 @@ class ClientConformanceTest {
 
     @Test
     void genericClientReadsSharedResourceModelWithoutServerDependency(final JsonMapper mapper) throws Exception {
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             final var message = request(mapper, exchange);
             if ("initialize".equals(message.get("method"))) {
                 result(

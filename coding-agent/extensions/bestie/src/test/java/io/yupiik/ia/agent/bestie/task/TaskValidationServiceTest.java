@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.task;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -39,6 +40,63 @@ class TaskValidationServiceTest {
     }
 
     private final TaskValidationService validator = new TaskValidationService();
+
+    @Test
+    void compactionUsesExactModelBindingsButAllowsOmissionAndExplicitOptOut() {
+        final var bindings = new TaskValidationService.Bindings(
+                Set.of("agent"),
+                Set.of("project"),
+                Set.of("policy"),
+                Set.of("$local/main", "$local/small", "$remote/small", "small", "$local/"),
+                Set.of(),
+                Set.of(),
+                Map.of(),
+                Map.of(),
+                "definition");
+        for (final var ref : new String[] {null, "", " \t", "$local/main", "$local/small"}) {
+            final var validated = validator.validate("audit", taskWithCompaction(ref), Map.of(), bindings);
+            assertEquals(ref, validated.definition().compactionModelRef());
+            assertTrue(validated.warnings().isEmpty());
+        }
+        for (final var ref : List.of("small", "$local/", "$local/missing", " $local/small", "$local/small ")) {
+            assertEquals(
+                    "compactionModelRef",
+                    assertThrows(
+                                    TaskValidationService.ValidationException.class,
+                                    () -> validator.validate("audit", taskWithCompaction(ref), Map.of(), bindings))
+                            .field());
+        }
+        assertEquals(
+                List.of(new TaskValidationService.Warning("model", "compactionModelRef", "cross-provider-compaction")),
+                validator
+                        .validate("audit", taskWithCompaction("$remote/small"), Map.of(), bindings)
+                        .warnings());
+    }
+
+    private TaskDefinition taskWithCompaction(final String ref) {
+        return new TaskDefinition(
+                "Audit",
+                "agent",
+                null,
+                null,
+                "project",
+                null,
+                "Review",
+                "policy",
+                "PLAN",
+                Map.of(),
+                null,
+                "$local/main",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                ref);
+    }
 
     @Test
     void opaqueIdentifiersHaveExactAsciiAndLengthBoundaries() {
@@ -271,6 +329,49 @@ class TaskValidationServiceTest {
     }
 
     @Test
+    void absentAndEmptyTaskLimitsResolveToTheSameFiniteBudget() {
+        final var expected = new TaskDefinition.Limits(
+                "PT1H", "PT15M", 24L, 48L, 50_000_000L, 1_000_000L, 80L, 1_048_576L, 16_777_216L);
+        final var empty = new TaskDefinition.Limits(null, null, null, null, null, null, null, null, null);
+        for (final var definition : List.of(task(null, null, null, null, null), task(null, null, null, empty, null))) {
+            final var validated = validator.validate("task", definition, Map.of(), bindings(Map.of(), "definition"));
+            assertEquals(expected, validated.definition().limits());
+        }
+        assertDoesNotThrow(
+                () -> validator.validateContinuation(new TaskDefinition.Continuation(2L, "PT30M", null), null));
+    }
+
+    @Test
+    void partialTaskLimitsKeepExplicitValuesAndOnlyShortenAnOmittedInvocationDuration() {
+        final var partial =
+                new TaskDefinition.Limits("PT5M", null, 2L, 6L, Long.MAX_VALUE, Long.MAX_VALUE, null, 512L, null);
+        final var definition = task(null, null, null, partial, null);
+        assertEquals(
+                new TaskDefinition.Limits(
+                        "PT5M", "PT5M", 2L, 6L, Long.MAX_VALUE, Long.MAX_VALUE, 80L, 512L, 16_777_216L),
+                definition.withDefaultLimits().limits());
+        assertSame(partial, definition.limits());
+        final var explicitTooLong =
+                new TaskDefinition.Limits("PT5M", "PT10M", null, null, null, null, null, null, null);
+        assertThrows(TaskValidationService.ValidationException.class, () -> validator.validateLimits(explicitTooLong));
+        final var explicitZero = new TaskDefinition.Limits(null, null, null, null, null, null, 0L, null, null);
+        assertThrows(TaskValidationService.ValidationException.class, () -> validator.validateLimits(explicitZero));
+    }
+
+    @Test
+    void taskDefaultsNeitherWidenNorReplacePolicyCeilings() {
+        final var strict = new TaskDefinition.Limits(
+                "PT1H", "PT10M", 24L, 48L, 50_000_000L, 1_000_000L, 80L, 1_048_576L, 16_777_216L);
+        assertThrows(
+                TaskValidationService.ValidationException.class, () -> validator.validateWithinCeiling(null, strict));
+        final var larger = new TaskDefinition.Limits(
+                "PT1H", "PT30M", 40L, 48L, 50_000_000L, 1_000_000L, 80L, 1_048_576L, 16_777_216L);
+        final var noAdditionalCeiling = new TaskDefinition.Limits(
+                "PT1H", null, null, 48L, 50_000_000L, 1_000_000L, 80L, 1_048_576L, 16_777_216L);
+        assertDoesNotThrow(() -> validator.validateWithinCeiling(larger, noAdditionalCeiling));
+    }
+
+    @Test
     void durationsContinuationAndBudgetsAreFinitePositiveAndCannotWidenCeilings() {
         assertDoesNotThrow(() -> validator.validateWithinCeiling(limits(Long.MAX_VALUE), limits(Long.MAX_VALUE)));
         assertThrows(
@@ -307,6 +408,64 @@ class TaskValidationServiceTest {
                 TaskValidationService.ValidationException.class,
                 () -> validator.validateReportCeiling(
                         new TaskDefinition.Reports(true, true, 1L, null), false, 5242880, "P7D"));
+    }
+
+    @Test
+    void reportStylesheetsAreBoundedExactLocalCopies() {
+        final var url = "https://cdn.example.com/Report.css";
+        final var css = "p{color:red}";
+        final var atLimit = new Stylesheet(css + " ".repeat(4096 - css.length()), true);
+        final var stylesheets = new HashMap<>(Map.of(url, atLimit));
+        for (int i = 1; i < 8; i++) {
+            stylesheets.put("https://cdn.example.com/extra" + i + ".css", new Stylesheet(css, null));
+        }
+        final var reports = new TaskDefinition.Reports(true, null, null, null, stylesheets);
+        stylesheets.put("https://cdn.example.com/extra8.css", new Stylesheet(css, false));
+        final var bindings = bindings(Map.of(), "definition");
+        final var validated = validator.validate("audit", taskWithReports(reports), Map.of(), bindings);
+        assertEquals(8, validated.definition().reports().stylesheets().size());
+        assertEquals(atLimit, validated.definition().reports().stylesheets().get(url));
+        assertEquals("reports.stylesheets", invalidStylesheetField(stylesheets));
+        assertEquals("reports.stylesheets.url", invalidStylesheetField(Map.of(url + "*", atLimit)));
+        for (final var style : List.of(
+                new Stylesheet(atLimit.css() + " ", false), new Stylesheet("not CSS", false),
+                new Stylesheet("", false), new Stylesheet(null, false))) {
+            assertEquals("reports.stylesheets.css", invalidStylesheetField(Map.of(url, style)));
+        }
+    }
+
+    private String invalidStylesheetField(final Map<String, Stylesheet> stylesheets) {
+        return assertThrows(
+                        TaskValidationService.ValidationException.class,
+                        () -> validator.validate(
+                                "audit",
+                                taskWithReports(new TaskDefinition.Reports(true, null, null, null, stylesheets)),
+                                Map.of(),
+                                bindings(Map.of(), "definition")))
+                .field();
+    }
+
+    private TaskDefinition taskWithReports(final TaskDefinition.Reports reports) {
+        return new TaskDefinition(
+                "Task",
+                "agent",
+                null,
+                null,
+                "project",
+                null,
+                "Do the authorized work",
+                "policy",
+                "BUILD",
+                null,
+                null,
+                "model",
+                null,
+                null,
+                null,
+                null,
+                reports,
+                null,
+                null);
     }
 
     private TaskDefinition task(

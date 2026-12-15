@@ -138,7 +138,8 @@ public final class WorkerObservationReceiver {
                         item.usage(),
                         Instant.ofEpochMilli(item.occurredAtMillis()),
                         item.measuredWaitNanos(),
-                        item.firstOutputNanos());
+                        item.firstOutputNanos(),
+                        item.failure());
             }
             case USAGE -> {
                 if (!opened || turns.isEmpty() || usageIndex >= 4096) {

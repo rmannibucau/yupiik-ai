@@ -19,6 +19,11 @@
   </properties>
   <dependencies>
     <dependency>
+      <groupId>io.yupiik.logging</groupId>
+      <artifactId>yupiik-logging-jul</artifactId>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
       <groupId>io.yupiik.ai</groupId>
       <artifactId>git-proxy</artifactId>
       <version>${project.version}</version>
@@ -206,7 +211,11 @@
               <customOptions>
                 <customOption>--enable-native-access=ALL-UNNAMED</customOption>
                 <customOption>--future-defaults=all</customOption>
+                <customOption>-H:+AddAllCharsets</customOption>
                 <customOption>-march=compatibility</customOption>
+                <!-- GraalVM 25 initializes JUL during image generation, before Fusion can emit Start. -->
+                <customOption>-Djava.util.logging.manager=io.yupiik.logging.jul.YupiikLogManager</customOption>
+                <customOption>--initialize-at-build-time=io.yupiik.logging.jul.YupiikLogManager</customOption>
                 <customOption>--initialize-at-build-time=io.yupiik.ia.agent.core.sandbox.LinuxSandbox$NativeHelperPin</customOption>
                 <customOption>-Dyca.image.sandboxHelperSha256=${bestie.nativeSandboxHelperSha256}</customOption>
                 <!-- The shaded application excludes project native-image resources; load Bestie's reviewed desktop metadata explicitly. -->
@@ -246,7 +255,13 @@
                   <pattern>io/yupiik/ia/agent/core/codegraph/helper/.*\.class</pattern>
                 </resource>
                 <resource>
-                  <pattern>io/yupiik/ia/agent/core/io/(StandardStreamsProducer|Stdout|Stderr)\.class</pattern>
+                  <pattern>io/yupiik/ia/agent/core/io/StandardStreamsProducer\.class</pattern>
+                </resource>
+                <resource>
+                  <pattern>io/yupiik/ia/agent/core/io/Stdout\.class</pattern>
+                </resource>
+                <resource>
+                  <pattern>io/yupiik/ia/agent/core/io/Stderr\.class</pattern>
                 </resource>
                 <resource>
                   <pattern>io/yupiik/codegraph/index/.*\.class</pattern>

@@ -176,6 +176,13 @@ public class SpawnSubagentTool implements EmbeddedTool {
                                                 + "cross-provider routing requires explicit $provider/model. The effective default or "
                                                 + "enabled exact includes authorize routes; otherwise dedicated user approval is required "
                                                 + "even in YOLO. Discovery/profile selection does not authorize execution; hard excludes cannot be overridden."),
+                        "variant",
+                                Map.of(
+                                        "type",
+                                        List.of("string", "null"),
+                                        "description",
+                                        "Optional variant name for the child model. Null or blank uses that model's default. "
+                                                + "If omitted, inherit the parent's variant only on the same provider and model."),
                         "tools",
                                 Schemas.arrayOf(
                                         "Optional allowlist of bare tool names (for example, read or bash, not functions.read) "
@@ -218,6 +225,10 @@ public class SpawnSubagentTool implements EmbeddedTool {
         final var name = arg(args, "name");
         final var profile = arg(args, "agent");
         final var model = arg(args, "model");
+        final var variant = args.get("variant");
+        if (variant != null && !(variant instanceof String)) {
+            return ToolResult.error("variant must be a string or null");
+        }
         final var profileName = profile == null || profile.isBlank() ? null : profile.strip();
         final var selectedProfile = profileName == null || configuration.agents() == null
                 ? null
@@ -251,7 +262,8 @@ public class SpawnSubagentTool implements EmbeddedTool {
                 return ToolResult.error("Provider subagents.maxDepth reached (" + routing.maxDepth()
                         + "). Nested sub-agent spawn refused.");
             }
-            effective = routing.select(selectedProfile, normalizedModel);
+            final var selected = routing.select(selectedProfile, normalizedModel);
+            effective = args.containsKey("variant") ? selected.withVariant((String) variant) : selected;
             if (context.subagentId() != null
                     && !routing.parent()
                             .settings()

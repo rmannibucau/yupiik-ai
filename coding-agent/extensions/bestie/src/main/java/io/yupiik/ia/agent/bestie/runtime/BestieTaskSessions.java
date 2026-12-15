@@ -44,6 +44,8 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,9 +54,11 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /** One fresh durable conversation per real invocation. Never imports or resumes evidence. */
 public final class BestieTaskSessions {
+    private static final Pattern TITLE_CONTROL_CHARACTERS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]+");
     private final KnowledgeRecords records;
     private final BestieKnowledgeService knowledge;
     private final LearningSources sources;
@@ -179,6 +183,7 @@ public final class BestieTaskSessions {
                         "task-transcript-time",
                         id,
                         new BestieTaskSessionTiming(proof, now.toString(), null, null, expiry.toString()));
+                storeTitle(id, spec, now);
                 return new Session(id, source, access, settings, active, channel, proof, spec, setup);
             } catch (final IOException | RuntimeException | Error failure) {
                 if (channel != null) {
@@ -198,6 +203,23 @@ public final class BestieTaskSessions {
                 throw (RuntimeException) failure;
             }
         });
+    }
+
+    private void storeTitle(final String id, final RunSpec spec, final Instant now) {
+        final var date = (spec.admittedAt() == null ? now : Instant.parse(spec.admittedAt()))
+                .atOffset(ZoneOffset.UTC)
+                .toLocalDate();
+        final var name = spec.task().name();
+        final var label = name == null || name.isBlank() ? spec.taskId() : name;
+        final var title = TITLE_CONTROL_CHARACTERS
+                .matcher(secrets.redact(label + " - " + date))
+                .replaceAll(" ")
+                .strip();
+        try {
+            store.title(id, title);
+        } catch (final UncheckedIOException ignored) {
+            // Display metadata is optional; a title write must not block a task invocation.
+        }
     }
 
     private static String identity(final Path path, final boolean directory) throws IOException {

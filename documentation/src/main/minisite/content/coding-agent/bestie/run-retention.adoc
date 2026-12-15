@@ -19,6 +19,9 @@ The production hold calculation preserves unresolved execution and claims, unset
 Excluded or unreadable delivery versions are not evidence of successful terminal delivery.
 Admitted policy and content pins, idempotency receipts, schedules, typed outcome dispositions, references, and independent accounting/safety receipts are not disposable content.
 Worker-authored outcome reasons and evidence annotations are content, not independent safety receipts.
+For new `TURN_INTERNAL` failures, *Runs > Inspect run* can show a short exception excerpt: the exception type, up to three Bestie/YCA frames, and up to two causes with one frame each.
+The excerpt does not contain exception messages, filenames, or worker stderr.
+It follows run-content retention; the failure code and phase remain available after the excerpt is removed.
 
 The default global ordinary run-content ceiling is seven days from the committed terminal transition.
 Trusted owner configuration may select a different global ceiling; a resource-specific age can only inherit or shorten that ceiling, and a persisted expiry is never extended by a later ceiling increase.
@@ -83,6 +86,18 @@ This is qualified disposable-content reclamation and historical inline migration
 
 Holds without a typed release remain conservative, including ambiguous references and historical run-addressed pin/hold/effect records.
 Delivery debt can therefore retain content past seven days, and a full protected metadata envelope requires explicit reconciliation rather than automatic eviction.
+
+== Daemon transcript compression
+
+The daemon runs bounded session expiry before considering gzip for still-retained JSONL transcripts, even when there is no task to dispatch.
+The pass uses the same service exclusion and ownership, closure, and hold checks as session expiry.
+It skips active or held transcripts and transcripts whose ownership or closure cannot be verified.
+
+The pass writes and flushes a private gzip staging file, publishes it atomically, and synchronizes the directory before removing the plain copy.
+On retry it checks any existing gzip against the plain transcript before replacing it or removing the plain file.
+Compression preserves the existing retention identity and expiry; it does not restart the retention clock.
+Already expired content follows the existing expiry path instead.
+This is separate from journal checkpointing and does not compress journal blobs.
 
 == Focused verification
 

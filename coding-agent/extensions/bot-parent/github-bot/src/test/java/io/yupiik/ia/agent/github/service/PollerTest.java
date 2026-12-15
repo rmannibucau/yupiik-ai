@@ -399,6 +399,12 @@ class PollerTest {
                         assertEquals("a".repeat(40), pinned.get("headSha"));
                         assertEquals("HEAD", pinned.get("repositoryId"));
                         assertEquals("42", task.actorId());
+                        final var binding = FixRequestAuthority.binding(task);
+                        assertEquals("42", binding.requesterId());
+                        assertEquals("PR", binding.pullRequestId());
+                        assertEquals("refs/heads/feature", binding.headRef());
+                        assertEquals("BASE", binding.upstreamRepositoryId());
+                        assertEquals("refs/heads/release/2.x", binding.upstreamRef());
                     }
                 }
                 final var queued = tasks.stream()

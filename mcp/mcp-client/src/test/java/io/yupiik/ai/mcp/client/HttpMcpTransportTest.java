@@ -95,7 +95,7 @@ class HttpMcpTransportTest {
         final var replies = new CompletableFuture<Void>();
         final var seen = new AtomicInteger();
         final var stream = new AtomicReference<HttpExchange>();
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
                     final var message = request(mapper, exchange);
                     if (message.containsKey("result") || message.containsKey("error")) {
                         final var id = message.get("id");
@@ -161,7 +161,7 @@ class HttpMcpTransportTest {
                 "not-json"
             })
     void rejectsInvalidEnvelopes(final String invalid, final JsonMapper mapper) throws Exception {
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             final var message = request(mapper, exchange);
             if ("initialize".equals(message.get("method"))) {
                 result(mapper, exchange, message.get("id"), Map.of("protocolVersion", "2025-06-18"));
@@ -180,7 +180,7 @@ class HttpMcpTransportTest {
     @Test
     void rejectsUnsupportedNegotiatedVersion(final JsonMapper mapper) throws Exception {
         final var attempts = new AtomicInteger();
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             final var message = request(mapper, exchange);
             attempts.incrementAndGet();
             result(mapper, exchange, message.get("id"), Map.of("protocolVersion", "2099-01-01"));
@@ -209,7 +209,7 @@ class HttpMcpTransportTest {
         final var page = new AtomicInteger();
         final var deleted = new AtomicInteger();
         final var headerFailure = new AtomicReference<String>();
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             if ("DELETE".equals(exchange.getRequestMethod())) {
                 assertEquals("session", exchange.getRequestHeaders().getFirst("Mcp-Session-Id"));
                 deleted.incrementAndGet();
@@ -262,7 +262,7 @@ class HttpMcpTransportTest {
     @Test
     void detectsCursorCycles(final JsonMapper mapper) throws Exception {
         final var pages = new AtomicInteger();
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             final var message = request(mapper, exchange);
             if ("initialize".equals(message.get("method"))) {
                 result(mapper, exchange, message.get("id"), Map.of("protocolVersion", "2025-06-18"));
@@ -284,7 +284,7 @@ class HttpMcpTransportTest {
     void recoversSessionButDoesNotReplayMutatingCall(final JsonMapper mapper) throws Exception {
         final var initializations = new AtomicInteger();
         final var calls = new AtomicInteger();
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             if ("DELETE".equals(exchange.getRequestMethod())) {
                 empty(exchange, 204);
                 return;
@@ -317,7 +317,7 @@ class HttpMcpTransportTest {
     void listSessionRecoveryIsBounded(final JsonMapper mapper) throws Exception {
         final var initializations = new AtomicInteger();
         final var lists = new AtomicInteger();
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             if ("DELETE".equals(exchange.getRequestMethod())) {
                 empty(exchange, 204);
                 return;
@@ -346,7 +346,7 @@ class HttpMcpTransportTest {
     @Test
     void toolResponsesHaveNoArbitrarySizeCap(final JsonMapper mapper) throws Exception {
         final var text = "large response ".repeat(100_000);
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             final var message = request(mapper, exchange);
             if ("initialize".equals(message.get("method"))) {
                 result(mapper, exchange, message.get("id"), Map.of("protocolVersion", "2025-06-18"));
@@ -370,7 +370,7 @@ class HttpMcpTransportTest {
     void toolCallsCanRunConcurrently(final JsonMapper mapper) throws Exception {
         final var bothStarted = new CountDownLatch(2);
         final var release = new CountDownLatch(1);
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
                     final var message = request(mapper, exchange);
                     if ("initialize".equals(message.get("method"))) {
                         result(mapper, exchange, message.get("id"), Map.of("protocolVersion", "2025-06-18"));
@@ -415,7 +415,7 @@ class HttpMcpTransportTest {
         final var release = new CountDownLatch(1);
         final var cancellation = new CompletableFuture<Map<?, ?>>();
         final var failure = new CompletableFuture<Throwable>();
-        try (final var server = new RemoteMcpTestServer(mapper, exchange -> {
+        try (final var server = RemoteMcpTestServer.legacy(mapper, exchange -> {
             final var message = request(mapper, exchange);
             if ("initialize".equals(message.get("method"))) {
                 result(mapper, exchange, message.get("id"), Map.of("protocolVersion", "2025-06-18"));

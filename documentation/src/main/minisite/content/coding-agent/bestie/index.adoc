@@ -91,8 +91,13 @@ The terminal accepts `--resume`, `--project`, `--working-dir`, `--provider`, `--
 Changed settings require leaving and reopening; failed transport drainage preserves ownership debt and is not automatically retried.
 The foreground entry defaults to no tools; explicit trusted ceilings can separately admit the bounded local PLAN/BUILD and child-control subsets through mandatory narrowed sandboxing.
 Persona profiles do not grant tools or change routes, and hooks remain excluded.
-Synchronous context compaction is enabled by default and uses the same pinned provider and model as the turn; workers charge summary requests to the same run budget as ordinary requests.
+Synchronous context compaction is enabled by default; workers charge summary requests to the same run budget as ordinary requests.
 The trusted YCA configuration can disable automatic compaction or select local-only `no_llm` compaction.
+For new tasks, the web editor suggests the configured compaction model when it uses the same provider as the task model, and prefills an editable `compactionModelRef` grant.
+The second model is only used by synchronous compaction; regular turns always use `modelRef`.
+Without a compatible grant, Bestie uses the task model; otherwise a failed summarization can fall back to the task model without bypassing the budget.
+The second model needs its own knowledge disclosure authorization, including for any selected documents; it is not used with single-route count-only policies, command credential grants, or a different provider.
+Session titles are generated locally and automatic session memory extraction is disabled for tasks.
 Recorded synthetic tests cover local read/write/edit/patch, root/nested child accounting, source evidence, revocation and failed-closure debt; this is not unrestricted builtin/integration parity or live-route qualification.
 The child source boundaries retain the same private-home admission gate at every nesting depth; a completed control tool does not prove child termination.
 See xref:foreground-integration.adoc[foreground integration] and xref:release-matrix.adoc[the precise current evidence and remaining BTW/frontend gates].
@@ -171,15 +176,25 @@ Pins, evidence-backed catalog items, source exposure registrations and learner r
 Independent billing and safety receipts are not content-deletion targets, and this lineage does not qualify unregistered projections or product-wide erasure.
 The shared service also provides explicit import, review and permanent source-revocation APIs; their complete frontend setup and product-wide invalidation remain integration work.
 Report and diagnostic observations use the shared services; an unconnected authenticated report viewer remains unavailable rather than being represented as operational.
-With `yca.bestie.reports.http.enabled=true`, the existing `bestie serve` daemon starts a separate read-only report listener from the same home and configuration, including when started by systemd.
+With `yca.bestie.reports.http.enabled=true`, `bestie serve` starts a loopback listener on port 6062 by default, including when started by systemd.
+It uses the same Bestie web app as `bestie management` (port 6061 by default), but the two commands can run independently and do not share sign-in sessions.
 Set `yca.bestie.reports.http.port` to the local port you want to open in your browser and restart the daemon after changing listener settings.
+`yca.bestie.reports.http.maxFailedAuthChecksPerMinute` caps failed sign-in checks across the daemon's report viewer at 60 per clock minute by default; successful checks do not count toward this limit.
+`yca.bestie.reports.http.maxConcurrentAuthChecks` caps simultaneous sign-in checks at 60 by default.
+Both settings take positive integers and require a daemon restart; neither changes standalone pairing.
 Configure the existing unattended vault unlock through `yca.bestie.vault.credentialFile`, using an owner-only file readable by the service, and open Management with the same Bestie home to create an account under *Report users*.
-Open `http://localhost:<port>/` on the machine running Bestie and enter that report username and password in the browser's login prompt.
+On 6061, pair with the local terminal code, unlock the vault if necessary, and create an Admin or change an existing Viewer to Admin under *Report users*.
+Then open `http://localhost:<port>/` on the machine running Bestie and sign in with that account; you do not need to restart the daemon after an account change.
 The listener binds only to a literal loopback address, not the network, and is not intended for proxying or forwarding to other machines.
-Report users see only published, unexpired reports and cannot sign in to Management; the management login likewise cannot be used on the viewer.
-The browser can remember HTTP Basic credentials; there is no reliable in-app logout, so use a private browser window if you want to discard its credentials when you close it.
-Removing an account in Management rejects its credentials on subsequent requests even if the browser remembers them.
+Existing report accounts become Viewers: they see only published, unexpired reports.
+Set `yca.bestie.reports.http.managementEnabled=true` and restart the daemon to let Admins manage Bestie on 6062; Admins land in Management and can switch to Reports.
+The setting is off by default; turn it off and restart to make 6062 reports-only again without changing local pairing or recovery on 6061.
+Account changes use a newer vault catalog format; keep a secure pre-upgrade vault backup if you plan to roll back to an older Bestie binary.
+Reloading the same tab keeps the account session for up to eight hours; use *Log out* to revoke it.
+Removing or changing the role of an account invalidates its active sessions, and recreating the same username does not restore them.
 An unavailable vault or listener keeps report access closed without stopping the coordinator.
+For slow report loads, check the page request and its API requests separately in the browser's Network tab.
+On successful reads, `Server-Timing` separates the `auth` stage from the `report` stage; the page request returns only the viewer shell, not report HTML.
 The owner page requires a fresh authenticated transport proof before exposing a viewer URL, as described in xref:viewer-location.adoc[viewer discovery].
 For standalone operation without the daemon viewer, `bestie reports serve --management-origin http://127.0.0.1:6061` still uses a separate five-minute, single-use pairing code printed only to the local terminal.
 Supply the actual management origin for standalone mode, including its port and without a path.
@@ -237,6 +252,37 @@ There is no additional main class and no automatic image build, download or serv
 The packaged distribution manifest states the unavailable capabilities explicitly.
 No installable service unit is shipped without an implemented coordinator command.
 
+== Task sandbox filesystem grants
+
+For a headless task that needs files outside its workspace, define a dedicated owner-controlled execution policy and select it with the task's `executionPolicy`.
+`sandboxFilesystem` appends read and write roots to the installation's `sandbox.filesystem` by default.
+Set `overrideGlobal` to `true` to replace the global allow lists for that policy; global denials always apply.
+The workspace is added in either mode, and `${workdir}` and `${projectdir}` both refer to it in this grant layer.
+Leave the global `allowRead` and `allowWrite` lists empty if only explicitly scoped policies should grant access outside the workspace.
+
+[source,json]
+----
+{
+  "bestie": {
+    "executionPolicies": {
+      "pr-java-repair": {
+        "tools": ["bash", "read", "glob", "edit_file", "write_file"],
+        "sandboxFilesystem": {
+          "allowRead": ["~/.sdkman/candidates/java/25.0.4-tem", "~/.m2/repository/io/yupiik/fusion"]
+        }
+      }
+    }
+  }
+}
+----
+
+Use literal roots and a pinned Java installation, not the SDKMAN `current` symlink.
+To keep these roots read-only, do not allow writes to them or their ancestors in the global or per-policy grant lists.
+The existing execution-policy `filesystem` layers and task `restrictions.filesystem` still narrow access, so an explicit read allow list there must retain any required external path.
+Private controller state and other scratch scopes are not grantable by this layer.
+Policies without `sandboxFilesystem` keep their existing workspace-bounded behavior.
+This setting does not grant tool approval, credentials, or network access: command destinations still come from `restrictions.network.allowedDomains` and must fit the trusted installation allowlist.
+
 == Scratch
 
 The Fusion startup listener creates `yca.bestie.execution.tempRoot` (default `/tmp/yca-work-bestie`) if absent, with POSIX mode `0700`.
@@ -264,9 +310,48 @@ Default-binding tests do not start the scratch listener or create the production
 `BestieJournal` stores bounded checksummed frames with monotonic revisions, opaque transaction identities and content hashes.
 Immutable content is installed and synchronized before a referencing commit is flushed.
 Cross-process OS writer locks, strict revision checks and exact idempotency coordinate committed changes.
+
+.Journal commit protocol for a content PUT
+[mermaid]
+....
+sequenceDiagram
+    participant C as Caller
+    participant J as BestieJournal
+    participant F as Journal file
+    participant B as Blob directory
+    C->>J: Commit with transaction ID and expected revision
+    J->>J: Hash original bytes and acquire writer lock
+    J->>F: Recover and validate the committed prefix
+    alt Exact replay of a still-valid PUT
+        J->>B: Validate referenced blobs
+        J-->>C: Return original receipt without appending
+    else New or partially prepared PUT
+        J->>J: Check revision, dependencies, exclusions and bounds
+        opt New dependency receipt required
+            J->>F: Append and force DEPENDENCIES frame
+        end
+        alt Blob absent
+            J->>B: Write and force private temporary file
+            J->>B: Atomically install under SHA-256 digest
+        else Blob already installed
+            J->>B: Verify existing bytes match
+        end
+        J->>B: Synchronize blob directory
+        J->>F: Append checksummed PUT frame and force journal
+        J-->>C: Acknowledge committed revision
+    end
+....
+
+Conflicting transaction data, stale revisions for new writes, and revoked content are rejected rather than published.
+An installed blob alone is not a commit; if acknowledgment is lost, retry the same transaction and data through recovery.
+Ordinary operations verify the content they use, not every retained blob, so unrelated damage may be detected later.
+The journal reuses validated metadata in memory while the local file identity and change stamp match; a new process or an externally changed generation replays the journal.
+Explicit integrity verification checks all live blobs.
 Purge records durable exclusions before deletion and records completion after namespace synchronization; interrupted purge resumes before reads validate references.
 Journal entries contain no retained content, and purged content cannot be read or restored by replaying an old transaction.
 Explicit journal checkpointing atomically replaces the active generation with a checksummed, bounded, lossless metadata checkpoint while preserving revisions, transaction receipts and purge exclusions.
+Gzip compresses only the checkpoint's encoded journal entries, not the content blobs they reference.
+Those blobs are neither copied nor recompressed by checkpointing: their original bytes and SHA-256 identities stay unchanged.
 Appending resumes after the checkpoint, and corrupt or truncated committed checkpoints fail closed rather than being discarded as incomplete appends.
 Namespace-sync failure leaves the operation unacknowledged and recovery revalidates the selected generation before further use.
 Checkpointing does not erase safety receipts or make their recovery envelope unlimited; capacity exhaustion still stops affected writes.
@@ -368,3 +453,5 @@ mvn -o -pl coding-agent/extensions/bestie -am package -Dmaven.compiler.fork=true
 ----
 
 `skip.frontend` does not qualify the browser application; frontend/browser and native/systemd qualification remain separate checks.
+
+include::content/coding-agent/_partials/mermaid.js.adoc[]

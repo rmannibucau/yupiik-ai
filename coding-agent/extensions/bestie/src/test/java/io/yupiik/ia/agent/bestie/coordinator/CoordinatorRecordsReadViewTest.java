@@ -10,13 +10,18 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Commit;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Run;
+import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger.Limits;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
+import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.task.TaskFailure;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +31,119 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class CoordinatorRecordsReadViewTest {
+    @Test
+    void newestRunsAreCappedBeforeProjectionAndDetailsCanReadOutsideTheCap(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var records = new CoordinatorRecords(journal, support.mapper());
+            final var runs = new HashMap<String, Run>();
+            for (int i = 0; i < 1001; i++) {
+                final var id = "run-" + i;
+                runs.put(
+                        id,
+                        run(
+                                id,
+                                RunStatus.SUCCEEDED,
+                                false,
+                                Instant.EPOCH.plusSeconds(i).toString(),
+                                i < 2 ? "old-task" : "task"));
+            }
+            // Same second with finer precision, a tie, and an unknown date.
+            final var latest = "1970-01-01T00:16:40.001Z";
+            runs.put("a", run("a", RunStatus.SUCCEEDED, false, latest));
+            runs.put("b", run("b", RunStatus.SUCCEEDED, false, latest));
+            runs.put("undated", run("undated", RunStatus.SUCCEEDED, false, null));
+            journal.commit(
+                    "coordinator",
+                    0,
+                    "coordinator",
+                    "state",
+                    support.mapper()
+                            .toBytes(new CoordinatorRecords.SeparatedCommit(
+                                    runs,
+                                    Map.of(),
+                                    Map.of(),
+                                    Map.of(),
+                                    Map.of("a", "0".repeat(64)),
+                                    runs.keySet(),
+                                    2)));
+            journal.commit("privacy", 1, "run-privacy-fence", "b", new byte[] {1});
+
+            // Missing disposable content must not block reading admission metadata.
+            final var recent = records.observeRuns("", 1000);
+            assertEquals(2, recent.revision());
+            assertEquals(1000, recent.runs().size());
+            assertEquals(
+                    List.of("a", "b", "run-1000"),
+                    recent.runs().subList(0, 3).stream()
+                            .map(CoordinatorModels.RunView::id)
+                            .toList());
+            assertTrue(recent.runs().get(1).cancelRequested());
+            assertEquals("run-3", recent.runs().getLast().id());
+            assertEquals(
+                    "run-0", records.observeRuns("run-0", 1).runs().getFirst().id());
+            assertTrue(records.observeRuns("missing", 1).runs().isEmpty());
+            assertEquals(
+                    "run-1",
+                    records.latestRunForTask("old-task").runs().getFirst().id());
+            assertEquals("a", records.latestRunForTask("task").runs().getFirst().id());
+            assertTrue(records.latestRunForTask("missing").runs().isEmpty());
+        }
+    }
+
+    @Test
+    void queuedCancellationReusesValidatedPublisherInputsButStillCommitsFresh(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory.resolve("codecs"))) {
+            final var syncs = new AtomicInteger();
+            final var journal = new BestieJournal(directory.resolve("runs"), path -> {
+                syncs.incrementAndGet();
+                try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
+                    channel.force(true);
+                }
+            });
+            final var records = new CoordinatorRecords(journal, support.mapper());
+            final var previous = run("previous", RunStatus.SUCCEEDED, false);
+            final var queued = cancellationRun(RunStatus.QUEUED);
+            final var cancelled = cancellationRun(RunStatus.CANCELLED);
+            final var terminals =
+                    Map.of(queued.id(), new CoordinatorModels.TerminalTransition(0, "1970-01-01T00:00:02Z"));
+            final var receipts = Map.of("cancel", new CoordinatorModels.Receipt("binding", queued.id()));
+            final var initial =
+                    new Commit(Map.of(previous.id(), previous, queued.id(), queued), Map.of(), Map.of(), Map.of());
+            records.publish(0, initial);
+            retain(support, journal, previous.id(), false, "1970-01-01T00:00:03Z");
+            retain(support, journal, previous.id(), false, "1970-01-01T00:00:02Z");
+            final var observed = records.readForPublish();
+            final var next = new Commit(
+                    Map.of(previous.id(), previous, cancelled.id(), cancelled), Map.of(), receipts, terminals);
+
+            journal.commit("privacy", observed.loaded().revision(), "run-privacy-fence", previous.id(), new byte[] {1});
+            purgeKind(journal, "run-content");
+            assertEquals(
+                    "stale-revision",
+                    assertThrows(BestieJournal.JournalException.class, () -> records.publish(observed, next))
+                            .code());
+
+            syncs.set(0);
+            final var fresh = records.readForPublish();
+            final var recoverySyncs = syncs.get();
+            final var redacted = fresh.loaded().state().runs().get(previous.id());
+            assertNull(redacted.outcome().summary());
+            syncs.set(0);
+            records.publish(fresh, next);
+            // The one normal commit still recovers and syncs, without publisher snapshot/blob replays.
+            assertEquals(recoverySyncs + 1, syncs.get());
+            final var saved = records.read();
+            assertEquals(fresh.loaded().revision() + 1, saved.revision());
+            assertEquals(
+                    Map.of(previous.id(), redacted, cancelled.id(), cancelled),
+                    saved.state().runs());
+            assertEquals(receipts, saved.state().receipts());
+            assertEquals(terminals, saved.terminals());
+            assertEquals(Set.of(previous.id(), queued.id()), saved.isolatedRuns());
+        }
+    }
+
     @Test
     void oneRecoveryReconstructsSeparatedRunsAndRetentionRegardlessOfRunCount(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory.resolve("codecs"))) {
@@ -78,7 +196,7 @@ class CoordinatorRecordsReadViewTest {
     }
 
     @Test
-    void tamperedUnselectedBlobStillFailsFullValidation(@TempDir final Path directory) throws Exception {
+    void tamperedUnselectedBlobFailsOnlyExplicitIntegrityCheck(@TempDir final Path directory) throws Exception {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var journal = support.journal();
             final var records = new CoordinatorRecords(journal, support.mapper());
@@ -91,8 +209,87 @@ class CoordinatorRecordsReadViewTest {
                             .resolve("journal/blobs")
                             .resolve(unrelated.digests().getFirst()),
                     new byte[] {9, 9});
-            assertThrows(BestieJournal.JournalException.class, records::read);
+            assertTrue(records.read().recorded());
+            assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
         }
+    }
+
+    @Test
+    void detailSeparatesRetainedWorkerOutcomeFromTheControlDisposition(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var records = new CoordinatorRecords(journal, support.mapper());
+            final var run = run("run", RunStatus.CANCELLED, false);
+            publish(records, journal, run);
+            final var detail = records.observeRuns(run.id(), 1).runs().getFirst();
+            assertEquals(RunStatus.CANCELLED, detail.status());
+            assertEquals("trusted disposition", detail.reason());
+            assertEquals(
+                    new CoordinatorModels.WorkerOutcome(TaskOutcome.Status.COMPLETED, "summary run", "reason run"),
+                    detail.workerOutcome());
+            final var json = (Map<?, ?>)
+                    support.mapper().fromString(Object.class, support.mapper().toString(detail));
+            assertEquals(
+                    Map.of("status", "completed", "summary", "summary run", "reason", "reason run"),
+                    json.get("workerOutcome"));
+            assertNull(records.observeRuns("", 1).runs().getFirst().workerOutcome());
+            assertNull(records.latestRunForTask("task").runs().getFirst().workerOutcome());
+
+            // A committed routine fence hides prose even while the old bytes are still present.
+            retain(support, journal, run.id(), true, "1970-01-01T00:00:02Z");
+            assertNull(records.observeRuns(run.id(), 1).runs().getFirst().workerOutcome());
+        }
+    }
+
+    @Test
+    void reportPublicationRequiresExactControllerReservationAndRespectsPrivacy(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var records = new CoordinatorRecords(journal, support.mapper());
+            final var run = run("run", RunStatus.FAILED, false);
+            publish(records, journal, run);
+            recordReportCharge(support, journal, "unpublished", "g1-i3", "attempt");
+            assertNull(records.observeRuns(run.id(), 1).runs().getFirst().reportPublicationStatus());
+
+            recordReportCharge(support, journal, "older", "g0-i2", "older-attempt");
+            journal.commit("publish-older", journal.snapshot().revision(), "report", "older", new byte[] {1});
+            assertNull(records.observeRuns(run.id(), 1).runs().getFirst().reportPublicationStatus());
+
+            recordReportCharge(support, journal, "exact", "g1-i3", "attempt");
+            journal.commit("publish-exact", journal.snapshot().revision(), "report", "exact", new byte[] {2});
+            assertEquals(
+                    "publication-recorded",
+                    records.observeRuns(run.id(), 1).runs().getFirst().reportPublicationStatus());
+            assertNull(records.observeRuns("", 1).runs().getFirst().reportPublicationStatus());
+            purgeKind(journal, "report");
+            assertEquals(
+                    "publication-recorded",
+                    records.observeRuns(run.id(), 1).runs().getFirst().reportPublicationStatus(),
+                    "A committed publication is not a promise that content is still available");
+
+            journal.commit("privacy", journal.snapshot().revision(), "run-privacy-fence", run.id(), new byte[] {3});
+            final var fenced = records.observeRuns(run.id(), 1).runs().getFirst();
+            assertNull(fenced.workerOutcome());
+            assertNull(fenced.failureExcerpt());
+            assertNull(fenced.reportPublicationStatus());
+            assertEquals(TaskFailure.TURN_INTERNAL, fenced.failure());
+        }
+    }
+
+    private void recordReportCharge(
+            final ArtifactTestSupport support,
+            final BestieJournal journal,
+            final String reportId,
+            final String invocation,
+            final String attempt) {
+        final var context = new ReportService.Context("task", "run", invocation, attempt, "task-v1");
+        final var charge = new ReportRunBudget.Charge(context, 100, 1, reportId);
+        journal.commit(
+                "reserve-" + reportId,
+                journal.snapshot().revision(),
+                "run-report-budget",
+                "run",
+                support.mapper().toBytes(charge));
     }
 
     @Test
@@ -100,10 +297,18 @@ class CoordinatorRecordsReadViewTest {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var journal = support.journal();
             final var records = new CoordinatorRecords(journal, support.mapper());
-            final var run = run("run", RunStatus.SUCCEEDED, false);
+            final var run = run("run", RunStatus.FAILED, false);
             publish(records, journal, run);
             final var original = records.read();
             assertEquals(run, original.state().runs().get(run.id()));
+            assertEquals(
+                    run.outcome().failureExcerpt(),
+                    new CoordinatorRecords(journal, support.mapper())
+                            .observeRuns(run.id(), 1)
+                            .runs()
+                            .getFirst()
+                            .failureExcerpt());
+            assertNull(records.observeRuns("", 1).runs().getFirst().failureExcerpt());
             purgeKind(journal, "run-content");
             assertEquals(
                     "reconciliation-required",
@@ -120,6 +325,16 @@ class CoordinatorRecordsReadViewTest {
             final var redacted = loaded.state().runs().get(run.id());
             assertNull(redacted.outcome().summary());
             assertNull(redacted.outcome().reason());
+            assertEquals(TaskFailure.TURN_INTERNAL, redacted.outcome().failure());
+            assertNull(redacted.outcome().failureExcerpt());
+            assertNull(records.observeRuns(run.id(), 1).runs().getFirst().failureExcerpt());
+            assertEquals(
+                    redacted.outcome().failure(),
+                    new CoordinatorRecords(journal, support.mapper())
+                            .observeRuns(run.id(), 1)
+                            .runs()
+                            .getFirst()
+                            .failure());
             assertNull(redacted.outcome().evidence().getFirst().qualification());
             assertTrue(redacted.checkpoints().isEmpty());
             assertEquals(run.status(), redacted.status());
@@ -225,6 +440,7 @@ class CoordinatorRecordsReadViewTest {
                         failure.equals("missing") ? "not-ready" : "reconciliation-required",
                         assertThrows(BestieJournal.JournalException.class, records::read)
                                 .code());
+                assertNull(records.observeRuns(run.id(), 1).runs().getFirst().workerOutcome());
             }
         }
     }
@@ -263,16 +479,29 @@ class CoordinatorRecordsReadViewTest {
     }
 
     private Run run(final String id, final RunStatus status, final boolean claimsHeld) {
+        return run(id, status, claimsHeld, "1970-01-01T00:00:00Z");
+    }
+
+    private Run run(final String id, final RunStatus status, final boolean claimsHeld, final String admittedAt) {
+        return run(id, status, claimsHeld, admittedAt, "task");
+    }
+
+    private Run run(
+            final String id,
+            final RunStatus status,
+            final boolean claimsHeld,
+            final String admittedAt,
+            final String taskId) {
         final var spec = new CoordinatorModels.RunSpec(
-                "task",
+                taskId,
                 "task-v1",
                 "policy-v1",
                 null,
                 Map.of(),
                 Map.of(),
                 List.of("claim"),
-                "1970-01-01T00:00:00Z",
-                null,
+                admittedAt,
+                new Limits("1970-01-02T00:00:00Z", 3, 5, 100, 100, 5),
                 "reminder",
                 "admitted specification");
         return new Run(
@@ -293,14 +522,41 @@ class CoordinatorRecordsReadViewTest {
                 "deadline",
                 "next-eligible",
                 new TaskOutcome(
-                        TaskOutcome.Status.COMPLETED,
+                        status == RunStatus.FAILED ? TaskOutcome.Status.FAILED : TaskOutcome.Status.COMPLETED,
                         "summary " + id,
                         List.of("artifact"),
                         List.of(new TaskOutcome.Evidence("reference", "qualification " + id)),
                         "checkpoint-reference",
                         "reason " + id,
-                        "next-evaluation"),
+                        "next-evaluation",
+                        status == RunStatus.FAILED ? TaskFailure.TURN_INTERNAL : null,
+                        status == RunStatus.FAILED
+                                ? List.of("java.lang.IllegalStateException", "Caused by: java.io.IOException")
+                                : null),
                 Map.of("checkpoint", "checkpoint body " + id),
                 "trusted disposition");
+    }
+
+    private Run cancellationRun(final RunStatus status) {
+        return new Run(
+                "queued",
+                run("queued", status, false).spec(),
+                "manual",
+                "binding",
+                status,
+                0,
+                0,
+                false,
+                status == RunStatus.CANCELLED,
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                null,
+                null,
+                Map.of(),
+                status == RunStatus.CANCELLED ? "cancelled" : null);
     }
 }

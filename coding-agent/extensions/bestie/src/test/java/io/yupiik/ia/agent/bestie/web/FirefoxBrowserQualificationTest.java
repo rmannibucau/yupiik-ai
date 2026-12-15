@@ -8,12 +8,17 @@ package io.yupiik.ia.agent.bestie.web;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
+import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
+import io.yupiik.ia.agent.bestie.secrets.VaultUnlock;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
+import io.yupiik.ia.agent.bestie.ui.BestieManagementEndpoints;
+import io.yupiik.ia.agent.bestie.ui.BestieReportUsersPage;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -45,7 +50,8 @@ class FirefoxBrowserQualificationTest {
     @Test
     void realFirefoxPackagedManagementAndViewer() throws Exception {
         final var ui = Path.of(System.getProperty("bestie.browser.ui")).toAbsolutePath();
-        assertTrue(Files.isRegularFile(ui.resolve("META-INF/bestie/ui/viewer.html")), "Build isolated UI first");
+        assertFalse(
+                Files.exists(ui.resolve("META-INF/bestie/ui/viewer.html")), "Only the shared shell should be built");
         final var mutations = new AtomicInteger();
         final var activityReads = new AtomicInteger();
         // A fresh result per attempt: never accept or overwrite a preceding browser result.
@@ -56,7 +62,38 @@ class FirefoxBrowserQualificationTest {
                 .resolve("result.json")
                 .toAbsolutePath();
         final var owner = new BestieManagement.Owner("browser-fixture-owner");
+        final var accounts = Files.createDirectory(
+                directory.resolve("accounts"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        try (final var ownerVault = vault(accounts);
+                final var daemonVault = vault(accounts)) {
+            ownerVault.unlock().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            ownerVault.createReportUser("browser-reader", "reader-fixture-only");
+            daemonVault.unlock().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            qualify(ui, resultFile, owner, ownerVault, daemonVault, mutations, activityReads);
+        }
+    }
+
+    private Pkcs12Vault vault(final Path accounts) throws Exception {
+        return new Pkcs12Vault(
+                accounts,
+                (policy, purpose) -> completedFuture("vault-fixture-only".toCharArray()),
+                new VaultUnlock.Policy(false),
+                () -> {});
+    }
+
+    private void qualify(
+            final Path ui,
+            final Path resultFile,
+            final BestieManagement.Owner owner,
+            final Pkcs12Vault ownerVault,
+            final Pkcs12Vault daemonVault,
+            final AtomicInteger mutations,
+            final AtomicInteger activityReads)
+            throws Exception {
         final var management = new BestieManagement(Map.of(
+                "report-users",
+                BestieReportUsersPage.standalone(owner, () -> ownerVault, Runnable::run, ignored -> {}),
                 "tasks",
                 new BestieManagement.Port() {
                     @Override
@@ -141,11 +178,12 @@ class FirefoxBrowserQualificationTest {
                     directory.resolve("reports"));
             final var context = new ReportService.Context("task", "run", "invocation", "attempt", "v1");
             // Exercise the production sanitizer as well as the real browser boundary.
-            final var hostile = "<p id=qualification-marker>QUALIFIED_STATIC_REPORT</p>"
+            final var hostile = "<p style='background-color:#165c35'>QUALIFIED_STATIC_REPORT</p>"
                     + "<script>parent.document.body.dataset.compromised='yes'</script>"
                     + "<form action='http://127.0.0.1:1/leak'><input name=leak></form>"
                     + "<img src='http://127.0.0.1:1/leak' onerror='parent.compromised=true'>"
-                    + "<a href='http://127.0.0.1:1/leak' target=_top>escape</a>";
+                    + "<a href='http://127.0.0.1:1/leak' target=_top>escape</a>"
+                    + "<a href='https://github.com/acme/demo/pull/42' target=_top rel=opener>Review PR</a>";
             final var expiry = reports.publish(
                     "publish-expiry",
                     0,
@@ -165,18 +203,41 @@ class FirefoxBrowserQualificationTest {
             server.start();
             final var base = "http://127.0.0.1:" + server.port();
             try (final var viewer = new BestieReportViewer(
-                    new ReportHttpService.Configuration(true, "127.0.0.1", 0, null, base),
-                    reports,
-                    support.mapper(),
-                    owner,
-                    new BestieUiResources(loader),
-                    support.clock())) {
+                            new ReportHttpService.Configuration(true, "127.0.0.1", 0, null, base),
+                            reports,
+                            support.mapper(),
+                            owner,
+                            new BestieUiResources(loader),
+                            support.clock());
+                    final var basicViewer = new BestieReportViewer(
+                            new ReportHttpService.Configuration(true, "127.0.0.1", 0, null, null, true),
+                            reports,
+                            support.mapper(),
+                            owner,
+                            new BestieUiResources(loader),
+                            support.clock(),
+                            (user, password) ->
+                                    user.equals("timing-reader") && password.equals("timing-fixture-only"));
+                    final var daemon = new BestieReportViewer(
+                            new ReportHttpService.Configuration(true, "127.0.0.1", 0, null, null, true),
+                            reports,
+                            support.mapper(),
+                            owner,
+                            new BestieUiResources(loader),
+                            support.clock(),
+                            daemonVault,
+                            true,
+                            (permits, revoke) -> new BestieManagementEndpoints(
+                                            management, owner, support.mapper(), null, permits, revoke)
+                                    .endpoints())) {
                 viewer.start();
+                basicViewer.start();
+                daemon.start();
                 final var process = new ProcessBuilder(
                                 System.getProperty("bestie.browser.node", "node"),
                                 "src/test/browser/firefox-qualification.mjs",
                                 directory.toString())
-                        .redirectError(ProcessBuilder.Redirect.INHERIT)
+                        .redirectErrorStream(true)
                         .start();
                 try (final var input = new PrintWriter(process.getOutputStream(), true, StandardCharsets.UTF_8)) {
                     input.println(support.mapper()
@@ -187,6 +248,10 @@ class FirefoxBrowserQualificationTest {
                                     capabilities.createPairing(),
                                     "viewer",
                                     viewer.location(expiry.reportId()).viewerUrl(),
+                                    "basicViewer",
+                                    basicViewer.location(expiry.reportId()).viewerUrl(),
+                                    "daemon",
+                                    daemon.location(expiry.reportId()).viewerUrl(),
                                     "viewerPairing",
                                     viewer.createPairing(),
                                     "secondPairing",

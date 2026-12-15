@@ -197,12 +197,13 @@ class BestieJournalNamespaceTest {
         Files.setPosixFilePermissions(state.resolve("blobs"), PosixFilePermissions.fromString("rwx------"));
         final var blob = state.resolve("blobs").resolve(entry.digests().getFirst());
         Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-r-----"));
-        assertThrows(BestieJournal.JournalException.class, journal::snapshot);
+        assertEquals(1, journal.snapshot().revision());
+        assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("memory"));
         Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-------"));
         Files.write(blob, new byte[] {2});
         assertEquals(
                 "reconciliation-required",
-                assertThrows(BestieJournal.JournalException.class, journal::snapshot)
+                assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("memory"))
                         .code());
     }
 

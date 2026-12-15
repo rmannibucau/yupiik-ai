@@ -208,9 +208,9 @@ class ReportProjectionWriterTest {
                                 }
                                 if (method.getName().equals("fromBytes")
                                         && arguments[0] == ReportService.Metadata.class
-                                        && reads.incrementAndGet() == 3) {
-                                    // listInternal decode, content authorization decode, final content
-                                    // decode: the journal blob has already been read into owned memory.
+                                        && reads.incrementAndGet() == 2) {
+                                    // Listing decodes metadata once; the targeted content read decodes the
+                                    // already-owned envelope once more before writing the projection.
                                     System.out.println("STALE");
                                     System.out.flush();
                                     if (System.in.read() != 1) {

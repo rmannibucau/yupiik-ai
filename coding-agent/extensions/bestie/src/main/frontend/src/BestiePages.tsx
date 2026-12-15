@@ -1,21 +1,33 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { read, mutate, reportLink, type Action, type Command, type Page, type Row, type View } from './management';
+import { read, readEditDraft, mutate, reportLink, type Action, type Command, type Page, type Row, type View } from './management';
 import { containsRedaction, ManagementForm, objectInput, pickerLabel, type CreateFromPicker, type PickerKind } from './ManagementForm';
-import { ConfigurationPickerEditor } from './ConfigurationPage';
+import { ConfigurationPairingInstructions, ConfigurationPickerEditor } from './ConfigurationPage';
 import { SecretsPage } from './SecretsPage';
 import { ReportUsersPage } from './ReportUsersPage';
+import { ManagementReportPreview } from './ReportViewer';
 import { knowledgeDraft } from './KnowledgeForm';
+import { LocalTimestamp } from './LocalTimestamp';
 import './BestieOperations.css';
 
 type Pending = { action: Action; command: Command; runInputJson?: string; rowId?: string; lockedTarget?: boolean; original?: Record<string, unknown> };
 type Picker = { kind: PickerKind; select: (id: string) => void; savedId?: string };
 type ConfigurationAccess = { capability?: string; onAccessLost: () => void };
 
-const isDefinitionPage = (page: Page) => page === 'tasks' || page === 'automations';
+const isDefinitionPage = (page: Page): page is 'tasks' | 'automations' => page === 'tasks' || page === 'automations';
 const isOperationalPage = (page: Page) => page === 'activity' || page === 'runs' || page === 'inbox' || page === 'reports' || page === 'diagnostics';
 const boundedIdentity = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const object = (item: unknown): Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : {};
 const identity = (item: unknown) => typeof item === 'string' && boundedIdentity.test(item) ? item : undefined;
+const editInputKey = (page: Page) => page === 'settings' ? 'overlay' : 'definition';
+const isEditInput = (input: unknown, key: string): input is Record<string, unknown> => {
+  const envelope = object(input);
+  const value = envelope[key];
+  return Object.keys(envelope).length === 1 && !!value && object(value) === value;
+};
+const preservesHidden = (page: Page, request: Pending) => request.action.id === 'SAVE'
+  && (page === 'settings' || (isDefinitionPage(page) && request.lockedTarget));
+const saveInput = (page: Page, request: Pending, data: Record<string, unknown>) =>
+  preservesHidden(page, request) ? { ...data, preserveHidden: true } : data;
 const descriptions: Partial<Record<Page, string>> = {
   tasks: 'Manage reusable task definitions. Saving a task does not run it.',
   automations: 'Manage schedules for existing tasks. Saving a definition does not activate a schedule.',
@@ -65,6 +77,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   const [savedTask, setSavedTask] = useState<{ id: string; name: string }>();
   const [uncertain, setUncertain] = useState<Pending>();
   const [pending, setPending] = useState<Pending>();
+  const [loadingDraft, setLoadingDraft] = useState(false);
+  const draftRequest = useRef<AbortController>(null);
   const [formError, setFormError] = useState('');
   const [input, setInput] = useState('{}');
   const [consent, setConsent] = useState(false);
@@ -74,21 +88,23 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   const [choiceRefresh, setChoiceRefresh] = useState<string>();
   const rebaseRequest = useRef<AbortController>(null);
   const [rebasing, setRebasing] = useState(false);
+  const pickerTrigger = useRef<HTMLButtonElement>(null);
   const pickerHeading = useRef<HTMLHeadingElement>(null);
   const generation = useRef(0);
   const submitting = useRef(false);
-  const dialog = useRef<HTMLElement>(null);
+  const editorRef = useRef<HTMLElement>(null);
   const pageHeading = useRef<HTMLHeadingElement>(null);
   const actionTrigger = useRef<HTMLButtonElement>(null);
   const operational = isOperationalPage(page);
   const requestedRun = identity(diagnosticRun.trim());
+  const search = (page === 'diagnostics' ? query.trim() : query).toLowerCase();
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     const current = ++generation.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let interval = 2000;
-    setView(undefined); setPending(undefined); setError('');
+    setView(undefined); setPending(undefined); setLoadingDraft(false); setError('');
     const load = async () => {
       try {
         const value = await read(page, target, controller.signal);
@@ -104,29 +120,62 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       }
     };
     void load();
-    return () => { generation.current++; controller.abort(); clearTimeout(timer); };
+    return () => {
+      generation.current++; controller.abort(); clearTimeout(timer);
+      draftRequest.current?.abort(); draftRequest.current = null;
+    };
   }, [page, target, refresh]);
 
-  useEffect(() => { if (pending && !picker) { dialog.current?.focus(); } }, [pending?.command.requestId, picker]);
+  useEffect(() => {
+    if (!pending || picker) { return; }
+    if (pickerTrigger.current?.isConnected && !pickerTrigger.current.closest('details:not([open])')) { pickerTrigger.current.focus(); }
+    else { editorRef.current?.focus(); }
+    pickerTrigger.current = null;
+  }, [pending?.command.requestId, picker]);
   useEffect(() => () => rebaseRequest.current?.abort(), []);
   useEffect(() => { if (picker) { pickerHeading.current?.focus(); } }, [picker?.kind, picker?.savedId]);
   useEffect(() => { if (operational && initialTarget) { pageHeading.current?.focus(); } }, [initialTarget, operational]);
 
-  const select = (action: Action, row?: Row, duplicate = false) => {
-    if (!view || busy || uncertain) { return; }
+  const select = async (action: Action, row?: Row, duplicate = false) => {
+    if (!view || pending || draftRequest.current || busy || uncertain) { return; }
     setError(''); setMessage(''); setFormError(''); setConsent(false);
     const editable = action.id === 'SAVE' && isDefinitionPage(page);
-    setInput(JSON.stringify(page === 'knowledge' ? knowledgeDraft(action.id) : editable ? { definition: row && !containsRedaction(row.fields) ? row.fields : {} }
-      : action.id === 'SAVE' && page === 'settings' ? { overlay: {} } : action.id === 'RUN' ? { values: {} } : {}, null, 2));
     // The exact request remains stable on a failed/uncertain submission. Never auto-retry or mint a retry identity.
-    setPending({ action, rowId: row?.id, lockedTarget: !!row && !duplicate, original: editable && row ? row.fields : undefined, command: {
+    const request: Pending = { action, rowId: row?.id, lockedTarget: !!row && !duplicate, original: editable && row ? row.fields : undefined, command: {
       target: duplicate ? '' : row?.id ?? (page === 'knowledge' ? 'new' : ''), expectedRevision: view.revision, targetRevision: duplicate ? view.revision : row?.revision ?? view.revision,
       requestId: crypto.randomUUID(), consent: false, input: {},
-    } });
+    } };
+    if (preservesHidden(page, request) && (page === 'settings' || isDefinitionPage(page))) {
+      const controller = new AbortController();
+      draftRequest.current = controller;
+      setLoadingDraft(true);
+      try {
+        const draft = await readEditDraft(page, request.command.target, controller.signal);
+        if (controller.signal.aborted) { return; }
+        if (draft.revision !== request.command.expectedRevision || draft.targetRevision !== request.command.targetRevision) {
+          setError('The edit draft no longer matches the observed revision. Refresh before editing.'); return;
+        }
+        if (!isEditInput(draft.input, editInputKey(page)) || (page === 'tasks' && containsRedaction(draft.input))) {
+          throw new Error('Invalid edit draft');
+        }
+        setInput(JSON.stringify(draft.input, null, 2));
+        setPending(request);
+      } catch {
+        if (!controller.signal.aborted) { setError('Could not load the saved edit draft. No editor was opened. Refresh or try editing again.'); }
+      } finally {
+        if (draftRequest.current === controller) { draftRequest.current = null; setLoadingDraft(false); }
+      }
+      return;
+    }
+    // Duplicates use only the ordinary observation, never the private edit draft.
+    setInput(JSON.stringify(page === 'knowledge' ? knowledgeDraft(action.id) : editable
+      ? { definition: duplicate && row && !containsRedaction(row.fields) ? row.fields : {} }
+      : action.id === 'RUN' ? { values: {} } : {}, null, 2));
+    setPending(request);
   };
   const submit = async () => {
     if (!pending || picker || submitting.current || !consent) { return; }
-    if ([...(dialog.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select') ?? [])].some(field => !field.checkValidity())) { setFormError('Correct invalid form sections before applying.'); return; }
+    if ([...(editorRef.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select') ?? [])].some(field => !field.checkValidity())) { setFormError('Correct invalid form sections before applying.'); return; }
     if (page !== 'settings' && !boundedIdentity.test(pending.command.target)) { setFormError('A bounded target identity is required.'); return; }
     if (isDefinitionPage(page) && pending.action.id === 'SAVE' && !pending.lockedTarget && view?.rows.some(row => row.id === pending.command.target)) {
       setFormError('This identity is already listed. Edit its definition instead, or choose another identity.'); return;
@@ -134,17 +183,18 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     let data: Record<string, unknown>;
     try {
       data = objectInput(input);
-      if (containsRedaction(data)) { setFormError('Redacted values cannot be saved. Supply a complete explicit definition or overlay.'); return; }
+      if (containsRedaction(data) && !(page !== 'tasks' && preservesHidden(page, pending))) {
+        setFormError('Redacted values cannot be saved here. Supply a complete explicit definition or overlay.'); return;
+      }
     } catch { setFormError('Input must be a JSON object.'); return; }
     if (pending.action.id === 'SAVE' && (isDefinitionPage(page) || page === 'settings')) {
-      const key = page === 'settings' ? 'overlay' : 'definition';
-      const value = data[key];
-      if (Object.keys(data).length !== 1 || !value || typeof value !== 'object' || Array.isArray(value)) {
+      const key = editInputKey(page);
+      if (!isEditInput(data, key)) {
         setFormError(`Supply a complete ${key} object inside the ${key} property.`); return;
       }
     }
     setFormError('');
-    const command = { ...pending.command, consent: true, input: data };
+    const command = { ...pending.command, consent: true, input: saveInput(page, pending, data) };
     await dispatch({ ...pending, command, runInputJson: pending.action.id === 'RUN' ? input : undefined });
   };
   const dispatch = async (request: Pending) => {
@@ -176,8 +226,9 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       if (operational) { pageHeading.current?.focus(); }
     }
   };
-  const openPicker: CreateFromPicker = (kind, select) => {
+  const openPicker: CreateFromPicker = (kind, select, trigger) => {
     if (!pending || busy || submitting.current || picker || uncertain || (kind !== 'savedTask' && !configurationAccess?.capability)) { return; }
+    pickerTrigger.current = trigger;
     setConsent(false); setPickerError(''); setPicker({ kind, select });
   };
   const cancelPicker = () => { setPicker(undefined); setPickerError(''); };
@@ -238,9 +289,9 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       : <ConfigurationPickerEditor capability={configurationAccess?.capability} onAccessLost={configurationAccess!.onAccessLost}
         creation={{ kind: picker.kind, onCancel: cancelPicker, onSaved: confirmPickerSave }} />}
   </section>;
-  const disabled = busy || !!pending || !!uncertain;
-  const filteringDisabled = busy || !!pending;
-  const rows = view?.rows.filter(row => JSON.stringify(row).toLowerCase().includes(query.toLowerCase())
+  const filteringDisabled = busy || loadingDraft || !!pending;
+  const disabled = filteringDisabled || !!uncertain;
+  const rows = view?.rows.filter(row => (!search || JSON.stringify(row).toLowerCase().includes(search))
     && (page !== 'inbox' || ((!unreadOnly || row.fields.unread === true) && (!attentionOnly || inboxAttention(row.fields) === true)))) ?? [];
   const inspect = (id: string) => {
     setQuery(''); setTarget(id);
@@ -249,29 +300,41 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   };
   const actionButton = (action: Action, row?: Row) => <button key={action.id} disabled={disabled}
     className={action.id === 'SAVE' ? 'bestie-primary' : action.destructive ? 'bestie-danger' : undefined}
-    onClick={event => { actionTrigger.current = event.currentTarget; select(action, row); }}>{actionLabel(page, action, !!row)}{action.paid ? ' (paid)' : ''}</button>;
+    onClick={event => { actionTrigger.current = event.currentTarget; void select(action, row); }}>{actionLabel(page, action, !!row)}{action.paid ? ' (paid)' : ''}</button>;
   const inline = pending?.action.id === 'SAVE' && (isDefinitionPage(page) || page === 'settings');
   const heading = pending && (inline && pending.rowId && !pending.lockedTarget ? 'Duplicate with new identity' : actionLabel(page, pending.action, !!pending.rowId));
-  const editor = pending && <section hidden={!!picker} ref={dialog} tabIndex={-1}
-      className="bestie-management-editor" role={inline ? undefined : 'dialog'} aria-label={heading}>
+  const editor = pending && <section hidden={!!picker} ref={editorRef} tabIndex={-1}
+      className="bestie-management-editor" aria-label={heading}>
       {pending.rowId ? <h3>{heading}</h3> : <h2>{heading}</h2>}
       {inline && <p>{page === 'settings' ? 'Replace the partial overlay, not the inherited base or the effective settings.'
+        : preservesHidden(page, pending) ? 'Save keeps hidden fields. It does not run a task or activate a schedule.'
         : 'Save replaces the complete definition for this identity. It does not run a task or activate a schedule.'}</p>}
-      {pending.original && containsRedaction(pending.original) && <p role="note">The current definition contains redacted values. The draft starts blank; supply a complete explicit replacement.</p>}
+      {inline && page === 'tasks' && (configurationAccess?.capability
+        ? <p>Use a reference’s Create button to add a missing definition. Preview and save it separately, then explicitly rebase this task draft to select it.</p>
+        : <p>You can still select existing references or enter exact IDs. Creating an agent, project, execution policy, or data policy requires owner Configuration access.
+          Save or copy any task edits you want to keep before logging out. <ConfigurationPairingInstructions /></p>)}
+      {inline && page === 'tasks' && pending.lockedTarget ? <p role="note">The saved name, instructions, and other editable fields are prefilled. Hidden fields, including model routes, restrictions, and workspace paths, stay unchanged; edit them in trusted local configuration.</p>
+        : page !== 'tasks' && preservesHidden(page, pending) && <p role="note">Leave existing <code>{'<redacted>'}</code> values in place to keep them on save.</p>}
       {page === 'reports' && <p>{pending.action.id === 'DELETE'
         ? 'Delete this exact report, its journal-dependent content and report projection copies. This does not cancel or terminate execution, retry delivery, or change learning outcomes.'
         : 'Privacy purge removes supported controlled report copies, but remains incomplete when running-process erasure or dependent projection participants are missing. It does not prove termination or erase external copies.'}</p>}
       <p>{pending.action.paid ? 'This explicit action can use paid models and tools.' : 'This action does not request a paid model call.'}</p>
-      {pending.action.destructive && !inline && <p>Changes or deletes controlled data.</p>}
+          {pending.action.id === 'RECONCILE'
+            ? <p>Release this run’s claims only if the controller verifies the failed exit and cleanup. The run is not retried.</p>
+            : pending.action.destructive && !inline && <p>Changes or deletes controlled data.</p>}
       {actionConsequences[pending.action.id] && <p>{actionConsequences[pending.action.id]}</p>}
       {page !== 'settings' && <label>{inline && !pending.lockedTarget ? 'New identity' : 'Target identity'}<input aria-label="Target identity" disabled={busy || pending.lockedTarget} value={pending.command.target}
         onChange={event => { setConsent(false); setPending({ ...pending, command: { ...pending.command, target: event.target.value } }); }} /></label>}
       {(pending.action.input || pending.action.id === 'RUN') && <fieldset disabled={busy || !!picker}><ManagementForm page={page} action={pending.action.id} text={input} discoverChoices rowFields={view?.rows.find(row => row.id === pending.rowId)?.fields} setText={value => { setInput(value); setConsent(false); setFormError(''); }}
+        prefillCompaction={!pending.rowId && !busy && !picker}
+        protectedTask={inline && page === 'tasks' && pending.lockedTarget ? pending.original : undefined}
         choiceRefresh={choiceRefresh} createFromPicker={inline && (page === 'automations' || (page === 'tasks' && configurationAccess?.capability)) ? openPicker : undefined} /></fieldset>}
       <details><summary>Request and revision details</summary><p>Revision {pending.command.expectedRevision}; target revision {pending.command.targetRevision}; request {pending.command.requestId}</p></details>
       {(pending.action.input || pending.action.id === 'RUN') && <details><summary>{inline ? 'Review replacement and exact input' : 'Review exact input'}</summary>
         {pending.original && <><h4>Before (observed definition)</h4><pre>{JSON.stringify(pending.original, null, 2)}</pre></>}
-        <h4>After (exact proposed input)</h4><pre>{input}</pre></details>}
+        <h4>After (exact proposed input)</h4><pre>{preservesHidden(page, pending) ? (() => {
+          try { return JSON.stringify(saveInput(page, pending, objectInput(input)), null, 2); } catch { return input; }
+        })() : input}</pre></details>}
       {formError && <p role="alert">{formError}</p>}
       <label><input type="checkbox" checked={consent} disabled={busy} onChange={event => setConsent(event.target.checked)} />I authorize this exact action and its displayed cost/data consequences.</label>
       <div className="bestie-actions">
@@ -281,11 +344,11 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     </section>;
 
   useEffect(() => {
-    if (operational && !pending && !busy && actionTrigger.current) {
+    if (!pending && !busy && !loadingDraft && actionTrigger.current) {
       actionTrigger.current.focus();
       actionTrigger.current = null;
     }
-  }, [operational, pending, busy]);
+  }, [pending, busy, loadingDraft]);
 
   if (taskCreation) {
     const createAction = view?.status === 'available' && view.actions.find(action => action.id === 'SAVE' && action.input && !action.paid);
@@ -315,6 +378,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       <button disabled={filteringDisabled} onClick={() => inspect('')}>{page === 'diagnostics' ? 'Clear run selection' : 'Back to complete bounded list'}</button>
     </div>}
     {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
+    {loadingDraft && <p role="status">Loading saved edit draft...</p>}
     {savedTask && <section className="bestie-card" aria-label="Saved task">
       <p>Saved task definition: <strong>{savedTask.name}</strong> ({savedTask.id}). This did not run the task.</p>
       <button disabled={filteringDisabled} onClick={() => inspect(savedTask.id)}>Open saved task</button>
@@ -327,27 +391,34 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     {view && <div className="bestie-management-status"><p role="status">{view.status}: {view.message}</p><small>Revision: {view.revision}</small></div>}
     {page === 'tasks' && target && view && !view.rows.some(row => row.id === target) &&
       <p role="status">Task {target} is not in this authenticated observation. Check the connected owner and profile, or refresh.</p>}
-    {pending && !pending.rowId && editor}
-    {pickerEditor}
+    {pending && !pending.rowId && <>{editor}{pickerEditor}</>}
     <div className="bestie-management-filters">
-      {view && page !== 'settings' && page !== 'activity' && (page !== 'diagnostics' || target) && <label>Search this bounded projection<input aria-label="Search this bounded projection" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>}
+      {view && page !== 'settings' && page !== 'activity' && page !== 'diagnostics' && <label>Search this bounded projection<input aria-label="Search this bounded projection" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>}
       {page === 'inbox' && <fieldset disabled={filteringDisabled}><legend>Filter this bounded inbox projection</legend>
         <label><input type="checkbox" checked={unreadOnly} onChange={event => setUnreadOnly(event.target.checked)} />Unread only</label>
         <label><input type="checkbox" checked={attentionOnly} onChange={event => setAttentionOnly(event.target.checked)} />Needs attention only</label>
         <p>Filters select observed true values only. Unknown markers remain unknown; acknowledgment does not resolve attention.</p>
       </fieldset>}
       {page === 'custom-tools' && <label>Execution policy identity<input aria-label="Execution policy identity" disabled={filteringDisabled} value={target} onChange={event => inspect(event.target.value)} /></label>}
-      {page === 'diagnostics' && <form className="bestie-diagnostic-lookup" onSubmit={event => {
-        event.preventDefault();
-        if (!filteringDisabled && requestedRun && requestedRun !== target) { inspect(requestedRun); }
-      }}>
-        <label>Run identity<input disabled={filteringDisabled} value={diagnosticRun} onChange={event => setDiagnosticRun(event.target.value)} /></label>
-        <button className="bestie-primary" disabled={filteringDisabled || !requestedRun || target === requestedRun}>Load diagnostics</button>
-        {diagnosticRun.trim() && !requestedRun && <small className="bestie-muted">Enter an identity of up to 128 characters using letters, digits, hyphens or underscores, starting with a letter or digit.</small>}
-      </form>}
+      {page === 'diagnostics' && <>
+        <p id="bestie-diagnostic-run-help">Enter an exact run ID, or browse recorded runs and choose “Inspect run diagnostics”.</p>
+        <form className="bestie-diagnostic-lookup" onSubmit={event => {
+          event.preventDefault();
+          if (!filteringDisabled && requestedRun && requestedRun !== target) { inspect(requestedRun); }
+        }}>
+          <label>Run ID<input aria-describedby="bestie-diagnostic-run-help" disabled={filteringDisabled} value={diagnosticRun} onChange={event => setDiagnosticRun(event.target.value)} /></label>
+          <button type="submit" className="bestie-primary" disabled={filteringDisabled || !requestedRun || target === requestedRun}>Load diagnostics</button>
+          <button type="button" disabled={filteringDisabled} onClick={() => navigate('runs')}>Browse runs</button>
+        </form>
+        {diagnosticRun.trim() && !requestedRun && <p className="bestie-muted">Enter an ID of up to 128 characters using letters, digits, hyphens or underscores, starting with a letter or digit.</p>}
+        {target && !!view?.rows.length && <>
+          <label>Filter loaded events (optional)<input aria-describedby="bestie-diagnostic-filter-help" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>
+          <p id="bestie-diagnostic-filter-help" className="bestie-muted">Try a reason code, phase, or outcome. Leave blank to show all loaded events for this run.</p>
+        </>}
+      </>}
     </div>
     {view && <>
-      {rows.length === 0 && (view.rows.length > 0 ? <p>No matches in this projection.</p> : (view.status === 'available' || (page === 'runs' && ['observed', 'last-recorded'].includes(view.status))) && <p>{page === 'diagnostics' ? target ? 'No sanitized events in this projection for the selected run.' : 'Enter a run identity to see diagnostics.' : target ? 'No matching record in this projection.' : 'No items in this projection.'}</p>)}
+      {rows.length === 0 && (view.rows.length > 0 ? <p>{page === 'diagnostics' ? 'No loaded events match. Clear the filter to show all loaded events for this run.' : 'No matches in this projection.'}</p> : (view.status === 'available' || (page === 'runs' && ['observed', 'last-recorded'].includes(view.status))) && (page !== 'diagnostics' || target) && <p>{page === 'diagnostics' ? 'No sanitized events in this projection for the selected run.' : target ? 'No matching record in this projection.' : 'No items in this projection.'}</p>)}
       {(page === 'tasks' || page === 'automations' || page === 'runs' || page === 'inbox') && <button disabled={disabled} onClick={() => navigate('reports')}>Browse task / run reports</button>}
       {operational && page !== 'activity' && rows.length > 0 && <p className="bestie-muted">Showing {rows.length} of {view.rows.length} {page === 'diagnostics' ? 'events' : 'records'} in this projection.</p>}
       {page === 'reports' && !target ? <ReportGroups rows={rows} disabled={disabled} navigate={navigate} renderReport={row => renderRow(row, true)} />
@@ -363,12 +434,14 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         const Title = grouped ? 'h5' : 'h2';
         const runId = identity(row.fields.runId ?? object(row.fields.content).runId ?? object(row.fields.context).runId);
         const taskId = identity(row.fields.taskId ?? object(row.fields.context).taskId);
+        const name = row.fields.name;
+        const taskTitle = typeof name === 'string' && name.trim() && !containsRedaction(name.trim()) ? name : row.id;
         return <article key={row.id}>
-          <Title>{page === 'tasks' && typeof row.fields.name === 'string' && row.fields.name ? row.fields.name : row.title}</Title>
+          <Title>{page === 'tasks' ? taskTitle : row.title}</Title>
           <p className="bestie-muted">{row.id} <small> / revision {row.revision}</small></p>
-          <RowSummary page={page} row={row} />
+          <RowSummary page={page} row={row} detail={!!target} />
           {page === 'activity' && <ActivitySummary fields={row.fields} navigate={navigate} />}
-          {page === 'reports' && <ReportNavigation row={row} />}
+{page === 'reports' && <ReportNavigation row={row} preview={!grouped && !!target} />}
           <div className="bestie-actions">
             {grouped && <button disabled={disabled} onClick={() => inspect(row.id)}>Inspect report {row.title}</button>}
             {!target && (isDefinitionPage(page) || page === 'knowledge') && <button disabled={disabled} onClick={() => inspect(row.id)}>{page === 'knowledge' ? 'Inspect knowledge details' : `Inspect ${page === 'tasks' ? 'task' : 'automation'}`}</button>}
@@ -382,10 +455,10 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
             {row.actions.filter(action => action !== save && !secondary.includes(action)).map(action => actionButton(action, row))}
           </div>
           {(secondary.length > 0 || canDuplicate) && <details><summary>More definition actions</summary><div className="bestie-actions">
-            {canDuplicate && <button disabled={disabled} onClick={() => select(save, row, true)}>Duplicate with new identity</button>}
+            {canDuplicate && <button disabled={disabled} onClick={event => { actionTrigger.current = event.currentTarget; void select(save, row, true); }}>Duplicate with new identity</button>}
             {secondary.map(action => actionButton(action, row))}
           </div></details>}
-          {pending?.rowId === row.id && editor}
+          {pending?.rowId === row.id && <>{editor}{pickerEditor}</>}
           {page === 'settings' && <><p>Effective settings, origins and constraints are read-only observations, not an editable overlay.</p>
             {(['effective', 'origins', 'constraints'] as const).map(key => Object.hasOwn(row.fields, key) && <details key={key}>
               <summary>{key === 'effective' ? 'Effective settings (redacted)' : key === 'origins' ? 'Setting origins' : 'Setting constraints'}</summary><pre>{JSON.stringify(row.fields[key], null, 2)}</pre>
@@ -426,6 +499,7 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
   const schedules = object(budgets.schedules);
   const cadence = object(schedules.learningCadence);
   const pending = Array.isArray(schedules.records) ? schedules.records.map(object) : [];
+  const unavailable = (section: Record<string, unknown>) => !section.status || ['unknown', 'unavailable'].includes(String(section.status));
   const budgetRows = [
     ['Learning requests', learning.requests], ['Learning tokens', learning.tokens], ['Learning money (USD micros)', learning.micros],
     ['Task requests', tasks.requests], ['Task input tokens', tasks.inputTokens], ['Task output tokens', tasks.outputTokens],
@@ -435,6 +509,7 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
   const retention = object(fields.retention);
   const storage = Array.isArray(fields.storage) ? fields.storage.map(object) : [];
   const records = Array.isArray(fields.runRecords) ? fields.runRecords.map(object) : [];
+  const limitRecords = records.filter(record => limitMessage(record)).slice(0, 10);
   const groups = new Map<string, Record<string, unknown>[]>();
   for (const record of records) {
     const status = typeof record.status === 'string' ? record.status : 'unknown';
@@ -442,6 +517,16 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
   }
   const value = (item: unknown) => item === undefined || item === null ? 'unknown' : String(item);
   return <section aria-label="Activity overview">
+    <BudgetDenialHistory denials={fields.budgetDenials} activity={{ status: fields.budgetDenialsStatus, navigate }} />
+    <section className="bestie-activity-section" aria-label="Recent run limits"><h3>Recent run limits</h3>
+      <p>Run dispositions are separate from timestamped budget denial history.</p>
+      {limitRecords.length ? <ul>{limitRecords.map(record => {
+        const runId = identity(record.runId);
+        return <li key={value(record.runId)}><strong>{value(record.taskId)}</strong>: {limitMessage(record)}
+          {runId && <> <button onClick={() => navigate('runs', runId)}>Inspect limit for {runId}</button></>}</li>;
+      })}</ul> : <p>{['observed', 'last-recorded', 'available'].includes(String(fields.runRecordsStatus))
+        ? 'No limit dispositions in the loaded run records.' : 'Recent run records are unavailable.'}</p>}
+    </section>
     <p>Captured: {value(fields.sampledAt)}; committed revision: {value(fields.committedRevision)}.</p>
     <p>Work: {value(work?.status)}; last observation: {value(work?.sampledAt)}. Observations do not establish controller liveness or termination.</p>
     <dl className="bestie-activity-totals">{['active', 'queued', 'waiting', 'blocked', 'uncertain'].map(key => <div key={key}><dt>{key}</dt><dd>{value(work[key])}</dd></div>)}</dl>
@@ -464,24 +549,25 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
           ['Reclaimable bytes', item.reclaimableBytes], ['Protected bytes', item.protectedBytes],
         ]} /></td></tr>)}</tbody></table>}
     </section>
-    <section className="bestie-activity-section" aria-label="Budget and schedule observations"><h3>Budgets and schedules</h3>
+    <details className="bestie-activity-section" aria-label="Budget and schedule observations"><summary>Budgets and schedules</summary>
       <p>Quality: {value(budgets.status)}; captured: {value(budgets.sampledAt)}; committed revision: {value(budgets.revision)}; configuration revision: {value(budgets.configurationRevision)} ({value(budgets.configurationStatus)}). Committed metadata is not spending permission or a runtime acknowledgement.</p>
       <p>Worker slots: configured maximum {value(budgets.configuredMaxWorkerSlots)} ({value(budgets.workerLimitStatus)}); active {value(schedules.activeWorkerSlots)} ({value(schedules.activeStatus)}). Waiting does not occupy an active slot; this is not process-liveness evidence.</p>
-      <p>Learning: {value(learning.status)}; as of {value(learning.asOf)}; day {value(learning.day)} ({value(learning.timezone)}); tokens {value(learning.tokenQualification)}; eligibility {value(learning.eligibility)}; monetary overrun {value(learning.monetaryOverrun)}.</p>
-      <p>Tasks: {value(tasks.status)}; as of {value(tasks.asOf)}; day {value(tasks.day)} ({value(tasks.timezone)}); clock rollback {value(tasks.clockRollback)}. {value(tasks.moneyQualification)}.</p>
-      <details><summary>Daily budget accounting</summary>
+      <p>{unavailable(learning) ? `Learning accounting unavailable. ${learning.reasons ?? ''}` : <>Learning: {value(learning.status)}; as of {value(learning.asOf)}; day {value(learning.day)} ({value(learning.timezone)}); tokens {value(learning.tokenQualification)}; eligibility {value(learning.eligibility)}; monetary overrun {value(learning.monetaryOverrun)}.</>}</p>
+      <p>{unavailable(tasks) ? `Task accounting unavailable. ${tasks.reasons ?? ''}` : <>Tasks: {value(tasks.status)}; as of {value(tasks.asOf)}; day {value(tasks.day)} ({value(tasks.timezone)}); clock rollback {value(tasks.clockRollback)}. {value(tasks.moneyQualification)}.</>}</p>
+      {(!unavailable(learning) || !unavailable(tasks)) && <details><summary>Daily budget accounting</summary>
         <table className="bestie-operation-table"><caption>Daily home accounting including unresolved prior-day reservations</caption><thead><tr><th scope="col">Budget</th><th scope="col">Recorded accounting</th></tr></thead>
-          <tbody>{budgetRows.map(([name, item]) => { const metric = object(item); return <tr key={name}><th scope="row">{name}</th><td><Facts entries={[
+          <tbody>{budgetRows.filter(([, item]) => item != null).map(([name, item]) => { const metric = object(item); return <tr key={name}><th scope="row">{name}</th><td><Facts entries={[
             ['Consumed', metric.consumed], ['Reserved', metric.reserved], ['Uncertain (included in reserved)', metric.uncertain],
             ['Ceiling', metric.ceiling], ['Remaining (not permission)', metric.remaining], ['Quality / reasons', `${value(metric.status)}; ${value(metric.reasons)}`],
           ]} /></td></tr>; })}</tbody></table>
-      </details>
-      <details><summary>Logical-run budget bounds</summary><ul>{(Array.isArray(tasks.runs) ? tasks.runs.map(object) : []).map(run => <li key={value(run.runId)}>
+      </details>}
+      {Array.isArray(tasks.runs) && tasks.runs.length > 0 && <details><summary>Logical-run budget bounds</summary><ul>{tasks.runs.map(object).map(run => <li key={value(run.runId)}>
         <p>Run {value(run.runId)}: {value(run.status)}; as of {value(run.asOf)}; expires {value(run.expiresAt)}; expired {value(run.expired)}. Invocations {value(run.invocations)} / {value(run.maxInvocations)}, remaining {value(run.remainingInvocations)}; requests {value(run.requests)} / {value(run.maxRequests)}, remaining {value(run.remainingRequests)}; tool calls {value(run.toolCalls)} / {value(run.maxToolCalls)}, remaining {value(run.remainingToolCalls)}.</p>
         <ul>{['inputTokens', 'outputTokens', 'moneyEnvelopeMicros'].map(key => { const metric = object(run[key]); return <li key={key}>{key}: consumed {value(metric.consumed)}; reserved {value(metric.reserved)}; uncertain (included) {value(metric.uncertain)}; ceiling {value(metric.ceiling)}; remaining {value(metric.remaining)}; {value(metric.status)} {value(metric.reasons)}</li>; })}</ul>
         <p>Currency {value(run.currency)}; pinned price valid until {value(run.priceValidUntil)}. Recorded bounds are not dispatch permission or a current route qualification.</p>
-      </li>)}</ul></details>
-      <p>Learning assessment receipts: {value(assessmentReceipts.status)}; receipts {value(assessmentReceipts.recordedReceipts)}; last assessed {value(assessmentReceipts.asOf)}; revision {value(assessmentReceipts.revision)}; backlog {value(assessmentReceipts.backlog)}; freshness {value(assessmentReceipts.freshness)}; capacity blocked {value(assessmentReceipts.capacityBlocked)}. {value(assessmentReceipts.reasons)}</p>
+      </li>)}</ul></details>}
+      {!unavailable(learning) && <>
+      {unavailable(assessmentReceipts) ? <p>Learning assessment receipts unavailable.</p> : <p>Learning assessment receipts: {value(assessmentReceipts.status)}; receipts {value(assessmentReceipts.recordedReceipts)}; last assessed {value(assessmentReceipts.asOf)}; revision {value(assessmentReceipts.revision)}; backlog {value(assessmentReceipts.backlog)}; freshness {value(assessmentReceipts.freshness)}; capacity blocked {value(assessmentReceipts.capacityBlocked)}. {value(assessmentReceipts.reasons)}</p>}
       <details aria-label="Last-recorded learning selection and progress"><summary>Learning selection and progress</summary>
         <p>Learning assessment: {value(assessment.status)}; phase {value(assessment.phase)}; as of {value(assessment.asOf)}; stale after {value(assessment.staleAfter)}; freshness {value(assessment.freshness)}; time fresh {value(assessment.timeFresh)}; revision fresh {value(assessment.revisionFresh)}.</p>
         <p>Observation revision {value(assessment.revision)}; sampled revision {value(assessment.sampledRevision)}; recorded revision {value(assessment.recordedRevision)}; authorization revision {value(assessment.authorizationRevision)}.</p>
@@ -512,30 +598,33 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
         <button onClick={() => navigate('knowledge')}>Open Knowledge for explicit remember</button>
       </details>
       <p>{value(learning.reasons)} Capacity reasons: {value(learning.capacityReasons)} ({value(learning.capacityStatus)})</p>
+      </>}
+      {unavailable(schedules) ? <p>{`Schedule observations unavailable. ${schedules.reasons ?? ''}`}</p> : <>
       <p>Schedules: {value(schedules.status)}; revision {value(schedules.revision)}; as of {value(schedules.asOf)}; captured {value(schedules.sampledAt)}. {value(schedules.reasons)}</p>
       <p>Next task forecast: {value(schedules.nextTaskOccurrence)}; status {value(schedules.nextTaskStatus)}; reasons {value(schedules.nextTaskReasons)}.</p>
       <p>Next learning forecast: {value(schedules.nextLearningOccurrence)}; status {value(schedules.nextLearningStatus)}; reasons {value(schedules.nextLearningReasons)}. Forecasts are not dispatch permission; pending occurrences are separate.</p>
       <p>Learning cadence: {value(cadence.status)}; as of {value(cadence.asOf)}; next eligible {value(cadence.nextEligible)}. Cadence eligibility is not a committed scheduled occurrence.</p>
       <ul aria-label="Pending schedule records and separate forecasts">{pending.map((record, index) => <li key={`${value(record.id)}-${index}`}>{value(record.kind)} {value(record.id)}: pending {value(record.pendingOccurrence)} at {value(record.pendingInstant)}; evaluated through {value(record.asOf)}; revision {value(record.revision)}; coalesced {value(record.coalesced)}; record status {value(record.status)}. Separate next forecast: {value(record.nextOccurrence)}; status {value(record.nextOccurrenceStatus)}; reasons {value(record.nextOccurrenceReasons)}.</li>)}</ul>
-      <p>Unknown is not zero or available capacity. Unresolved usage remains reserved across days; monetary envelopes are not remote charge receipts. {value(tasks.reasons)}</p>
-    </section>
+      </>}
+      <p>Unknown is not zero or available capacity. Unresolved usage remains reserved across days; monetary envelopes are not remote charge receipts.</p>
+    </details>
   </section>;
 }
 
-function Facts({ entries }: { entries: [string, unknown][] }) {
-  return <dl className="bestie-operation-facts">{entries.map(([label, item]) => <div key={label}>
-    <dt>{label}</dt><dd>{typeof item === 'boolean' || typeof item === 'number' || (typeof item === 'string' && item) ? String(item) : 'unknown'}</dd>
+function Facts({ entries }: { entries: [string, unknown, 'timestamp'?][] }) {
+  return <dl className="bestie-operation-facts">{entries.map(([label, item, kind]) => <div key={label}>
+    <dt>{label}</dt><dd>{kind === 'timestamp' ? <LocalTimestamp value={item} fallback="unknown" />
+      : typeof item === 'boolean' || typeof item === 'number' || (typeof item === 'string' && item) ? String(item) : 'unknown'}</dd>
   </div>)}</dl>;
 }
 
-function recordedTime(time: unknown): string | undefined {
-  if (typeof time !== 'number' || !Number.isFinite(time)) { return typeof time === 'string' ? time : undefined; }
-  const date = new Date(time);
-  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-}
-
-function ReportNavigation({ row }: { row: Row }) {
+function ReportNavigation({ row, preview }: { row: Row; preview: boolean }) {
   const [now, setNow] = useState(Date.now);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const previewDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (previewOpen) { previewDialog.current?.showModal(); }
+  }, [previewOpen]);
   const expiresAt = typeof row.fields.expiresAt === 'number' && Number.isFinite(row.fields.expiresAt) ? row.fields.expiresAt : undefined;
   useEffect(() => {
     if (expiresAt === undefined || expiresAt <= Date.now()) { return; }
@@ -549,42 +638,156 @@ function ReportNavigation({ row }: { row: Row }) {
     && location.servingStatus === 'ready' && candidate && new URL(candidate).pathname === `/reports/${row.id}` ? candidate : undefined;
   return <>
     <Facts entries={[
-      ['Publication', expired ? 'expired' : row.fields.status], ['Published at (UTC)', recordedTime(row.fields.publishedAt)],
-      ['Expires at (UTC)', recordedTime(expiresAt)], ['Viewer', location.servingStatus], ['Privacy purge', row.fields.privacyPurgeStatus],
+      ['Publication', expired ? 'expired' : row.fields.status], ['Published at', row.fields.publishedAt, 'timestamp'],
+      ['Expires at', expiresAt, 'timestamp'], ['Viewer', location.servingStatus], ['Privacy purge', row.fields.privacyPurgeStatus],
     ]} />
     <p>Unverified task output. {href
       ? <a href={href} target="_blank" rel="noopener noreferrer">Open separately paired report viewer</a>
       : 'No ready serving URL. Start and pair the separate report viewer explicitly; this page never starts a listener.'}</p>
+    {preview && !expired && row.fields.status === 'published' && <>
+      <button type="button" onClick={() => setPreviewOpen(true)}>Preview report</button>
+      {previewOpen && <dialog ref={previewDialog} className="bestie-report-dialog" aria-label="Report preview"
+        onCancel={() => setPreviewOpen(false)}>
+        <ManagementReportPreview id={row.id} close={() => setPreviewOpen(false)} />
+      </dialog>}
+    </>}
   </>;
 }
 
-function RowSummary({ page, row }: { page: Page; row: Row }) {
+function FailureCause({ fields }: { fields: Record<string, unknown> }) {
+  const cause = object(fields.failureCause);
+  if (typeof cause.code !== 'string' || typeof cause.detail !== 'string') { return null; }
+  const excerpt = fields.failureExcerpt;
+  return <section aria-label="Failure cause" className="bestie-diagnostic-detail">
+    <p><strong>Failure cause:</strong> {cause.detail}</p>
+    <Facts entries={[[ 'Failure code', cause.code ], [ 'Failure phase', cause.phase ]]} />
+    {cause.code === 'TURN_INTERNAL' && Array.isArray(excerpt) && excerpt.length > 0 && excerpt.every(line => typeof line === 'string') &&
+      <pre aria-label="Exception excerpt" className="whitespace-pre-wrap break-words">{excerpt.join('\n')}</pre>}
+  </section>;
+}
+
+const budgetLimitMessages = new Map([
+  ['daily-money-limit', 'Blocked by the daily monetary limit.'],
+  ['run-money-limit', 'Blocked by the run’s monetary limit.'],
+  ['daily-request-limit', 'Blocked by the daily provider request limit.'],
+  ['run-request-limit', 'Blocked by the run’s provider request limit.'],
+  ['daily-input-token-limit', 'Blocked by the daily input token limit.'],
+  ['daily-output-token-limit', 'Blocked by the daily output token limit.'],
+  ['run-input-token-limit', 'Blocked by the run’s input token limit.'],
+  ['run-output-token-limit', 'Blocked by the run’s output token limit.'],
+  ['run-tool-call-limit', 'Blocked by the run’s tool call limit.'],
+  ['run-invocation-limit', 'No invocation slots remain for this run.'],
+  ['invocation-limit-exhausted', 'No invocation slots remain for this run.'],
+  ['request-limit-exhausted', 'No provider request slots remain for this run.'],
+  ['token-limit-exhausted', 'The run reached its cumulative input or output token limit.'],
+  ['observed-token-target-reached', 'Recorded usage reached the run’s cumulative input or output token target.'],
+  ['continuation-disabled', 'Continuation was disabled for this run.'],
+  ['continuation-budget-unavailable', 'The controller had no usable invocation budget for a continuation.'],
+  ['run-lifetime-expired', 'The run reached its admitted lifetime deadline.'],
+  ['next-evaluation-after-lifetime', 'The requested next evaluation is at or after the run’s lifetime deadline.'],
+  ['minimum-delay-after-lifetime', 'The minimum continuation delay leaves no time before the run’s lifetime deadline.'],
+]);
+
+function BudgetDenialHistory({ denials, activity }: {
+  denials: unknown;
+  activity?: { status: unknown; navigate: (page: Page, target?: string) => void };
+}) {
+  const rows = Array.isArray(denials) && (!activity || activity.status === 'last-recorded') ? denials.map(object) : undefined;
+  return <section className="bestie-activity-section" aria-label="Budget denial history">
+    <h3>Budget denial history</h3>
+    {!rows ? <p>Budget denial history is unavailable.</p> : rows.length === 0 ? <p>No recorded budget denials.</p> :
+      <ul>{rows.map((denial, index) => {
+        const runId = identity(denial.runId);
+        const taskId = activity && typeof denial.taskId === 'string' && denial.taskId;
+        const limit = typeof denial.limit === 'string' ? denial.limit : '';
+        const currency = typeof denial.currency === 'string' ? denial.currency : '';
+        const unit = currency || limit.split('-').includes('money') ? `${currency ? `${currency} ` : ''}micros` : '';
+        const amount = (item: unknown) => typeof item === 'number' && Number.isFinite(item) ? unit ? `${item} ${unit}` : item : undefined;
+        const message = (typeof denial.detail === 'string' && denial.detail.trim() && denial.detail)
+          || budgetLimitMessages.get(limit) || 'The controller recorded a budget denial.';
+        return <li key={`${runId}-${String(denial.observedAt)}-${limit}-${index}`}>
+          <p>{message}</p>
+          <Facts entries={[
+            ['Run', denial.runId], ...(taskId ? [['Task', taskId] as [string, unknown]] : []),
+            ['Observed at', denial.observedAt, 'timestamp'], ['Limit', limit],
+            ['Used', amount(denial.used)], ['Cap', amount(denial.cap)], ['Requested', amount(denial.requested)],
+          ]} />
+          {activity && runId && <button onClick={() => activity.navigate('runs', runId)}>Inspect denial for {runId}</button>}
+        </li>;
+      })}</ul>}
+  </section>;
+}
+
+function limitMessage(fields: Record<string, unknown>): string | undefined {
+  if (fields.reason === 'budget-exhausted') return 'Budget limit reached; the exact controller cause was not recorded.';
+  const denial = object(fields.budgetDenial);
+  if (typeof denial.detail === 'string') {
+    return typeof denial.used === 'number' && typeof denial.cap === 'number'
+      ? `${denial.detail} ${denial.used} / ${denial.cap} invocations used.` : denial.detail;
+  }
+  return undefined;
+}
+
+function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boolean }) {
   const fields = row.fields;
   if (page === 'inbox') {
     const content = object(fields.content);
     return <>
       <p className="bestie-operation-markers">Unread: {typeof fields.unread === 'boolean' ? String(fields.unread) : 'unknown'}; attention: {String(inboxAttention(fields) ?? 'unknown')}.</p>
       <Facts entries={[
-        ['Recorded outcome', content.outcome], ['Run', content.runId], ['Expires at (UTC)', recordedTime(fields.expiresAt)],
+        ['Recorded outcome', content.outcome], ['Run', content.runId], ['Expires at', fields.expiresAt, 'timestamp'],
         ...([['Delivery', fields.deliveryStatus], ['Learning', fields.learningStatus], ['Report', fields.reportStatus]] as [string, unknown][])
           .filter(([, item]) => item !== undefined),
       ]} />
+      <FailureCause fields={fields} />
     </>;
   }
   if (page === 'runs') {
-    return <Facts entries={[
-      ['Recorded state', fields.status], ['Reason', fields.reason], ['Generation', fields.generation], ['Invocation', fields.invocation],
-      ['Claims held', fields.claimsHeld], ['Cancellation requested', fields.cancelRequested],
-      ['Next eligible', recordedTime(fields.nextEligible)], ['Invocation deadline', recordedTime(fields.invocationDeadline)],
-    ]} />;
+    const hasFailure = typeof object(fields.failureCause).code === 'string';
+    const outcome = object(fields.workerOutcome);
+    const limitCode = object(fields.budgetDenial).code;
+    return <>
+      {detail && <section aria-label="Report publication">
+        <h3>Report publication</h3>
+        {fields.reportPublicationStatus === 'publication-recorded'
+          ? <p>A publication receipt was recorded for this attempt. That does not establish current availability or delivery; check Reports for the retained copy.</p>
+          : <p>No publication receipt is available for this attempt. This does not establish whether the publisher rejected the report.</p>}
+      </section>}
+      {detail && typeof outcome.status === 'string' && <section aria-label="Worker-reported outcome">
+        <h3>Worker-reported outcome: {outcome.status}</h3>
+        {typeof outcome.summary === 'string' && outcome.summary && <p>{outcome.summary}</p>}
+        {typeof outcome.reason === 'string' && outcome.reason && <p><strong>Worker’s explanation: </strong>{outcome.reason}</p>}
+        <p>This is the worker’s account, not a confirmed publisher rejection.</p>
+      </section>}
+      {detail && Array.isArray(fields.budgetDenials) && <BudgetDenialHistory denials={fields.budgetDenials} />}
+      {detail && <h3>Controller disposition</h3>}
+      {limitMessage(fields) && <p><strong>{limitMessage(fields)}</strong></p>}
+      {detail && outcome.status !== 'BLOCKED' && ['continuation-disabled', 'invocation-limit-exhausted'].includes(String(limitCode)) &&
+        <p>Review the task’s continuation settings if it was intended to span multiple invocations.</p>}
+      {detail && outcome.status !== 'BLOCKED' && ['request-limit-exhausted', 'token-limit-exhausted', 'observed-token-target-reached'].includes(String(limitCode)) &&
+        <p>Review the task’s run budget against its expected request and token usage.</p>}
+      <Facts entries={[
+        ['Admitted at', fields.admittedAt, 'timestamp'], ['Expires at', fields.expiresAt, 'timestamp'],
+        ['Recorded state', fields.status], ['Run disposition reason', fields.reason], ['Generation', fields.generation], ['Invocation', fields.invocation],
+        ['Claims held', fields.claimsHeld], ['Cancellation requested', fields.cancelRequested],
+        ['Next eligible', fields.nextEligible, 'timestamp'],
+      ]} />
+      <FailureCause fields={fields} />
+      {fields.reason === 'invalid-completion' && !hasFailure && <p>Bestie recorded a completion failure but did not retain the exact cause for this run.</p>}
+      {fields.reason === 'worker-failed' && <p>The worker ended without an accepted completion. Open run diagnostics for any retained events.</p>}
+      {fields.reason === 'expired' && <p>The run or its requested continuation exceeded the admitted execution window.</p>}
+      {fields.status === 'failed' && !hasFailure && !fields.reason && <p>No controller-classified cause was retained. Check the Inbox and run diagnostics for the recorded outcome and events.</p>}
+{fields.reason === 'effects-unconfirmed' && <p>External effects could not be confirmed. Do not retry this run or submit a replacement while its claims are held. Open run diagnostics for retained errors and use the recovery workflow to review the hold.</p>}
+    </>;
   }
   if (page === 'diagnostics') {
     return <>
       <Facts entries={[
         ['Phase', fields.phase], ['Outcome', fields.outcome], ['Policy rule', fields.policyRule],
-        ['Recorded at (UTC)', recordedTime(fields.createdAt)], ['Definition revision', fields.definitionRevision],
+        ['Recorded at', fields.createdAt, 'timestamp'], ['Definition revision', fields.definitionRevision],
       ]} />
       {typeof fields.detail === 'string' && fields.detail && <p className="bestie-diagnostic-detail">{fields.detail}</p>}
+      <FailureCause fields={fields} />
     </>;
   }
   const trigger = fields.trigger as { type?: unknown } | undefined;

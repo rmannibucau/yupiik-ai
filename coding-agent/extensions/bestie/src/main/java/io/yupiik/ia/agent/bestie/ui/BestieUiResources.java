@@ -29,6 +29,7 @@ public final class BestieUiResources implements ReportHttpService.Viewer {
     private static final Pattern STYLES = Pattern.compile("<style\\b[^>]*>(.*?)</style>", Pattern.DOTALL);
     private final ClassLoader loader;
     private final String viewer;
+    private final String accountApp;
     private final String viewerPolicy;
     private final String management;
     private final String managementPolicy;
@@ -36,10 +37,14 @@ public final class BestieUiResources implements ReportHttpService.Viewer {
     /** Fails visibly if the separate Bestie build has not been packaged. Never falls back to ordinary YCA. */
     public BestieUiResources(final ClassLoader loader) {
         this.loader = loader;
-        viewer = text("viewer.html");
         management = text("index.html");
+        viewer = shell("paired");
+        accountApp = shell("session");
         viewerPolicy = "default-src 'none'; script-src " + hashes(SCRIPTS, viewer)
                 + "; style-src " + hashes(STYLES, viewer)
+                // srcdoc inherits this policy as well as the report's own policy. Allow sanitized
+                // style attributes without granting inline stylesheet blocks in the viewer shell.
+                + "; style-src-attr 'unsafe-inline'; img-src data:"
                 + "; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors"
                 + " 'none'; object-src 'none'";
         managementPolicy = "default-src 'self'; script-src 'self' " + hashes(SCRIPTS, management)
@@ -63,6 +68,27 @@ public final class BestieUiResources implements ReportHttpService.Viewer {
     }
 
     private Response serve(final Request request) {
+        return serve(request, management);
+    }
+
+    @Override
+    public String basicShell() {
+        return shell("basic");
+    }
+
+    public String appPolicy() {
+        return managementPolicy;
+    }
+
+    public Response serveApp(final Request request) {
+        return serve(request, accountApp);
+    }
+
+    private String shell(final String mode) {
+        return management.replaceFirst("(?i)<html(?=[\\s>])", "<html data-bestie-report-auth=\"" + mode + "\"");
+    }
+
+    private Response serve(final Request request, final String shell) {
         if (!List.of("GET", "HEAD").contains(request.method())) {
             return response(405, "text/plain", "method-not-allowed");
         }
@@ -71,10 +97,11 @@ public final class BestieUiResources implements ReportHttpService.Viewer {
         if (List.of("/", "/index.html", "/chat", "/chat/", "/code-graph", "/memory", "/mcp", "/tools")
                         .contains(path)
                 || path.startsWith("/session/")
+                || path.matches("/reports/[A-Za-z0-9_-]+")
                 || managementRoute(path, "configuration")
                 || BestieManagement.PAGES.stream()
                         .anyMatch(page -> path.equals("/" + page) || managementRoute(path, page))) {
-            return response(200, "text/html; charset=utf-8", request.method().equals("HEAD") ? "" : management);
+            return response(200, "text/html; charset=utf-8", request.method().equals("HEAD") ? "" : shell);
         }
 
         if (path.equals("/bestie.svg") || (ASSET.matcher(path).matches() && !path.contains(".."))) {

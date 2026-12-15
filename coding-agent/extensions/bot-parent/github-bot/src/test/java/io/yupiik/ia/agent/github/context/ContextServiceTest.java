@@ -18,9 +18,17 @@ package io.yupiik.ia.agent.github.context;
 import static io.yupiik.ia.agent.github.context.ContextTestSupport.*;
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.sun.net.httpserver.HttpExchange;
+import io.yupiik.ia.agent.github.configuration.FixConfiguration;
 import io.yupiik.ia.agent.github.configuration.WorkerOptions;
+import io.yupiik.ia.agent.github.model.TaskState;
+import io.yupiik.ia.agent.github.service.FixRequestAuthority;
+import io.yupiik.ia.agent.github.store.MutableTask;
+import io.yupiik.ia.agent.github.store.TaskStore;
+import io.yupiik.ia.agent.github.support.BotTestConfiguration;
 import io.yupiik.ia.agent.github.support.TaskFixtures;
 import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -29,6 +37,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -376,6 +385,228 @@ class ContextServiceTest {
         } while (System.nanoTime() < deadline);
         assertFalse("pending".equals(result.get().get("status")), "Fork source preparation timed out");
         return result.get();
+    }
+
+    @Test
+    void discoversActualTargetAndDeepensAnImmutableSnapshotAfterItsBranchMoves() throws Exception {
+        try (final var fixture = new ContextTestSupport(temporary)) {
+            final var git = fixture.gitFixture();
+            final var tip = new AtomicReference<>(git.old());
+            final var target = new AtomicReference<>("release/2.x");
+            final var reads = new AtomicInteger();
+            final var identityReads = new CopyOnWriteArrayList<String>();
+            final var base = Map.of(
+                    "id",
+                    101,
+                    "node_id",
+                    "BASE",
+                    "full_name",
+                    "acme/primary",
+                    "default_branch",
+                    "main",
+                    "disabled",
+                    false,
+                    "archived",
+                    false);
+            final var fork = Map.of(
+                    "id",
+                    202,
+                    "node_id",
+                    "FORK",
+                    "full_name",
+                    "acme/extra",
+                    "disabled",
+                    false,
+                    "archived",
+                    false,
+                    "permissions",
+                    Map.of("push", true));
+            fixture.upstream.createContext("/repos/acme/primary", exchange -> {
+                identityReads.add("acme/primary");
+                reply(fixture, exchange, base);
+            });
+            fixture.upstream.createContext("/repos/acme/extra", exchange -> {
+                identityReads.add("acme/extra");
+                reply(fixture, exchange, fork);
+            });
+            fixture.upstream.createContext(
+                    "/repos/acme/primary/pulls/7",
+                    exchange -> reply(
+                            fixture,
+                            exchange,
+                            Map.of(
+                                    "number",
+                                    7,
+                                    "node_id",
+                                    "PR7",
+                                    "state",
+                                    "open",
+                                    "html_url",
+                                    "https://github.com/acme/primary/pull/7",
+                                    "head",
+                                    Map.of("repo", fork, "ref", "feature", "sha", git.head()),
+                                    "base",
+                                    Map.of("repo", base, "ref", target.get(), "sha", git.old()))));
+            fixture.upstream.createContext(
+                    "/repos/acme/extra/git/ref/heads/feature",
+                    exchange -> reply(
+                            fixture,
+                            exchange,
+                            Map.of("ref", "refs/heads/feature", "object", Map.of("sha", git.head()))));
+            fixture.upstream.createContext("/repos/acme/primary/branches", exchange -> {
+                final boolean first = exchange.getRequestURI().getQuery().endsWith("page=1");
+                if (first) {
+                    exchange.getResponseHeaders()
+                            .set("Link", "</repos/acme/primary/branches?per_page=50&page=2>; rel=\"next\"");
+                }
+                reply(fixture, exchange, List.of(Map.of("name", first ? "main" : "release/2.x")));
+            });
+            fixture.upstream.createContext("/repos/acme/primary/git/ref/heads/release/2.x", exchange -> {
+                reads.incrementAndGet();
+                reply(fixture, exchange, Map.of("ref", "refs/heads/release/2.x", "object", Map.of("sha", tip.get())));
+            });
+            final var draft = new MutableTask(TaskFixtures.task(
+                    Map.of("id", "fix-7", "repository", "acme/primary", "number", 7, "kind", "fix", "actorId", "42")));
+            final var authority = new FixRequestAuthority(fixture.github, new FixConfiguration(true, "acme/extra"));
+            draft.recovery(authority.pinBindings(draft.document()));
+            final var tasks = new TaskStore(BotTestConfiguration.home(fixture.root.resolve("queue")), fixture.json);
+            final var task = tasks.transaction(state -> {
+                final var id = state.enqueue("fixture", draft.document());
+                final var running = state.task(id);
+                running.state(TaskState.running);
+                running.attempts(1);
+                running.runtimeId("yca-" + id + "-1");
+                return running.document();
+            });
+            target.set("main");
+            assertThrows(IllegalStateException.class, () -> authority.pinRequest(draft.document()));
+            target.set("release/2.x");
+            final var transport = launcher(
+                    fixture.root.resolve("UpstreamTransport"),
+                    ForkTransport.class,
+                    git.directory().toUri().toASCIIString());
+            final var configuration = fixture.configuration("");
+            try (final var service = new ContextService(
+                    fixture.github,
+                    fixture.json,
+                    task,
+                    fixture.clock,
+                    NOW.plusSeconds(60),
+                    new ContextBudget(256, 8 * 1024 * 1024),
+                    configuration,
+                    new WorkerOptions.Source(WorkerOptions.SourceMode.git, "", 8, 8 * 1024 * 1024, 30),
+                    new TrustedGitStore(
+                            fixture.root.resolve("pinned-private"),
+                            transport.toString(),
+                            Duration.ofSeconds(30),
+                            8 * 1024 * 1024,
+                            configuration.maxHttpBufferBytes(),
+                            null),
+                    tasks)) {
+                final var diff = Map.of("operation", "git", "argv", List.of("diff", "BASE...HEAD"));
+                final var startupRequests = List.copyOf(identityReads);
+                assertEquals("SOURCE_REQUIRED", body(service.call(diff)).get("status"));
+                assertEquals(startupRequests, identityReads);
+
+                final var head = prepared(service, "HEAD");
+                assertEquals("complete", head.get("status"), head.toString());
+                assertEquals(
+                        List.of("acme/extra", "acme/extra"),
+                        identityReads.subList(startupRequests.size(), identityReads.size()));
+                final var missing = body(service.call(diff));
+                assertEquals("SOURCE_REQUIRED", missing.get("status"));
+                assertTrue(missing.get("hint").toString().contains("revision BASE...HEAD"));
+
+                final var comparison = prepared(service, "BASE...HEAD");
+                assertEquals("complete", comparison.get("status"), comparison.toString());
+                final var result = body(service.call(diff));
+                assertEquals(0, result.get("exitCode"));
+                assertTrue(result.get("stdout").toString().contains("pinned source"));
+                assertEquals(((Map<?, ?>) comparison.get("source")).get("generation"), result.get("generation"));
+
+                assertEquals(
+                        "refs/heads/release/2.x",
+                        ((Map<?, ?>) service.metadata().get("fixRequest")).get("upstreamRef"));
+                final var branches = body(service.call(Map.of("operation", "list_upstream_branches")));
+                assertEquals(List.of(Map.of("branch", "main", "ref", "refs/heads/main")), branches.get("entries"));
+                assertEquals(2, branches.get("nextPage"));
+                final var release = body(
+                        service.call(Map.of("operation", "list_upstream_branches", "page", 2, "prefix", "release/")));
+                assertEquals(
+                        List.of(Map.of("branch", "release/2.x", "ref", "refs/heads/release/2.x")),
+                        release.get("entries"));
+                assertEquals(0, reads.get());
+                final var resolve = Map.<String, Object>of("operation", "resolve_upstream", "branch", "release/2.x");
+                final var snapshot = body(service.call(resolve));
+                final var id = snapshot.get("snapshotId");
+                assertEquals(git.old(), snapshot.get("sha"));
+                assertThrows(IllegalArgumentException.class, () -> UpstreamSnapshot.require(task, id.toString()));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> service.call(Map.of("operation", "prepare_upstream", "snapshotId", git.old())));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> service.call(Map.of("operation", "prepare_upstream", "snapshotId", id, "depth", 9)));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> service.call(Map.of("operation", "list_upstream_branches", "page", 11)));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> service.call(Map.of(
+                                "operation", "resolve_upstream", "repository", "private/unrelated", "branch", "main")));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> service.call(Map.of(
+                                "operation", "prepare_upstream", "snapshotId", id, "url", "https://evil.invalid")));
+                for (final var depth : List.of(1, 2)) {
+                    final var source = body(
+                            service.call(Map.of("operation", "prepare_upstream", "snapshotId", id, "depth", depth)));
+                    Map<String, Object> status;
+                    do {
+                        status = body(service.call(Map.of(
+                                "operation",
+                                "operation_status",
+                                "operationId",
+                                source.get("operationId"),
+                                "waitMillis",
+                                1000)));
+                    } while ("pending".equals(status.get("status")));
+                    assertEquals("complete", status.get("status"), status.toString());
+                    final var prepared = (Map<?, ?>) status.get("source");
+                    assertEquals(git.old(), prepared.get("headSha"));
+                    assertEquals(depth, prepared.get("depth"));
+                    tip.set(git.head());
+                }
+                assertEquals(1, reads.get(), "preparing and deepening never resolve the ref again");
+                assertEquals(snapshot, body(service.call(resolve)));
+                final var newer = body(service.call(Map.of("operation", "refresh_upstream", "snapshotId", id)));
+                assertEquals(git.head(), newer.get("sha"));
+                assertNotEquals(id, newer.get("snapshotId"));
+                final var saved =
+                        tasks.transaction(state -> state.task(task.id()).document());
+                assertEquals(
+                        git.old(),
+                        UpstreamSnapshot.require(saved, id.toString()).sha());
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> UpstreamSnapshot.require(
+                                saved, newer.get("snapshotId").toString()));
+                final var retry = new MutableTask(saved);
+                retry.attempts(2);
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> UpstreamSnapshot.require(retry.document(), id.toString()));
+            }
+        }
+    }
+
+    private static void reply(final ContextTestSupport fixture, final HttpExchange exchange, final Object value)
+            throws IOException {
+        try (exchange) {
+            final var response = fixture.json.toString(value).getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
+        }
     }
 
     private ContextService forkService(

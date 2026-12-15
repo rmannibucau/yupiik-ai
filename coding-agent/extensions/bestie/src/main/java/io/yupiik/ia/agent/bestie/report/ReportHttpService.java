@@ -17,7 +17,6 @@ import io.yupiik.ia.agent.bestie.service.PrivateArtifacts;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
 import java.net.InetAddress;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -180,7 +179,7 @@ public final class ReportHttpService implements AutoCloseable {
                 .header("Referrer-Policy", "no-referrer")
                 .header("Cross-Origin-Resource-Policy", "same-origin")
                 .header("Content-Security-Policy", raw ? StaticReportSanitizer.CSP : viewer.contentSecurityPolicy());
-        if (configuration.localhostBrowser() && status == 401) {
+        if (configuration.localhostBrowser() && !viewer.accountApp() && status == 401) {
             builder.header("WWW-Authenticate", "Basic realm=\"Bestie reports\", charset=\"UTF-8\"");
         }
         if (status == 429) {
@@ -249,6 +248,10 @@ public final class ReportHttpService implements AutoCloseable {
 
         private Response dispatch(final Request request) {
             final var path = request.path();
+            final var app = viewer.appRoute(request);
+            if (app != null) {
+                return app;
+            }
             if (request.query() != null && !request.query().isEmpty()) {
                 return response(400, "text/plain", "query-targets-and-credentials-not-supported", false);
             }
@@ -290,7 +293,9 @@ public final class ReportHttpService implements AutoCloseable {
                         .forEach((key, values) -> values.forEach(value -> secured.header(key, value)));
                 return secured.build();
             }
+            final var authStarted = System.nanoTime();
             final var rejection = access.reject(request, "reports.read");
+            final var authorizedAt = System.nanoTime();
             if (rejection != null) {
                 return switch (rejection.status()) {
                     case 429 -> response(429, "text/plain", "report-authentication-rate-limited", false);
@@ -303,58 +308,66 @@ public final class ReportHttpService implements AutoCloseable {
                 return response(405, "text/plain", "method-not-allowed", false);
             }
             if (shell) {
-                return response(200, "text/html; charset=utf-8", viewer.basicShell(), false);
+                return timed(
+                        response(200, "text/html; charset=utf-8", viewer.basicShell(), false),
+                        authStarted,
+                        authorizedAt);
             }
             if (path.equals("/api/reports")) {
-                final var metadata = reports.list();
-                return response(
-                        200,
-                        "application/json",
-                        mapper.toString(
-                                configuration.localhostBrowser()
-                                        ? metadata.stream()
-                                                .filter(r -> r.status().equals("published"))
-                                                .toList()
-                                        : metadata),
-                        false);
+                return timed(
+                        response(
+                                200,
+                                "application/json",
+                                mapper.toString(
+                                        configuration.localhostBrowser()
+                                                ? reports.browserIndex()
+                                                : reports.listByRunStart("")),
+                                false),
+                        authStarted,
+                        authorizedAt);
             }
             final var prefix = "/api/reports/";
             final var suffix = "/content";
             if (path.startsWith(prefix) && path.endsWith(suffix)) {
                 final var id = path.substring(prefix.length(), path.length() - suffix.length());
-                final var html = new String(reports.content(id), StandardCharsets.UTF_8);
-                final var metadata = reports.list().stream()
-                        .filter(r -> r.reportId().equals(id))
-                        .findFirst()
-                        .orElseThrow(() -> new JournalException("not-found", "Report not found"));
-                if (!metadata.status().equals("published")) {
-                    throw new JournalException("expired", "Report is unavailable");
-                }
-                final var secured = response(200, ReportService.MEDIA_TYPE, html, true);
+                final var report = reports.readContent(id);
+                final var secured = response(
+                        200,
+                        viewer.accountApp() ? "text/plain; charset=utf-8" : ReportService.MEDIA_TYPE,
+                        StaticReportSanitizer.forDelivery(report.html()),
+                        true);
                 final var content = Response.of()
                         .status(200)
                         .body(secured.body())
-                        .header("X-Bestie-Report-Expires-At", Long.toString(metadata.expiresAt()));
+                        .header("X-Bestie-Report-Expires-At", Long.toString(report.expiresAt()));
                 secured.headers().forEach((key, values) -> values.forEach(value -> content.header(key, value)));
-                return content.build();
+                return timed(content.build(), authStarted, authorizedAt);
             }
+
             if (path.startsWith(prefix) && path.endsWith("/status")) {
                 final var id = path.substring(prefix.length(), path.length() - "/status".length());
-                PrivateArtifacts.identifier(id);
-                final var metadata = reports.list().stream()
-                        .filter(r -> r.reportId().equals(id))
-                        .findFirst()
-                        .orElseThrow(() -> new JournalException("not-found", "Report not found"));
+                final var metadata = reports.status(id);
                 if (configuration.localhostBrowser() && !metadata.status().equals("published")) {
                     return response(410, "text/plain", "report-unavailable", false);
                 }
-                return response(
+                final var status = response(
                         metadata.status().equals("published") ? 200 : 410,
                         "application/json",
                         mapper.toString(metadata),
                         false);
+                return status.status() == 200 ? timed(status, authStarted, authorizedAt) : status;
             }
             return response(404, "text/plain", "not-found", false);
+        }
+
+        private Response timed(final Response response, final long authStarted, final long authorizedAt) {
+            final var builder = Response.of().status(response.status()).body(response.body());
+            response.headers().forEach((key, values) -> values.forEach(value -> builder.header(key, value)));
+            return builder.header(
+                            "Server-Timing",
+                            "auth;dur=" + (authorizedAt - authStarted) / 1_000_000 + ", report;dur="
+                                    + (System.nanoTime() - authorizedAt) / 1_000_000)
+                    .build();
         }
     }
 
@@ -366,7 +379,15 @@ public final class ReportHttpService implements AutoCloseable {
     }
 
     public interface Viewer {
-        /** Trusted empty shared viewer. Must use header-auth fetch and sandbox iframe without any allow flags. */
+        default boolean accountApp() {
+            return false;
+        }
+
+        /** Additional trusted application routes, reached only after the listener's origin checks. */
+        default Response appRoute(final Request request) {
+            return null;
+        }
+        /** Trusted empty paired viewer shell. Paired reports use a sandbox iframe without any allow flags. */
         String emptyShell();
 
         default String basicShell() {
@@ -388,7 +409,36 @@ public final class ReportHttpService implements AutoCloseable {
             int port,
             String advertisedBase,
             String managementOrigin,
-            boolean localhostBrowser) {
+            boolean localhostBrowser,
+            int maxFailedAuthChecksPerMinute,
+            int maxConcurrentAuthChecks) {
+        public static final int DEFAULT_MAX_FAILED_AUTH_CHECKS_PER_MINUTE = 60;
+        public static final int DEFAULT_MAX_CONCURRENT_AUTH_CHECKS = 60;
+
+        public Configuration {
+            if (maxFailedAuthChecksPerMinute < 1 || maxConcurrentAuthChecks < 1) {
+                throw new IllegalArgumentException("Report HTTP authentication limits must be positive");
+            }
+        }
+
+        public Configuration(
+                final boolean enabled,
+                final String host,
+                final int port,
+                final String advertisedBase,
+                final String managementOrigin,
+                final boolean localhostBrowser) {
+            this(
+                    enabled,
+                    host,
+                    port,
+                    advertisedBase,
+                    managementOrigin,
+                    localhostBrowser,
+                    DEFAULT_MAX_FAILED_AUTH_CHECKS_PER_MINUTE,
+                    DEFAULT_MAX_CONCURRENT_AUTH_CHECKS);
+        }
+
         public Configuration(
                 final boolean enabled,
                 final String host,

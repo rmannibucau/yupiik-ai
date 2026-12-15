@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -154,6 +155,30 @@ class HostAdmissionTest {
             lease.confirmTermination();
         }
         assertThrows(IOException.class, () -> admission(1).tryAcquire());
+    }
+
+    @Test
+    void extractsNumericFilesystemUidWithoutAccountLookup() throws IOException {
+        assertEquals(10001, HostAdmission.filesystemUid(List.of("Name:\tjava", "Uid:\t0\t1\t2\t10001")));
+        assertEquals(-2, HostAdmission.filesystemUid(List.of("Uid: 0 0 0 4294967294")));
+        assertThrows(IOException.class, () -> HostAdmission.filesystemUid(List.of("Uid: 1 1 1")));
+        assertThrows(IOException.class, () -> HostAdmission.filesystemUid(List.of("Uid: 1 1 1 4294967295")));
+    }
+
+    @Test
+    void acceptsNumericGroupButRejectsWrongGroupOrNonSetgidRoot() throws IOException {
+        Files.createDirectory(root());
+        final int gid = (int) Files.getAttribute(root(), "unix:gid");
+        final var admission =
+                new HostAdmission(new HostAdmissionConfiguration(root().toString(), 1, Integer.toUnsignedString(gid)));
+        Files.setAttribute(root(), "unix:mode", 0770);
+        assertThrows(IOException.class, admission::tryAcquire);
+        Files.setAttribute(root(), "unix:mode", 02770);
+        final var wrong = new HostAdmission(new HostAdmissionConfiguration(root().toString(), 1, gid == 0 ? "1" : "0"));
+        assertThrows(IOException.class, wrong::tryAcquire);
+        try (final var lease = admission.tryAcquire().orElseThrow()) {
+            lease.confirmTermination();
+        }
     }
 
     @Test

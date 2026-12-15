@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.ia.agent.core.configuration.ModelVariantConfiguration;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class ChatCompletionRequestTuningTest {
@@ -34,6 +35,19 @@ class ChatCompletionRequestTuningTest {
 
     private static ModelVariantConfiguration tuning(final Integer maxTokens) {
         return new ModelVariantConfiguration("default", null, null, null, maxTokens, "", "");
+    }
+
+    @Test
+    void copiesRetainInternalContextWithoutSendingItToTheWire() {
+        final var request = request().withContextCapture(payload -> {});
+        final var copy = request.withSessionId("session")
+                .withSettings(ChatSettings.EMPTY)
+                .withRetryMode(RetryMode.COOPERATIVE)
+                .withTuning(tuning(1024));
+        Assertions.assertSame(request.context(), copy.context());
+        assertNull(request().context());
+        assertFalse(LlmWire.toLlmRequest(copy).extensions().containsKey("context"));
+        assertFalse(LlmWire.toLlmRequest(copy).extensions().containsKey("capture"));
     }
 
     @Test

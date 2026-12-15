@@ -18,6 +18,7 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
+import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
@@ -428,16 +429,21 @@ class BestieLocalGitCredentialJourneyTest {
             if (scenario != Scenario.CREDENTIAL && scenario != Scenario.OFFLINE) {
                 final var denied = assertThrows(
                         RuntimeException.class, () -> authority.authorize(catalog, "local-git", task, Map.of()));
-                final var reason =
-                        switch (scenario) {
-                            case HARD_DENY, GIT_SYMLINK_ESCAPE -> "repository-control-conflict";
-                            case GITDIR_ESCAPE, COMMONDIR_ESCAPE, ALTERNATES_ESCAPE -> "git-indirection";
-                            case UNRELATED_CREDENTIAL -> "credential grant unavailable";
-                            case ENVIRONMENT_CREDENTIAL -> "worker pins cannot retain";
-                            case EGRESS -> "ceiling";
-                            default -> throw new AssertionError(scenario);
-                        };
-                assertTrue(causes(denied).contains(reason), () -> causes(denied));
+                if (scenario == Scenario.ENVIRONMENT_CREDENTIAL) {
+                    assertEquals(
+                            AdmissionRejection.Reason.UNSAFE_WORKER_ENVIRONMENT,
+                            assertInstanceOf(AdmissionRejection.class, denied).reason());
+                } else {
+                    final var reason =
+                            switch (scenario) {
+                                case HARD_DENY, GIT_SYMLINK_ESCAPE -> "repository-control-conflict";
+                                case GITDIR_ESCAPE, COMMONDIR_ESCAPE, ALTERNATES_ESCAPE -> "git-indirection";
+                                case UNRELATED_CREDENTIAL -> "credential grant unavailable";
+                                case EGRESS -> "ceiling";
+                                default -> throw new AssertionError(scenario);
+                            };
+                    assertTrue(causes(denied).contains(reason), () -> causes(denied));
+                }
                 assertEquals(0, rounds.get());
                 assertEquals(0, resolutions.get());
                 assertFalse(Files.exists(workspace.resolve("file")));

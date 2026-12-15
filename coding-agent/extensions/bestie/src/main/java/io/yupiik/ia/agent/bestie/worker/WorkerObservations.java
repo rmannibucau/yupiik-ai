@@ -7,6 +7,8 @@
 package io.yupiik.ia.agent.bestie.worker;
 
 import io.yupiik.ia.agent.bestie.observability.BestieEvents;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
 import io.yupiik.ia.agent.core.llm.Usage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -22,6 +24,7 @@ public final class WorkerObservations {
     public static final int PER_SECOND = 64;
     private static final Pattern SESSION = Pattern.compile("s[0-9a-f]{1,127}");
     private static final Pattern UUID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    private static final int FAILED_PROVIDER_OUTCOME = ProviderRequestObservation.Outcome.FAILED.ordinal() + 1;
 
     private WorkerObservations() {}
 
@@ -75,7 +78,47 @@ public final class WorkerObservations {
             Severity severity,
             long occurredAtMillis,
             long measuredWaitNanos,
-            long firstOutputNanos) {
+            long firstOutputNanos,
+            Failure failure) {
+        public Item(
+                final Kind kind,
+                final String session,
+                final String turn,
+                final String request,
+                final boolean auxiliary,
+                final boolean completed,
+                final boolean resumed,
+                final int outcome,
+                final long duration,
+                final int attempts,
+                final int waits,
+                final long waitMillis,
+                final Usage usage,
+                final Severity severity,
+                final long occurredAtMillis,
+                final long measuredWaitNanos,
+                final long firstOutputNanos) {
+            this(
+                    kind,
+                    session,
+                    turn,
+                    request,
+                    auxiliary,
+                    completed,
+                    resumed,
+                    outcome,
+                    duration,
+                    attempts,
+                    waits,
+                    waitMillis,
+                    usage,
+                    severity,
+                    occurredAtMillis,
+                    measuredWaitNanos,
+                    firstOutputNanos,
+                    null);
+        }
+
         public Item {
             if (kind == null
                     || session == null
@@ -98,7 +141,9 @@ public final class WorkerObservations {
                     || firstOutputNanos > 604_800_000_000_000L
                     || (kind != Kind.TURN && kind != Kind.PROVIDER && occurredAtMillis != 0)
                     || ((kind == Kind.TURN || kind == Kind.PROVIDER) && occurredAtMillis == 0)
-                    || (kind != Kind.PROVIDER && (measuredWaitNanos != -1 || firstOutputNanos != -1))) {
+                    || (kind != Kind.PROVIDER && (measuredWaitNanos != -1 || firstOutputNanos != -1))
+                    || (failure != null
+                            && (kind != Kind.PROVIDER || !completed || outcome != FAILED_PROVIDER_OUTCOME))) {
                 throw new IllegalArgumentException("Invalid observation");
             }
             if (kind == Kind.TURN
@@ -215,6 +260,10 @@ public final class WorkerObservations {
             out.writeLong(item.occurredAtMillis());
             out.writeLong(item.measuredWaitNanos());
             out.writeLong(item.firstOutputNanos());
+            // Only classified failures extend the original frame. No trailer means no classification.
+            if (item.failure() != null) {
+                out.writeByte(failureCode(item.failure()));
+            }
         }
         return bytes.toByteArray();
     }
@@ -248,7 +297,15 @@ public final class WorkerObservations {
                             in.readInt())
                     : null;
             final var severity = in.readUnsignedByte();
-            final var item = new Item(
+            final var occurredAtMillis = in.readLong();
+            final var measuredWaitNanos = in.readLong();
+            final var firstOutputNanos = in.readLong();
+            final var remaining = in.available();
+            if (remaining > 1) {
+                throw new IOException("Trailing observation fields");
+            }
+            final var failure = remaining == 0 ? null : decodeFailure(in.readUnsignedByte());
+            return new Item(
                     kind,
                     session,
                     turn.isEmpty() ? null : turn,
@@ -263,16 +320,44 @@ public final class WorkerObservations {
                     wait,
                     usage,
                     severity == 0 ? null : Severity.values()[severity - 1],
-                    in.readLong(),
-                    in.readLong(),
-                    in.readLong());
-            if (in.available() != 0) {
-                throw new IOException("Trailing observation fields");
-            }
-            return item;
+                    occurredAtMillis,
+                    measuredWaitNanos,
+                    firstOutputNanos,
+                    failure);
         } catch (final RuntimeException invalid) {
             throw new IOException("Invalid observation", invalid);
         }
+    }
+    // Wire IDs are stable and independent of the order of the core enum.
+    private static int failureCode(final Failure failure) {
+        return switch (failure) {
+            case AUTH_REQUIRED -> 1;
+            case REQUEST_SETUP -> 2;
+            case TRANSPORT -> 3;
+            case HTTP_AUTH -> 4;
+            case HTTP_REJECTED -> 5;
+            case HTTP_THROTTLED -> 6;
+            case HTTP_SERVER -> 7;
+            case RESPONSE_PROTOCOL -> 8;
+            case BUDGET_DENIED -> 9;
+            case UNKNOWN -> 10;
+        };
+    }
+
+    private static Failure decodeFailure(final int code) throws IOException {
+        return switch (code) {
+            case 1 -> Failure.AUTH_REQUIRED;
+            case 2 -> Failure.REQUEST_SETUP;
+            case 3 -> Failure.TRANSPORT;
+            case 4 -> Failure.HTTP_AUTH;
+            case 5 -> Failure.HTTP_REJECTED;
+            case 6 -> Failure.HTTP_THROTTLED;
+            case 7 -> Failure.HTTP_SERVER;
+            case 8 -> Failure.RESPONSE_PROTOCOL;
+            case 9 -> Failure.BUDGET_DENIED;
+            case 10 -> Failure.UNKNOWN;
+            default -> throw new IOException("Invalid observation failure code");
+        };
     }
 
     private static boolean flag(final DataInputStream in) throws IOException {

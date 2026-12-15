@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { ReferencePicker } from './ReferencePicker';
 
 type Input = Record<string, unknown>;
 
@@ -6,18 +6,12 @@ type Input = Record<string, unknown>;
 export function KnowledgeForm({ action, value, change, choices }: {
   action: string; value: Input; change: (value: Input) => void; choices?: Record<string, string[]>;
 }) {
-  const id = useId();
   const update = (key: string, item: unknown) => change({ ...value, [key]: item });
-  const field = (key: string, label: string, options = choices?.[key]) => {
-    const list = options?.length ? `${id}-${key}` : undefined;
-    return <label key={key}>{label}<input aria-label={label} list={list}
-      value={typeof value[key] === 'string' ? value[key] as string : ''} onChange={event => update(key, event.target.value)} />
-      {list && <datalist id={list}>{options?.map(option => <option key={option} value={option} />)}</datalist>}
-      {options?.length === 0 && <small>No configured suggestions. Set up policies and models in Configuration.</small>}
-      {options?.length && typeof value[key] === 'string' && value[key] && !options.includes(value[key] as string)
-        ? <small>Not in the current suggestions; this value has been kept.</small> : null}
-    </label>;
-  };
+  const field = (key: string, label: string, suggestions = choices?.[key]) => <div key={key}>
+    <ReferencePicker label={label} value={typeof value[key] === 'string' ? value[key] as string : ''}
+      change={item => update(key, item)} suggestions={suggestions} />
+    {suggestions?.length === 0 && <small>Set up policies and models in Configuration.</small>}
+  </div>;
   const route = <>{field('dataPolicy', 'Configured data policy')}{field('modelRef', 'Exact configured model reference')}
     <p>Select an existing policy name and exact $provider/model. Endpoints, credentials and policy JSON are never accepted. This action does not invoke a model.</p></>;
   if (action === 'REVOKE_SOURCE') {

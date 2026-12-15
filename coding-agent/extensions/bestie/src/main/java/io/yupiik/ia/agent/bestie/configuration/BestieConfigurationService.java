@@ -16,6 +16,7 @@ import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationMerger.
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.pretty.PrettyJsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningSettings;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
@@ -49,6 +50,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 
 /** Model-free file service. Reads always revalidate; there is no stale-success fallback. */
 @ApplicationScoped
@@ -57,6 +59,7 @@ public class BestieConfigurationService {
     private static final Set<String> EDITOR_MODES = Set.of("PLAN", "BUILD");
     private final BestieProductProfile profile;
     private final JsonMapper mapper;
+    private final PrettyJsonMapper prettyMapper;
     private final BestieRuntimeConfiguration runtime;
     private final BestieConfigurationFiles files;
     private final BestieConfigurationMerger merger = new BestieConfigurationMerger();
@@ -65,6 +68,7 @@ public class BestieConfigurationService {
             final BestieProductProfile profile, final JsonMapper mapper, final BestieRuntimeConfiguration runtime) {
         this.profile = profile;
         this.mapper = mapper;
+        this.prettyMapper = new PrettyJsonMapper(mapper);
         this.runtime = runtime;
         this.files = profile == null ? null : new BestieConfigurationFiles(profile);
     }
@@ -379,9 +383,7 @@ public class BestieConfigurationService {
         if (original.equals(edited)) {
             return previous;
         }
-        final var text = mapper.toString(edited) + '\n';
-        checkSize(text);
-        return text;
+        return configurationText(edited);
     }
 
     private Documents prepare(
@@ -414,9 +416,14 @@ public class BestieConfigurationService {
     private String editorText(
             final String originalText, final Map<String, Object> original, final Map<String, Object> candidate) {
         final var restored = restore(candidate, original, editorRedact(original));
-        final var text = mapper.toString(restored) + '\n';
+        final var normalized = parse(mapper, mapper.toString(restored));
+        return normalized.equals(original) ? originalText : configurationText(normalized);
+    }
+
+    private String configurationText(final Map<String, Object> document) {
+        final var text = prettyMapper.toString(document) + '\n';
         checkSize(text);
-        return parse(mapper, text).equals(original) ? originalText : text;
+        return text;
     }
 
     private static void checkSize(final String text) {
@@ -547,18 +554,122 @@ public class BestieConfigurationService {
      * External editors that ignore this gate do not participate in that ordering.
      */
     public Snapshot importOverlay(final String requestId, final String expectedRevision, final String candidate) {
+        final var parsed = parse(mapper, candidate);
+        final var fingerprint = hash(mapper.toString(parsed) + '\n');
+        return mutateOverlay(
+                requestId, expectedRevision, "overlayImport", fingerprint, current -> configurationText(parsed));
+    }
+
+    /** A revision-bound editor projection, separate from ordinary redacted observations. */
+    public Map<String, Object> managementDraft(final String revision, final String page, final String target) {
+        final var current = files.readPair();
+        requireRevision(revision, current);
+        final var overlay = parseOrEmpty(current.overlay());
+        if ("settings".equals(page)) {
+            return Map.of("overlay", managementRedact(overlay, "", false));
+        }
+        final var effective = projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), overlay))
+                .document();
+        final var definition = managementDefinition(effective, page, target);
+        return Map.of(
+                "definition",
+                "tasks".equals(page)
+                        ? BestieTaskEdit.draft(effective, definition)
+                        : managementRedact(definition, "", true));
+    }
+
+    /** Replace only the projected fields of an existing task, leaving its hidden fields in place. */
+    public Snapshot editTask(
+            final String requestId,
+            final String expectedRevision,
+            final String taskId,
+            final Map<String, Object> draft) {
+        final var requestHash = hash(mapper.toString(Map.of("task", taskId, "definition", draft)));
+        return mutateOverlay(requestId, expectedRevision, "taskEdit", requestHash, current -> {
+            final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
+            final var effective = projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), overlay))
+                    .document();
+            final var task = managementDefinition(effective, "tasks", taskId);
+            final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
+            final var tasks = new LinkedHashMap<>(object(bestie.getOrDefault("tasks", Map.of())));
+            tasks.put(taskId, BestieTaskEdit.replaceVisible(effective, task, draft));
+            bestie.put("tasks", tasks);
+            overlay.put("bestie", bestie);
+            return configurationText(overlay);
+        });
+    }
+
+    public Snapshot saveManagementDraft(
+            final String requestId,
+            final String revision,
+            final String page,
+            final String target,
+            final Map<String, Object> draft) {
+        final var fingerprint = hash(mapper.toString(Map.of("page", page, "target", target, "draft", draft)));
+        return mutateOverlay(requestId, revision, "managementDraft", fingerprint, current -> {
+            final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
+            if ("settings".equals(page)) {
+                return configurationText(object(restore(draft, overlay, managementRedact(overlay, "", false))));
+            }
+            if (!"automations".equals(page)) {
+                throw new IllegalArgumentException("Unsupported management draft");
+            }
+            final var effective = projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), overlay))
+                    .document();
+            final var original = managementDefinition(effective, page, target);
+            final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
+            final var definitions = new LinkedHashMap<>(object(bestie.getOrDefault(page, Map.of())));
+            definitions.put(target, restore(draft, original, managementRedact(original, "", true)));
+            bestie.put(page, definitions);
+            overlay.put("bestie", bestie);
+            return configurationText(overlay);
+        });
+    }
+
+    /** Disable one existing automation under configuration CAS, without accepting a replacement definition. */
+    public Snapshot pauseAutomation(final String requestId, final String revision, final String target) {
+        return mutateOverlay(requestId, revision, "automationPause", hash(target), current -> {
+            final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
+            final var effective = merger.merge(parseBaseOrEmpty(current.base()), overlay);
+            final var definition = new LinkedHashMap<>(managementDefinition(effective, "automations", target));
+            if (!Boolean.TRUE.equals(definition.replace("enabled", false))) {
+                throw new IllegalArgumentException("Automation is not enabled");
+            }
+            final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
+            final var automations = new LinkedHashMap<>(object(bestie.getOrDefault("automations", Map.of())));
+            automations.put(target, definition);
+            bestie.put("automations", automations);
+            overlay.put("bestie", bestie);
+            return configurationText(overlay);
+        });
+    }
+
+    private static Map<String, Object> managementDefinition(
+            final Map<String, Object> effective, final String page, final String target) {
+        return object(object(object(effective.getOrDefault("bestie", Map.of())).getOrDefault(page, Map.of()))
+                .get(target));
+    }
+
+    private Snapshot mutateOverlay(
+            final String requestId,
+            final String expectedRevision,
+            final String fingerprintKey,
+            final String fingerprint,
+            final Function<Documents, String> candidate) {
         if (requestId == null || requestId.isBlank() || requestId.length() > 256) {
             throw new IllegalArgumentException("A bounded mutation request identity is required");
         }
-        final var parsed = parse(mapper, candidate);
-        final var encoded = mapper.toString(parsed) + '\n';
-        checkSize(encoded);
         final var identity = hash(requestId).substring(0, 56);
         return withWriter(journal -> {
             final var previous = mutation(journal, "config-intent", identity);
             if (previous != null) {
+                // Older import intents used the compact file hash as the request fingerprint.
+                final var previousFingerprint =
+                        "overlayImport".equals(fingerprintKey) && !previous.containsKey("taskEdit")
+                                ? previous.getOrDefault("overlayImport", previous.get("afterOverlay"))
+                                : previous.get(fingerprintKey);
                 if (!Objects.equals(expectedRevision, previous.get("expectedRevision"))
-                        || !hash(encoded).equals(previous.get("afterOverlay"))) {
+                        || !fingerprint.equals(previousFingerprint)) {
                     throw new IllegalArgumentException("Configuration request identity was reused with different data");
                 }
                 final var receipt = mutation(journal, "config-result", identity);
@@ -570,17 +681,16 @@ public class BestieConfigurationService {
             }
             final var current = files.unlocked();
             requireRevision(expectedRevision, current);
-            projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), parsed));
-            commitMutation(
-                    journal,
-                    "ci-" + identity,
-                    "config-intent",
-                    identity,
-                    Map.of(
-                            "expectedRevision", expectedRevision,
-                            "beforeBase", identity(current.base()),
-                            "beforeOverlay", identity(current.overlay()),
-                            "afterOverlay", hash(encoded)));
+            final var encoded = candidate.apply(current);
+            checkSize(encoded);
+            projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), parse(mapper, encoded)));
+            final var intent = new LinkedHashMap<String, Object>();
+            intent.put("expectedRevision", expectedRevision);
+            intent.put("beforeBase", identity(current.base()));
+            intent.put("beforeOverlay", identity(current.overlay()));
+            intent.put("afterOverlay", hash(encoded));
+            intent.put(fingerprintKey, fingerprint);
+            commitMutation(journal, "ci-" + identity, "config-intent", identity, intent);
             files.publish(current, new Documents(current.base(), encoded));
             commitMutation(journal, "cr-" + identity, "config-result", identity, Map.of("status", "applied"));
             return resolve().snapshot();
@@ -864,6 +974,101 @@ public class BestieConfigurationService {
                 || name.contains("credential")
                 || name.contains("authorization")
                 || name.contains("cookie");
+    }
+
+    private static Object managementRedact(final Object value, final String path, final boolean automation) {
+        if (value instanceof Map<?, ?> map) {
+            final var result = new LinkedHashMap<String, Object>();
+            map.forEach((key, child) -> {
+                final var name = key.toString();
+                final var next = path + '/' + name;
+                result.put(
+                        name,
+                        name.contains("/") || (sensitiveKey(name) && !editableNumericLimit(next, child))
+                                ? PLACEHOLDER
+                                : managementRedact(child, next, automation));
+            });
+            return result;
+        }
+        if (value instanceof List<?> list) {
+            // Never restore hidden list members by index after a client may have reordered them.
+            return list.stream()
+                            .map(child -> managementRedact(child, path, automation))
+                            .toList()
+                            .equals(list)
+                    ? list
+                    : PLACEHOLDER;
+        }
+        if (value instanceof String text) {
+            if (automation) {
+                return switch (path) {
+                    case "/trigger/type",
+                            "/trigger/instant",
+                            "/trigger/anchor",
+                            "/trigger/interval",
+                            "/trigger/time",
+                            "/trigger/timezone",
+                            "/trigger/weekdays",
+                            "/trigger/expression",
+                            "/action/type",
+                            "/action/task",
+                            "/action/text",
+                            "/action/project",
+                            "/action/prompt",
+                            "/action/executionPolicy",
+                            "/action/mode",
+                            "/action/agent",
+                            "/action/modelRef",
+                            "/action/compactionModelRef",
+                            "/action/fallbackModelRefs",
+                            "/action/skills",
+                            "/action/instructions",
+                            "/action/limits/maxDuration",
+                            "/action/limits/maxInvocationDuration",
+                            "/action/continuation/minDelay",
+                            "/action/continuation/defaultDelay",
+                            "/action/reports/retention" -> text;
+                    default -> path.startsWith("/action/inputs/") && path.endsWith("/type") ? text : PLACEHOLDER;
+                };
+            }
+            return switch (path) {
+                case "/bestie/monitoring/refreshInterval",
+                        "/bestie/execution/dailyLimits/timezone",
+                        "/bestie/execution/money/currency",
+                        "/bestie/execution/foregroundMode",
+                        "/bestie/execution/foregroundTools",
+                        "/bestie/reports/retention",
+                        "/bestie/reports/http/host",
+                        "/bestie/learning/publication",
+                        "/bestie/learning/idleGrace",
+                        "/bestie/learning/budgetTimezone",
+                        "/bestie/knowledge/defaultDataPolicy",
+                        "/bestie/retention/maxAge",
+                        "/bestie/retention/runs/maxAge",
+                        "/bestie/retention/inbox/maxAge",
+                        "/bestie/retention/sessions/maxAge",
+                        "/bestie/retention/diagnostics/maxAge",
+                        "/bestie/retention/proposals/maxAge",
+                        "/bestie/retention/backups/maxAge" -> text;
+                default -> PLACEHOLDER;
+            };
+        }
+        return editorRedact(value, false);
+    }
+
+    private static boolean editableNumericLimit(final String path, final Object value) {
+        return value instanceof Number
+                && switch (path) {
+                    case "/action/limits/maxInputTokens",
+                            "/action/limits/maxOutputTokens",
+                            "/bestie/execution/dailyLimits/maxInputTokens",
+                            "/bestie/execution/dailyLimits/maxOutputTokens",
+                            "/bestie/learning/limits/maxInputTokens",
+                            "/bestie/learning/limits/maxOutputTokens",
+                            "/bestie/learning/limits/maxDailyInputTokens",
+                            "/bestie/learning/limits/maxDailyOutputTokens" -> true;
+                    default -> false;
+                };
     }
 
     private static Object editorRedact(final Object value) {

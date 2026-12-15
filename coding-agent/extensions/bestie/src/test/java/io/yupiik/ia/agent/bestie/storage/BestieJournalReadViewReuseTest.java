@@ -63,20 +63,20 @@ class BestieJournalReadViewReuseTest {
         }
         assertEquals(2L * value.length, reads.get(blob(directory, first).toString()));
         assertEquals(
-                2L * "other bytes".getBytes(UTF_8).length,
-                reads.get(blob(directory, other).toString()));
-        assertEquals(2, reads.size(), "Every live blob remains validated, including unselected content");
+                0L, reads.getOrDefault(blob(directory, other).toString(), 0L), "Unselected bytes must not be read");
+        assertEquals(1, reads.size());
     }
 
     @Test
-    void eachCallStillValidatesSelectedAndUnselectedContentAndAppliesPurge() throws Exception {
+    void eachCallRevalidatesSelectedContentAndAppliesPurge() throws Exception {
         final var directory = temporary.toRealPath().resolve("journal");
         final var journal = new BestieJournal(directory);
         final var selected = journal.commit("selected", 0, "selected", "selected", "selected".getBytes(UTF_8));
         final var unselected = journal.commit("other", 1, "other", "other", "other".getBytes(UTF_8));
         final var retained = journal.readView(Set.of("selected"));
         Files.writeString(blob(directory, unselected), "broken");
-        assertThrows(BestieJournal.JournalException.class, () -> journal.readView(Set.of("selected")));
+        assertEquals(1, journal.readView(Set.of("selected")).content().size());
+        assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
         Files.writeString(blob(directory, unselected), "other");
         Files.writeString(blob(directory, selected), "broken");
         assertThrows(BestieJournal.JournalException.class, () -> journal.readView(Set.of("selected")));

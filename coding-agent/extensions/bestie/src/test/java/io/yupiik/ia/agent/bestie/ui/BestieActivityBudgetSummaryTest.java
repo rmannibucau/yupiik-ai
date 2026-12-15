@@ -369,6 +369,41 @@ class BestieActivityBudgetSummaryTest {
     }
 
     @Test
+    void largeJournalUsesLatestRelevantStateRatherThanAnEntryPrefix(@TempDir final Path home) {
+        try (final var support = new ArtifactTestSupport(home)) {
+            put(
+                    support,
+                    "learner-attempt",
+                    "attempt",
+                    attempt("attempt", "1970-01-01", true, 80, 200, "HARD_QUALIFIED"));
+            new RunBudgetLedger(support.journal(), support.clock())
+                    .pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 10, 1000, 500));
+            var revision = support.journal().snapshot().revision();
+            final var unrelated = support.mapper().toBytes(Map.of("text", "not accounting metadata"));
+            final var superseded = new byte[] {0}; // Malformed historical versions must not be decoded.
+            for (int i = 0; i < 512; i++) {
+                final var entry = i % 2 == 0
+                        ? support.journal()
+                                .commit("churn-" + i, revision, "learner-response", "unrelated-" + i, unrelated)
+                        : support.journal().commit("churn-" + i, revision, "learner-attempt", "attempt", superseded);
+                revision = entry.sequence();
+            }
+            final var settled = put(
+                    support,
+                    "learner-attempt",
+                    "attempt",
+                    attempt("attempt", "1970-01-01", false, 50, 100, "HARD_QUALIFIED"));
+            final var result = summary(support).get();
+            assertEquals(settled.sequence(), result.get("revision"));
+            final var learning = object(result.get("learning"));
+            assertEquals(1L, metric(learning, "requests", "charged"));
+            assertEquals(50L, metric(learning, "tokens", "consumed"));
+            assertEquals(0L, metric(learning, "tokens", "reserved"));
+            assertEquals(10L, metric(object(result.get("tasks")), "requests", "remaining"));
+        }
+    }
+
+    @Test
     void absentPrimitiveCountersAreUnknownNotDefaultedToZero(@TempDir final Path home) {
         try (final var support = new ArtifactTestSupport(home)) {
             put(
@@ -392,19 +427,38 @@ class BestieActivityBudgetSummaryTest {
     }
 
     @Test
-    void unsupportedTaskCodecAndOversizedMetadataAreUnknownNotPrefixTotals(@TempDir final Path home) {
+    void unsupportedTaskCodecIsUnknownNotPrefixTotals(@TempDir final Path home) {
         try (final var support = new ArtifactTestSupport(home)) {
             new RunBudgetLedger(support.journal(), support.clock())
                     .pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 10, 1000, 500));
             support.journal().commit("unsupported", 1, "run-budget", "run", new byte[] {0, 0, 0, 99});
             assertEquals("unknown", object(summary(support).get().get("tasks")).get("status"));
+        }
+    }
+
+    @Test
+    void boundedAttemptsAndUnsupportedSchedulesDoNotHideIndependentMetadata(@TempDir final Path home) {
+        try (final var support = new ArtifactTestSupport(home)) {
+            new RunBudgetLedger(support.journal(), support.clock())
+                    .pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 10, 1000, 500));
+            put(support, "learner-assessed", "receipt", Map.of("status", "handled", "atEpochMilli", 1234));
+            put(support, "coordinator", "current", Map.of("contentVersion", 99));
+            put(support, "learning-cadence", "current", new BestieLearningCadence.State(1, 1000, 61000));
             for (int i = 0; i < 65; i++) {
                 final var id = "a" + i;
                 put(support, "learner-attempt", id, attempt(id, "1970-01-01", true, 1, 1, "HARD_QUALIFIED"));
             }
-            final var learning = object(summary(support).get().get("learning"));
+            final var result = summary(support).get();
+            final var learning = object(result.get("learning"));
             assertEquals("unknown", learning.get("status"));
             assertFalse(learning.containsKey("requests"));
+            assertEquals(1, object(learning.get("assessmentReceipts")).get("recordedReceipts"));
+            assertEquals(10L, metric(object(result.get("tasks")), "requests", "remaining"));
+            final var schedules = object(result.get("schedules"));
+            assertEquals("unknown", schedules.get("status"));
+            assertEquals(
+                    "1970-01-01T00:01:01Z",
+                    object(schedules.get("learningCadence")).get("nextEligible"));
         }
     }
 

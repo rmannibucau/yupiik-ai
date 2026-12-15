@@ -25,6 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 
 /** Installed only by the Bestie distribution; the shared dispatcher supplies exact Host/Origin checks. */
 public final class BestieWebSecurity implements WebServerCustomization {
@@ -62,6 +63,15 @@ public final class BestieWebSecurity implements WebServerCustomization {
 
     @Override
     public Response reject(final Request request) {
+        return reject(request, capabilities::permits, true);
+    }
+
+    public Response rejectManagement(final Request request, final BiPredicate<String, String> permits) {
+        return reject(request, permits, false);
+    }
+
+    private Response reject(
+            final Request request, final BiPredicate<String, String> permits, final boolean allowPairing) {
         final var path = request.path();
         if (!path.startsWith("/api/")) {
             return Set.of("GET", "HEAD").contains(request.method()) ? null : response(405, "method-not-allowed");
@@ -79,7 +89,7 @@ public final class BestieWebSecurity implements WebServerCustomization {
                                                 .contains(key)))) {
             return response(400, "credentials-must-not-be-in-urls");
         }
-        final var pairing = path.equals("/api/pair");
+        final var pairing = allowPairing && path.equals("/api/pair");
         final var rpc = path.equals("/api/rpc");
         if (pairing || rpc || Set.of("POST", "PUT", "PATCH", "DELETE").contains(request.method())) {
             if ((pairing || rpc) && !"POST".equals(request.method())) {
@@ -106,9 +116,8 @@ public final class BestieWebSecurity implements WebServerCustomization {
             return null;
         }
         final var operation = rpc ? "rpc" : path.startsWith("/api/sessions/") ? "stream" : "manage";
-        return (capabilities.permits(request.header("authorization"), operation)
-                        || (isConfigurationPath(path)
-                                && capabilities.permits(request.header("authorization"), "configure")))
+        return (permits.test(request.header("authorization"), operation)
+                        || (isConfigurationPath(path) && permits.test(request.header("authorization"), "configure")))
                 ? null
                 : response(401, "unauthorized");
     }

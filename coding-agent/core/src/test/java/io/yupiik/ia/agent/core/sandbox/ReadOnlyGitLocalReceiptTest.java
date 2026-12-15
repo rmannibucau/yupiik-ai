@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
@@ -91,6 +92,7 @@ class ReadOnlyGitLocalReceiptTest {
                 new SandboxUnixConfiguration(List.of()));
         final var evidence = new TaskToolEvidence();
         final var future = new AtomicReference<FutureTask<Void>>();
+        final var interruptPreserved = new AtomicBoolean();
         final Emitter emitter = new Emitter() {
             @Override
             public <T> void emit(final T event) {
@@ -109,6 +111,7 @@ class ReadOnlyGitLocalReceiptTest {
             final var context = ToolContext.empty(project, sandbox).withTaskToolEvidence(evidence);
             final var task = new FutureTask<Void>(() -> {
                 evidence.execute(new BashTool(emitter, null), Map.of("command", "printf local > interrupted"), context);
+                interruptPreserved.set(Thread.currentThread().isInterrupted());
                 return null;
             });
             future.set(task);
@@ -119,6 +122,7 @@ class ReadOnlyGitLocalReceiptTest {
             } else {
                 task.get();
             }
+            assertTrue(interruptPreserved.get(), "sandbox cleanup must preserve the interrupt status");
             evidence.close();
             assertEquals(0, evidence.snapshot().active());
             assertEquals(1, evidence.snapshot().unresolvedEffects());

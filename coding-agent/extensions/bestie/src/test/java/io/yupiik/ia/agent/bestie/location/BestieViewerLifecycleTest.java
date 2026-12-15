@@ -13,6 +13,7 @@ import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieVaultService;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
 import io.yupiik.ia.agent.bestie.ui.BestieVaultPrompts;
@@ -23,6 +24,9 @@ import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,10 +35,71 @@ import java.util.Base64;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BestieViewerLifecycleTest {
+    @Test
+    void daemonSessionsRevokeOnLogoutAndRoleChangesEvenWithManagementDisabled() throws Exception {
+        try (final var h = new Harness("{\"enabled\":true,\"port\":0}", true);
+                final var client = HttpClient.newHttpClient()) {
+            h.viewer.startDaemon();
+            final var origin = h.viewer.origin();
+            final var vault = h.vaults.vault();
+            vault.createReportUser("Owner", "synthetic-password", Pkcs12Vault.ReportRole.ADMIN);
+            final var basic = "Basic "
+                    + Base64.getEncoder().encodeToString("Owner:synthetic-password".getBytes(StandardCharsets.UTF_8));
+            final var login = request(client, origin, "POST", "/api/bestie-session", basic);
+            assertEquals(200, login.statusCode());
+            final var first = "Bearer " + sessionToken(login.body());
+            assertEquals(
+                    200, request(client, origin, "GET", "/api/reports", first).statusCode());
+            assertEquals(
+                    404,
+                    request(client, origin, "GET", "/api/bestie/activity", first)
+                            .statusCode());
+            assertEquals(
+                    200,
+                    request(client, origin, "DELETE", "/api/bestie-session", first)
+                            .statusCode());
+            assertEquals(
+                    401, request(client, origin, "GET", "/api/reports", first).statusCode());
+
+            final var second = "Bearer "
+                    + sessionToken(request(client, origin, "POST", "/api/bestie-session", basic)
+                            .body());
+            final var identity = vault.reportIdentities().getFirst();
+            vault.changeReportUserRole("Owner", Pkcs12Vault.ReportRole.VIEWER, identity.revision());
+            assertEquals(
+                    401,
+                    request(client, origin, "GET", "/api/bestie-session", second)
+                            .statusCode());
+        }
+    }
+
+    private static String sessionToken(final String body) {
+        final var token =
+                Pattern.compile("\"token\"\\s*:\\s*\"([A-Za-z0-9_-]{43})\"").matcher(body);
+        assertTrue(token.find());
+        return token.group(1);
+    }
+
+    private static HttpResponse<String> request(
+            final HttpClient client,
+            final URI origin,
+            final String method,
+            final String path,
+            final String authorization)
+            throws Exception {
+        return client.send(
+                HttpRequest.newBuilder(origin.resolve(path))
+                        .header("Authorization", authorization)
+                        .method(method, HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
     @TempDir
     Path directory;
 
@@ -72,7 +137,7 @@ class BestieViewerLifecycleTest {
             assertThrows(IllegalStateException.class, h.viewer::createPairing);
             final var challenge = exchange(literal, browser.getRawAuthority(), null, null);
             assertTrue(challenge.startsWith("HTTP/1.1 401"), challenge);
-            assertTrue(challenge.toLowerCase(Locale.ROOT).contains("www-authenticate: basic"), challenge);
+            assertFalse(challenge.toLowerCase(Locale.ROOT).contains("www-authenticate: basic"), challenge);
             assertTrue(exchange(
                             literal,
                             browser.getRawAuthority(),
@@ -110,6 +175,26 @@ class BestieViewerLifecycleTest {
             assertThrows(IllegalStateException.class, h.viewer::startDaemon);
             assertThrows(IllegalStateException.class, h.viewer::origin);
             assertTrue(h.vaults.vault().isUnlocked(), "Viewer shutdown does not own the shared vault");
+        }
+    }
+
+    @Test
+    void daemonUsesTheGlobalFailureLimitOverride() throws Exception {
+        try (final var h = new Harness("{\"enabled\":true,\"port\":0}", true)) {
+            Files.writeString(directory.resolve("overlay.json"), """
+                    {"bestie":{"reports":{"http":{"maxFailedAuthChecksPerMinute":1,"maxConcurrentAuthChecks":2}}}}
+                    """);
+            h.vaults.vault().createReportUser("Reader", "private-password");
+            h.viewer.startDaemon();
+            final var browser = h.viewer.origin();
+            final var literal = URI.create("http://127.0.0.1:" + browser.getPort() + "/");
+            assertTrue(exchange(literal, browser.getRawAuthority(), null, "Reader:invalid")
+                    .startsWith("HTTP/1.1 401"));
+            assertTrue(exchange(literal, browser.getRawAuthority(), null, "Reader:private-password")
+                    .startsWith("HTTP/1.1 429"));
+            h.support.clock().set(60001);
+            assertTrue(exchange(literal, browser.getRawAuthority(), null, "Reader:private-password")
+                    .startsWith("HTTP/1.1 200"));
         }
     }
 
@@ -226,7 +311,8 @@ class BestieViewerLifecycleTest {
                     }),
                     support.clock(),
                     new ViewerLocationAuthority(home),
-                    vaults);
+                    vaults,
+                    null);
         }
 
         @Override

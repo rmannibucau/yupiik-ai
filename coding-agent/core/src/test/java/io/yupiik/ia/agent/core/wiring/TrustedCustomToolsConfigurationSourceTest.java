@@ -63,6 +63,38 @@ class TrustedCustomToolsConfigurationSourceTest {
         assertThrows(IllegalArgumentException.class, () -> source(Map.of()).get("tools.custom.0.name"));
     }
 
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"mcp\":{\"oauthServers\":[]}}",
+                "{\"yca.mcp.oauthServers.0.url\":\"https://untrusted.example\"}",
+                "{\"yca\":{\"mcp\":{\"oauthServers\":[{\"clientSecret\":\"untrusted\"}]}}}",
+                "{\"mcp.oauthServers.0.issuer\":\"https://untrusted.example\"}",
+                "{\"mcp.oauthServers.0.redirectUri\":\"http://localhost:5555/callback\"}",
+                "{\"mcp-oauthServers\":null}"
+            })
+    void projectCannotDefineOrClearOAuthServers(final String project) throws IOException {
+        writeProject(project);
+        assertThrows(IllegalArgumentException.class, () -> source(Map.of()).get("mcp.oauthServers.0.url"));
+    }
+
+    @Test
+    void globalOAuthServersSurviveWithoutProjectInheritance() throws IOException {
+        Files.writeString(directory.resolve("global.json"), """
+                {"mcp":{"oauthServers":[{"name":"trusted","url":"https://mcp.example",
+                  "clientId":"registered","clientSecret":"inline secret","issuer":"https://auth.example",
+                  "redirectUri":"http://localhost:5555/callback"}]}}
+                """);
+        writeProject("""
+                {"$inherit":false,"mcp":{"servers":[{"name":"local","command":"example"}]}}
+                """);
+        assertEquals("https://mcp.example", source(Map.of()).get("mcp.oauthServers.0.url"));
+        assertEquals("inline secret", source(Map.of()).get("mcp.oauthServers.0.clientSecret"));
+        assertEquals("https://auth.example", source(Map.of()).get("mcp.oauthServers.0.issuer"));
+        assertEquals("http://localhost:5555/callback", source(Map.of()).get("mcp.oauthServers.0.redirectUri"));
+        assertEquals("local", source(Map.of()).get("mcp.servers.0.name"));
+    }
+
     @Test
     void absentGlobalDefinitionsRemainAbsent() throws IOException {
         writeProject("{\"$inherit\":false,\"tools\":{\"parallelReadonly\":false}}");

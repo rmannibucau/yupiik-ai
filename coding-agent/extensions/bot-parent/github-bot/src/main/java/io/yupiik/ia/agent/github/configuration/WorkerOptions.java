@@ -73,7 +73,41 @@ public record WorkerOptions(
         Source source,
 
         @Property(documentation = "Repository-isolated dependency download cache policy.")
-        DependencyCacheConfiguration dependencyCache) {
+        DependencyCacheConfiguration dependencyCache,
+
+        @Property(
+                defaultValue = "false",
+                documentation =
+                        "Use Docker as the shell isolation boundary. Requires restricted services, strict"
+                                + " broker mode and disabled dependency egress. Optional integrations are not passed to the agent.")
+        boolean dockerOnlyIsolation) {
+    public WorkerOptions(
+            final int maxRetries,
+            final int parallelism,
+            final String agentConfiguration,
+            final String forkOwner,
+            final boolean agentCommenting,
+            final boolean provisionFork,
+            final String cacheRoot,
+            final String cacheGit,
+            final boolean privateSource,
+            final Source source,
+            final DependencyCacheConfiguration dependencyCache) {
+        this(
+                maxRetries,
+                parallelism,
+                agentConfiguration,
+                forkOwner,
+                agentCommenting,
+                provisionFork,
+                cacheRoot,
+                cacheGit,
+                privateSource,
+                source,
+                dependencyCache,
+                false);
+    }
+
     public enum SourceMode {
         export,
         git,

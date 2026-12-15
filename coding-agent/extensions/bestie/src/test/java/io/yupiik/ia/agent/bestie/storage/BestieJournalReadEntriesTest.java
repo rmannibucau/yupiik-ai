@@ -62,7 +62,7 @@ class BestieJournalReadEntriesTest {
     }
 
     @Test
-    void everyBatchRevalidatesPermissionsIncludingUnselectedKinds() throws Exception {
+    void everyBatchRevalidatesPermissionsOfSelectedKinds() throws Exception {
         final var directory = temporary.toRealPath().resolve("journal");
         final var journal = new BestieJournal(directory);
         journal.commit("selected", 0, "source", "selected", "selected".getBytes(UTF_8));
@@ -70,25 +70,27 @@ class BestieJournalReadEntriesTest {
         assertEquals(1, journal.readEntries("source").size());
         final var path = directory.resolve("blobs").resolve(other.digests().getFirst());
         Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-r-----"));
+        assertEquals(1, journal.readEntries("source").size());
         assertEquals(
                 "not-ready",
-                assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("source"))
+                assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("other"))
                         .code());
         Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
         assertEquals(1, journal.readEntries("source").size());
     }
 
     @Test
-    void everyBatchRevalidatesDigestsIncludingUnselectedKinds() throws Exception {
+    void everyBatchRevalidatesDigestsOfSelectedKinds() throws Exception {
         final var directory = temporary.toRealPath().resolve("journal");
         final var journal = new BestieJournal(directory);
         journal.commit("selected", 0, "source", "selected", "selected".getBytes(UTF_8));
         final var other = journal.commit("other", 1, "other", "other", "other".getBytes(UTF_8));
         assertEquals(1, journal.readEntries("source").size());
         Files.writeString(directory.resolve("blobs").resolve(other.digests().getFirst()), "changed");
+        assertEquals(1, journal.readEntries("source").size());
         assertEquals(
                 "reconciliation-required",
-                assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("source"))
+                assertThrows(BestieJournal.JournalException.class, () -> journal.readEntries("other"))
                         .code());
     }
 }

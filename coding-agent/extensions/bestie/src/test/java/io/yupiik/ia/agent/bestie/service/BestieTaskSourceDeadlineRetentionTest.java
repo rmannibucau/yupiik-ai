@@ -153,9 +153,16 @@ class BestieTaskSourceDeadlineRetentionTest {
                     /* Closure and the invocation allow-list below supply the remaining holds. */
                 }
             }
+            final var retention = f.retention(f.records, f.gate, !hold.equals("invocation-hold"));
+            final var plain = f.store.path(f.session.id());
+            final var original = Files.readString(plain);
+            Files.writeString(plain, original.repeat(20));
+            retention.compressRetained(RetentionRules.defaults());
+            assertFalse(Files.exists(Path.of(plain + ".gz")));
+            assertEquals(original.repeat(20), Files.readString(plain));
+            Files.writeString(plain, original);
             f.at(f.created.plus(Duration.ofDays(7)));
-            final var result = f.retention(f.records, f.gate, !hold.equals("invocation-hold"))
-                    .maintain(RetentionRules.defaults(), 250);
+            final var result = retention.maintain(RetentionRules.defaults(), 250);
             assertEquals(0, result.redacted(), result.toString());
             assertEquals(1, result.held(), result.toString());
             assertFalse(f.sources.expired(f.session.sourceId()));

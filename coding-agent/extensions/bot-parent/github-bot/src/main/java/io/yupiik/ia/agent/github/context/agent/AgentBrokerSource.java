@@ -58,6 +58,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.TreeSet;
@@ -75,6 +76,7 @@ import java.util.stream.Stream;
 /** Packaged, secret-free entry point. All network Git uses native smart HTTPS against the broker only. */
 public final class AgentBrokerSource {
     private static final Pattern OPERATION_ID = Pattern.compile("[A-Za-z0-9-]{1,80}");
+    private static final Pattern SNAPSHOT_ID = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     private static final Pattern COMMIT_SHA = Pattern.compile("[0-9a-fA-F]{40}");
     private static final Pattern GIT_PATH = Pattern.compile("[A-Za-z0-9_.-][A-Za-z0-9_./ -]*");
     private static final Pattern REPOSITORY_NAME =
@@ -239,10 +241,12 @@ public final class AgentBrokerSource {
         } else {
             load();
             validateConfig();
-            checkHead();
+            if (!"fetch-upstream".equals(command)) {
+                checkHead();
+            }
             switch (command) {
                 case "expand" -> {
-                    if (options.arguments().isEmpty()) {
+                    if (options.arguments().isEmpty() || "true".equals(state.getProperty("materialized"))) {
                         throw new IOException("Paths required.");
                     }
                     // Refuse dirty, untracked AND ignored files: sparse checkout can otherwise overwrite them.
@@ -276,23 +280,68 @@ public final class AgentBrokerSource {
                 case "tags" -> fetch(prepare(Integer.parseInt(state.getProperty("depth")), true, "HEAD"), "HEAD", true);
                 case "base" ->
                     fetch(prepare(Integer.parseInt(state.getProperty("depth")), false, "BASE"), "BASE", false);
+                case "materialize" -> {
+                    for (final var marker : List.of(
+                            "rebase-apply",
+                            "rebase-merge",
+                            "MERGE_HEAD",
+                            "CHERRY_PICK_HEAD",
+                            "REVERT_HEAD",
+                            "sequencer")) {
+                        if (Files.exists(repository.resolve(".git").resolve(marker), LinkOption.NOFOLLOW_LINKS)) {
+                            throw new IOException("Git operation in progress.");
+                        }
+                    }
+                    if (!git(List.of("status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"), null)
+                            .isEmpty()) {
+                        throw new IOException("Worktree must be clean.");
+                    }
+                    git(List.of("sparse-checkout", "disable"), null);
+                    state.setProperty("materialized", "true");
+                    save();
+                }
+                case "fetch-upstream" -> {
+                    final var id = options.arguments().getFirst();
+                    final int depth = options.arguments().size() == 1
+                            ? 1
+                            : positive(options.arguments().get(1), options.maxDepth());
+                    final var depthKey = "snapshotDepth." + id;
+                    final int previous = Integer.parseInt(state.getProperty(depthKey, "0"));
+                    if (depth < previous) {
+                        throw new IOException("Snapshot depth must not decrease.");
+                    }
+                    final var source = prepare(
+                            Map.of(
+                                    "operation",
+                                    "prepare_upstream",
+                                    "snapshotId",
+                                    id,
+                                    "depth",
+                                    depth,
+                                    "waitMillis",
+                                    1000),
+                            depth,
+                            "UPSTREAM",
+                            id);
+                    final var ref = "refs/remotes/broker/upstream/" + id;
+                    fetch(source, ref, false, false);
+                    state.setProperty(depthKey, Integer.toString(depth));
+                    save();
+                    stdout.stream()
+                            .println(json.toString(
+                                    Map.of("snapshotId", id, "localRef", ref, "sha", source.get("headSha"))));
+                }
                 default -> throw new IOException("Unknown operation.");
             }
-            checkHead();
+            if (!"fetch-upstream".equals(command)) {
+                checkHead();
+            }
         }
         bounds();
     }
 
     private Map<String, Object> prepare(final int depth, final boolean tags, final String revision) throws Exception {
-        stage = "context_prepare";
-        bounds();
-        final var client = new ContextClient(
-                new AgentContextConfiguration(
-                        true, options.endpoint().toASCIIString(), CONTROL_TOKEN, GIT_TOKEN, options.repository()),
-                json,
-                sources);
-        long requestedAt = System.nanoTime();
-        var status = client.call(
+        return prepare(
                 Map.of(
                         "operation",
                         "prepare_source",
@@ -306,7 +355,23 @@ public final class AgentBrokerSource {
                         revision,
                         "waitMillis",
                         1000),
-                this::expired);
+                depth,
+                revision,
+                null);
+    }
+
+    private Map<String, Object> prepare(
+            final Map<String, Object> arguments, final int depth, final String revision, final String snapshotId)
+            throws Exception {
+        stage = "context_prepare";
+        bounds();
+        final var client = new ContextClient(
+                new AgentContextConfiguration(
+                        true, options.endpoint().toASCIIString(), CONTROL_TOKEN, GIT_TOKEN, options.repository()),
+                json,
+                sources);
+        long requestedAt = System.nanoTime();
+        var status = client.call(arguments, this::expired);
         if (!(status.get("operationId") instanceof String id)
                 || !OPERATION_ID.matcher(id).matches()) {
             throw new IOException("Invalid preparation.");
@@ -334,7 +399,10 @@ public final class AgentBrokerSource {
             }
             if (!"complete".equals(status.get("status"))
                     || !(status.get("source") instanceof Map<?, ?> source)
-                    || !options.repository().equals(source.get("repository"))
+                    || (snapshotId == null && !options.repository().equals(source.get("repository")))
+                    || (snapshotId != null
+                            && (!snapshotId.equals(source.get("snapshotId"))
+                                    || !Objects.equals(source.get("sha"), source.get("headSha"))))
                     || !revision.equals(source.get("revision"))
                     || !(source.get("headSha") instanceof String sha)
                     || !COMMIT_SHA.matcher(sha).matches()
@@ -354,31 +422,48 @@ public final class AgentBrokerSource {
     }
 
     private void fetch(final Map<String, Object> source, final String revision, final boolean tags) throws Exception {
+        fetch(source, "refs/remotes/broker/" + revision, tags, true);
+    }
+
+    private void fetch(final Map<String, Object> source, final String ref, final boolean tags, final boolean origin)
+            throws Exception {
         final var url = options.endpoint().resolve(".").resolve((String) source.get("gitPath"));
         final var sha = (String) source.get("headSha");
-        // The credential callback accepts precisely this attempt's currently prepared generation.
-        state.setProperty("gitPath", url.getRawPath().substring(1));
-        save();
-        final var args = new ArrayList<>(List.of(
-                "fetch",
-                "--atomic",
-                "--update-shallow",
-                "--no-tags",
-                "--depth=" + source.get("depth"),
-                url.toASCIIString(),
-                sha + ":refs/remotes/broker/" + revision));
-        if (tags) {
-            // No '+' and no --force: existing tags must never be silently replaced.
-            args.add("refs/tags/*:refs/tags/*");
+        final var previousPath = state.getProperty("gitPath");
+        boolean originUpdated = false;
+        try {
+            // The credential callback accepts precisely this attempt's currently prepared generation.
+            state.setProperty("gitPath", url.getRawPath().substring(1));
+            save();
+            final var args = new ArrayList<>(
+                    List.of("fetch", "--atomic", "--update-shallow", "--no-tags", "--depth=" + source.get("depth")));
+            if (!origin) {
+                args.add("--no-write-fetch-head");
+            }
+            args.addAll(List.of(url.toASCIIString(), sha + ":" + ref));
+            if (tags) {
+                // No '+' and no --force: existing tags must never be silently replaced.
+                args.add("refs/tags/*:refs/tags/*");
+            }
+            git(args, null);
+            if (!git(List.of("rev-parse", ref), null).strip().equalsIgnoreCase(sha)) {
+                throw new IOException("Pinned object mismatch.");
+            }
+            // Origin records the actual broker generation, never github.com or another upstream.
+            if (origin) {
+                git(List.of("config", "remote.origin.url", url.toASCIIString()), null);
+                originUpdated = true;
+            }
+        } finally {
+            if (!originUpdated) {
+                if (previousPath == null) {
+                    state.remove("gitPath");
+                } else {
+                    state.setProperty("gitPath", previousPath);
+                }
+                save();
+            }
         }
-        git(args, null);
-        if (!git(List.of("rev-parse", "refs/remotes/broker/" + revision), null)
-                .strip()
-                .equalsIgnoreCase(sha)) {
-            throw new IOException("Pinned object mismatch.");
-        }
-        // Origin records the actual broker generation, never github.com or another upstream.
-        git(List.of("config", "remote.origin.url", url.toASCIIString()), null);
     }
 
     private void checkHead() throws Exception {
@@ -1016,9 +1101,14 @@ public final class AgentBrokerSource {
             }
             final var command = args[i++];
             final var rest = List.copyOf(Arrays.asList(args).subList(i, args.length));
-            if (!List.of("init", "expand", "deepen", "tags", "base", "credential")
+            if (!List.of("init", "expand", "deepen", "tags", "base", "materialize", "fetch-upstream", "credential")
                             .contains(command)
-                    || ((command.equals("tags") || command.equals("base")) && !rest.isEmpty())
+                    || ((command.equals("tags") || command.equals("base") || command.equals("materialize"))
+                            && !rest.isEmpty())
+                    || (command.equals("fetch-upstream")
+                            && (rest.isEmpty()
+                                    || rest.size() > 2
+                                    || !SNAPSHOT_ID.matcher(rest.getFirst()).matches()))
                     || (command.equals("deepen") && rest.size() != 1)
                     || (command.equals("credential")
                             && (rest.size() != 1

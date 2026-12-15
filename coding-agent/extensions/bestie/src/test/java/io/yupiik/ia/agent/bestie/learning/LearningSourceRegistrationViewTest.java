@@ -210,8 +210,7 @@ class LearningSourceRegistrationViewTest {
     }
 
     @Test
-    void unselectedMalformedDataIsNotDecodedButUnselectedCorruptionStillFailsRecovery(@TempDir final Path directory)
-            throws IOException {
+    void registrationIgnoresUnselectedMalformedOrCorruptData(@TempDir final Path directory) throws IOException {
         try (final var f = new Fixture(directory)) {
             final var unrelated = f.journal.commit(
                     "unrelated",
@@ -221,19 +220,16 @@ class LearningSourceRegistrationViewTest {
                     "not-json".getBytes(StandardCharsets.UTF_8));
             f.register("root", "first", f.emptyExposure("first"));
             final var before = f.journal.snapshot();
-            final var journalBytes = Files.readAllBytes(f.root.resolve("journal/journal.bin"));
             final var blob =
                     f.root.resolve("journal/blobs").resolve(unrelated.digests().getFirst());
             Files.writeString(blob, "corrupt", StandardOpenOption.TRUNCATE_EXISTING);
             final var revision = before.revision();
             f.reset();
-            assertThrows(
-                    BestieJournal.JournalException.class,
-                    () -> f.register("root", "second", f.emptyExposure("second"), revision));
+            assertNotNull(f.sources.get(f.register("root", "second", f.emptyExposure("second"), revision)));
             assertEquals(1, f.preflights);
-            assertEquals(0, f.provenances);
-            assertArrayEquals(journalBytes, Files.readAllBytes(f.root.resolve("journal/journal.bin")));
-            assertEquals("corrupt", Files.readString(blob), "Recovery must not repair or hide corrupt live content");
+            assertEquals(1, f.provenances);
+            assertThrows(BestieJournal.JournalException.class, f.journal::verifyIntegrity);
+            assertEquals("corrupt", Files.readString(blob), "Neither operation repairs corrupt live content");
         }
     }
 

@@ -13,6 +13,8 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.ReportService;
+import io.yupiik.ia.agent.bestie.runtime.BestieTaskSessionTiming;
+import io.yupiik.ia.agent.bestie.runtime.BestieTaskTranscriptPurge;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -116,6 +118,43 @@ class BestieRoutineMaintenanceTest {
     }
 
     @Test
+    void emptySessionSweepReobservesCandidatesFromAnotherWriterAtTheNextDeadline(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var holds = new AtomicInteger();
+            final var journal = support.journal();
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory, holds::incrementAndGet),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+            maintenance.run();
+            assertEquals(0, holds.get());
+
+            // Timing without trusted ownership cannot be rewritten, but must enter the owner path.
+            final var timing = new BestieTaskSessionTiming(
+                    new BestieTaskTranscriptPurge.Ownership("root", "source", "directory", "run", "file"),
+                    null,
+                    null,
+                    null,
+                    null);
+            new BestieJournal(directory.resolve("journal"))
+                    .commit(
+                            "timing",
+                            journal.snapshot().revision(),
+                            "task-transcript-time",
+                            "session",
+                            support.mapper().toBytes(timing));
+            support.clock().set(61000);
+            maintenance.run();
+            // Both the expiry pass and the retained-compression pass recheck task holds.
+            assertEquals(2, holds.get());
+        }
+    }
+
+    @Test
     void failedMaintenanceIsNotAcknowledgedOrDelayedByTheThrottle(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var fail = new AtomicBoolean(true);
@@ -154,6 +193,11 @@ class BestieRoutineMaintenanceTest {
     }
 
     private BestieTaskSessionRetention sessions(final ArtifactTestSupport support, final Path directory) {
+        return sessions(support, directory, () -> {});
+    }
+
+    private BestieTaskSessionRetention sessions(
+            final ArtifactTestSupport support, final Path directory, final Runnable observedHolds) {
         final var records = new KnowledgeRecords(support.journal(), support.mapper());
         final var configuration = support.mapper()
                 .fromString(CodingAgentConfiguration.class, "{\"storageHome\":\"" + directory.toAbsolutePath() + "\"}");
@@ -164,6 +208,9 @@ class BestieRoutineMaintenanceTest {
                 new ServiceAdmissionGate(directory.toAbsolutePath(), support.journal(), support.mapper()),
                 support.mapper(),
                 support.clock(),
-                () -> new BestieTaskSessionRetention.Holds(records.revision(), Set.of()));
+                () -> {
+                    observedHolds.run();
+                    return new BestieTaskSessionRetention.Holds(records.revision(), Set.of());
+                });
     }
 }

@@ -15,6 +15,9 @@
  */
 package io.yupiik.ia.agent.github.service;
 
+import static java.util.stream.Collectors.counting;
+import static java.util.stream.Collectors.groupingBy;
+
 import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.container.Types;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
@@ -314,6 +317,9 @@ public class Worker {
 
     /** One invocation processes one task, keeping poll scheduling independent from agent latency. */
     public void run(final String requestedId, final WorkerOptions options) {
+        if (options.dockerOnlyIsolation()) {
+            validateDockerOnlyIsolation(options);
+        }
         initializeBackend();
         if (options.maxRetries() < 0 || execution.timeoutSeconds() <= 0 || execution.commandTimeoutSeconds() <= 0) {
             throw new IllegalArgumentException("Invalid execution budget");
@@ -380,6 +386,23 @@ public class Worker {
             }
         } catch (final IOException e) {
             throw new IllegalStateException("Worker storage failure", e);
+        }
+    }
+
+    private void validateDockerOnlyIsolation(final WorkerOptions options) {
+        final var services =
+                execution.docker() == null ? null : execution.docker().services();
+        if (execution.backend() != ExecutorConfiguration.Backend.DOCKER
+                || services == null
+                || options.source().mode() != WorkerOptions.SourceMode.broker
+                || options.agentCommenting()
+                || !options.cacheRoot().isBlank()
+                || options.privateSource()
+                || !execution.relay().bind().isBlank()
+                || (services.dependencyEgress().enabled()
+                        && !services.dependencyEgress().allowedHosts().isEmpty())) {
+            throw new IllegalArgumentException(
+                    "Docker-only isolation requires restricted Docker services, strict broker mode and no dependency egress");
         }
     }
 
@@ -737,7 +760,8 @@ public class Worker {
                         directory,
                         attemptRoot,
                         clock,
-                        Duration.ofSeconds(execution.timeoutSeconds()));
+                        Duration.ofSeconds(execution.timeoutSeconds()),
+                        store);
                 final var binding = brokerContext.storageBinding(principal.document());
                 store.transaction(state -> {
                     final var actual = state.task(id);
@@ -836,6 +860,9 @@ public class Worker {
                         sources,
                         budgetConfiguration,
                         Duration.ofSeconds(execution.timeoutSeconds()));
+                if (options.dockerOnlyIsolation()) {
+                    preparation.stageDockerOnlyIsolation(directory);
+                }
             }
             stage = "launch-preparation";
             final var attemptPath = directory.toString();
@@ -1054,6 +1081,9 @@ public class Worker {
     }
 
     private void validateReviewResult(final TaskDocument task, final AgentResult result) {
+        if (result.replay() != null && task.kind() != TaskKind.fix) {
+            throw new IllegalArgumentException("Replay results are only valid for existing pull request fixes");
+        }
         if (task.kind() != TaskKind.review) {
             if (result.assessment() != null) {
                 throw new IllegalArgumentException("Assessments are only valid for advisory reviews");
@@ -1144,6 +1174,7 @@ public class Worker {
             final var task = state.task(id);
             task.result(result);
             task.state(TaskState.publishing);
+            task.recovery().put("publishingStagedAt", clock.instant().toString());
             return null;
         });
     }
@@ -1158,6 +1189,7 @@ public class Worker {
             final int attempts = ((Number) task.attempts()).intValue();
             if (attempts >= 1 + options.maxRetries() || task.state() != TaskState.running) {
                 task.state(TaskState.publishing);
+                task.recovery().put("publishingStagedAt", clock.instant().toString());
                 task.result(new AgentResult(
                         null,
                         null,
@@ -1181,7 +1213,26 @@ public class Worker {
 
     private void publish(final TaskDocument task, final WorkerOptions options) {
         try {
+            // A wrong legacy base can be rejected without a working status endpoint. Claimed
+            // publications instead stay on the publisher's reconciliation path.
+            if (task.kind() == TaskKind.fix
+                    && task.publicationIntent() == null
+                    && task.recovery() != null
+                    && (!task.recovery().containsKey("fixPublication")
+                            || task.recovery().get("fixPublication") instanceof Map<?, ?> publication
+                                    && !publication.containsKey("cas"))
+                    && task.recovery().get("fixTarget") instanceof Map<?, ?> target
+                    && target.get("headSha") instanceof String head
+                    && task.result() != null
+                    && task.result().failure() == null
+                    && task.result().replay() == null
+                    && task.result().strictSolve() != null
+                    && !head.equals(task.result().strictSolve().baseSha())) {
+                throw new FixPublisher.InvalidResult("Fix base must equal pinned PR head");
+            }
             publishChecked(task, options);
+        } catch (final FixPublisher.InvalidResult invalid) {
+            rejectFix(task, invalid);
         } catch (final RuntimeException e) {
             final var current = store.transaction(state -> state.task(task.id()).document());
             if (current.lastFailure() == null || Objects.equals(current.lastFailure(), task.lastFailure())) {
@@ -1191,12 +1242,34 @@ public class Worker {
         }
     }
 
-    private void publishChecked(final TaskDocument task, final WorkerOptions options) {
-        final var id = String.valueOf(task.id());
+    private void rejectFix(final TaskDocument task, final FixPublisher.InvalidResult invalid) {
+        retainFailure(task, "fix-result-rejected", invalid, null);
+        // Make the result terminal before attempting any status reads or writes.
+        finish(task, "commentUrl", null, true);
+        final var marker = "<!-- yca-task:" + task.id() + " -->";
         final var prefix = "/repos/" + task.repository() + "/issues/" + task.number() + "/comments";
-        final var marker = "<!-- yca-task:" + id + " -->";
-        final boolean discussion = "discussion".equals(task.sourceType());
-        String next = discussion ? null : prefix + "?per_page=100";
+        try {
+            if (!authorized(task)) {
+                return;
+            }
+            var url = finalComment(prefix, marker);
+            if (url == null) {
+                final var saved =
+                        store.transaction(state -> state.task(task.id()).document());
+                url = postFinalComment(saved, prefix, marker, publicFailure(saved), true);
+            }
+            final var verifiedUrl = url;
+            store.transaction(state -> {
+                state.task(task.id()).commentUrl(verifiedUrl);
+                return null;
+            });
+        } catch (final RuntimeException e) {
+            audit.record("fix-rejection-status-unconfirmed", task);
+        }
+    }
+
+    private String finalComment(final String prefix, final String marker) {
+        String next = prefix + "?per_page=100";
         while (next != null) {
             final var page = github.<List<RestResponses.FeedItem>>page(
                     next, new Types.ParameterizedTypeImpl(List.class, RestResponses.FeedItem.class));
@@ -1206,15 +1279,23 @@ public class Worker {
                         && comment.user() != null
                         && conf.login()
                                 .equalsIgnoreCase(String.valueOf(comment.user().login()))) {
-                    finish(
-                            task,
-                            "commentUrl",
-                            String.valueOf(comment.html_url()),
-                            Boolean.TRUE.equals(task.publicationFailure()));
-                    return;
+                    return String.valueOf(comment.html_url());
                 }
             }
             next = page.next();
+        }
+        return null;
+    }
+
+    private void publishChecked(final TaskDocument task, final WorkerOptions options) {
+        final var id = String.valueOf(task.id());
+        final var prefix = "/repos/" + task.repository() + "/issues/" + task.number() + "/comments";
+        final var marker = "<!-- yca-task:" + id + " -->";
+        final boolean discussion = "discussion".equals(task.sourceType());
+        final var existing = discussion ? null : finalComment(prefix, marker);
+        if (existing != null) {
+            finish(task, "commentUrl", existing, Boolean.TRUE.equals(task.publicationFailure()));
+            return;
         }
         if (!discussion && (task.publicationIntent() != null)) {
             throw new IllegalStateException("Ambiguous final comment; reconcile previous write before retrying");
@@ -1223,6 +1304,15 @@ public class Worker {
         // Preserve staged results and intents so an operator can restore authorization or reconcile them.
         if (!authorized(task) && !discussion) {
             audit.record("authorization-denied", task);
+            if (task.kind() == TaskKind.fix
+                    && task.recovery() != null
+                    && task.recovery().get("fixPublication") instanceof Map<?, ?> publication
+                    && publication.containsKey("replay")
+                    && publication.containsKey("cas")) {
+                fixes.publish(task, task.result()); // A claimed replay is read-only recovery, never a new write.
+                finish(task, "commentUrl", null, false);
+                return;
+            }
             throw new IllegalStateException("Publication blocked: the requesting user is no longer authorized");
         }
         final var result = task.result();
@@ -1242,7 +1332,19 @@ public class Worker {
             }
             outcome = new AssessmentRenderer().render(result.assessment());
         } else if (!failure && task.kind() == TaskKind.fix) {
-            outcome = "I updated the existing pull request: " + fixes.publish(task, result);
+            outcome = "I updated the existing pull request: "
+                    + fixes.publish(task, result, () -> {
+                        final var current =
+                                store.transaction(state -> state.task(id).document());
+                        final var binding = FixRequestAuthority.binding(current);
+                        return binding != null
+                                && authorization.allowsFresh(current.repository(), binding.requesterId());
+                    });
+            if (result.replay() != null) {
+                final var saved = store.transaction(state -> state.task(id).document());
+                final var publication = TaskStore.map(saved.recovery().get("fixPublication"));
+                outcome += replayStatus(result.replay(), Boolean.TRUE.equals(publication.get("upstreamAdvanced")));
+            }
         } else if (!failure && (task.kind() == TaskKind.solve) && (task.strictSolveBaseSha() != null)) {
             outcome = "I opened a pull request: " + strictSolve.publish(task, result, options.forkOwner());
         } else if (!failure && result.prUrl() != null) {
@@ -1272,6 +1374,39 @@ public class Worker {
             finish(task, "commentUrl", url, failed);
             return;
         }
+        finish(task, "commentUrl", postFinalComment(task, prefix, marker, outcome, failed), failed);
+    }
+
+    private String replayStatus(final AgentResult.Replay replay, final boolean upstreamAdvanced) {
+        final var status = new StringBuilder("\n\nReplayed ")
+                .append(replay.commits().size())
+                .append(" commit(s) onto the PR target snapshot. Review the resulting PR diff.");
+        if (upstreamAdvanced) {
+            status.append("\n\nThe upstream target moved after the final pre-write check. Recheck mergeability.");
+        }
+        status.append("\n\nAgent-reported checks (not independently verified): ");
+        if (replay.tests().isEmpty()) {
+            return status.append("none reported.").toString();
+        }
+        final var counts = replay.tests().stream().collect(groupingBy(AgentResult.ReviewCheck::status, counting()));
+        return status.append(counts.getOrDefault("passed", 0L))
+                .append(" passed, ")
+                .append(counts.getOrDefault("failed", 0L))
+                .append(" failed, ")
+                .append(counts.getOrDefault("skipped", 0L))
+                .append(" skipped, ")
+                .append(counts.getOrDefault("blocked", 0L))
+                .append(" blocked.")
+                .toString();
+    }
+
+    private String postFinalComment(
+            final TaskDocument task,
+            final String prefix,
+            final String marker,
+            final String outcome,
+            final boolean failed) {
+        final var id = task.id();
         store.transaction(state -> {
             if (state.task(id).publicationIntent() != null) {
                 throw new IllegalStateException("Final comment already claimed; reconcile before another write");
@@ -1300,7 +1435,7 @@ public class Worker {
                                 .matches())) {
             throw new IllegalStateException("Unverified final comment URL; reconcile previous write before retrying");
         }
-        finish(task, "commentUrl", postedUrl, failed);
+        return postedUrl;
     }
 
     private void finish(
@@ -1437,6 +1572,8 @@ public class Worker {
                                 "Unable to load a valid bounded task result.";
                             case "agent-result" -> "The agent reported a task failure.";
                             case "publication" -> "Unable to publish or reconcile the task response.";
+                            case "fix-result-rejected" ->
+                                "The proposed fix did not match the pinned pull request or could not be verified. No ref was updated by this result.";
                             case "cleanup" -> "Unable to remove private attempt data.";
                             default -> "Unable to reconcile or stage the task result.";
                         },

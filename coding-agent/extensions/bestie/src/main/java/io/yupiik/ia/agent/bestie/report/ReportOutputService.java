@@ -234,7 +234,7 @@ public final class ReportOutputService {
 
         private void check() {
             if (closed) {
-                throw new JournalException("revoked", "Report output capability is closed");
+                throw new ReportRevocation(ReportRevocation.Reason.OUTPUT_CLOSED);
             }
             if (clock.millis() < admittedAt || clock.millis() >= outputContext.expiresNoLaterThan()) {
                 closed = true;

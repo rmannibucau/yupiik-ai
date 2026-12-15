@@ -56,6 +56,7 @@ public class GitTool implements EmbeddedTool {
                 + "rev-parse/merge-base/rev-list/cat-file and branch/tag listings. Unknown flags, mutations, network, "
                 + "host paths and executable configuration are rejected. Use LOCAL Git/Bash for status, staged diffs, "
                 + "commits and builds. If SOURCE_REQUIRED, call github_context prepare_source then operation_status. "
+                + "For a bound fix's BASE...HEAD diff, prepare with revision BASE...HEAD. "
                 + "Deepen incomplete history explicitly; never substitute a two-dot comparison for a missing merge base.";
     }
 

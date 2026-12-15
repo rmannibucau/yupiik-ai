@@ -32,7 +32,10 @@ async function display(budgets: Record<string, unknown>) {
   await act(async () => { await Promise.resolve(); });
   expect(JSON.stringify(budgets)).toBe(before);
   expect(transport).toHaveBeenCalledTimes(1);
-  return container.querySelector('[aria-label="Budget and schedule observations"]')!;
+  const section = container.querySelector<HTMLDetailsElement>('[aria-label="Budget and schedule observations"]')!;
+  expect(section.open).toBe(false);
+  expect([...section.querySelectorAll('details')].every(detail => !detail.open)).toBe(true);
+  return section;
 }
 
 it('renders recorded budgets, qualifiers and pending metadata without computing unknown next occurrences', async () => {
@@ -69,18 +72,14 @@ it('keeps unavailable accounting and concurrency unknown rather than showing zer
   expect(section.textContent).toContain('metadata-unavailable');
   expect(section.textContent).toContain('home-daily-policy-not-pinned');
   expect(section.textContent).toContain('Unknown is not zero or available capacity');
-  const progress = section.querySelector('[aria-label="Last-recorded learning selection and progress"]')!;
-  expect([...progress.querySelectorAll('dd')].map(cell => cell.textContent)).toEqual(Array(17).fill('unknown'));
-  expect(progress.textContent).toContain('as of unknown; stale after unknown; freshness unknown; time fresh unknown; revision fresh unknown');
-  expect(progress.textContent).toContain('Capacity reason: unknown');
-  expect(section.textContent).toContain('Learning assessment receipts: unknown; receipts unknown');
-  for (const row of section.querySelectorAll('tbody tr')) {
-    expect([...row.querySelectorAll('dd')].slice(0, 5).map(cell => cell.textContent)).toEqual(Array(5).fill('unknown'));
-  }
+  expect(section.textContent).toContain('Learning accounting unavailable.');
+  expect(section.textContent).toContain('Task accounting unavailable.');
+  expect(section.textContent).toContain('Schedule observations unavailable.');
+  expect(section.querySelector('table')).toBeNull();
 });
 
 it('renders bounded selection and cumulative progress separately from receipts with stale evidence disclaimers', async () => {
-  const section = await display({ learning: {
+  const section = await display({ learning: { status: 'partial',
     assessment: { status: 'last-recorded', phase: 'execution-ended', asOf: '2026-12-02T00:00:00Z', staleAfter: '2026-12-02T00:05:00Z',
       freshness: 'stale', timeFresh: false, revisionFresh: false, revision: 12, sampledRevision: 7, recordedRevision: 8, authorizationRevision: 'auth-r2',
       discoveredSources: 2, discoveryIssues: 0, chunkingFailures: 0, boundedChunks: 10, inspectedChunks: 4, assessedChunks: 1,
@@ -105,8 +104,8 @@ it('renders bounded selection and cumulative progress separately from receipts w
 
 it('renders forecast statuses and reasons as text while keeping pending occurrences separate', async () => {
   const malicious = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
-  const section = await display({ learning: { assessment: { status: 'unknown', capacityReason: malicious, reasons: [malicious] } },
-    schedules: { nextTaskOccurrence: '2026-12-03T00:00:00Z', nextTaskStatus: 'calculated-not-dispatch-authority', nextTaskReasons: [malicious],
+  const section = await display({ learning: { status: 'partial', assessment: { status: 'unknown', capacityReason: malicious, reasons: [malicious] } },
+    schedules: { status: 'partial', nextTaskOccurrence: '2026-12-03T00:00:00Z', nextTaskStatus: 'calculated-not-dispatch-authority', nextTaskReasons: [malicious],
       nextLearningOccurrence: null, nextLearningStatus: 'unknown', nextLearningReasons: ['learning-disabled'],
       records: [{ id: 'task-1', kind: 'task', pendingOccurrence: 'older-pending', pendingInstant: '2026-12-01T00:00:00Z', status: 'last-recorded',
         nextOccurrence: '2026-12-03T00:00:00Z', nextOccurrenceStatus: 'calculated-not-dispatch-authority', nextOccurrenceReasons: [malicious] }] },
@@ -123,7 +122,7 @@ it('renders forecast statuses and reasons as text while keeping pending occurren
 
 it('explains bounded per-source progress without claiming queued work is retained', async () => {
   const malicious = '<img src=x onerror="alert(1)">';
-  const section = await display({ learning: { sources: {
+  const section = await display({ learning: { status: 'partial', sources: {
     status: 'last-recorded', asOf: '2026-12-03T00:00:00Z', staleAfter: '2026-12-03T00:05:00Z',
     freshness: 'stale', recordedRevision: 42, omittedItems: 2,
     items: [
@@ -149,11 +148,11 @@ it('explains bounded per-source progress without claiming queued work is retaine
 });
 
 it('keeps absent source evidence unknown and bounds the displayed source list', async () => {
-  const unknown = await display({ learning: { sources: { status: 'unknown', reasons: ['source-observation-unavailable'] } } });
+  const unknown = await display({ learning: { status: 'partial', sources: { status: 'unknown', reasons: ['source-observation-unavailable'] } } });
   expect(unknown.querySelector('[aria-label="Last-recorded source freshness"]')?.textContent).toContain('as of unknown; stale after unknown; freshness unknown');
   expect(unknown.querySelector('[aria-label="Last-recorded source freshness"] tbody tr')).toBeNull();
   await act(async () => root.unmount());
   root = createRoot(container);
-  const bounded = await display({ learning: { sources: { items: Array.from({ length: 33 }, (_, index) => ({ sourceId: `source-${index}`, state: 'assessing' })) } } });
+  const bounded = await display({ learning: { status: 'partial', sources: { items: Array.from({ length: 33 }, (_, index) => ({ sourceId: `source-${index}`, state: 'assessing' })) } } });
   expect(bounded.querySelectorAll('[aria-label="Last-recorded source freshness"] tbody tr')).toHaveLength(32);
 });

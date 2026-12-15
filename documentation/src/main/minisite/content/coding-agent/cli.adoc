@@ -22,6 +22,7 @@ Use the command directory below to open the *generated reference* for arguments,
 |Core |xref:cli/cli.adoc[`yca cli`] |Start the plain-terminal interactive session.
 |Core |xref:cli/run.adoc[`yca run`] |Execute one headless prompt and write the answer to stdout.
 |Core |xref:cli/code-graph-index.adoc[`yca code-graph-index`] |Build a binary code graph index from a JAR.
+|Core |xref:cli/mcp-client-metadata-document.adoc[`yca mcp client-metadata-document`] |Print an OAuth Client ID Metadata Document for publication.
 |Core |xref:cli/completion-bash.adoc[`yca completion bash`] |Generate a Bash completion script.
 |TUI |xref:cli/tui.adoc[`yca tui`] |Start the full-screen terminal interface.
 |Web |xref:cli/web.adoc[`yca web`] |Serve the browser interface and its JSON-RPC/SSE API.

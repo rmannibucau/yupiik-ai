@@ -52,6 +52,15 @@ public class TeamAuthorization {
     }
 
     public boolean allows(final String repository, final Object actorId, final String suppliedLogin) {
+        return allows(repository, actorId, suppliedLogin, true);
+    }
+
+    public boolean allowsFresh(final String repository, final Object actorId) {
+        return allows(repository, actorId, null, false);
+    }
+
+    private boolean allows(
+            final String repository, final Object actorId, final String suppliedLogin, final boolean useCache) {
         final var id = String.valueOf(actorId);
         if (!ACTOR_ID.matcher(id).matches()) {
             return false;
@@ -80,7 +89,7 @@ public class TeamAuthorization {
         }
         final var key = new CacheKey(repository.toLowerCase(Locale.ROOT), id);
         final var cacheTtl = Duration.ofSeconds(authorization.permissionsCacheTtlSeconds());
-        final var cached = cached(key, cacheTtl);
+        final var cached = useCache ? cached(key, cacheTtl) : null;
         if (cached != null) {
             return cached.allows(suppliedLogin);
         }

@@ -15,6 +15,7 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.framework.build.api.scanning.Bean;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.configuration.TaskSandboxFilesystem;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
@@ -65,9 +66,6 @@ import io.yupiik.ia.agent.core.tools.builtin.CheckSubagentsTool;
 import io.yupiik.ia.agent.core.tools.builtin.ListSubagentOptionsTool;
 import io.yupiik.ia.agent.core.tools.builtin.SpawnSubagentTool;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.HashMap;
@@ -412,7 +410,8 @@ public class BestieWorkerProducer {
                             Set.copyOf(policy.tools()),
                             policy.repositoryControl(),
                             policy.credentials() == null ? Set.of() : Set.copyOf(policy.credentials()),
-                            policy.requestPolicy()));
+                            policy.requestPolicy(),
+                            policy.sandboxFilesystem()));
             if (policy.requestPolicy() != null && policy.requestPolicy().countOnly()) {
                 final var execution = resolved.settings().execution();
                 require(
@@ -456,14 +455,8 @@ public class BestieWorkerProducer {
                 false,
                 true,
                 Long.MAX_VALUE)));
-        final var tasks = profile.home().resolve("tasks");
-        try {
-            Files.createDirectories(tasks);
-        } catch (final IOException failure) {
-            throw new UncheckedIOException("Bestie task root unavailable", failure);
-        }
         return new BestieAdmissionAuthority.TrustedConfiguration(
-                tasks,
+                profile.home().resolve("tasks"),
                 projects,
                 agents,
                 policies,
@@ -492,12 +485,18 @@ public class BestieWorkerProducer {
                     policy,
                     Set.of(
                             "sandbox",
+                            "sandboxFilesystem",
                             "filesystem",
                             "tools",
                             "repositoryControl",
                             "credentials",
                             "requestPolicy",
                             "gitGrants"));
+            if (policy.containsKey("sandboxFilesystem")) {
+                supported(
+                        object(policy.get("sandboxFilesystem")),
+                        Set.of("overrideGlobal", "allowRead", "allowWrite", "denyRead", "denyWrite"));
+            }
             if (policy.containsKey("requestPolicy")) {
                 supported(
                         object(policy.get("requestPolicy")),
@@ -550,7 +549,8 @@ public class BestieWorkerProducer {
             List<String> tools,
             boolean repositoryControl,
             List<String> credentials,
-            WorkerRequestPolicy requestPolicy) {
+            WorkerRequestPolicy requestPolicy,
+            TaskSandboxFilesystem sandboxFilesystem) {
         /** Existing owner compositions remain hard-qualified. */
         public Policy(
                 final SandboxConfiguration sandbox,
@@ -558,7 +558,7 @@ public class BestieWorkerProducer {
                 final List<String> tools,
                 final boolean repositoryControl,
                 final List<String> credentials) {
-            this(sandbox, filesystem, tools, repositoryControl, credentials, null);
+            this(sandbox, filesystem, tools, repositoryControl, credentials, null, null);
         }
     }
 }

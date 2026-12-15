@@ -26,7 +26,7 @@ import java.util.logging.Logger;
 @DefaultScoped
 @Command(
         name = {"github", "bot", "purge"},
-        description = "Purge expired clean terminal tasks.")
+        description = "Expire provably unpublished tasks past 24 hours and purge expired clean terminal tasks.")
 public class PurgeCommand implements Runnable {
     private static final Logger LOGGER = Logger.getLogger(PurgeCommand.class.getName());
     private final Options options;

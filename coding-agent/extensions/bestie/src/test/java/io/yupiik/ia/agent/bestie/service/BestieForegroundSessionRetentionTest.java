@@ -62,6 +62,46 @@ class BestieForegroundSessionRetentionTest {
     Path directory;
 
     @Test
+    void compressionLeavesLiveHistoryAloneAndDoesNotExtendClosedHistoryExpiry() throws Exception {
+        try (final var f = new Fixture(directory)) {
+            final var session = f.open(2);
+            final var turn = session.beginTurn();
+            final var text = "private-compressible-history ".repeat(100);
+            f.append(session, turn, text);
+            final var plain = f.store.path(session.id());
+            final var gzip = Path.of(plain + ".gz");
+            final var retention = f.retention();
+            retention.compressRetained(RetentionRules.defaults());
+            assertFalse(Files.exists(gzip));
+            session.finishTurn(turn);
+            session.close();
+            final var original = Files.readAllBytes(plain);
+            final var timing = f.timing(session.id());
+            final var modified = Files.getLastModifiedTime(plain);
+            retention.compressRetained(RetentionRules.defaults());
+            assertFalse(Files.exists(plain));
+            assertEquals(modified, Files.getLastModifiedTime(gzip));
+            try (final var in = new GZIPInputStream(Files.newInputStream(gzip))) {
+                assertArrayEquals(original, in.readAllBytes());
+            }
+            // A crash after publication but before unlink leaves both equivalent representations.
+            Files.write(plain, original);
+            final var stage = Path.of(gzip + ".redact-11111111-1111-1111-1111-111111111111");
+            Files.writeString(stage, "interrupted stage");
+            retention.compressRetained(RetentionRules.defaults());
+            assertFalse(Files.exists(stage));
+            assertFalse(Files.exists(plain));
+            assertEquals(timing, f.timing(session.id()));
+            f.advance(2);
+            assertEquals(1, retention.maintain(RetentionRules.defaults(), 250).rewritten());
+            assertTrue(f.sources.expired(session.sourceId()));
+            try (final var in = new GZIPInputStream(Files.newInputStream(gzip))) {
+                assertFalse(new String(in.readAllBytes(), StandardCharsets.UTF_8).contains(text));
+            }
+        }
+    }
+
+    @Test
     void accountingPreviewJoinsActualClosureAndMatchesRealFileStoreRewriteWithoutMutatingReads() throws Exception {
         try (final var f = new Fixture(directory)) {
             final var session = f.open(2);

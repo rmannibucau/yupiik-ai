@@ -48,6 +48,17 @@ final class RemoteMcpTestServer implements AutoCloseable {
         server.start();
     }
 
+    static RemoteMcpTestServer legacy(final JsonMapper mapper, final HttpHandler handler) throws IOException {
+        return new RemoteMcpTestServer(mapper, exchange -> {
+            if ("server/discover".equals(exchange.getRequestHeaders().getFirst("Mcp-Method"))) {
+                exchange.getRequestBody().readAllBytes();
+                empty(exchange, 404);
+            } else {
+                handler.handle(exchange);
+            }
+        });
+    }
+
     String url(final String path) {
         return "http://localhost:" + server.getAddress().getPort() + path;
     }

@@ -132,6 +132,11 @@ final class RemoteMcp implements AutoCloseable {
             assertEquals("2.0", request.get("jsonrpc"));
             final var method = request.get("method").toString();
             final boolean sse = "/messages".equals(path);
+            if ("/http".equals(path) && "server/discover".equals(method)) {
+                // This fixture implements the legacy session protocol only.
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
             final Channel channel;
             if (sse) {
                 final var query = exchange.getRequestURI().getRawQuery();

@@ -65,6 +65,17 @@ class TeamAuthorizationTest {
     }
 
     @Test
+    void freshPublicationCheckDoesNotReuseCachedWriterPermission() throws Exception {
+        try (final var fixture = new Fixture()) {
+            final var policy = fixture.policy("", "", true, 7200, 4096);
+            assertTrue(policy.allows("owner/repo", 42, null));
+            fixture.responses.put(PERMISSION, permission("read", "read", 42, "alice"));
+            assertTrue(policy.allows("owner/repo", 42, null));
+            assertFalse(policy.allowsFresh("owner/repo", 42));
+        }
+    }
+
+    @Test
     void effectiveBasePermissionNotCustomRoleNameDeterminesWriterAccess() throws Exception {
         try (final var fixture = new Fixture()) {
             final var policy = fixture.policy("", "", true, 0, 4096);

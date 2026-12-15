@@ -20,9 +20,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
+import io.yupiik.ia.agent.github.configuration.WorkerOptions;
 import io.yupiik.ia.agent.github.context.agent.AgentBrokerSource;
+import io.yupiik.ia.agent.github.store.MutableTask;
 import io.yupiik.ia.agent.github.support.OwnedTestProcess;
+import io.yupiik.ia.agent.github.support.TaskFixtures;
 import io.yupiik.ia.agent.github.support.TestJava;
+import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -36,6 +40,7 @@ import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -100,10 +105,10 @@ class AgentBrokerHttpsTest {
     private int diagnosticHelper;
     private long diagnosticMethodStart;
 
-    // Aggregate integration budget: 12 sequential helpers * 30 seconds + 60 seconds for fixture/cleanup.
+    // Aggregate integration budget: 13 sequential helpers * 30 seconds + 60 seconds for fixture/cleanup.
     // Not a production latency claim; each helper retains --timeout 20 and its 30-second parent wait.
     @Test
-    @Timeout(value = 7, unit = TimeUnit.MINUTES)
+    @Timeout(value = 8, unit = TimeUnit.MINUTES)
     void independentHelperPreservesAgentWorkAcrossVerifiedHttpsSourceOperations() throws Exception {
         diagnosticMethodStart = System.nanoTime();
         System.out.println("HTTPS_METHOD_BEGIN wall=" + Instant.now() + " nano=" + diagnosticMethodStart);
@@ -128,11 +133,7 @@ class AgentBrokerHttpsTest {
             final var head = repository.head();
             final var tag =
                     git(repository.directory(), "rev-parse", "refs/tags/v1").strip();
-            final var service = fixture.service(
-                    fixture.configuration(""),
-                    new ContextBudget(4096, 16 * 1024 * 1024),
-                    head,
-                    repository.executable().toString());
+            final var service = boundFix(fixture, head);
             try (final var server = new ContextHttpServer(fixture.configuration(""), service, fixture.json)) {
                 proxy.setExecutor(executor);
                 proxy.createContext("/", exchange -> {
@@ -211,7 +212,12 @@ class AgentBrokerHttpsTest {
                         requests.stream().noneMatch(path -> path.contains("/git/")),
                         "Untrusted native TLS must not reach Git HTTP");
                 assertEquals(
-                        List.of("/repos/acme/primary", "/repos/acme/primary", "/repos/acme/primary"), fixture.requests);
+                        List.of(
+                                "/repos/acme/primary",
+                                "/repos/acme/primary",
+                                "/repos/acme/primary",
+                                "/repos/acme/primary"),
+                        fixture.requests);
                 fixture.requests.clear();
                 requests.clear();
                 final var initialized = run(workspace, helper(store, flags, "init", "src"), environment, "");
@@ -288,15 +294,43 @@ class AgentBrokerHttpsTest {
                 assertEquals("uncommitted agent work\n", Files.readString(repo.resolve("src/code.txt")));
                 assertEquals(committedHead, git(repo, "rev-parse", "HEAD").strip());
                 assertEquals("", git(repo, "status", "--porcelain"));
+                final var snapshot =
+                        body(service.call(Map.of("operation", "resolve_upstream", "branch", "release/2.x")));
+                final var snapshotId = snapshot.get("snapshotId").toString();
+                git(repo, "checkout", "--detach", repository.old());
+                Files.writeString(repo.resolve("local.txt"), "staged work\n");
+                git(repo, "add", "local.txt");
+                Files.writeString(repo.resolve("local.txt"), "unstaged work\n");
+                final var index = Files.readAllBytes(repo.resolve(".git/index"));
+                final var origin = git(repo, "remote", "get-url", "origin").strip();
+                final var fetched =
+                        run(workspace, helper(store, flags, "fetch-upstream", snapshotId, "2"), environment, "");
+                assertEquals(0, fetched.exit(), fetched.output());
+                final var localRef = "refs/remotes/broker/upstream/" + snapshotId;
+                assertTrue(fetched.output().contains(localRef));
+                assertEquals(repository.old(), git(repo, "rev-parse", localRef).strip());
+                assertEquals(repository.old(), git(repo, "rev-parse", "HEAD").strip());
+                assertArrayEquals(index, Files.readAllBytes(repo.resolve(".git/index")));
+                assertEquals("unstaged work\n", Files.readString(repo.resolve("local.txt")));
+                final var credentialCommand = helper(store, flags, "credential", "get");
+                assertOriginAuthenticates(repo, origin, certificate, credentialCommand, environment);
+
+                // Preparation still succeeds with Java's trust store; native Git rejects the TLS
+                // certificate after the helper has switched to the temporary generation path.
+                final var failed = run(
+                        workspace, helper(store, withoutNativeCa, "fetch-upstream", snapshotId, "2"), environment, "");
+                assertNotEquals(0, failed.exit());
+                assertTrue(FETCH_FAILURE.matcher(failed.output()).matches(), failed.output());
+                assertOriginAuthenticates(repo, origin, certificate, credentialCommand, environment);
+
                 final var state = new Properties();
                 try (final var input = Files.newInputStream(repo.resolve(".git/yca-broker.properties"))) {
                     state.load(input);
                 }
                 final var gitPath = state.getProperty("gitPath");
-                assertNotNull(gitPath, "Helper reached the native Git fetch after successful HTTPS preparation");
+                assertEquals(URI.create(origin).getRawPath().substring(1), gitPath);
                 final var credential =
                         "protocol=https\nhost=localhost:" + proxy.getAddress().getPort() + "\npath=" + gitPath + "\n\n";
-                final var credentialCommand = helper(store, flags, "credential", "get");
                 final var accepted = run(repo, credentialCommand, environment, credential);
                 assertEquals(0, accepted.exit());
                 assertEquals(
@@ -333,6 +367,99 @@ class AgentBrokerHttpsTest {
         }
     }
 
+    private ContextService boundFix(final ContextTestSupport fixture, final String head) {
+        final var identity = Map.of("id", 101, "node_id", "R", "full_name", "acme/primary", "default_branch", "main");
+        final var target = Map.of(
+                "version",
+                "1",
+                "repositoryId",
+                "R",
+                "repository",
+                "acme/primary",
+                "branch",
+                "feature",
+                "headSha",
+                head,
+                "upstreamId",
+                "R",
+                "upstream",
+                "acme/primary",
+                "number",
+                "7",
+                "pullRequestId",
+                "PR7",
+                "url",
+                "https://github.com/acme/primary/pull/7");
+        final var request = new LinkedHashMap<String, Object>(target);
+        request.put("requesterId", "42");
+        request.put("upstreamRef", "refs/heads/release/2.x");
+        fixture.upstream.createContext("/repos/acme/primary", exchange -> {
+            try (exchange) {
+                final var path = exchange.getRequestURI().getPath();
+                final var value =
+                        switch (path) {
+                            case "/repos/acme/primary" -> {
+                                fixture.requests.add(path);
+                                yield identity;
+                            }
+                            case "/repos/acme/primary/pulls/7" ->
+                                Map.of(
+                                        "number",
+                                        7,
+                                        "node_id",
+                                        "PR7",
+                                        "state",
+                                        "open",
+                                        "html_url",
+                                        target.get("url"),
+                                        "head",
+                                        Map.of("repo", identity, "ref", "feature", "sha", head),
+                                        "base",
+                                        Map.of("repo", identity, "ref", "release/2.x", "sha", head));
+                            case "/repos/acme/primary/git/ref/heads/release/2.x" ->
+                                Map.of("ref", "refs/heads/release/2.x", "object", Map.of("sha", repository.old()));
+                            default -> null;
+                        };
+                final var bytes = fixture.json.toString(value).getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(value == null ? 404 : 200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        final var task = new MutableTask(TaskFixtures.task(Map.of(
+                "id",
+                "fix-7",
+                "repository",
+                "acme/primary",
+                "number",
+                7,
+                "actorId",
+                "42",
+                "kind",
+                "fix",
+                "recovery",
+                Map.of("fixTarget", target, "fixRequest", request))));
+        task.recovery(Map.of("fixTarget", target, "fixRequest", request));
+        final var configuration = fixture.configuration("");
+        final var service = new ContextService(
+                fixture.github,
+                fixture.json,
+                task.document(),
+                fixture.clock,
+                NOW.plusSeconds(60),
+                new ContextBudget(4096, 16 * 1024 * 1024),
+                configuration,
+                new WorkerOptions.Source(WorkerOptions.SourceMode.git, "", 8, 8 * 1024 * 1024, 20),
+                new TrustedGitStore(
+                        fixture.root.resolve("private-fix"),
+                        repository.executable().toString(),
+                        Duration.ofSeconds(30),
+                        8 * 1024 * 1024,
+                        configuration.maxHttpBufferBytes(),
+                        () -> "test-upstream-token"));
+        fixture.services.add(service);
+        return service;
+    }
+
     @Test
     void nativeFixtureTransportsPreserveQuotedArgumentsAndExactRemoteMapping() throws Exception {
         final var fork = launcher(
@@ -367,6 +494,39 @@ class AgentBrokerHttpsTest {
             assertEquals(literal, git(target, "config", "test.literal").strip());
             assertFalse(Files.exists(temporary.resolve("unexpected")));
         }
+    }
+
+    private void assertOriginAuthenticates(
+            final Path repo,
+            final String origin,
+            final Path certificate,
+            final List<String> credentialCommand,
+            final Map<String, String> environment)
+            throws Exception {
+        assertEquals(origin, git(repo, "remote", "get-url", "origin").strip());
+        // Git appends the credential action (get/store/erase) to the helper command.
+        final var command = String.join(
+                " ",
+                credentialCommand.subList(0, credentialCommand.size() - 1).stream()
+                        .map(it -> "'" + it.replace("'", "'\\''") + "'")
+                        .toList());
+        final var listed = run(
+                repo,
+                List.of(
+                        "git",
+                        "-c",
+                        "http.sslCAInfo=" + certificate,
+                        "-c",
+                        "credential.useHttpPath=" + true,
+                        "-c",
+                        "credential.helper=!" + command,
+                        "ls-remote",
+                        "origin",
+                        "HEAD"),
+                environment,
+                "");
+        assertEquals(0, listed.exit(), listed.output());
+        assertTrue(listed.output().contains(repository.head() + "\tHEAD"), listed.output());
     }
 
     private static List<String> helper(final Path store, final List<String> flags, final String... operation) {
@@ -417,6 +577,8 @@ class AgentBrokerHttpsTest {
                                 "policy-denied-expand",
                                 "collision-denied-expand",
                                 "accepted-expand",
+                                "fetch-upstream",
+                                "failed-fetch-upstream",
                                 "accepted-credential",
                                 "denied-protocol",
                                 "denied-host",

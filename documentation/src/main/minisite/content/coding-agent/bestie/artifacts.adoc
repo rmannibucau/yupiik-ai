@@ -88,11 +88,25 @@ No third-party sanitizer dependency is approved or included.
 The implementation uses the JDK `ParserDelegator` only to produce callbacks for a fixed-whitelist renderer; no parser-provided markup is emitted directly.
 Report publication requires controller-owned element/attribute allowlisting and a closed subset of CSS values; removing the unapproved dependency does not authorize raw HTML passthrough.
 Only sanitizer output is framed as a controller-owned document; raw input is never used as a fallback.
-Static tables, fragment-only links and a small inline text/table CSS subset are the supported format target; tolerant parsing is not a claim of complete HTML5 conformance.
-Scripts, handlers, forms, frames, SVG/MathML, remote resources, stylesheet imports and layout/positioning CSS are removed.
+Static tables, local fragment links and a closed inline CSS subset are supported on both management and report viewer origins; tolerant parsing is not a claim of complete HTML5 conformance.
+The localhost viewer also opens exact `https://github.com/OWNER/REPOSITORY/pull/NUMBER` links in a new tab without an opener or referrer, on click only.
+For GitHub PR tasks, use the canonical URL returned by the collector as the link destination, for example `pass:[<span>acme/demo</span> <a href="https://github.com/acme/demo/pull/42">#42</a>]`.
+For an optional disclosure, use `pass:[<details><summary>Label</summary><p>Content</p></details>]`, with `summary` first and directly inside `details`.
+Disclosures are closed by default: Bestie strips all attributes from `details` and `summary`, including `open` and event handlers.
+For cards, use `div` elements and inline `display:flex;flex-wrap:wrap;gap:12px` with bounded width, margin, padding, border radius and literal colors.
+Include status text as well as color, and keep the report readable without styling.
+Scripts, handlers, forms, frames, SVG/MathML, remote resources, author stylesheets and positioning CSS are removed.
+Task prompts should request self-contained HTML with supported inline styles, not CDN dependencies.
+The report bar lists deduplicated blocked resources detected at publication.
+An owner can configure up to eight exact HTTPS stylesheet URLs in a report-enabled task and paste a restricted local CSS copy for each URL.
+Matching reports use the admitted task settings at publication; changes apply to new reports only.
+A local copy can be preapproved for the task, or approved just for the current view using *Allow once* or *Allow all eligible*.
+Only simple element, class and ID selectors and the same literal declarations as inline CSS are accepted.
+Bestie does not fetch the URLs at publication or viewing time; scripts, fonts, remote images and CSS imports remain blocked.
+The trusted viewer application can use JavaScript for navigation and grouping; report-authored JavaScript does not run on either origin.
 Embedded PNG/JPEG data is size- and dimension-checked before full decoding and re-encoded without original metadata; SVG and other media are not accepted.
 Depth, node count, image count, metadata, raw bytes and serialized UTF-8 bytes are bounded.
-A trusted sandbox CSP is inserted into the controller-owned head, so `srcdoc` does not rely on response headers alone.
+A restrictive CSP is inserted into the controller-owned head; sandboxing is enforced by the viewer iframe and by the raw content response header, not by HTML metadata.
 
 WARNING: Sanitizer/raster tests are not browser or native-image isolation qualification; the opaque-origin viewer sandbox remains mandatory.
 Direct worker/shell-written files are intentionally unsupported: `PrivateArtifacts.read` is only for controller-owned files and is not a claimed race-safe snapshot adapter for a task-writable directory.
@@ -116,21 +130,24 @@ The advertised origin must exactly match the listener and be distinct from manag
 [cols="1,3",options="header"]
 |===
 | Path | Behavior
-| `GET /` | Daemon viewer index with a browser-native HTTP Basic challenge before the shell is served.
-| `GET /reports/<id>` | Trusted empty viewer shell; daemon mode challenges first; no existence/metadata/content before authentication.
+| `GET /` | Shared Bestie shell with vault account sign-in on the daemon listener.
+| `GET /reports/<id>` | Trusted empty app shell; no existence, metadata or content disclosure before authentication.
+| `/api/bestie-session` | Daemon only: POST with account credentials to sign in, GET with the session bearer to check access, or DELETE to revoke it.
 | `POST /api/pair` | Standalone only: explicit owner pairing; no credential URLs, cookies, CORS bridge or persisted browser storage; forced private no-store response headers.
 | `GET /api/reports` | Authenticated bounded metadata list; access-time expiry applies before physical background cleanup.
-| `GET /api/reports/<id>/content` | Header-authorized HTML with strict sandbox CSP, nosniff, no-referrer, same-origin resource policy, private no-store and `X-Bestie-Report-Expires-At` as UTC epoch milliseconds.
+| `GET /api/reports/<id>/content` | Header-authorized report markup, served as inert plain text on the daemon, with sandbox CSP, nosniff, no-referrer, same-origin resource policy, private no-store and `X-Bestie-Report-Expires-At` as UTC epoch milliseconds.
 | `GET /api/reports/<id>/status` | Fresh authenticated availability check for controlled viewer reuse; HTTP 410 for expired/deleted content and 404 for unknown IDs after authorization.
 |===
 
 Every request, including shell, pairing, errors and unknown routes, receives strict effective Host/Origin checking.
 No automatic forwarding of management-origin credentials or access-control-allow-origin is provided.
 In standalone mode, navigation alone does not authenticate a new viewer-origin tab; pair it explicitly.
-The daemon mode relies on browser-managed HTTP Basic credentials, not a viewer-issued cookie or session.
+Daemon browser sign-in uses a revocable bearer session kept in the current tab, not a cookie or browser-managed Basic sign-in.
+Explicit Basic authorization remains supported for read-only report API clients and never grants management access.
 
-The shared viewer MUST render fetched content in an opaque-origin iframe with an empty `sandbox` attribute and no allow-scripts, allow-same-origin, forms, popups, downloads or top-navigation grants.
-Never insert report markup into viewer/management DOM.
+The shared viewer MUST render fetched content in an opaque-origin iframe with no allow-scripts, allow-same-origin, forms, downloads or top-navigation grants.
+Reports on the daemon app do not grant popups.
+Never insert report markup into the live viewer or management DOM outside the sandbox.
 Use the returned expiry to discard iframe/srcdoc/object URLs and in-memory HTML at expiry, on purge notification, logout or authentication loss; do not place report HTML in persistent storage, service-worker caches or reusable previews.
 The viewer retains the earliest observed status/content expiry for the attachment, reschedules its timer immediately when metadata shortens that deadline, and cannot extend it by refreshing the same report.
 On focus, reconnect, visibility restoration and before reuse, recheck `/status` with current viewer authorization and clear controlled copies on denial, 410 or failed availability validation.
@@ -192,6 +209,10 @@ Attention and outcome are independent: acknowledging a blocked/uncertain item do
 Content and acknowledgment blobs include their inbox identity, preventing shared-digest purge of an unrelated item with identical text/markers.
 Routine physical inbox/diagnostic retention respects trusted pins/unresolved-safety holds; explicit privacy purge overrides content holds, leaving coordinator safety receipts untouched.
 Expired diagnostic bodies are not exposed through ordinary listing even while retained for an explicit hold.
+
+In Bestie management, open Runs and select *Inspect run diagnostics* to see retained provider failure categories, authenticated worker error metadata, and early closure of an authenticated observation stream before session open.
+These observations are deduplicated per attempt and category; raw exception text, tool output, and worker log messages are not retained there.
+Diagnostics are best effort and do not prove that a worker stopped or that effects were resolved, even when no events are listed.
 
 == Unit generation
 

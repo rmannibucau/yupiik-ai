@@ -61,6 +61,7 @@ import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.Usage;
+import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryStore;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
@@ -90,7 +91,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPOutputStream;
@@ -1342,29 +1342,34 @@ class BestieLearningRuntimeTest {
                     IllegalArgumentException.class,
                     store::readGlobal,
                     "registered canonical access fails closed without a pin");
-            adapter.withPin(pin, temporary, "session", "turn", policy, instruction, () -> {
-                assertEquals("", store.readProject(temporary));
-                assertEquals("saved", store.canonicalWrite(false, instruction.text(), temporary));
-                assertEquals("already-known", store.canonicalWrite(false, instruction.text(), temporary));
-                assertEquals("proposed", store.canonicalWrite(false, "model-declared protected fact", temporary));
-                assertThrows(UnsupportedOperationException.class, store::globalFile);
-                assertThrows(UnsupportedOperationException.class, () -> store.projectMemoryFile(temporary));
-                assertThrows(
-                        UnsupportedOperationException.class, () -> store.append(false, List.of("bypass"), temporary));
-                assertThrows(
-                        UnsupportedOperationException.class, () -> store.replace(false, List.of("bypass"), temporary));
-                assertTrue(
-                        SkillLocator.skillDirectories(configuration, temporary).isEmpty());
-                assertEquals("", store.readProject(temporary), "mid-turn publication does not rewrite a frozen pin");
-                return null;
-            });
+            final var access = adapter.bind(pin, temporary, "session", "turn", policy, instruction);
+            final var selection = CanonicalKnowledgeAccess.Selection.canonicalRequired(access);
+            assertEquals("", store.readProject(temporary, selection));
+            assertEquals("saved", store.canonicalWrite(false, instruction.text(), temporary, selection));
+            assertEquals("already-known", store.canonicalWrite(false, instruction.text(), temporary, selection));
+            assertEquals(
+                    "proposed", store.canonicalWrite(false, "model-declared protected fact", temporary, selection));
+            assertThrows(IllegalArgumentException.class, store::globalFile);
+            assertThrows(IllegalArgumentException.class, () -> store.projectMemoryFile(temporary));
+            assertThrows(IllegalArgumentException.class, () -> store.append(false, List.of("bypass"), temporary));
+            assertThrows(IllegalArgumentException.class, () -> store.replace(false, List.of("bypass"), temporary));
+            assertThrows(IllegalArgumentException.class, () -> store.readProject(temporary));
+            assertThrows(IllegalArgumentException.class, () -> store.canonicalWrite(false, "bypass", temporary));
+            assertThrows(IllegalArgumentException.class, () -> SkillLocator.skillDirectories(configuration, temporary));
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () -> SkillLocator.skillDirectories(configuration, temporary, selection));
+            assertTrue(
+                    SkillLocator.skillNames(configuration, temporary, selection).isEmpty());
+            assertEquals(
+                    "", store.readProject(temporary, selection), "mid-turn publication does not rewrite a frozen pin");
             final var refreshed =
                     knowledge.pin("refresh", "refresh", "project", "tests", destination, Set.of(), 24000, now);
-            adapter.withPin(refreshed, temporary, "session", "next", policy, null, () -> {
-                assertTrue(store.readProject(temporary).contains("Prefer focused tests."));
-                assertEquals(1, adapter.exposure().catalogVersions().size());
-                return null;
-            });
+            final var refreshedAccess = adapter.bind(refreshed, temporary, "session", "next", policy, null);
+            final var refreshedSelection = CanonicalKnowledgeAccess.Selection.canonicalRequired(refreshedAccess);
+            assertTrue(store.readProject(temporary, refreshedSelection).contains("Prefer focused tests."));
+            assertEquals(1, refreshedAccess.exposure().catalogVersions().size());
+            assertThrows(IllegalArgumentException.class, () -> CanonicalKnowledgeAccess.resolve(configuration));
         }
     }
 
@@ -2227,7 +2232,6 @@ class BestieLearningRuntimeTest {
 
     private static final class ScriptedChatClient extends ChatClient {
         private final ProviderConfiguration provider;
-        private final ScopedValue<Consumer<ContextMeasurement.Payload>> capture = ScopedValue.newInstance();
         private int calls;
         private ChatCompletionRequest last;
 
@@ -2242,15 +2246,12 @@ class BestieLearningRuntimeTest {
         }
 
         @Override
-        public <T, X extends Throwable> T withContextCapture(
-                final Consumer<ContextMeasurement.Payload> consumer, final ScopedValue.CallableOp<T, X> operation)
-                throws X {
-            return ScopedValue.where(capture, consumer).call(operation);
-        }
-
-        @Override
         public ChatResult chat(final ChatCompletionRequest request, final BooleanSupplier cancelled) {
-            capture.get().accept(new ContextMeasurement.Payload("model", "none", List.of("evidence"), 100));
+            if (request.context() != null && request.context().capture() != null) {
+                request.context()
+                        .capture()
+                        .accept(new ContextMeasurement.Payload("model", "none", List.of("evidence"), 100));
+            }
             calls++;
             last = request;
             return new ChatResult(

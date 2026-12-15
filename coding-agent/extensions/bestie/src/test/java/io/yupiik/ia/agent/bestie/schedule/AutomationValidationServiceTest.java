@@ -29,7 +29,7 @@ class AutomationValidationServiceTest {
             Set.of("agent"),
             Set.of("project"),
             Set.of("policy"),
-            Set.of(),
+            Set.of("$local/small"),
             Set.of(),
             Set.of(),
             Map.of(),
@@ -45,13 +45,15 @@ class AutomationValidationServiceTest {
         final var reference = action("agent-task", "task", null, null);
         final var resolved = validator.validate(
                 "automation", new AutomationDefinition(false, trigger, reference, null), null, context);
-        assertEquals(task, resolved.resolvedTask().definition());
+        assertEquals(task.withDefaultLimits(), resolved.resolvedTask().definition());
         assertFalse(resolved.definition().enabled());
         final var inline = action("agent-task", null, "project", "Review");
         final var normalized =
                 validator.validate("automation", new AutomationDefinition(false, trigger, inline, null), null, context);
         assertEquals("project", normalized.resolvedTask().definition().project());
-        assertEquals(limits, normalized.resolvedTask().definition().limits());
+        assertEquals(
+                resolved.resolvedTask().definition().limits(),
+                normalized.resolvedTask().definition().limits());
         assertEquals("agent", normalized.resolvedTask().definition().agent());
         assertThrows(
                 TaskValidationService.ValidationException.class,
@@ -73,6 +75,36 @@ class AutomationValidationServiceTest {
                 TaskValidationService.ValidationException.class,
                 () -> validator.validate(
                         "automation", new AutomationDefinition(false, trigger, inline, null), null, unconfigured));
+    }
+
+    @Test
+    void inlineCompactionIsValidatedAndCannotBeMixedWithAReference() {
+        final var context = new AutomationValidationService.Context(Map.of(), bindings, "agent", limits);
+        for (final var ref : List.of("", "$local/small")) {
+            final var inline = action("agent-task", null, "project", "Review", ref);
+            final var result =
+                    validator.validate("audit", new AutomationDefinition(false, trigger, inline, null), null, context);
+            assertEquals(ref, result.resolvedTask().definition().compactionModelRef());
+        }
+        final var unknown = action("agent-task", null, "project", "Review", "$local/unknown");
+        assertEquals(
+                "compactionModelRef",
+                assertThrows(
+                                TaskValidationService.ValidationException.class,
+                                () -> validator.validate(
+                                        "audit",
+                                        new AutomationDefinition(false, trigger, unknown, null),
+                                        null,
+                                        context))
+                        .field());
+        final var mixed = action("agent-task", "task", null, null, "");
+        assertEquals(
+                "mixed task reference/inline",
+                assertThrows(
+                                TaskValidationService.ValidationException.class,
+                                () -> validator.validate(
+                                        "audit", new AutomationDefinition(false, trigger, mixed, null), null, context))
+                        .field());
     }
 
     @Test
@@ -171,6 +203,11 @@ class AutomationValidationServiceTest {
 
     private AutomationDefinition.Action action(
             final String type, final String task, final String project, final String prompt) {
+        return action(type, task, project, prompt, null);
+    }
+
+    private AutomationDefinition.Action action(
+            final String type, final String task, final String project, final String prompt, final String compaction) {
         return new AutomationDefinition.Action(
                 type,
                 task,
@@ -192,6 +229,7 @@ class AutomationValidationServiceTest {
                 null,
                 null,
                 null,
-                null);
+                null,
+                compaction);
     }
 }

@@ -163,18 +163,16 @@ class BestieSourceReadBatchingTest {
     }
 
     @Test
-    void everyCallRejectsCorruptOrUnsafeUnselectedKind() throws Exception {
+    void everyCallRejectsCorruptOrUnsafeSelectedContent() throws Exception {
         try (final var support = new ArtifactTestSupport(temporary)) {
             final var records = new KnowledgeRecords(support.journal(), support.mapper());
             final var sources = new LearningSources(records, support.mapper());
             final var knowledge = new BestieKnowledgeService(records);
-            records.commit("source", 0, "learning-source", "source", registration("source", "1"));
-            final var other =
-                    records.commit("other", records.revision(), "unknown-kind", "other", Map.of("value", "original"));
+            final var source = records.commit("source", 0, "learning-source", "source", registration("source", "1"));
             assertEquals(1, sources.all().size());
             assertTrue(knowledge.provenance(Set.of(), Set.of()).isEmpty());
             final var blob =
-                    temporary.resolve("journal/blobs").resolve(other.digests().getFirst());
+                    temporary.resolve("journal/blobs").resolve(source.digests().getFirst());
             Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-r-----"));
             assertReadFailures(sources, knowledge, "not-ready");
             Files.setPosixFilePermissions(blob, PosixFilePermissions.fromString("rw-------"));

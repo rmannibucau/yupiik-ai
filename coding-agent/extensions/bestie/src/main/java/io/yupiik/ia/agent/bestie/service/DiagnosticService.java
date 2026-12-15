@@ -12,6 +12,8 @@ import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Kind;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -29,6 +31,7 @@ import java.util.function.Supplier;
  * Adapters must authorize every inspection/export/purge; the caller owns dependencies.
  */
 public final class DiagnosticService {
+    public static final String RUN_DIAGNOSTIC_SOURCE = "run-diagnostic-source";
     private static final String KIND = "diagnostic";
     private static final String EXPIRED = "diagnostic-expired";
     private final BestieJournal journal;
@@ -96,6 +99,156 @@ public final class DiagnosticService {
             final String outcome,
             final String detail,
             final String policyRule) {
+        return append(
+                journal.snapshot(),
+                transactionId,
+                expectedRevision,
+                eventId,
+                runId,
+                definitionRevision,
+                phase,
+                reasonCode,
+                outcome,
+                detail,
+                policyRule,
+                Set.of());
+    }
+
+    /** Best-effort observation, not a task disposition or an authority to retry a request. */
+    public void providerFailure(
+            final String runId,
+            final String attempt,
+            final String definitionRevision,
+            final Kind kind,
+            final Failure failure) {
+        final var phase =
+                switch (kind) {
+                    case MAIN -> "provider-main";
+                    case AUXILIARY -> "provider-auxiliary";
+                };
+        final var hint =
+                switch (failure) {
+                    case AUTH_REQUIRED ->
+                        "Sign in again using the controller's configured provider profile before starting another run.";
+                    case REQUEST_SETUP ->
+                        "Check that the configured provider, model and profile are supported by this task.";
+                    case TRANSPORT ->
+                        "Check connectivity and the controller's network settings for the configured provider.";
+                    case HTTP_AUTH -> "Check the configured provider credential and its access to the selected model.";
+                    case HTTP_REJECTED ->
+                        "Check the selected model and whether it supports the task's request settings.";
+                    case HTTP_THROTTLED -> "Check provider quota and rate limits; consider reducing concurrent runs.";
+                    case HTTP_SERVER ->
+                        "Check the provider's service status before deciding whether to start another run.";
+                    case RESPONSE_PROTOCOL ->
+                        "Check that the selected model and provider adapter use a compatible response format.";
+                    case BUDGET_DENIED ->
+                        "Review this run's request budget and deadline before deciding whether to start another run.";
+                    case UNKNOWN ->
+                        "Check the configured provider profile and the controller's sanitized worker diagnostics.";
+                };
+        runFailure(runId, attempt, definitionRevision, phase, failure.name(), hint);
+    }
+
+    public enum WorkerFailure {
+        WORKER_ERROR("The worker reported an error. Check other events for this run and its recorded disposition."),
+        SESSION_NOT_OBSERVED("The worker observation stream closed before session open. Check worker startup or early"
+                + " cancellation; this does not prove that the worker did not run.");
+
+        private final String hint;
+
+        WorkerFailure(final String hint) {
+            this.hint = hint;
+        }
+    }
+
+    /** A bounded observation from an authenticated attempt, not a disposition or closure receipt. */
+    public void workerFailure(
+            final String runId, final String attempt, final String definitionRevision, final WorkerFailure failure) {
+        runFailure(runId, attempt, definitionRevision, "worker", failure.name(), failure.hint);
+    }
+
+    private void runFailure(
+            final String runId,
+            final String attempt,
+            final String definitionRevision,
+            final String phase,
+            final String reason,
+            final String hint) {
+        PrivateArtifacts.identifier(runId);
+        PrivateArtifacts.identifier(attempt);
+        PrivateArtifacts.identifier(definitionRevision);
+        final var sourceId = PrivateArtifacts.transactionKey(RUN_DIAGNOSTIC_SOURCE, runId);
+        final var eventId =
+                PrivateArtifacts.transactionKey(phase + "-" + reason, PrivateArtifacts.transactionKey(attempt, runId));
+        for (int retry = 0; retry < 4; retry++) {
+            final var state = journal.snapshot();
+            if (privacyFenced(state, runId)
+                    || state.entries().stream().anyMatch(e -> e.transactionId().equals(eventId))) {
+                return;
+            }
+            final var parent = state.entries().stream()
+                    .filter(e -> e.transactionId().equals(sourceId))
+                    .findFirst()
+                    .orElse(null);
+            try {
+                if (parent == null) {
+                    // Failures often precede any run-content PUT. Use a disposable per-run parent,
+                    // never a mixed coordinator/safety record, for the privacy dependency.
+                    journal.commit(
+                            sourceId,
+                            state.revision(),
+                            RUN_DIAGNOSTIC_SOURCE,
+                            runId,
+                            mapper.toBytes(RUN_DIAGNOSTIC_SOURCE + ":" + runId));
+                    continue;
+                }
+                if (state.exclusions().contains(parent.digests().getFirst())) {
+                    return;
+                }
+                append(
+                        state,
+                        eventId,
+                        state.revision(),
+                        eventId,
+                        runId,
+                        definitionRevision,
+                        phase,
+                        reason,
+                        "failed",
+                        hint,
+                        null,
+                        Set.copyOf(parent.digests()));
+                return;
+            } catch (final JournalException error) {
+                if (!"stale-revision".equals(error.code())) {
+                    throw error;
+                }
+                // Retry only the diagnostic CAS, not the request or run.
+            }
+        }
+    }
+
+    private static boolean privacyFenced(final BestieJournal.Snapshot state, final String runId) {
+        return state.entries().stream()
+                .anyMatch(e -> e.operation() == BestieJournal.Operation.PUT
+                        && e.kind().equals("run-privacy-fence")
+                        && e.entityId().equals(runId));
+    }
+
+    private BestieJournal.Entry append(
+            final BestieJournal.Snapshot state,
+            final String transactionId,
+            final long expectedRevision,
+            final String eventId,
+            final String runId,
+            final String definitionRevision,
+            final String phase,
+            final String reasonCode,
+            final String outcome,
+            final String detail,
+            final String policyRule,
+            final Set<String> parents) {
         PrivateArtifacts.identifier(eventId);
         PrivateArtifacts.identifier(runId);
         PrivateArtifacts.identifier(definitionRevision);
@@ -105,7 +258,6 @@ public final class DiagnosticService {
         if (policyRule != null) {
             PrivateArtifacts.identifier(policyRule);
         }
-        final var state = journal.snapshot();
         final var prior = state.entries().stream()
                 .filter(e -> e.transactionId().equals(transactionId))
                 .findFirst();
@@ -172,7 +324,7 @@ public final class DiagnosticService {
             throw new JournalException(
                     "capacity-exhausted", "Diagnostic retention capacity exhausted; affected dispatch must stop");
         }
-        return journal.commit(transactionId, expectedRevision, KIND, eventId, encoded);
+        return journal.commitDependent(transactionId, expectedRevision, KIND, eventId, encoded, parents);
     }
 
     /** Bounded raw sanitized event data. No arbitrary filesystem export destination is accepted. */
@@ -182,6 +334,9 @@ public final class DiagnosticService {
             throw new JournalException("invalid-definition", "Diagnostic page must contain 1 to 1000 events");
         }
         final var state = journal.snapshot();
+        if (privacyFenced(state, runId)) {
+            return List.of();
+        }
         final var result = new ArrayList<Event>();
         for (final var entry : state.entries().reversed()) {
             if (entry.operation() == BestieJournal.Operation.PUT

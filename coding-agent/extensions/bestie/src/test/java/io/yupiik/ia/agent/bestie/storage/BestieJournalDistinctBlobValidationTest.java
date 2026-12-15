@@ -55,6 +55,8 @@ class BestieJournalDistinctBlobValidationTest {
             }
             assertEquals(11, journal.snapshot().revision());
             assertEquals(11, new BestieJournal(directory).snapshot().revision());
+            assertEquals(11, journal.verifyIntegrity().revision());
+            assertEquals(11, new BestieJournal(directory).verifyIntegrity().revision());
             recording.stop();
             final var file = temporary.resolve("reads.jfr");
             recording.dump(file);
@@ -84,12 +86,12 @@ class BestieJournalDistinctBlobValidationTest {
                             .filter(entry -> entry.getKey()
                                     .startsWith(directory.resolve("blobs").toString() + "/"))
                             .collect(toMap(Map.Entry::getKey, Map.Entry::getValue)),
-                    "Each recovery must freshly read every distinct live blob, not every alias");
+                    "Only explicit integrity checks read blobs, once per distinct live digest per check");
         }
     }
 
     @Test
-    void unselectedSharedBlobIsRevalidatedOnEveryReadBoundary() throws Exception {
+    void explicitIntegrityChecksRevalidateDormantSharedBlobs() throws Exception {
         final var directory = temporary.toRealPath().resolve("journal");
         final var journal = new BestieJournal(directory);
         final var content = "shared".getBytes(UTF_8);
@@ -99,15 +101,18 @@ class BestieJournalDistinctBlobValidationTest {
         final var path = blob(directory, first);
         assertEquals(1, journal.readEntries("selected").size());
         Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-r-----"));
-        assertCode("not-ready", () -> journal.readEntries("selected"));
+        assertEquals(1, journal.readEntries("selected").size());
+        assertCode("not-ready", journal::verifyIntegrity);
         Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
         assertEquals(1, journal.readEntries("selected").size());
         Files.writeString(path, "broken");
-        assertCode("reconciliation-required", () -> journal.readEntries("selected"));
+        assertEquals(1, journal.readEntries("selected").size());
+        assertCode("reconciliation-required", journal::verifyIntegrity);
         Files.write(path, content);
         assertEquals(1, journal.readEntries("selected").size());
         Files.delete(path);
-        assertCode("not-ready", journal::snapshot);
+        assertEquals(3, journal.snapshot().revision());
+        assertCode("not-ready", journal::verifyIntegrity);
     }
 
     @Test

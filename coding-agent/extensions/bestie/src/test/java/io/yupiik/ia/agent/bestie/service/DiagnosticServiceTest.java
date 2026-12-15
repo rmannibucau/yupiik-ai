@@ -11,13 +11,57 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Kind;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class DiagnosticServiceTest {
+    @Test
+    void providerIdentitySurvivesReplayAndRunPrivacyPurge(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var diagnostics = new DiagnosticService(
+                    support.journal(),
+                    support.mapper(),
+                    support.clock(),
+                    support.scanner(),
+                    Duration.ofDays(1),
+                    8192,
+                    16384);
+            diagnostics.providerFailure("selected", "attempt1", "v1", Kind.MAIN, Failure.HTTP_AUTH);
+            diagnostics.providerFailure("selected", "attempt2", "v1", Kind.MAIN, Failure.HTTP_AUTH);
+            diagnostics.providerFailure("other", "attempt1", "v1", Kind.MAIN, Failure.HTTP_AUTH);
+            final var before = support.journal().snapshot();
+            diagnostics.providerFailure("selected", "attempt1", "v1", Kind.MAIN, Failure.HTTP_AUTH);
+            assertEquals(before, support.journal().snapshot());
+            assertEquals(2, diagnostics.list("selected", 10).size());
+
+            final var parent = before.entries().stream()
+                    .filter(e -> e.kind().equals(DiagnosticService.RUN_DIAGNOSTIC_SOURCE)
+                            && e.entityId().equals("selected"))
+                    .findFirst()
+                    .orElseThrow();
+            final var children = diagnostics.list("selected", 10).stream()
+                    .map(DiagnosticService.Event::eventId)
+                    .toList();
+            support.journal().commit("privacy", before.revision(), "run-privacy-fence", "selected", new byte[] {42});
+            assertTrue(diagnostics.list("selected", 10).isEmpty(), "The fence hides bodies even before deletion");
+            support.journal()
+                    .purge("privacy-delete", support.journal().snapshot().revision(), Set.copyOf(parent.digests()));
+            final var purged = support.journal().snapshot();
+            assertTrue(purged.entries().stream()
+                    .filter(e -> e.kind().equals("diagnostic") && children.contains(e.entityId()))
+                    .allMatch(e -> purged.exclusions().containsAll(e.digests())));
+            diagnostics.providerFailure("selected", "attempt3", "v1", Kind.MAIN, Failure.TRANSPORT);
+            assertEquals(purged, support.journal().snapshot(), "Late observations cannot restore purged diagnostics");
+            assertEquals(1, diagnostics.list("other", 10).size());
+        }
+    }
+
     @Test
     void currentPolicyExpirySurvivesRollbackRestartAndHolds(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory)) {

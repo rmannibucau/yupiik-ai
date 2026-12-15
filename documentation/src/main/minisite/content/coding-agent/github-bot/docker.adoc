@@ -265,6 +265,16 @@ Trusted agent configuration and reachable restricted routes must both support an
 Keep integrations disabled until independently accepted.
 Tool arguments/output can appear in private execution logs by default; protect and bound log retention.
 
+=== Docker-only shell isolation
+
+The GitHub worker's `worker.dockerOnlyIsolation` option defaults to `false`.
+It requires restricted Docker services, strict broker mode (`worker.agentCommenting=false`), no source cache or private export, and no separate relay or dependency CONNECT proxy.
+Set `github.executor.docker.services.dependencyEgress.enabled=false` explicitly, since omitting it preserves the dependency egress defaults.
+The worker disables the inner shell sandbox only in the generated attempt configuration and omits optional integrations, including MCP credentials.
+Docker still runs the agent non-root with a read-only root, dropped capabilities, isolated networking and disposable attempt mounts.
+Shell commands can access the same attempt files and scoped broker/provider capabilities as the agent, but cannot fetch arbitrary public dependencies.
+Qualify a disposable broker checkout, offline build and result handoff on the deployment host before enabling this profile for the queue.
+
 == Install a protected finite launcher
 
 Install the following as `/opt/yca-github/bot`, root-owned mode `0750` and callable only by trusted operators/scheduling.

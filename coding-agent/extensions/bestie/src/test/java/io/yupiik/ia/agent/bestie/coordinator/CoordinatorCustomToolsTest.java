@@ -99,6 +99,11 @@ class CoordinatorCustomToolsTest {
     }
 
     @Test
+    void snapLauncherFailureGetsNoReceiptAndLaterSuccessCannotClearItsDebt() throws Exception {
+        run(directory.resolve("effects-snap-failure"), "effects-snap-failure");
+    }
+
+    @Test
     void longCustomCallRenewsLeasesAndAcceptsOnlyOnceBeforeFinalReply() throws Exception {
         run(directory.resolve("long-success"), "long-success");
     }
@@ -122,7 +127,11 @@ class CoordinatorCustomToolsTest {
     private void run(final Path root, final String mode) throws Exception {
         final var longCall = mode.startsWith("long-");
         final var fenced = Set.of("long-cancel", "long-deadline", "long-expiry").contains(mode);
-        final var executable = Set.of("effects-executable", "effects-business-failure", "effects-failed-previous")
+        final var executable = Set.of(
+                        "effects-executable",
+                        "effects-business-failure",
+                        "effects-failed-previous",
+                        "effects-snap-failure")
                 .contains(mode);
         Files.createDirectories(
                 root, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
@@ -223,7 +232,9 @@ class CoordinatorCustomToolsTest {
                                                                 + "sleep 0.02; i=$((i + 1)); done; "
                                                                 + "[ -f \"$2.tool-release\" ] || exit 9; "
                                                                 + "printf '%s' '{\"success\":true,\"result\":\"Done\"}'"
-                                                        : "if [ \"$1\" = effects-business-failure ] || { [ \"$1\" = effects-failed-previous ] && [ ! -f \"$2\" ]; }; then "
+                                                        : "if [ \"$1\" = effects-snap-failure ] && [ ! -f \"$2\" ]; then "
+                                                                + "touch \"$2\"; printf '%s\\n' 'cannot set privileged capabilities: Operation not permitted' 'private-stderr' >&2; exit 27; fi; "
+                                                                + "if [ \"$1\" = effects-business-failure ] || { [ \"$1\" = effects-failed-previous ] && [ ! -f \"$2\" ]; }; then "
                                                                 + "touch \"$2\"; printf '%s' '{\"success\":false,\"error\":\"Mailbox access denied\",\"result\":\"Business failure\",\"data\":{\"value\":42}}'; "
                                                                 + "else printf '%s' '{\"success\":true,\"result\":\"Done\",\"data\":{\"value\":42}}'; fi",
                                                 "custom-fixture",
@@ -549,7 +560,12 @@ class CoordinatorCustomToolsTest {
                                                 .readBlob(entry.digests().getFirst())));
                     }
                     assertEquals(
-                            "effects-executable".equals(mode) ? 2 : "effects-failed-previous".equals(mode) ? 1 : 0,
+                            "effects-executable".equals(mode)
+                                    ? 2
+                                    : Set.of("effects-failed-previous", "effects-snap-failure")
+                                                    .contains(mode)
+                                            ? 1
+                                            : 0,
                             support.journal().snapshot().entries().stream()
                                     .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
                                     .count(),
@@ -562,7 +578,9 @@ class CoordinatorCustomToolsTest {
                                     .filter(candidate -> acceptanceId.equals(candidate.transactionId()))
                                     .findFirst();
                             final var success = !"effects-business-failure".equals(mode)
-                                    && !(index == 0 && "effects-failed-previous".equals(mode));
+                                    && !(index == 0
+                                            && Set.of("effects-failed-previous", "effects-snap-failure")
+                                                    .contains(mode));
                             assertEquals(
                                     success,
                                     acceptance.isPresent(),

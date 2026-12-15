@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.core.context;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent.CompactionPass;
+import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.configuration.BufferConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CompactionLlmMode;
@@ -159,6 +160,7 @@ public class CompactionCoordinator {
     private final String sessionId;
     private final BackoffSleeper backoffSleeper;
     private final boolean pinnedRoute;
+    private final TaskSummarizer taskSummarizer;
     private volatile boolean warnedCompactModel;
 
     public CompactionCoordinator(
@@ -192,6 +194,30 @@ public class CompactionCoordinator {
             final BackoffSleeper backoffSleeper,
             final Path workdir,
             final boolean pinnedRoute) {
+        this(
+                configuration,
+                chatClient,
+                usageTracker,
+                providerManager,
+                emitter,
+                sessionId,
+                backoffSleeper,
+                workdir,
+                pinnedRoute,
+                null);
+    }
+
+    public CompactionCoordinator(
+            final CodingAgentConfiguration configuration,
+            final ChatClient chatClient,
+            final UsageTracker usageTracker,
+            final ProviderManager providerManager,
+            final Emitter emitter,
+            final String sessionId,
+            final BackoffSleeper backoffSleeper,
+            final Path workdir,
+            final boolean pinnedRoute,
+            final TaskSummarizer taskSummarizer) {
         this.workdir = Objects.requireNonNull(workdir, "workdir");
         this.configuration = configuration;
         this.chatClient = chatClient;
@@ -201,6 +227,19 @@ public class CompactionCoordinator {
         this.sessionId = sessionId;
         this.backoffSleeper = backoffSleeper;
         this.pinnedRoute = pinnedRoute;
+        if (taskSummarizer != null && (!pinnedRoute || !chatClient.isTaskScoped())) {
+            throw new IllegalArgumentException("Task summarizer requires a scoped task runtime");
+        }
+        this.taskSummarizer = taskSummarizer;
+    }
+
+    /** A separate exact-route client, bound only to this synchronous compaction coordinator. */
+    public record TaskSummarizer(ChatClient client, ChatSettings selection) {
+        public TaskSummarizer {
+            if (!client.isTaskScoped() || selection.providerId() == null || selection.model() == null) {
+                throw new IllegalArgumentException("Task summarizer requires a scoped client and explicit route");
+            }
+        }
     }
 
     /**
@@ -626,7 +665,21 @@ public class CompactionCoordinator {
      * @param workdir required immutable, absolute, normalized invocation root (including child overrides)
      */
     public record CompactionProgress(
-            int extraToolTokens, IntConsumer tokensPublished, String subagentId, String subagentName, Path workdir) {
+            int extraToolTokens,
+            IntConsumer tokensPublished,
+            String subagentId,
+            String subagentName,
+            Path workdir,
+            TurnObservation.Correlation turn) {
+        public CompactionProgress(
+                final int extraToolTokens,
+                final IntConsumer tokensPublished,
+                final String subagentId,
+                final String subagentName,
+                final Path workdir) {
+            this(extraToolTokens, tokensPublished, subagentId, subagentName, workdir, null);
+        }
+
         public CompactionProgress {
             Objects.requireNonNull(workdir, "workdir");
             if (!workdir.isAbsolute() || !workdir.equals(workdir.normalize())) {
@@ -808,7 +861,8 @@ public class CompactionCoordinator {
                     halvings == 0,
                     cancelled,
                     settings,
-                    false);
+                    false,
+                    progress == null ? null : progress.turn());
             if (!outcome.sizeError()) {
                 break;
             }
@@ -1271,9 +1325,11 @@ public class CompactionCoordinator {
             final boolean allowSingleRequest,
             final BooleanSupplier cancelled,
             final ChatSettings settings,
-            final boolean quiet) {
+            final boolean quiet,
+            final TurnObservation.Correlation turn) {
         final var model = compactModelReference(settings);
-        final var template = summaryRequest(model, systemPrompt, "", settings);
+        final var template = summaryRequest(model, systemPrompt, "", settings)
+                .withContext(turn == null ? null : new ChatCompletionRequest.Context(turn, null));
         return summarizeWithSingleRequest(
                 label,
                 systemPrompt,
@@ -1463,7 +1519,10 @@ public class CompactionCoordinator {
 
     private ChatCompletionRequest summaryRequest(
             final String model, final String systemPrompt, final String prompt, final ChatSettings settings) {
-        final var routed = settings == null ? ChatSettings.EMPTY : settings;
+        final var routed = taskSummarizer != null
+                        && Objects.equals(taskSummarizer.selection().model(), model)
+                ? taskSummarizer.selection()
+                : settings == null ? ChatSettings.EMPTY : settings;
         final var tuning = providerManager == null || pinnedRoute
                 ? null
                 : providerManager.resolvedBackgroundTuning(routed, "compact");
@@ -1637,22 +1696,27 @@ public class CompactionCoordinator {
                             template.reasoningEffort(),
                             template.others(),
                             template.sessionId(),
-                            template.settings());
-                    final var res = chatClient.chat(
-                            request.withRetryMode(RetryMode.COOPERATIVE),
-                            pause -> {
-                                if (!quiet) {
-                                    emit(new AgentEvent.Pause(
-                                            pause.kind() == PauseEvent.Pause.THROTTLE
-                                                    ? AgentEvent.Pause.Kind.THROTTLE
-                                                    : AgentEvent.Pause.Kind.RETRY,
-                                            label + ": " + pause.message(),
-                                            pause.durationMs(),
-                                            sessionId,
-                                            workdir));
-                                }
-                            },
-                            cancelled);
+                            template.settings(),
+                            template.context());
+                    final var res = (taskSummarizer != null
+                                            && taskSummarizer.selection().equals(template.settings())
+                                    ? taskSummarizer.client()
+                                    : chatClient)
+                            .chat(
+                                    request.withRetryMode(RetryMode.COOPERATIVE),
+                                    pause -> {
+                                        if (!quiet) {
+                                            emit(new AgentEvent.Pause(
+                                                    pause.kind() == PauseEvent.Pause.THROTTLE
+                                                            ? AgentEvent.Pause.Kind.THROTTLE
+                                                            : AgentEvent.Pause.Kind.RETRY,
+                                                    label + ": " + pause.message(),
+                                                    pause.durationMs(),
+                                                    sessionId,
+                                                    workdir));
+                                        }
+                                    },
+                                    cancelled);
                     calls++;
                     if (usageTracker != null) {
                         usageTracker.recordAuxiliary(res.usage());
@@ -1719,7 +1783,8 @@ public class CompactionCoordinator {
                             // the conversation-model tuning (a dedicated compact model's tuning would
                             // otherwise size maxTokens/topP/reasoning for the smaller model) and keeps
                             // the session identity (settings/session-id) on the fallback call
-                            final var fallbackRequest = summaryRequest(mainModel, systemPrompt, prompt, settings);
+                            final var fallbackRequest = summaryRequest(mainModel, systemPrompt, prompt, settings)
+                                    .withContext(template.context());
                             final var res = chatClient.chat(
                                     fallbackRequest.withRetryMode(RetryMode.COOPERATIVE), null, cancelled);
                             calls++;
@@ -2162,7 +2227,7 @@ public class CompactionCoordinator {
     private String compactModelReference(final ChatSettings settings) {
         if (pinnedRoute) {
             // The admitting client owns the route. Size against the active conversation window.
-            return null;
+            return taskSummarizer == null ? null : taskSummarizer.selection().model();
         }
         if (providerManager != null && configuration != null) {
             final var resolved = providerManager.resolvedCompact(settings);
@@ -2213,7 +2278,7 @@ public class CompactionCoordinator {
      */
     private boolean fallbackToMainModel(final ChatSettings settings) {
         if (pinnedRoute) {
-            return false;
+            return taskSummarizer != null;
         }
         final var overrides = compactionOverrides(settings);
         if (overrides != null && overrides.fallbackToMainModel() != null) {
@@ -2224,6 +2289,9 @@ public class CompactionCoordinator {
 
     /** The session's main (conversation) model reference, or null when unresolvable. */
     private String mainModelReference(final ChatSettings settings) {
+        if (pinnedRoute) {
+            return settings == null ? null : settings.model();
+        }
         if (providerManager == null) {
             return null;
         }

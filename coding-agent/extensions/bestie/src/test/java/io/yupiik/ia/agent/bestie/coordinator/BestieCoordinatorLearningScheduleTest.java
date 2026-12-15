@@ -68,6 +68,37 @@ class BestieCoordinatorLearningScheduleTest {
     Path home;
 
     @Test
+    void daemonLearningSleepsUntilDueWithoutCommittingEmptyWatermarks() throws Exception {
+        try (final var h = new Harness(home)) {
+            h.coordinator.acquireServingOwnership();
+            final Instant[] wake = {Instant.MIN};
+            h.at(START.plusSeconds(60));
+            assertFalse(h.coordinator.admitLearningOpportunity(
+                    hourly("r1"), () -> BestieLearningLifecycle.Idle.IDLE, value -> wake[0] = value));
+            assertEquals(START.plusSeconds(3600), wake[0]);
+            final var revision = h.records.read().revision();
+            h.at(START.plusSeconds(120));
+            assertFalse(h.coordinator.admitLearningOpportunity(
+                    hourly("r1"), () -> BestieLearningLifecycle.Idle.IDLE, value -> wake[0] = value));
+            assertEquals(revision, h.records.read().revision());
+            assertEquals(START.plusSeconds(3600), wake[0]);
+            h.at(START.plusSeconds(3600));
+            assertFalse(h.coordinator.admitLearningOpportunity(
+                    hourly("r1"), () -> BestieLearningLifecycle.Idle.BUSY, value -> wake[0] = value));
+            assertEquals(START.plusSeconds(3660), wake[0], "Busy learning retries after a bounded delay");
+            assertTrue(h.coordinator.admitLearningOpportunity(
+                    hourly("r1"), () -> BestieLearningLifecycle.Idle.IDLE, value -> wake[0] = value));
+            assertEquals(START.plusSeconds(7200), wake[0]);
+            h.restart();
+            h.at(START.plusSeconds(300));
+            assertFalse(h.coordinator.admitLearningOpportunity(
+                    hourly("r1"), () -> BestieLearningLifecycle.Idle.IDLE, value -> wake[0] = value));
+            assertEquals(START.plusSeconds(7200), wake[0]);
+            assertEquals(1, h.records.read().state().receipts().size());
+        }
+    }
+
+    @Test
     void hourlyOccurrenceIsConsumedBeforeCallbackAndNeverReplayedAfterRestartOrRollback() throws Exception {
         try (final var h = new Harness(home)) {
             h.at(START.plusSeconds(60));

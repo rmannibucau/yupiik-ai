@@ -85,6 +85,10 @@ public final class TurnNotificationReporter {
      * content - used by the turn-end notification and the memory excerpt gate.
      */
     public void emitTurnMetrics(final String content, final long turnStartNanos) {
+        emitTurnMetrics(content, turnStartNanos, null);
+    }
+
+    void emitTurnMetrics(final String content, final long turnStartNanos, final TurnObservation.State observation) {
         final var turnDurationMs = (precisionDurationMarker.now() - turnStartNanos) / 1_000_000;
         if (turnState.thinkingActive) {
             turnState.thinkingMs += (precisionDurationMarker.now() - turnState.thinkingStartNanos) / 1_000_000;
@@ -98,7 +102,11 @@ public final class TurnNotificationReporter {
                 turnDurationMs));
         if (content != null) {
             lastTurnEndedWithContentSetter.accept(!content.isBlank());
-            emit.accept(turnDone(content));
+            final var event = turnDone(content);
+            if (observation != null) {
+                observation.observe(event);
+            }
+            emit.accept(event);
         }
     }
 

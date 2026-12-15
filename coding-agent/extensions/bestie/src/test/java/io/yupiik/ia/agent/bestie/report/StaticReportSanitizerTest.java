@@ -9,10 +9,12 @@ package io.yupiik.ia.agent.bestie.report;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Map;
 import java.util.stream.Stream;
 import javax.imageio.ImageIO;
 import org.junit.jupiter.api.Test;
@@ -21,6 +23,77 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 class StaticReportSanitizerTest {
     private final StaticReportSanitizer sanitizer = new StaticReportSanitizer(value -> !value.contains("owner-secret"));
+
+    @Test
+    void deduplicatesBlockedResourcesAndEmbedsOnlyValidatedLocalStylesheetCopies() {
+        final var url = "https://cdn.example/theme.css";
+        final var input = """
+                <head><link rel="stylesheet" href="https://cdn.example/theme.css">
+                <link rel="stylesheet" href="https://cdn.example/theme.css">
+                <link rel="stylesheet" href="https://cdn.example/other.css?tracking=value">
+                <script src="https://cdn.example/payload.js"></script></head>
+                <body><p class="accent">Content</p><img src="https://cdn.example/photo.png"></body>
+                """;
+        final var html = new String(
+                sanitizer.sanitize(
+                        input.getBytes(StandardCharsets.UTF_8),
+                        8192,
+                        Map.of(url, new Stylesheet(".accent { color: red }", true))),
+                StandardCharsets.UTF_8);
+        assertEquals(1, html.split(url, -1).length - 1);
+        assertTrue(html.contains("Stylesheet: " + url + "\" data-css=\".accent{color:red}\" data-auto=\"true\""));
+        assertTrue(html.contains("<p class=\"accent\">Content</p>"));
+        assertTrue(html.contains("content=\"Script\""));
+        assertTrue(html.contains("content=\"Unsupported image\""));
+        assertFalse(html.contains("<link"));
+        assertFalse(html.contains("<style"));
+        assertFalse(html.contains("tracking"));
+        assertFalse(html.contains("payload.js"));
+        assertFalse(html.contains("photo.png"));
+        assertNull(ReportStylesheets.sanitize(".accent { color:red;background:url(https://evil.example/x) }"));
+        assertNull(ReportStylesheets.sanitize("@import 'https://evil.example/x'; p{color:red}"));
+        assertNull(ReportStylesheets.sanitize("p[data-secret]{color:red}"));
+    }
+
+    @Test
+    void modelFacingDisclosureExampleSurvivesSanitization() {
+        final var example = "<details><summary>Label</summary><p>Content</p></details>";
+        assertTrue(StaticReportSanitizer.reportGuidance().contains(example));
+        assertTrue(sanitize(example).contains(example));
+    }
+
+    @Test
+    void preservesClosedManualStepsAcrossSanitization() {
+        final var result = sanitize("""
+                <details open name="group" ontoggle="blocked()">
+                <summary onclick="blocked()">Étapes manuelles</summary>
+                <pre><code>git status --short --branch</code></pre>
+                </details><p>Visible après les étapes</p>
+                """);
+        final var block = "<details><summary>Étapes manuelles</summary>"
+                + "<pre><code>git status --short --branch</code></pre></details><p>Visible après les étapes</p>";
+        assertTrue(result.contains(block), result);
+        assertTrue(sanitize(result).contains(block));
+        assertFalse(result.contains("blocked()"));
+    }
+
+    @Test
+    void preservesOnlyCanonicalGitHubPullRequestDestinationsWithAnIsolatedTarget() {
+        final var result = sanitize("""
+                <a href="https://github.com/acme/demo.repo/pull/42" target="_top" rel="opener" ping="https://other.test">PR</a>
+                <a href="https://github.com.evil.test/acme/demo/pull/42">Host spoof</a>
+                <a href="https://github.com/acme/../pull/42">Traversal</a>
+                <a href="https://github.com/acme/demo/pull/42?next=1">Query</a>
+                <a href="https://github.com/acme/demo/pull/42#fragment">Fragment</a>
+                <a href="#details" target="_blank">Details</a>
+                """);
+        assertTrue(result.contains("<a href=\"https://github.com/acme/demo.repo/pull/42\""
+                + " target=\"_blank\" rel=\"noopener noreferrer\">PR</a>"));
+        assertTrue(result.contains("<a href=\"#details\">Details</a>"));
+        for (final var rejected : new String[] {"evil.test", "../pull", "?next", "#fragment", "ping=", "_top"}) {
+            assertFalse(result.contains(rejected), rejected);
+        }
+    }
 
     @ParameterizedTest
     @MethodSource("secrets")
@@ -103,12 +176,28 @@ class StaticReportSanitizerTest {
                 + " colspan=2>Result</table><a href=#top>Top</a>");
         assertTrue(result.contains("A &amp; B"));
         assertTrue(result.contains("Content-Security-Policy"));
-        assertTrue(result.contains("sandbox; default-src &#39;none&#39;"));
+        assertTrue(result.contains("default-src &#39;none&#39;"));
+        assertFalse(result.contains("sandbox;"));
         assertTrue(result.contains("href=\"#top\""));
         assertTrue(result.contains("color:red"));
         assertTrue(result.contains("font-weight:bold"));
         assertFalse(result.contains("position:"));
         assertTrue(result.contains("<table>"));
+    }
+
+    @Test
+    void normalizesOnlyTheLegacyReportHeadOnDelivery() {
+        final var fresh = sanitize("<p>Résumé; sandbox; &amp; details</p>");
+        final var legacy = fresh.replace("content=\"default-src", "content=\"sandbox; default-src");
+        assertNotEquals(fresh, legacy);
+        final var stored = legacy.getBytes(StandardCharsets.UTF_8);
+        assertEquals(fresh, StaticReportSanitizer.forDelivery(stored));
+        assertEquals(legacy, new String(stored, StandardCharsets.UTF_8));
+        assertEquals(fresh, StaticReportSanitizer.forDelivery(fresh.getBytes(StandardCharsets.UTF_8)));
+
+        final var differentPolicy = legacy.replace("script-src &#39;none&#39;", "script-src &#39;self&#39;");
+        assertEquals(
+                differentPolicy, StaticReportSanitizer.forDelivery(differentPolicy.getBytes(StandardCharsets.UTF_8)));
     }
 
     @Test
@@ -140,7 +229,7 @@ class StaticReportSanitizerTest {
                 + "<table><tr><td colspan=99 rowspan=2 headers=remote>cell</table>"
                 + "<img src='" + raster(1, 1)
                 + "' alt='&#34;&gt;&lt;script&gt;payload&lt;/script&gt;&amp;' onerror=bad>");
-        assertTrue(result.contains("<h2 id=\"part_1\">"));
+        assertTrue(result.contains("<h2 id=\"part_1\" class=\"ignored\">"));
         assertTrue(result.contains("&lt;script&gt;not markup&lt;/script&gt; &amp; &quot;quoted&quot;"));
         assertTrue(result.contains("<a href=\"#part_1\">jump</a>"));
         assertTrue(result.contains("<td colspan=\"99\" rowspan=\"2\">cell</td>"));
@@ -148,7 +237,6 @@ class StaticReportSanitizerTest {
         assertFalse(result.contains("<script"));
         assertFalse(result.contains("onerror"));
         assertFalse(result.contains("target="));
-        assertFalse(result.contains("class="));
         assertFalse(result.contains("headers="));
     }
 
@@ -177,6 +265,9 @@ class StaticReportSanitizerTest {
 
     static Stream<String> unsupportedStyles() {
         return Stream.of(
+                "display:none",
+                "width:calc(100% - 1rem)",
+                "gap:var(--space)",
                 "color:url(data:text/html,evil)",
                 "background-color:image-set(url(remote))",
                 "color:rgb(0,0,0)",
@@ -198,6 +289,22 @@ class StaticReportSanitizerTest {
                 "color:red\u0000",
                 "color:blac\u212a",
                 "color:red\nblue");
+    }
+
+    @Test
+    void preservesStaticKpiCardsWithoutEnablingScripts() {
+        final var result = sanitize("""
+                <div style="display:flex;flex-wrap:wrap;gap:12px;max-width:100%">
+                  <div style="display:inline-block;min-width:120px;border-radius:8px;margin:0 2px;
+                background-color:#dcfce7;padding:12px" onclick="alert(1)">No action</div>
+                </div><script>alert(1)</script>
+                """.replace(";\n", ";"));
+        assertTrue(result.contains("display:flex;flex-wrap:wrap;gap:12px;max-width:100%"));
+        assertTrue(result.contains("min-width:120px;border-radius:8px;margin:0 2px"));
+        assertTrue(result.contains("background-color:#dcfce7;padding:12px"));
+        assertFalse(result.contains("onclick"));
+        assertFalse(result.contains("<script"));
+        assertTrue(result.contains("script-src &#39;none&#39;"));
     }
 
     @Test

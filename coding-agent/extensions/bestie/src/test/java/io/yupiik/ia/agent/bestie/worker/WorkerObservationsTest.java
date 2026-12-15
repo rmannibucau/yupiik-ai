@@ -13,6 +13,7 @@ import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.events.YcaEvent;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation;
+import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.session.SessionCreated;
 import java.io.ByteArrayInputStream;
@@ -61,6 +62,52 @@ class WorkerObservationsTest {
                 IOException.class,
                 () -> WorkerObservations.writeFrame(
                         new DataOutputStream(new ByteArrayOutputStream()), new byte[WorkerObservations.MAX_FRAME + 1]));
+    }
+
+    @Test
+    void classifiedFailuresUseOneStableAllowlistedByteAndLegacyFramesStillDecode() throws Exception {
+        final var unclassified = provider(true, 3, 100);
+        final var legacy = WorkerObservations.encode(unclassified);
+        assertNull(WorkerObservations.decode(legacy).failure());
+        assertEquals(unclassified, WorkerObservations.decode(legacy));
+
+        final var failures = List.of(
+                Failure.AUTH_REQUIRED,
+                Failure.REQUEST_SETUP,
+                Failure.TRANSPORT,
+                Failure.HTTP_AUTH,
+                Failure.HTTP_REJECTED,
+                Failure.HTTP_THROTTLED,
+                Failure.HTTP_SERVER,
+                Failure.RESPONSE_PROTOCOL,
+                Failure.BUDGET_DENIED,
+                Failure.UNKNOWN);
+        for (int i = 0; i < failures.size(); i++) {
+            final var extended = withTrailer(legacy, i + 1);
+            final var classified = WorkerObservations.decode(extended);
+            assertEquals(failures.get(i), classified.failure());
+            assertArrayEquals(extended, WorkerObservations.encode(classified));
+        }
+
+        for (final var invalid : new int[] {0, 11, 255}) {
+            assertThrows(IOException.class, () -> WorkerObservations.decode(withTrailer(legacy, invalid)));
+        }
+        assertThrows(IOException.class, () -> WorkerObservations.decode(withTrailer(withTrailer(legacy, 1), 2)));
+        for (final var nonFailure : List.of(
+                WorkerObservations.session(WorkerObservations.Kind.OPENED, SESSION),
+                turn(true),
+                provider(false, 0, 0),
+                provider(true, 1, 100),
+                provider(true, 2, 100))) {
+            final var bytes = WorkerObservations.encode(nonFailure);
+            assertThrows(IOException.class, () -> WorkerObservations.decode(withTrailer(bytes, 1)));
+        }
+    }
+
+    private static byte[] withTrailer(final byte[] bytes, final int code) {
+        final var extended = Arrays.copyOf(bytes, bytes.length + 1);
+        extended[bytes.length] = (byte) code;
+        return extended;
     }
 
     @Test

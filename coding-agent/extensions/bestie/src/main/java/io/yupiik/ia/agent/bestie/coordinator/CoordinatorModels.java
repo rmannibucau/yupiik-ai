@@ -10,6 +10,7 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskFailure;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import java.util.List;
 import java.util.Map;
@@ -109,6 +110,13 @@ public final class CoordinatorModels {
         }
     }
 
+    /** Retained task outcome, not the coordinator disposition, termination proof or delivery evidence. */
+    @JsonModel
+    public record WorkerOutcome(TaskOutcome.Status status, String summary, String reason) {}
+
+    @JsonModel
+    public record BudgetDenial(String code, String detail, Long used, Long cap) {}
+
     /** Read projection deliberately excludes prompts, pinned policy/content, credentials and worker tokens. */
     @JsonModel
     public record RunView(
@@ -124,7 +132,49 @@ public final class CoordinatorModels {
             String admittedAt,
             String expiresAt,
             String nextEligible,
-            String reason) {
+            String reason,
+            TaskFailure failure,
+            List<String> failureExcerpt,
+            WorkerOutcome workerOutcome,
+            String reportPublicationStatus,
+            BudgetDenial budgetDenial,
+            List<io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory.Receipt> budgetDenials) {
+        public RunView(
+                final String id,
+                final String taskId,
+                final String taskRevision,
+                final String source,
+                final RunStatus status,
+                final long generation,
+                final int invocation,
+                final boolean claimsHeld,
+                final boolean cancelRequested,
+                final String admittedAt,
+                final String expiresAt,
+                final String nextEligible,
+                final String reason) {
+            this(
+                    id,
+                    taskId,
+                    taskRevision,
+                    source,
+                    status,
+                    generation,
+                    invocation,
+                    claimsHeld,
+                    cancelRequested,
+                    admittedAt,
+                    expiresAt,
+                    nextEligible,
+                    reason,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null);
+        }
+
         public RunView {
             Objects.requireNonNull(status, "Run status is required");
         }
