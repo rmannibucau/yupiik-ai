@@ -35,7 +35,11 @@ jobs:
           checkout-fetch-depth: '0'
 
       - name: Build and verify the aggregated site
-        run: mvn ${MAVEN_ARGS} clean verify
+        run: >-
+          mvn ${MAVEN_ARGS} --settings "$GITHUB_WORKSPACE/.github/maven/settings.xml"
+          -Daether.remoteRepositoryFilter.groupId=true
+          "-Daether.remoteRepositoryFilter.groupId.basedir=$GITHUB_WORKSPACE/.github/maven/filters"
+          clean verify
 
       # configure GitHub Pages + upload the rendered site as a Pages artifact
       - name: Setup Pages

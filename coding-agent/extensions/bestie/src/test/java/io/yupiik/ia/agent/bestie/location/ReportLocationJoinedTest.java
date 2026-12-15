@@ -142,6 +142,9 @@ class ReportLocationJoinedTest {
                                     .get("viewerUrl");
                     assertEquals(old.location(retained.reportId()).viewerUrl(), oldUrl);
                     final var stale = Files.readString(source);
+                    // Reserve the old registration's inode as well, so replacing the hint with its
+                    // stale bytes cannot accidentally give it the original file identity.
+                    Files.move(source, source.resolveSibling("old-viewer-location"));
                     current.start(new ViewerLocationAuthority(home));
                     final var fresh = Files.readString(source);
                     final var expected = current.location(retained.reportId()).viewerUrl();
@@ -211,7 +214,8 @@ class ReportLocationJoinedTest {
                             support.journal().snapshot(),
                             "Discovery and authorized inspection are not execution authority");
 
-                    // The old listener remains open, but its saved generation is no longer its source inode.
+                    // Keep the original inode allocated so the filesystem cannot reuse it for the second replacement.
+                    Files.move(source, source.resolveSibling("original-configuration.json"));
                     replace(source, stale);
                     assertNull(location(read(management.instance(), owner.instance()), retained.reportId())
                             .get("viewerUrl"));

@@ -1,9 +1,10 @@
 import { defineConfig } from '@rsbuild/core';
 import { pluginReact } from '@rsbuild/plugin-react';
 import { fileURLToPath } from 'node:url';
+import { pluginConfigurationFields } from './configuration-fields';
 
 export default defineConfig({
-  plugins: [pluginReact()],
+  plugins: [pluginReact(), pluginConfigurationFields()],
   source: { entry: { index: './src/index.tsx' } },
   resolve: { alias: {
     '@shared': fileURLToPath(new URL('../../../../../web/src/main/frontend/src', import.meta.url)),

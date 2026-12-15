@@ -1,0 +1,3 @@
+io.yupiik.maven
+# Transitive dependency of the minisite plugin's asciidoc-java snapshot.
+io.yupiik.regex

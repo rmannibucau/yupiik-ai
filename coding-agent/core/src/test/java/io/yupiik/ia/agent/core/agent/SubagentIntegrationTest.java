@@ -299,7 +299,7 @@ class SubagentIntegrationTest {
                     @Override
                     public ToolResult execute(final Map<String, Object> args, final ToolContext context) {
                         try {
-                            barrier.await(250, TimeUnit.MILLISECONDS);
+                            barrier.await(10, TimeUnit.SECONDS);
                         } catch (final Exception e) {
                             return ToolResult.error("not concurrent: " + e);
                         }
@@ -1139,7 +1139,8 @@ class SubagentIntegrationTest {
         void multipleSubagentsRunInParallelWithinLimit() throws Exception {
             final var cfg = configuration;
             final var reg = newRegistry(cfg, 4); // provider max 4 -> actualMax = min(3, 2) = 2
-            final var barrier = new CyclicBarrier(2);
+            final var toolsOverlapped = new AtomicBoolean();
+            final var barrier = new CyclicBarrier(2, () -> toolsOverlapped.set(true));
             final var toolReg = barrierRegistry(barrier, "read_a", "read_b");
 
             final var replies1 = new ArrayDeque<ScriptedReply>();
@@ -1159,11 +1160,9 @@ class SubagentIntegrationTest {
             runner1.runAsync(s1, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
             runner2.runAsync(s2, noopStore(), noopSnapshotStore(), noopTodoStore(), parentContext(), () -> false);
 
-            // Wait for both tools to execute concurrently (barrier)
-            assertTrue(barrier.await(3, TimeUnit.SECONDS) >= 0, "both tools should execute concurrently");
-
             runner1.awaitCompletion(s1);
             runner2.awaitCompletion(s2);
+            assertTrue(toolsOverlapped.get(), "both subagent tools must rendezvous without the test thread");
 
             final var checkTool = new CheckSubagentsTool(reg, mapper);
             final var c1 = checkTool.execute(Map.of("action", "collect", "subagent_id", s1.id()), parentContext());

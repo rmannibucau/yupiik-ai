@@ -225,6 +225,10 @@ class SubagentSecretLifecycleTest {
                     registry.cancel("parent", state.id());
                 }
                 assertTrue(state.isCancelled());
+                // The partial result is published before the worker exits. Cancellation may defer
+                // retained-session cleanup to that worker, so wait for it before checking the vault.
+                executor.shutdown();
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "Cancelled child worker did not exit");
             }
             assertEquals(0, vault.count(state.childSessionId()));
             assertNull(modes.of(state.childSessionId()));

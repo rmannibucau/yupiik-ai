@@ -193,11 +193,63 @@ class LinuxSandboxAcceptanceTest {
                 assertTrue(handle.process().waitFor(10, TimeUnit.SECONDS));
                 handle.close();
                 assertTrue(LinuxSandbox.completedOfflineEffects(handle));
-                assertTrue(
-                        descendants.stream().noneMatch(ProcessHandle::isAlive),
-                        "PID namespace descendants must be gone");
+                // Bubblewrap can report the payload's exit code before its namespace init finishes reaping.
+                final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                var survivors =
+                        descendants.stream().filter(ProcessHandle::isAlive).toList();
+                while (!survivors.isEmpty() && System.nanoTime() - deadline < 0) {
+                    TimeUnit.MILLISECONDS.sleep(20);
+                    survivors =
+                            survivors.stream().filter(ProcessHandle::isAlive).toList();
+                }
+                final var remaining = survivors;
+                assertTrue(remaining.isEmpty(), () -> descendantDiagnostics(handle.process(), remaining));
             }
         }
+    }
+
+    private static String descendantDiagnostics(final Process launcher, final List<ProcessHandle> survivors) {
+        final var message = new StringBuilder("PID namespace descendants must be gone")
+                .append("; os=")
+                .append(System.getProperty("os.name"))
+                .append(' ')
+                .append(System.getProperty("os.version"))
+                .append(' ')
+                .append(System.getProperty("os.arch"))
+                .append("; jdk=")
+                .append(System.getProperty("java.vendor"))
+                .append(' ')
+                .append(System.getProperty("java.runtime.version"))
+                .append("; runnerImage=")
+                .append(System.getenv("ImageOS"))
+                .append('/')
+                .append(System.getenv("ImageVersion"))
+                .append("; launcherPid=")
+                .append(launcher.pid())
+                .append("; launcherExit=")
+                .append(launcher.exitValue());
+        for (final var survivor : survivors) {
+            message.append("\n  pid=")
+                    .append(survivor.pid())
+                    .append("; aliveAtDump=")
+                    .append(survivor.isAlive());
+            try {
+                final var status = Files.readAllLines(
+                        Path.of("/proc", Long.toString(survivor.pid()), "status"), StandardCharsets.ISO_8859_1);
+                for (final var line : status) {
+                    if (line.startsWith("Name:")
+                            || line.startsWith("State:")
+                            || line.startsWith("PPid:")
+                            || line.startsWith("NSpid:")) {
+                        message.append("; ").append(line.replace('\t', ' '));
+                    }
+                }
+            } catch (final IOException unavailable) {
+                message.append("; status unavailable: ")
+                        .append(unavailable.getClass().getSimpleName());
+            }
+        }
+        return message.toString();
     }
 
     @Test

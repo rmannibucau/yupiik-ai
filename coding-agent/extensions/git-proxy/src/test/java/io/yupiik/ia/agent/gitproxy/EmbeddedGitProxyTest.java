@@ -586,7 +586,8 @@ class EmbeddedGitProxyTest {
 
     @Test
     void redirectsChallengesAndDiagnosticBodiesAreNeverRelayed() throws Exception {
-        try (final var host = new Host(false, 65536, Duration.ofSeconds(5))) {
+        // The client can finish reading before the server releases the request permit.
+        try (final var host = new Host(false, 65536, Duration.ofSeconds(5), 8)) {
             for (final var status : new int[] {301, 302, 307, 308, 401, 403, 500}) {
                 host.upstream.status = status;
                 host.upstream.result = HOST_AUTH;
@@ -722,9 +723,14 @@ class EmbeddedGitProxyTest {
         private final AtomicInteger checks = new AtomicInteger();
 
         private Host(final boolean write, final long bytes, final Duration timeout) throws IOException {
+            this(write, bytes, timeout, 1);
+        }
+
+        private Host(final boolean write, final long bytes, final Duration timeout, final int concurrentRequests)
+                throws IOException {
             proxy = new EmbeddedGitProxy(
                     new InetSocketAddress("127.0.0.1", 0),
-                    new EmbeddedGitProxy.Limits(bytes, bytes, timeout, 1),
+                    new EmbeddedGitProxy.Limits(bytes, bytes, timeout, concurrentRequests),
                     clock,
                     tls);
             scope = proxy.open(

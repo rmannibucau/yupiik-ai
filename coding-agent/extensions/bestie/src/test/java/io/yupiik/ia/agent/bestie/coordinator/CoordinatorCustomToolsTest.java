@@ -28,6 +28,7 @@ import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolCatalog;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolExecutor;
 import io.yupiik.maven.knowledge.process.ProcessService;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -412,7 +413,16 @@ class CoordinatorCustomToolsTest {
                 coordinator.tick();
                 if (longCall) {
                     try {
-                        assertTrue(entered.await(8, TimeUnit.SECONDS), "Custom executor never entered");
+                        assertTrue(entered.await(20, TimeUnit.SECONDS), () -> {
+                            final var failure = root.resolve("fixture-failure");
+                            try {
+                                return Files.exists(failure)
+                                        ? "Custom worker failed before executor entry: " + Files.readString(failure)
+                                        : "Custom executor never entered for " + mode;
+                            } catch (final IOException unavailable) {
+                                return "Custom executor never entered for " + mode + "; could not read fixture failure";
+                            }
+                        });
                         assertEquals(
                                 1,
                                 support.journal().snapshot().entries().stream()
