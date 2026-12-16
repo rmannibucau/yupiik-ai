@@ -22,10 +22,13 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -265,8 +268,8 @@ class TrustedGitStoreTest {
         // Deliberately make a faulty trusted transport return a different commit, to test the
         // independent head check.
         Files.writeString(
-                wrapper,
-                Files.readString(wrapper)
+                scriptBody(wrapper),
+                Files.readString(scriptBody(wrapper))
                         .replace(
                                 "case \"$argument\" in",
                                 "case \"$argument\" in\n        " + "a".repeat(40) + ") argument="
@@ -296,8 +299,7 @@ class TrustedGitStoreTest {
     void timeoutAndCloseCancelActiveProcessAndCleanScratch() throws Exception {
         final var slow = temporary.resolve("slow-git");
         final var started = temporary.resolve("slow-git-started");
-        Files.writeString(slow, "#!/bin/sh\nprintf started > " + shell(started.toString()) + "\nexec /bin/sleep 30\n");
-        Files.setPosixFilePermissions(slow, PosixFilePermissions.fromString("rwx------"));
+        writeScript(slow, "printf started > " + shell(started.toString()) + "\nexec /bin/sleep 30\n");
         final var root = temporary.resolve("private");
         try (final var store =
                 new TrustedGitStore(root, slow.toString(), Duration.ofMillis(100), BUDGET, 67108864L, null)) {
@@ -812,8 +814,8 @@ class TrustedGitStoreTest {
         final var head = git(fixture.directory(), "rev-parse", "HEAD").strip();
         final var executable = transport(fixture);
         Files.writeString(
-                executable,
-                Files.readString(executable)
+                scriptBody(executable),
+                Files.readString(scriptBody(executable))
                         .replace(
                                 "exec " + SHELL_GIT + " \"$@\"",
                                 "exec " + SHELL_GIT + " -c core.compression=0 \"$@\""));
@@ -983,7 +985,8 @@ class TrustedGitStoreTest {
     private Path initializationSymlink(final Path executable, final boolean transientLink) throws IOException {
         // Widen Git init's native symlink("testing", "tXXXXXX") probe so the quota sampler sees it.
         Files.writeString(
-                executable, Files.readString(executable).replace("exec " + SHELL_GIT + " \"$@\"", """
+                scriptBody(executable),
+                Files.readString(scriptBody(executable)).replace("exec " + SHELL_GIT + " \"$@\"", """
                     initializing=false
                     for argument do
                         if [ "$argument" = init ]; then
@@ -1080,6 +1083,23 @@ class TrustedGitStoreTest {
         return new Fixture(repo, shas.get(0), shas.get(1), shas.get(2), unrelated, tag, nested);
     }
 
+    @Test
+    void startsGitWrapperWhileItsBodyIsOpenForWriting() throws Exception {
+        final var wrapper = transport(fixture());
+        // Model a lingering writable descriptor without depending on concurrent process timing.
+        try (final var _ = Files.newByteChannel(scriptBody(wrapper), StandardOpenOption.WRITE)) {
+            final var process = new ProcessBuilder(wrapper.toString(), "--version").start();
+            try {
+                assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+                assertEquals(0, process.exitValue());
+                assertTrue(new String(process.getInputStream().readAllBytes(), StandardCharsets.US_ASCII)
+                        .startsWith("git version "));
+            } finally {
+                process.destroyForcibly();
+            }
+        }
+    }
+
     /** Substitute transport in the trusted executable, not in the production store's API or config. */
     private Path transport(final Fixture fixture) throws IOException {
         return transport(fixture, fixture.directory());
@@ -1090,8 +1110,7 @@ class TrustedGitStoreTest {
         // Keep ordinary calls native: no JVM and no environment-dump subprocess outside HTTP serving.
         // Fixed test-only substitution; all other commands still exec real Git with their original
         // argv/stdin.
-        Files.writeString(wrapper, """
-            #!/bin/sh
+        return writeScript(wrapper, """
             response=%s
             metadata=%s
             if [ -e "$response" ]; then
@@ -1141,8 +1160,28 @@ class TrustedGitStoreTest {
                         shell(temporary.resolve("fetch-auth").toString()),
                         shell(temporary.resolve("serving-environment").toString()),
                         SHELL_GIT));
-        Files.setPosixFilePermissions(wrapper, PosixFilePermissions.fromString("rwx------"));
-        return wrapper;
+    }
+
+    private static Path scriptBody(final Path executable) {
+        return executable.resolveSibling(executable.getFileName() + ".body");
+    }
+
+    private static Path writeScript(final Path executable, final String body) throws IOException {
+        final Path launcher;
+        try {
+            launcher = Path.of(
+                    TrustedGitStoreTest.class.getResource("script-launcher.sh").toURI());
+        } catch (final URISyntaxException e) {
+            throw new IOException(e);
+        }
+        // Never open the executable inode for writing: a concurrent fork can inherit the
+        // writable descriptor and cause exec to fail with ETXTBSY even after we close it.
+        Files.setPosixFilePermissions(launcher, PosixFilePermissions.fromString("r-x------"));
+        Files.writeString(scriptBody(executable), body);
+        if (!Files.exists(executable, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createSymbolicLink(executable, launcher);
+        }
+        return executable;
     }
 
     private static String shell(final String value) {

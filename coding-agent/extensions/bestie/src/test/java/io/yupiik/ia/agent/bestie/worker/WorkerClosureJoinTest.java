@@ -59,6 +59,7 @@ class WorkerClosureJoinTest {
             });
             final var process = workers.launch("run", "attempt", 1, 0, gate);
             assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Worker fixture did not exit after completion");
+            workers.onExit().get(10, TimeUnit.SECONDS);
             awaitClosed(workers, gate);
             assertTrue(effectsUnknown.get(), "Backend receipt must not erase uncertain writes");
             assertTrue(gate.workerKnownClosed("attempt", 1));
@@ -80,7 +81,7 @@ class WorkerClosureJoinTest {
         }
     }
 
-    @ParameterizedTest
+    @ParameterizedTest(name = "{0}")
     @ValueSource(
             strings = {
                 "status-only",
@@ -106,6 +107,7 @@ class WorkerClosureJoinTest {
             final var process = workers.launch("run", "attempt", 1, 0, gate);
             try {
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+                workers.onExit().get(10, TimeUnit.SECONDS);
                 assertEquals(
                         mode.equals("crash") ? 7 : mode.equals("forged") ? 1 : 0,
                         process.exitValue(),
@@ -121,13 +123,38 @@ class WorkerClosureJoinTest {
                 try (final var service =
                         new ServiceControlServer(gate, () -> {}, () -> true, workers::verifyOwnership)) {
                     service.start(workers.boot());
-                    assertThrows(IOException.class, () -> new ServiceControlClient(gate).stopAdmissionsAndDrain(home));
-                    assertFalse(gate.state().closed());
-                    assertTrue(gate.state().fenced());
+                    assertDrainRefusedWithFence(gate);
+                    assertFalse(gate.workersKnownEmpty());
+                    assertEquals(0, closureCount(support));
                 }
             } finally {
                 stopDescendant();
             }
+        }
+    }
+
+    private void assertDrainRefusedWithFence(final ServiceAdmissionGate gate) throws InterruptedException {
+        final var client = new ServiceControlClient(gate);
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            final var refusal = assertThrows(IOException.class, () -> {
+                client.stopAdmissionsAndDrain(home).close();
+                fail("Unexpected drain lease with unresolved worker ownership");
+            });
+            final var state = gate.state();
+            assertFalse(state.closed(), "Unresolved worker ownership must not produce a closed fence");
+            final var message = refusal.getMessage();
+            if (state.fenced() && message != null && message.startsWith("Unconfirmed service drain:")) {
+                return;
+            }
+            // A transient transport or gate failure does not prove that the drain reached its closure check.
+            if (System.nanoTime() >= deadline
+                    || !("Closed service control peer".equals(message)
+                            || "Service control deadline exceeded".equals(message)
+                            || "Service gate busy; drain refused".equals(message))) {
+                fail("Expected a durable fence and a refusal due to unconfirmed closure", refusal);
+            }
+            Thread.sleep(25);
         }
     }
 
@@ -195,6 +222,8 @@ class WorkerClosureJoinTest {
             final var process = workers.launch("run", "attempt", 1, 0, gate);
             assertTrue(process.waitFor(10, TimeUnit.SECONDS));
             assertEquals(mode.equals("failed-clean") ? 1 : 0, process.exitValue());
+            // The process has exited but its launcher can still be writing to the test journal.
+            workers.onExit().get(10, TimeUnit.SECONDS);
             workers.reconcileClosures();
             assertTrue(gate.workersKnownEmpty());
             assertTrue(gate.workerEffectsResolved("attempt", 1));

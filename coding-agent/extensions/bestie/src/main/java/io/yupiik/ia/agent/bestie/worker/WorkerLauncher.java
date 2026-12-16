@@ -41,6 +41,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -60,7 +61,7 @@ public class WorkerLauncher implements AutoCloseable {
     private final java.util.concurrent.ScheduledExecutorService deadlines;
     private final java.util.concurrent.Semaphore connectionCapacity;
     private final Set<SocketChannel> connections;
-    private final Set<Process> children;
+    private final ConcurrentHashMap<Process, CompletableFuture<Void>> children;
     private final ConcurrentHashMap<String, Ticket> tickets;
     private ServerSocketChannel server;
     private WorkerObservationServer observations;
@@ -156,7 +157,7 @@ public class WorkerLauncher implements AutoCloseable {
                 Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
         this.connectionCapacity = new java.util.concurrent.Semaphore(128);
         this.connections = ConcurrentHashMap.newKeySet();
-        this.children = ConcurrentHashMap.newKeySet();
+        this.children = new ConcurrentHashMap<>();
         this.tickets = new ConcurrentHashMap<>();
     }
 
@@ -378,15 +379,24 @@ public class WorkerLauncher implements AutoCloseable {
                 ticket.processStart =
                         process.info().startInstant().map(Object::toString).orElse("");
             }
-            children.add(process);
             ticket.process = process;
-            process.onExit().thenRun(() -> {
-                children.remove(process);
-                if (joinClosure(ticket)) {
-                    tickets.remove(attempt, ticket);
-                    ticket.closeBackend();
-                }
-            });
+            final var settled = new CompletableFuture<Void>();
+            children.put(process, settled);
+            process.onExit()
+                    .thenRun(() -> {
+                        if (joinClosure(ticket)) {
+                            tickets.remove(attempt, ticket);
+                            ticket.closeBackend();
+                        }
+                    })
+                    .whenComplete((ignored, failure) -> {
+                        if (failure == null) {
+                            settled.complete(null);
+                        } else {
+                            settled.completeExceptionally(failure);
+                        }
+                        children.remove(process, settled);
+                    });
             try (final var output = new DataOutputStream(process.getOutputStream())) {
                 WorkerProtocol.write(mapper, packet, output);
             }
@@ -683,10 +693,9 @@ public class WorkerLauncher implements AutoCloseable {
         }
     }
 
-    /** Snapshot of launched direct-child exits, for explicit service draining. Not descendant proof. */
-    public java.util.concurrent.CompletableFuture<Void> onExit() {
-        return java.util.concurrent.CompletableFuture.allOf(
-                children.stream().map(Process::onExit).toArray(java.util.concurrent.CompletableFuture[]::new));
+    /** Snapshot of direct-child exits and their reconciliation callbacks. Not descendant proof. */
+    public CompletableFuture<Void> onExit() {
+        return CompletableFuture.allOf(children.values().toArray(CompletableFuture[]::new));
     }
 
     @Override
@@ -694,10 +703,12 @@ public class WorkerLauncher implements AutoCloseable {
     public void close() {
         closed = true;
         tickets.values().forEach(Ticket::closeBackend);
-        children.forEach(process -> {
-            ProcessHandle.of(process.pid())
-                    .ifPresent(handle -> handle.descendants().forEach(ProcessHandle::destroy));
-            process.destroy();
+        children.keySet().forEach(process -> {
+            if (process.isAlive()) {
+                ProcessHandle.of(process.pid())
+                        .ifPresent(handle -> handle.descendants().forEach(ProcessHandle::destroy));
+                process.destroy();
+            }
         });
         connections.forEach(channel -> {
             try {
