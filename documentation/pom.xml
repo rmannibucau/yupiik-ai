@@ -214,6 +214,8 @@
             <minisite-menu-1-6-title>Slack bot</minisite-menu-1-6-title>
             <minisite-menu-1-7>/coding-agent/sandboxing/overview.html</minisite-menu-1-7>
             <minisite-menu-1-7-title>Sandboxing</minisite-menu-1-7-title>
+            <minisite-menu-1-8>/coding-agent/bestie/index.html</minisite-menu-1-8>
+            <minisite-menu-1-8-title>Bestie</minisite-menu-1-8-title>
             <minisite-menu-2>/llm-client/index.html</minisite-menu-2>
             <minisite-menu-2-title>LLM clients</minisite-menu-2-title>
             <minisite-menu-2-icon>fas fa-comments</minisite-menu-2-icon>

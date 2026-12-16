@@ -607,7 +607,7 @@ Do not put secrets, queue data, attempts, sockets or user configuration in the r
 `github.executor.nono.agentExecutable` is an executable launcher, not a JAR path.
 For example, provision `/opt/yca-nono-runtime/bin/yca-agent` with mode 0555 and this content, adapting the runtime layout:
 
-[source,sh]
+[source,bash]
 ----
 #!/opt/yca-nono-runtime/bin/sh
 exec /opt/yca-nono-runtime/jdk/bin/java -jar /opt/yca-nono-runtime/lib/github-bot.jar "$@"

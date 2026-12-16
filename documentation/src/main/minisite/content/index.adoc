@@ -3,6 +3,7 @@
 Reflection-free Java AI libraries and a coding agent, built with Fusion generated wiring.
 
 * xref:coding-agent/index.adoc[Coding agent]: CLI, terminal UI, browser UI and automation.
+* xref:coding-agent/bestie/index.adoc[Bestie]: interactive assistant, reusable background tasks and reports, built on the coding agent.
 * xref:llm-client/index.adoc[LLM clients]: independent provider clients.
 * xref:a2a/index.adoc[A2A]: protocol, client and server.
 * xref:mcp/index.adoc[MCP]: client transports and server.

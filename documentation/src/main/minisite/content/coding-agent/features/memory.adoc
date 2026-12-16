@@ -153,7 +153,7 @@ The following recorded setup served a 1.7 B model on a laptop GPU:
 
 Serve it on port 8080 with all layers on the GPU, one parallel slot, a 32 K context, quantized KV cache and flash attention:
 
-[source,sh]
+[source,bash]
 ----
 llama serve -hf unsloth/Qwen3-1.7B-GGUF:Q4_K_M \
   -ngl 28 --ctx-size 32768 --parallel 1 \

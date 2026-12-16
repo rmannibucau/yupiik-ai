@@ -1,10 +1,14 @@
-= Bestie implementation status
+= Bestie
 
-Bestie combines an interactive assistant with reusable custom tasks, a background controller, reports and owner management.
-This distribution composes shared bootstrap, canonical knowledge, bounded learning, coordinator, worker, report and management services through Fusion.
-Start with xref:custom-tasks.adoc[creating, running and following custom tasks].
-Product-wide production qualification remains incomplete.
-It is not a dependency of ordinary YCA, whose scratch selection remains unchanged.
+Bestie is a separate distribution built on the xref:../index.adoc[coding agent] that combines an interactive assistant with reusable background tasks, reports and owner management.
+You do not need Bestie to use the coding agent on its own.
+
+== Where to start
+
+* xref:onboarding.adoc[Getting started]: set up and check your configuration without calling a model.
+* xref:custom-tasks.adoc[Custom tasks]: create, run and follow reusable tasks.
+* xref:tui.adoc[Terminal interface]: start a conversation and find the management views.
+* xref:service-lifecycle.adoc[Service deployment]: install or replace the systemd service without losing data.
 
 == Execution architecture
 
@@ -20,11 +24,10 @@ Controlled-content limits are not an assertion of a hard filesystem quota for ar
 
 == Implementation and verification
 
-See xref:release-matrix.adoc[the consolidated A-F requirement-to-test and 40-scenario release matrix] for current evidence identities, platform boundaries and outstanding joined gates.
 The full release remains blocked; passing isolated components does not establish full-scope qualification.
 The xref:qualification-closure-plan.adoc[2026-11-30 closure plan] proposes controller-owned hourly/daily learning batches for paid and free providers, a shared opt-in `extensions/git-proxy` embedded independently by Bestie and the GitHub bot, and the remaining active-service, joined privacy/recovery/frontend and inline-image native report acceptance gates.
 It also specifies a Bestie-global encrypted secret catalog with write-only owner management, masked previews and `${secrets.NAME}` task-environment completion; Bestie's proxy runs inside the controller with task-lifetime scopes, not as a separate service.
-Encrypted secret management, task-environment references with name completion and the embedded Git proxy are implemented; their remaining runtime and operational qualification is tracked separately in the release matrix.
+Encrypted secret management, task-environment references with name completion and the embedded Git proxy are implemented.
 
 Use xref:custom-tasks.adoc[the custom-task workflow], xref:onboarding.adoc[model-free onboarding and troubleshooting] and the xref:pr-maintenance.adoc[owner-reviewable PR maintenance procedure] without treating them as activation or qualification.
 For deployment, follow xref:service-lifecycle.adoc[systemd installation and data-preserving replacement].
@@ -100,7 +103,7 @@ The second model needs its own knowledge disclosure authorization, including for
 Session titles are generated locally and automatic session memory extraction is disabled for tasks.
 Recorded synthetic tests cover local read/write/edit/patch, root/nested child accounting, source evidence, revocation and failed-closure debt; this is not unrestricted builtin/integration parity or live-route qualification.
 The child source boundaries retain the same private-home admission gate at every nesting depth; a completed control tool does not prove child termination.
-See xref:foreground-integration.adoc[foreground integration] and xref:release-matrix.adoc[the precise current evidence and remaining BTW/frontend gates].
+See xref:foreground-integration.adoc[foreground integration].
 Cooperating configuration writes and final tool/provider admissions share the private-home gate: a completed revocation fences later admissions, while an already admitted synchronous invocation may finish.
 `bestie backup list`, `bestie backup create` and `bestie backup repair` operate on controlled journal references, not arbitrary filesystem paths or journal rollback.
 
@@ -430,28 +433,5 @@ No executable background task, paid learning run, or external publication is ena
 |Both UIs |Complete task/configuration/knowledge/diagnostic/inbox/report views and actions, plus the live Activity/storage view driven by actual controller projections; shared hooks alone are not those views.
 |Distribution/service |Complete independently qualified native transport and joined full-scope browser/systemd gates; launcher construction, foreground composition and service lifecycle components are not substitutes for those gates.
 |===
-
-== Checks
-
-The focused Bestie suite can be run with:
-
-[source,shell]
-----
-mvn -pl coding-agent/extensions/bestie -am test -Dmaven.compiler.fork=true '-Dtest=**/bestie/**/*Test' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
-----
-
-Use the module's normal `package` lifecycle for the fat JAR.
-The current namespaced `bestie` subcommands have Fusion-launcher process coverage, including the independently packaged management entry.
-Task discovery/preview and inbox inspection/acknowledgment also have real Fusion-container and separate CLI-process coverage.
-Native image generation and management smoke have a separate explicit gate; full A-F end-to-end acceptance is not established by those checks.
-
-The joined JVM build, including upstream tests, compiler warnings-as-errors, formatting checks and fat-JAR packaging, can be run with:
-
-[source,shell]
-----
-mvn -o -pl coding-agent/extensions/bestie -am package -Dmaven.compiler.fork=true -Dskip.frontend=true
-----
-
-`skip.frontend` does not qualify the browser application; frontend/browser and native/systemd qualification remain separate checks.
 
 include::content/coding-agent/_partials/mermaid.js.adoc[]

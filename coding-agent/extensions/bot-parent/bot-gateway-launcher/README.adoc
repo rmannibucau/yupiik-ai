@@ -26,7 +26,7 @@ Tokens, TLS password environment names, routes, numerical private targets, budge
 
 Use the dedicated fat JAR, never a bot fat JAR with its main class changed:
 
-[source,shell]
+[source,bash]
 ----
 java -Dfusion.launcher.useHook=true -jar bot-gateway-launcher-1.0.0-SNAPSHOT-fatjar.jar provider --config /private/settings.json
 java -jar bot-gateway-launcher-1.0.0-SNAPSHOT-fatjar.jar provider --check /private/settings.json
@@ -49,7 +49,7 @@ In particular, the Nono runtime's `lib/github-bot.jar` remains the GitHub helper
 
 Install reactor dependencies normally first, then select only this module:
 
-[source,shell]
+[source,bash]
 ----
 mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pimage-services validate compile jib:dockerBuild \
   -Dbot-gateway.services.base-image="$VETTED_SERVICES_BASE_WITH_DIGEST" \
@@ -70,7 +70,7 @@ Preserve handwritten service descriptors, generated Fusion bindings/codecs and t
 HTTP/HTTPS support is configured in Arthur; native service discovery relies on Native Image's ServiceLoader support and Fusion-generated metadata, not blanket service-resource inclusion.
 After normal dependency installation, the owning build can run:
 
-[source,shell]
+[source,bash]
 ----
 mvn -pl coding-agent/extensions/bot-parent/bot-gateway-launcher -Pnative package arthur:native-image
 coding-agent/extensions/bot-parent/bot-gateway-launcher/target/yca-bot-gateway -Dfusion.launcher.useHook=true provider --config /private/settings.json

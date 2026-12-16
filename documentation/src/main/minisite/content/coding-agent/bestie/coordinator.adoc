@@ -141,7 +141,7 @@ The operation does not replay the attempt, delete its workspace, or certify unkn
 
 The local CLI inspects by default:
 
-[source,shell]
+[source,bash]
 ----
 bestie runs reconcile --run "$run_id" --generation "$generation"
 ----

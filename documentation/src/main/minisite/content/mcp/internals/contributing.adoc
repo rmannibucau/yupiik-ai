@@ -10,7 +10,7 @@ https://github.com/yupiik/yupiik-ai/discussions[discussions] and pull requests.
 Use Java 25 and Maven 3.9.16 from the monorepo root.
 Maven 4 and a sibling Fusion checkout are not required.
 
-[source,shell]
+[source,bash]
 ----
 mvn -B -ntp -T2 clean install
 mvn -B -ntp -pl :mcp-server -am test
@@ -71,7 +71,7 @@ expectation *and* the documentation page describing it in the same commit.
 MCP pages live under `documentation/src/main/minisite/content/mcp`.
 The root site configuration supplies explicit hierarchical menu attributes and component-scoped generated references.
 
-[source,shell]
+[source,bash]
 ----
 mvn -B -ntp -T2 install
 mvn -B -ntp -pl :documentation verify

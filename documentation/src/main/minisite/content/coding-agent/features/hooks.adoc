@@ -86,7 +86,7 @@ The CLI splits it on commas by default; use Fusion's `sep=` prefix when argument
 
 This `ToolUsePreEvent` example blocks commands beginning with `rm`:
 
-[source,sh]
+[source,bash]
 ----
 #!/bin/sh
 command=$(jq -r '.toolInput.command // empty' 2>/dev/null)
@@ -98,7 +98,7 @@ esac
 
 This prompt example rejects text containing `rm` or `--force`:
 
-[source,sh]
+[source,bash]
 ----
 #!/bin/sh
 prompt=$(jq -r '.prompt // empty')

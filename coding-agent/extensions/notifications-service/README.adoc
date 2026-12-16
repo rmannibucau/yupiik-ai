@@ -23,7 +23,7 @@ Tray *Dismiss* and *Acknowledge unread* still remove only the exact displayed ve
 
 Build from the repository root with JDK 25 and Maven:
 
-[source,shell]
+[source,bash]
 ----
 mvn -pl coding-agent/extensions/notifications-service -am package
 ----
@@ -37,7 +37,7 @@ The following commands are for a POSIX shell with JDK 25, Maven, GraalVM 25's `n
 Build on the OS/architecture on which the binary will run.
 For the Arthur Maven build alternative and desktop library requirements, see the canonical guide linked above.
 
-[source,shell]
+[source,bash]
 ----
 mvn -pl coding-agent/extensions/notifications-service -am package
 native-image --no-fallback --enable-native-access=ALL-UNNAMED \
@@ -51,7 +51,7 @@ The JAR includes the foreign-call metadata and native-image properties enabling 
 In a terminal in your graphical desktop session, create a random test secret and start the binary in the background.
 This example uses OpenSSL only to generate a manual-test secret; OpenSSL is not an application dependency.
 
-[source,shell]
+[source,bash]
 ----
 export NOTIFICATION_SERVICE_TOKEN="$(openssl rand -hex 32)"
 export NOTIFICATION_SERVICE_PORT=11026
@@ -63,7 +63,7 @@ companion_pid=$!
 Wait for the tray-initialized message before running the next command in the same terminal, so the publisher inherits the same secret and port.
 The Windows executable uses the `.exe` suffix; use equivalent PowerShell environment assignments when testing there.
 
-[source,shell]
+[source,bash]
 ----
 YCA_NOTIFICATION_SESSION=native-demo \
 YCA_NOTIFICATION_TITLE='Manual native tray test' \

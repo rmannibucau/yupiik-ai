@@ -150,7 +150,7 @@ The reproducer was executed with the artifact above and failed with exit code 1 
 Its log is `/tmp/yca-work/bestie-renderer-acceptance-20261129.log`.
 Run it again after the parent supplies a rebuilt artifact:
 
-[source,shell]
+[source,bash]
 ----
 java --class-path /absolute/current-bestie-fatjar.jar .validation/bestie-live-20261129/ServiceRendererSystemdAcceptance.java
 ----
@@ -238,7 +238,7 @@ The test script is `/tmp/yca-work/bestie-live-qualification-20261129-test.py`, a
 
 After the parent has repaired and successfully rerun the designated fresh build, invoke the prepared script once:
 
-[source,shell]
+[source,bash]
 ----
 bash /tmp/yca-work/bestie-live-service-20261129.sh
 ----

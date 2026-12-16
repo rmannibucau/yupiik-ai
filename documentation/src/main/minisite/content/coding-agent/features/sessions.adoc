@@ -65,7 +65,7 @@ It refuses to overwrite a nonempty session with an empty history, protecting aga
 
 Preview cleanup with the exact dashed CLI option names:
 
-[source,shell]
+[source,bash]
 ----
 yca maintenance sessions clean --older-than 3d --bigger-than 1M --dry-run true
 ----
