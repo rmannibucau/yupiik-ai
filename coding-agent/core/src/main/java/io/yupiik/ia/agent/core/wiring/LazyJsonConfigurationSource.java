@@ -20,6 +20,7 @@ import io.yupiik.fusion.framework.api.configuration.ConfigurationSource;
 import io.yupiik.fusion.framework.api.io.ReaderSupplier;
 import io.yupiik.fusion.json.configuration.JsonConfigurationSource;
 import io.yupiik.fusion.json.internal.JsonMapperImpl;
+import io.yupiik.ia.agent.core.configuration.ConfigurationDirectory;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -123,11 +124,11 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 .get("yca.configuration.project.enabled")
                 .map(Boolean::parseBoolean)
                 .orElse(true)) {
-            return loadJson(globalPath);
+            return loadGlobalJson(globalPath);
         }
         final var projectPath = projectConfigurationFile(configuration);
         final var child = loadJson(projectPath, true);
-        final var parent = loadJson(globalPath);
+        final var parent = loadGlobalJson(globalPath);
         if (child == null) {
             return parent;
         }
@@ -219,8 +220,20 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         }
     }
 
-    private static ConfigurationSource loadJson(final Path path) {
-        return loadJson(path, false);
+    private static ConfigurationSource loadGlobalJson(final Path path) {
+        if (!Files.isDirectory(path)) {
+            return loadJson(path, false);
+        }
+        // Do not inject the application mapper here: it itself depends on configuration.
+        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+            final var document = ConfigurationDirectory.merge(
+                    path,
+                    fragment ->
+                            ConfigurationDirectory.readObject(fragment, json -> mapper.fromString(Object.class, json)));
+            return jsonSource(mapper.toString(prepareCommandEnvironment(document, "")));
+        } catch (final IOException e) {
+            throw new UncheckedIOException("Invalid configuration directory: '" + path + "'", e);
+        }
     }
 
     private static ConfigurationSource loadJson(final Path path, final boolean project) {
@@ -228,7 +241,6 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
             return null;
         }
         try (final var in = Files.newInputStream(path)) {
-            final byte[] bytes;
             // Do not inject the application mapper here: it itself depends on configuration.
             try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
                 final var document =
@@ -236,14 +248,18 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 if (project) {
                     rejectProjectTrustedSettings(document, "", path);
                 }
-                bytes = mapper.toString(prepareCommandEnvironment(document, "")).getBytes(StandardCharsets.UTF_8);
+                return jsonSource(mapper.toString(prepareCommandEnvironment(document, "")));
             }
-            final ReaderSupplier supplier =
-                    () -> new InputStreamReader(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8);
-            return new JsonConfigurationSource(supplier, KEY_NORMALIZER);
         } catch (final IOException e) {
             throw new UncheckedIOException("Invalid configuration file: '" + path + "'", e);
         }
+    }
+
+    private static ConfigurationSource jsonSource(final String json) {
+        final var bytes = json.getBytes(StandardCharsets.UTF_8);
+        final ReaderSupplier supplier =
+                () -> new InputStreamReader(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8);
+        return new JsonConfigurationSource(supplier, KEY_NORMALIZER);
     }
 
     private static Object prepareCommandEnvironment(final Object value, final String prefix) throws IOException {

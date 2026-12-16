@@ -6,6 +6,8 @@
  */
 package io.yupiik.ia.agent.bestie.configuration;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService.hash;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService.read;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService.rejectSymlink;
@@ -15,6 +17,7 @@ import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
+import io.yupiik.ia.agent.core.configuration.ConfigurationDirectory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -24,6 +27,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
@@ -33,13 +38,15 @@ final class BestieConfigurationFiles {
     static final ReentrantLock LOCAL = new ReentrantLock();
     private static final Pattern IDENTITY = Pattern.compile("[0-9a-f]{64}|absent");
     private final BestieProductProfile profile;
+    private final BestieConfigurationDocument parser;
     private final Path lock;
     private final Path intent;
     private final Path baseStage;
     private final Path overlayStage;
 
-    BestieConfigurationFiles(final BestieProductProfile profile) {
+    BestieConfigurationFiles(final BestieProductProfile profile, final BestieConfigurationDocument parser) {
         this.profile = profile;
+        this.parser = parser;
         lock = profile.home().resolve("configuration.lock");
         intent = profile.home().resolve(".configuration-pair.intent");
         baseStage = profile.home().resolve(".configuration-pair.base");
@@ -50,7 +57,8 @@ final class BestieConfigurationFiles {
         // The implicit YCA base is configuration.json outside the Bestie home. Only an explicit
         // yca.configuration.json pointing to this dedicated file opts in to paired writes.
         return profile.baseConfiguration().equals(profile.home().resolve("base-configuration.json"))
-                && profile.overlay().equals(profile.home().resolve("configuration.json"));
+                && profile.overlay().equals(profile.home().resolve("configuration.json"))
+                && !Files.isDirectory(profile.baseConfiguration(), NOFOLLOW_LINKS);
     }
 
     BestieConfigurationService.Documents readPair() {
@@ -83,10 +91,37 @@ final class BestieConfigurationFiles {
     }
 
     BestieConfigurationService.Documents unlocked() {
+        final var base = profile.baseConfiguration();
+        rejectSymlink(base);
+        if (Files.isDirectory(base, NOFOLLOW_LINKS)) {
+            if (base.equals(profile.overlay().getParent())) {
+                throw new IllegalArgumentException("Bestie overlay cannot be a base configuration fragment: " + base);
+            }
+            final var fingerprint = new StringBuilder("bestie-base-directory-v1\n");
+            final var fragmentOrigins = new LinkedHashMap<String, String>();
+            final var merged = ConfigurationDirectory.merge(base, fragment -> {
+                final var text = read(fragment);
+                if (text == null) {
+                    throw new IllegalArgumentException("Configuration fragment disappeared during read");
+                }
+                final var name = fragment.getFileName().toString();
+                fingerprint.append(name.length()).append(':').append(name).append(hash(text));
+                final var document = parser.parseBase(text);
+                BestieConfigurationService.origins(document, "", fragment.toString(), fragmentOrigins);
+                return document;
+            });
+            // A later scalar or list may have replaced an entire map; retain origins only for surviving leaves.
+            final var origins = new LinkedHashMap<String, String>();
+            BestieConfigurationService.origins(merged, "", base.toString(), origins);
+            origins.replaceAll((key, fallback) -> fragmentOrigins.getOrDefault(key, fallback));
+            final var directory = new BestieConfigurationService.BaseDirectory(
+                    object(freeze(merged)), hash(fingerprint.toString()), Map.copyOf(origins));
+            return new BestieConfigurationService.Documents(null, read(profile.overlay()), directory);
+        }
         if (ownsBase()) {
             checkOwnedBase();
         }
-        return new BestieConfigurationService.Documents(read(profile.baseConfiguration()), read(profile.overlay()));
+        return new BestieConfigurationService.Documents(read(base), read(profile.overlay()));
     }
 
     private void checkOwnedBase() {
@@ -108,6 +143,9 @@ final class BestieConfigurationFiles {
 
     void publish(final BestieConfigurationService.Documents before, final BestieConfigurationService.Documents after)
             throws IOException {
+        if (!Objects.equals(before.directory(), after.directory())) {
+            throw new IllegalArgumentException("Inherited base configuration is read-only");
+        }
         final var baseChanged = !Objects.equals(before.base(), after.base());
         final var overlayChanged = !Objects.equals(before.overlay(), after.overlay());
         if (!baseChanged && !overlayChanged) {
@@ -116,10 +154,11 @@ final class BestieConfigurationFiles {
             }
             return;
         }
-        if (baseChanged && !ownsBase()) {
+        final var owned = before.directory() == null && ownsBase();
+        if (baseChanged && !owned) {
             throw new IllegalArgumentException("Inherited base configuration is read-only");
         }
-        if (!ownsBase()) {
+        if (!owned) {
             atomicWrite(profile.overlay(), after.overlay(), before);
             forceDirectory();
             return;

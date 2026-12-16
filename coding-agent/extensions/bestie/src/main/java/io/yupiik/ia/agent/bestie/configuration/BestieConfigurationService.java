@@ -70,7 +70,7 @@ public class BestieConfigurationService {
         this.documents = new BestieConfigurationDocument(mapper);
         this.prettyMapper = new PrettyJsonMapper(mapper);
         this.runtime = runtime;
-        this.files = profile == null ? null : new BestieConfigurationFiles(profile);
+        this.files = profile == null ? null : new BestieConfigurationFiles(profile, documents);
     }
 
     /** Trusted bootstrap/runtime data, never an API response. Snapshot below is the redacted projection. */
@@ -112,10 +112,14 @@ public class BestieConfigurationService {
     /** Only explicitly admitted foreground fields are accepted. Background callers use resolve(). */
     public Resolved resolve(final Path foregroundProjectFile) {
         final var pair = files.readPair();
-        final var base = parseBaseOrEmpty(pair.base());
+        final var base = pair.effectiveBase(documents);
         final var overlay = parseOrEmpty(pair.overlay());
         final var origins = new LinkedHashMap<String, String>();
-        origins(base, "", profile.baseConfiguration().toString(), origins);
+        if (pair.directory() == null) {
+            origins(base, "", profile.baseConfiguration().toString(), origins);
+        } else {
+            origins.putAll(pair.directory().origins());
+        }
         var inherited = base;
         String projectHash = "absent";
         if (foregroundProjectFile != null) {
@@ -144,7 +148,7 @@ public class BestieConfigurationService {
                 "skills.roots")) {
             origins.put(key, "BESTIE constraint");
         }
-        final var baseHash = identity(pair.base());
+        final var baseHash = pair.baseIdentity();
         final var overlayHash = identity(pair.overlay());
         final var revision = revision(pair, projectHash);
         final var immutable = object(freeze(merged));
@@ -170,8 +174,37 @@ public class BestieConfigurationService {
                 projection.settings());
     }
 
-    /** Trusted source text for bootstrap, not a browser/API projection. Null denotes an absent file. */
-    public record Documents(String base, String overlay) {
+    record BaseDirectory(Map<String, Object> merged, String identity, Map<String, String> origins) {
+        @Override
+        public String toString() {
+            return "Bestie base configuration directory snapshot";
+        }
+    }
+
+    /** Trusted source snapshot for bootstrap, not a browser/API projection. */
+    public record Documents(String base, String overlay, BaseDirectory directory) {
+        public Documents(final String base, final String overlay) {
+            this(base, overlay, null);
+        }
+
+        public Map<String, Object> effectiveBase(final BestieConfigurationDocument parser) {
+            return directory != null ? directory.merged() : base == null ? Map.of() : parser.parseBase(base);
+        }
+
+        public Path baseParent(final BestieProductProfile profile) {
+            return directory != null
+                    ? profile.baseConfiguration()
+                    : profile.baseConfiguration().getParent();
+        }
+
+        private String baseIdentity() {
+            return directory != null ? directory.identity() : identity(base);
+        }
+
+        private Documents withOverlay(final String text) {
+            return new Documents(base, text, directory);
+        }
+
         @Override
         public String toString() {
             return "Bestie configuration source documents";
@@ -179,12 +212,13 @@ public class BestieConfigurationService {
     }
 
     /** Bootstrap must see a coherent pair, including on the first read after a process interruption. */
-    public static Documents readDocuments(final BestieProductProfile profile) {
-        return new BestieConfigurationFiles(profile).readPair();
+    public static Documents readDocuments(
+            final BestieProductProfile profile, final BestieConfigurationDocument parser) {
+        return new BestieConfigurationFiles(profile, parser).readPair();
     }
 
     private String revision(final Documents pair, final String projectHash) {
-        return hash("bestie-v1\n" + profile + '\n' + identity(pair.base()) + '\n' + projectHash + '\n'
+        return hash("bestie-v1\n" + profile + '\n' + pair.baseIdentity() + '\n' + projectHash + '\n'
                 + identity(pair.overlay()));
     }
 
@@ -253,10 +287,10 @@ public class BestieConfigurationService {
             return raw;
         }
         try {
-            final var originalBase = parseOrEmpty(raw.base());
+            final var originalBase = editorBase(raw);
             final var originalOverlay = parseOrEmpty(raw.overlay());
             final var hasSetup = edits.stream().anyMatch(it -> isGuidedSetup(it.get("op")));
-            var effectiveBase = parseBaseOrEmpty(raw.base());
+            var effectiveBase = raw.effectiveBase(documents);
             var merged = merger.merge(effectiveBase, originalOverlay);
             var fields = BestieGuidedConfiguration.fields(originalBase, originalOverlay, merged);
             var editedBase = originalBase;
@@ -266,7 +300,7 @@ public class BestieConfigurationService {
                 if (BestieGuidedDefinitions.accepts(operation.get("op"))) {
                     final var definition = BestieGuidedDefinitions.Operation.parse(operation);
                     if (definition.base()) {
-                        if (!files.ownsBase()) {
+                        if (!ownsBase(raw)) {
                             throw new IllegalArgumentException("Inherited base configuration is read-only");
                         }
                         editedBase = definition.apply(editedBase, merged);
@@ -283,7 +317,7 @@ public class BestieConfigurationService {
                         ? BestieGuidedConfiguration.parseSetup(operation, merged, fields)
                         : BestieGuidedConfiguration.parseEdit(operation, fields);
                 if (edit.base()) {
-                    if (!files.ownsBase()) {
+                    if (!ownsBase(raw)) {
                         throw new IllegalArgumentException("Inherited base configuration is read-only");
                     }
                     editedBase = edit.apply(editedBase);
@@ -345,7 +379,8 @@ public class BestieConfigurationService {
             }
             return new Documents(
                     guidedText(raw.base(), originalBase, editedBase),
-                    guidedText(raw.overlay(), originalOverlay, editedOverlay));
+                    guidedText(raw.overlay(), originalOverlay, editedOverlay),
+                    raw.directory());
         } catch (final RuntimeException invalid) {
             throw new IllegalArgumentException("Invalid guided configuration edits");
         }
@@ -393,11 +428,11 @@ public class BestieConfigurationService {
             final Map<String, Object> overlay) {
         requireRevision(expected, current);
         try {
-            final var originalBase = parseOrEmpty(current.base());
+            final var originalBase = editorBase(current);
             final var originalOverlay = parseOrEmpty(current.overlay());
             final var submittedBase = object(freeze(base));
             final String baseText;
-            if (files.ownsBase()) {
+            if (ownsBase(current)) {
                 baseText = editorText(current.base(), originalBase, submittedBase);
             } else {
                 if (!editorRedact(originalBase).equals(submittedBase)) {
@@ -405,7 +440,10 @@ public class BestieConfigurationService {
                 }
                 baseText = current.base();
             }
-            return new Documents(baseText, editorText(current.overlay(), originalOverlay, object(freeze(overlay))));
+            return new Documents(
+                    baseText,
+                    editorText(current.overlay(), originalOverlay, object(freeze(overlay))),
+                    current.directory());
         } catch (final RuntimeException invalid) {
             // JSON/typed binding exceptions can carry raw candidate values. Do not retain them as causes.
             throw new IllegalArgumentException(
@@ -434,17 +472,17 @@ public class BestieConfigurationService {
 
     private Map<String, Object> editorView(final Documents pair, final String revision) {
         try {
-            final var base = parseOrEmpty(pair.base());
+            final var base = editorBase(pair);
             final var overlay = parseOrEmpty(pair.overlay());
-            final var merged = merger.merge(parseBaseOrEmpty(pair.base()), overlay);
+            final var merged = merger.merge(pair.effectiveBase(documents), overlay);
             final var projection = projectRuntime(merged);
             // Validate that the merged settings can also be represented by the real bootstrap source.
             final var source = new BestieConfigurationSource(merged, mapper);
             source.validateEncodings();
             return Map.of(
                     "revision", revision,
-                    "baseEditable", files.ownsBase(),
-                    "baseWritable", files.ownsBase(),
+                    "baseEditable", ownsBase(pair),
+                    "baseWritable", ownsBase(pair),
                     "basePath", profile.baseConfiguration().toString(),
                     "overlayPath", profile.overlay().toString(),
                     "restartNotice", "Restart Bestie manually to apply settings read at startup.",
@@ -540,7 +578,7 @@ public class BestieConfigurationService {
     public void validateOverlay(final String expectedRevision, final String candidate) {
         final var pair = files.readPair();
         requireRevision(expectedRevision, pair);
-        projectRuntime(merger.merge(parseBaseOrEmpty(pair.base()), documents.parse(candidate)));
+        projectRuntime(merger.merge(pair.effectiveBase(documents), documents.parse(candidate)));
     }
 
     public Snapshot importOverlay(final String expectedRevision, final String candidate) {
@@ -568,7 +606,7 @@ public class BestieConfigurationService {
         if ("settings".equals(page)) {
             return Map.of("overlay", managementRedact(overlay, "", false));
         }
-        final var effective = projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), overlay))
+        final var effective = projectRuntime(merger.merge(current.effectiveBase(documents), overlay))
                 .document();
         final var definition = managementDefinition(effective, page, target);
         return Map.of(
@@ -587,7 +625,7 @@ public class BestieConfigurationService {
         final var requestHash = hash(mapper.toString(Map.of("task", taskId, "definition", draft)));
         return mutateOverlay(requestId, expectedRevision, "taskEdit", requestHash, current -> {
             final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
-            final var effective = projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), overlay))
+            final var effective = projectRuntime(merger.merge(current.effectiveBase(documents), overlay))
                     .document();
             final var task = managementDefinition(effective, "tasks", taskId);
             final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
@@ -614,7 +652,7 @@ public class BestieConfigurationService {
             if (!"automations".equals(page)) {
                 throw new IllegalArgumentException("Unsupported management draft");
             }
-            final var effective = projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), overlay))
+            final var effective = projectRuntime(merger.merge(current.effectiveBase(documents), overlay))
                     .document();
             final var original = managementDefinition(effective, page, target);
             final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
@@ -630,7 +668,7 @@ public class BestieConfigurationService {
     public Snapshot pauseAutomation(final String requestId, final String revision, final String target) {
         return mutateOverlay(requestId, revision, "automationPause", hash(target), current -> {
             final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
-            final var effective = merger.merge(parseBaseOrEmpty(current.base()), overlay);
+            final var effective = merger.merge(current.effectiveBase(documents), overlay);
             final var definition = new LinkedHashMap<>(managementDefinition(effective, "automations", target));
             if (!Boolean.TRUE.equals(definition.replace("enabled", false))) {
                 throw new IllegalArgumentException("Automation is not enabled");
@@ -683,15 +721,15 @@ public class BestieConfigurationService {
             requireRevision(expectedRevision, current);
             final var encoded = candidate.apply(current);
             checkSize(encoded);
-            projectRuntime(merger.merge(parseBaseOrEmpty(current.base()), documents.parse(encoded)));
+            projectRuntime(merger.merge(current.effectiveBase(documents), documents.parse(encoded)));
             final var intent = new LinkedHashMap<String, Object>();
             intent.put("expectedRevision", expectedRevision);
-            intent.put("beforeBase", identity(current.base()));
+            intent.put("beforeBase", current.baseIdentity());
             intent.put("beforeOverlay", identity(current.overlay()));
             intent.put("afterOverlay", hash(encoded));
             intent.put(fingerprintKey, fingerprint);
             commitMutation(journal, "ci-" + identity, "config-intent", identity, intent);
-            files.publish(current, new Documents(current.base(), encoded));
+            files.publish(current, current.withOverlay(encoded));
             commitMutation(journal, "cr-" + identity, "config-result", identity, Map.of("status", "applied"));
             return resolve().snapshot();
         });
@@ -739,10 +777,9 @@ public class BestieConfigurationService {
             }
             final var intent =
                     documents.parse(new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
-            final var actualBase = read(profile.baseConfiguration());
-            final var actualOverlay = read(profile.overlay());
-            final var baseHash = actualBase == null ? "absent" : hash(actualBase);
-            final var overlayHash = actualOverlay == null ? "absent" : hash(actualOverlay);
+            final var actual = files.unlocked();
+            final var baseHash = actual.baseIdentity();
+            final var overlayHash = identity(actual.overlay());
             final String outcome;
             if (overlayHash.equals(intent.get("afterOverlay"))) {
                 outcome = "applied";
@@ -869,8 +906,14 @@ public class BestieConfigurationService {
         }
     }
 
-    private Map<String, Object> parseBaseOrEmpty(final String text) {
-        return text == null ? Map.of() : documents.parseBase(text);
+    private boolean ownsBase(final Documents pair) {
+        return pair.directory() == null && files.ownsBase();
+    }
+
+    private Map<String, Object> editorBase(final Documents pair) {
+        return pair.directory() == null
+                ? parseOrEmpty(pair.base())
+                : pair.directory().merged();
     }
 
     private Map<String, Object> parseOrEmpty(final String text) {
@@ -933,7 +976,7 @@ public class BestieConfigurationService {
         }
     }
 
-    private static void origins(
+    static void origins(
             final Object value, final String prefix, final String origin, final Map<String, String> origins) {
         if (value instanceof Map<?, ?> map && !map.isEmpty()) {
             map.forEach((key, child) -> {

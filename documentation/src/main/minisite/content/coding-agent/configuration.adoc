@@ -98,9 +98,9 @@ NOTE: Many repositories ignore `.yca`; this repository ignores the root `/.yca/`
 To share a project configuration, force-add it with `git add -f .yca/configuration.json` or narrow the ignore rule with `!.yca/configuration.json`.
 An uncommitted local file still works, but is not shared with other clones.
 
-=== Choose the global file
+=== Choose the global configuration
 
-The global file location is resolved in this order:
+The global configuration location is resolved in this order:
 
 . `yca.configuration.json`: an explicit path supplied through CLI arguments, system properties or environment variables.
 . `${storageHome}/configuration.json`: when `yca.storage.home` or `YCA_STORAGE_HOME` is set.
@@ -108,7 +108,23 @@ The global file location is resolved in this order:
 
 A leading `~/` in the storage home expands to the user home.
 Use an absolute path for `yca.configuration.json`.
-A project-local file still replaces ordinary settings from the selected global file unless it enables inheritance; sandbox policy remains trusted-global only.
+A project-local file still replaces ordinary settings from the selected global configuration unless it enables inheritance; sandbox policy remains trusted-global only.
+
+[[global-configuration-directory]]
+==== Split global configuration into files
+
+Pass the directory itself with `--configuration-json /absolute/path/to/config` (or `YCA_CONFIGURATION_JSON`).
+Only immediate regular files named `configuration.json` or ending in `.sorted.yca.json` are loaded; matching is case-sensitive, and symbolic links and subdirectories are ignored.
+Each file must contain a JSON object; an invalid fragment is reported by path.
+
+. If present, `configuration.json` loads first.
+. Fragments without an all-digit prefix followed by an underscore load next, ordered by full filename (for example, `defaults.sorted.yca.json` and `local_settings.sorted.yca.json`).
+. Numbered fragments then load in numeric order, even when the number is `0`, with ties broken by full filename (for example, `0_override.sorted.yca.json`, `2_models.sorted.yca.json`, then `10_local.sorted.yca.json`).
+
+Later objects merge recursively with earlier objects; arrays and all other values replace the earlier value entirely.
+The result is a single global configuration for project inheritance.
+Passing a single file instead still loads only that file.
+The directory is read-only to YCA; `yca sandbox init` requires a single global configuration file.
 
 === Startup housekeeping in sandboxes
 

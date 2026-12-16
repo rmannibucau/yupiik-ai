@@ -44,19 +44,18 @@ public class BestieMergedConfiguration {
         try {
             if (source == null) {
                 final var selected = constraints.profile();
-                final var documents = BestieConfigurationService.readDocuments(selected);
-                final var base = documents.base();
-                final var overlay = documents.overlay();
                 final var parser = new BestieConfigurationDocument(mapper);
-                final var baseDocument = base == null ? Map.<String, Object>of() : parser.parseBase(base);
+                final var documents = BestieConfigurationService.readDocuments(selected, parser);
+                final var overlay = documents.overlay();
+                final var baseDocument = documents.effectiveBase(parser);
                 final var overlayDocument = overlay == null ? Map.<String, Object>of() : parser.parse(overlay);
                 final var merged = new BestieConfigurationMerger().merge(baseDocument, overlayDocument);
                 final var values = new BestieConfigurationSource(merged, mapper);
-                final var scratchDocument =
+                final var scratchParent =
                         new BestieConfigurationSource(overlayDocument, mapper).get("yca.bestie.execution.tempRoot")
                                         == null
-                                ? selected.baseConfiguration()
-                                : selected.overlay();
+                                ? documents.baseParent(selected)
+                                : selected.overlay().getParent();
                 source = requested -> {
                     final var value = values.get(requested);
                     if (requested.equals("yca.bestie.execution.tempRoot")) {
@@ -64,11 +63,7 @@ public class BestieMergedConfiguration {
                             return "/tmp/yca-work-bestie";
                         }
                         final var path = Path.of(value);
-                        return (path.isAbsolute()
-                                        ? path
-                                        : scratchDocument.getParent().resolve(path))
-                                .normalize()
-                                .toString();
+                        return scratchParent.resolve(path).normalize().toString();
                     }
                     return value;
                 };

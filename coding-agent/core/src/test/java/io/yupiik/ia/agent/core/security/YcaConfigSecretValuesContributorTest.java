@@ -70,6 +70,21 @@ class YcaConfigSecretValuesContributorTest {
         static Path tmp;
 
         @Test
+        void harvestsShadowedSecretsFromEveryConfigurationFragment(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration config) throws Exception {
+            final var global = Files.createDirectory(tmp.resolve("fragments"));
+            Files.writeString(global.resolve("configuration.json"), "{\"provider\":{\"apiKey\":\"base-key\"}}");
+            Files.writeString(
+                    global.resolve("0_override.sorted.yca.json"), "{\"provider\":{\"apiKey\":\"override-key\"}}");
+            Files.writeString(global.resolve("other.json"), "{\"provider\":{\"apiKey\":\"ignored-key\"}}");
+            final var rawConfig = Configuration.of(
+                    Map.of("yca.workingDir", global.toString(), "yca.configuration.json", global.toString()));
+            final var values = new YcaConfigSecretValuesContributor(config, rawConfig, mapper).values();
+            assertTrue(values.containsAll(Set.of("base-key", "override-key")));
+            assertFalse(values.contains("ignored-key"));
+        }
+
+        @Test
         void harvestsApiKeyLeavesAndSecretHeaderTokens(
                 final JsonMapper mapper, @Fusion final CodingAgentConfiguration config) throws Exception {
             final var local = tmp.resolve(".yca").resolve("configuration.json");
