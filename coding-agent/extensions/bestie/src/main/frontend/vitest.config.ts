@@ -1,6 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import { fileURLToPath } from 'node:url';
-import { configurationFieldDefines } from './configuration-fields';
+import { configurationFieldDefines } from './configuration-fields.ts';
 export default defineConfig({
   define: configurationFieldDefines(),
   resolve: {
