@@ -71,7 +71,6 @@ import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.Usage;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.io.EOFException;
 import java.io.IOException;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
@@ -94,6 +93,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -713,6 +713,7 @@ class BestieEnvironmentSecretTest {
                     assertFalse(completion.effectsResolved(), "Credential use does not acquire offline effect proof");
                     assertTrue(
                             completion.terminationQualified(), "Actual local resource drain, not backend-wide closure");
+                    return completion;
                 });
                 assertEquals(2, rounds.get());
                 assertEquals(1, closes.get());
@@ -823,7 +824,7 @@ class BestieEnvironmentSecretTest {
             final Path home,
             final JsonMapper mapper,
             final RunBudgetLedger ledger,
-            final Consumer<WorkerControl> action)
+            final Function<WorkerControl, WorkerProtocol.Completion> action)
             throws Exception {
         final var socket = home.resolve("c.sock");
         try (final var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
@@ -835,12 +836,7 @@ class BestieEnvironmentSecretTest {
                         final var output = new DataOutputStream(Channels.newOutputStream(channel))) {
                     int sequence = 0;
                     while (true) {
-                        final WorkerProtocol.Request request;
-                        try {
-                            request = WorkerProtocol.read(mapper, WorkerProtocol.Request.class, input);
-                        } catch (final EOFException end) {
-                            return null;
-                        }
+                        final var request = WorkerProtocol.read(mapper, WorkerProtocol.Request.class, input);
                         final var id = "control-" + ++sequence;
                         switch (request.operation()) {
                             case REQUEST ->
@@ -881,6 +877,9 @@ class BestieEnvironmentSecretTest {
                                         null,
                                         null),
                                 output);
+                        if (request.operation() == WorkerProtocol.Operation.COMPLETE) {
+                            return null;
+                        }
                     }
                 }
             });
@@ -889,9 +888,10 @@ class BestieEnvironmentSecretTest {
                     new WorkerProtocol.Launch(1, socket.toString(), "test-only", "boot", "run", "attempt", 1, 0),
                     Clock.systemUTC())) {
                 control.register();
-                action.accept(control);
+                // COMPLETE serializes with in-flight heartbeats and prevents new ones before close.
+                control.complete(action.apply(control));
+                serving.get(5, TimeUnit.SECONDS);
             }
-            serving.get(5, TimeUnit.SECONDS);
         } finally {
             Files.deleteIfExists(socket);
         }
