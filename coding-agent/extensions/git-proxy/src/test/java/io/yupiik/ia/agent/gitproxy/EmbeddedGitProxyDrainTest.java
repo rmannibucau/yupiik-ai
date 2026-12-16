@@ -193,7 +193,13 @@ class EmbeddedGitProxyDrainTest {
             awaitDrained(fixture.proxy);
             assertTrue(fixture.scope.resourcesDrained());
             assertTrue(fixture.bodyReturned.get());
-            assertThrows(ExecutionException.class, () -> request.get(5, TimeUnit.SECONDS));
+            // Shutdown may surface as an HTTP response or as a disconnect. Neither should
+            // deliver the upstream byte while the proxy handler is held at the authority check.
+            try {
+                assertEquals("", request.get(5, TimeUnit.SECONDS).body());
+            } catch (final ExecutionException cancelled) {
+                assertInstanceOf(IOException.class, cancelled.getCause());
+            }
             assertEquals(1, fixture.upstreamCalls.get());
             fixture.proxy.close();
             assertTrue(fixture.proxy.resourcesDrained());
