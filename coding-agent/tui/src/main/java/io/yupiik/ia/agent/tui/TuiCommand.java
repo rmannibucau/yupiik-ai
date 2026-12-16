@@ -855,7 +855,7 @@ public class TuiCommand implements Runnable {
                         LOG.severe(() -> "failed to prepare context file " + contextPath + ": " + e.getMessage());
                     }
                 }
-                newTab(tui, initialSessionId);
+                newTab(tui, initialSessionId, null);
                 if (productLifecycle == null) {
                     submitInitialPrompts();
                 }
@@ -1135,7 +1135,11 @@ public class TuiCommand implements Runnable {
      * becomes the active one; turns of the previous tabs keep running in the background.
      */
     private UiState newTab(final TuiRunner tui) {
-        return newTab(tui, productLifecycle == null ? sessionStore.create() : null);
+        final var source = active();
+        return newTab(
+                tui,
+                productLifecycle == null ? sessionStore.create() : null,
+                source == null || productLifecycle != null ? null : source.session.chatSettings());
     }
 
     /**
@@ -1144,7 +1148,7 @@ public class TuiCommand implements Runnable {
      * persisted history is replayed into the model instead of a blank conversation,
      * mirroring {@code /resume}. A brand-new id behaves exactly like {@link #newTab(TuiRunner)}.
      */
-    private UiState newTab(final TuiRunner tui, final String sessionId) {
+    private UiState newTab(final TuiRunner tui, final String sessionId, final ChatSettings selection) {
         final var state = new UiState(thinkTags, clock, tuiConfiguration.toolOutput());
         state.diffViewMode =
                 configuration.view() == null || configuration.view().diffViewMode() == null
@@ -1164,6 +1168,7 @@ public class TuiCommand implements Runnable {
         }
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, state.sessionId);
         final var runtime = sessionRuntimeFactory.create(state.sessionId, workdir, conf.sandbox());
+        final var selectionWarning = runtime.inheritChatSettings(selection, chatClient);
         state.runtime(runtime);
         state.session.runtime(runtime);
         state.model.bindCompression(runtime.compression());
@@ -1183,6 +1188,9 @@ public class TuiCommand implements Runnable {
         runtime.permissions().setGate(gate(tui, state));
         runtime.feedback().setGate(feedbackGate(tui, state));
         refreshLabels(state);
+        if (selectionWarning != null) {
+            modelError(state, selectionWarning);
+        }
         state.model.status("ready");
         registerShell(tui, state);
         tabManager.add(state);
@@ -1252,11 +1260,12 @@ public class TuiCommand implements Runnable {
      * {@code /resume} switched the tab to another session: the per-session world (runtime,
      * todo file, loop session id) is rebuilt and the shell is re-registered under the new id.
      */
-    private void rebind(final UiState state) {
+    private void rebind(final UiState state, final ChatSettings selection) {
         final var tui = state.runner;
         unregisterShell(state);
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, state.sessionId);
         final var runtime = sessionRuntimeFactory.create(state.sessionId, workdir, conf.sandbox());
+        final var selectionWarning = runtime.inheritChatSettings(selection, chatClient);
         state.runtime(runtime);
         state.session.runtime(runtime);
         state.model.bindCompression(runtime.compression());
@@ -1264,6 +1273,9 @@ public class TuiCommand implements Runnable {
             runtime.permissions().setGate(gate(tui, state));
             runtime.feedback().setGate(feedbackGate(tui, state));
             registerShell(tui, state);
+        }
+        if (selectionWarning != null) {
+            modelError(state, selectionWarning);
         }
     }
 
@@ -3038,7 +3050,7 @@ public class TuiCommand implements Runnable {
                         .dispatch(text, env(runner, state))
                         .toCompletableFuture()
                         .join();
-                runLater(state, () -> apply(outcome, runner, state));
+                runLater(state, () -> apply(outcome, runner, state, "new".equalsIgnoreCase(parts[0])));
             } catch (final RuntimeException e) {
                 final var cause = e.getCause() == null ? e : e.getCause();
                 runLater(state, () -> modelError(state, "command failed: " + cause.getMessage()));
@@ -3213,6 +3225,10 @@ public class TuiCommand implements Runnable {
     }
 
     private void apply(final ShellOutcome outcome, final TuiRunner runner, final UiState state) {
+        apply(outcome, runner, state, false);
+    }
+
+    private void apply(final ShellOutcome outcome, final TuiRunner runner, final UiState state, final boolean fresh) {
         switch (outcome) {
             case ShellOutcome.None none -> {}
             case ShellOutcome.Status(String message) -> notify(state, message);
@@ -3223,7 +3239,7 @@ public class TuiCommand implements Runnable {
                 runner.quit();
             }
         }
-        syncSession(state);
+        syncSession(state, fresh);
         // The next input can be typed while a configuration command is still running.
         // Refresh against its settled settings even if the old-provider lookup was empty.
         if (!(outcome instanceof ShellOutcome.Quit) && active() == state) {
@@ -3240,6 +3256,10 @@ public class TuiCommand implements Runnable {
     }
 
     private void syncSession(final UiState state) {
+        syncSession(state, false);
+    }
+
+    private void syncSession(final UiState state, final boolean fresh) {
         if (productLifecycle != null) {
             state.sessionId = state.session.sessionId();
             return;
@@ -3257,7 +3277,7 @@ public class TuiCommand implements Runnable {
                 clearRenderCaches();
                 // /resume (or any other session switch) replaced the session: the per-session
                 // world is keyed by session id so it has to be rebuilt
-                rebind(state);
+                rebind(state, fresh ? state.session.chatSettings() : null);
             }
         }
         if (state.session.activeAgent() != null) {

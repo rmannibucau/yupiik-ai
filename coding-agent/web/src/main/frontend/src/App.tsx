@@ -51,7 +51,9 @@ export function App({ contribution }: { contribution?: UiContribution } = {}) {
   };
 
   const createSession = async () => {
-    const { id } = await call<{ id: string }>('sessions.create', {});
+    const { id } = await call<{ id: string }>(
+      'sessions.create', activeSession ? { sourceSessionId: activeSession } : {},
+    );
     openSession(id, 'new session');
   };
 

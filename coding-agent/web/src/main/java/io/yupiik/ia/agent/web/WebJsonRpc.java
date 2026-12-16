@@ -287,8 +287,10 @@ public class WebJsonRpc {
     private final ConcurrentHashMap<String, CachedReplay> replayCache = new ConcurrentHashMap<>();
 
     @JsonRpc(value = "sessions.create", documentation = "Creates a new empty session and returns its id.")
-    public Map<String, String> createSession() {
-        return Map.of("id", sessionStore.create());
+    public Map<String, String> createSession(
+            @JsonRpcParam(documentation = "Optional active session id to inherit chat settings from.")
+                    final String sourceSessionId) {
+        return Map.of("id", sessions.createSession(sourceSessionId));
     }
 
     @JsonRpc(

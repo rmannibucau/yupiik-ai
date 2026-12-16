@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Web {@link ShellFrontend}: every agent event (already routed to this session
@@ -41,6 +42,7 @@ public class WebShellFrontend implements ShellFrontend {
     private final ConversationTranscript transcript;
     private final JsonMapper mapper;
     private final SpeakerLabels speakerLabels;
+    private final Function<String, String> sessionCreator;
     private final SubagentLifecycle subagentLifecycle = new SubagentLifecycle();
     private volatile String subagentOutputMode = "rolling";
 
@@ -66,11 +68,29 @@ public class WebShellFrontend implements ShellFrontend {
             final ConversationTranscript transcript,
             final JsonMapper mapper,
             final SpeakerLabels speakerLabels) {
+        this(sessionId, broker, transcript, mapper, speakerLabels, null);
+    }
+
+    public WebShellFrontend(
+            final String sessionId,
+            final SseBroker broker,
+            final ConversationTranscript transcript,
+            final JsonMapper mapper,
+            final SpeakerLabels speakerLabels,
+            final Function<String, String> sessionCreator) {
         this.sessionId = sessionId;
         this.broker = broker;
         this.transcript = transcript;
         this.mapper = mapper;
         this.speakerLabels = speakerLabels;
+        this.sessionCreator = sessionCreator;
+    }
+
+    public String createSession() {
+        if (sessionCreator == null) {
+            throw new IllegalStateException("No web session creator configured");
+        }
+        return sessionCreator.apply(sessionId);
     }
 
     /** Seeds ordering at attachment only, before live routing. Client replay must never call this. */

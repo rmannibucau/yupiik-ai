@@ -93,6 +93,7 @@ import io.yupiik.ia.agent.core.shell.btw.BtwSlashCommands;
 import io.yupiik.ia.agent.core.shell.slash.ConfigCommands;
 import io.yupiik.ia.agent.core.shell.slash.InspectCommands;
 import io.yupiik.ia.agent.core.shell.slash.MaintainCommands;
+import io.yupiik.ia.agent.core.shell.slash.SessionCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.style.ModelStyleService;
 import io.yupiik.ia.agent.core.todo.TodoStore;
@@ -601,6 +602,7 @@ class TuiCommandRenderTest {
         // Classification must see the real catalogs, including commands intercepted by TUI modals.
         final var slashRegistry = new SlashRegistry(List.of(
                 tuiSlashCommands,
+                new SessionCommands(sessionStore, agentSessionService),
                 configCommands,
                 new BtwSlashCommands(btwAnswerer),
                 new InspectCommands(agentSessionService),
@@ -8488,22 +8490,36 @@ class TuiCommandRenderTest {
 
         @Test
         void tabSwitchLoadsModelsForTheActiveSessionProvider() throws Exception {
+            final var registry = testRegistry();
+            final var firstTurnSelection = new CompletableFuture<ChatSettings>();
             // Regression: model suggestions follow the active session's provider, even after a tab
             // with a different provider has populated its own model list.
             sessionAgentLoopFactory = sessionId -> new AgentLoop(testWorkdir, new DisabledSandbox(testWorkdir)) {
+
+                public boolean updateChatSettings(
+                        final ChatSettings value, final BooleanSupplier cancelled, final Consumer<String> onRejection) {
+                    if ("tab-5".equals(sessionId)) {
+                        onRejection.accept("test hook veto");
+                        return false;
+                    }
+                    return super.updateChatSettings(value, cancelled, onRejection);
+                }
+
                 @Override
                 public String run(
                         final String prompt,
                         final String agentName,
                         final String sessionId,
                         final List<Message> history,
-                        final BooleanSupplier cancelled) {
+                        final BooleanSupplier cancelled,
+                        final Supplier<String> queuedPrompt) {
+                    firstTurnSelection.complete(chatSettings());
                     return "ok";
                 }
             };
             final var ids = new AtomicLong();
             final var command = command(
-                    testRegistry(),
+                    registry,
                     stubAgentLoop(),
                     false,
                     newUsageTracker(),
@@ -8570,6 +8586,30 @@ class TuiCommandRenderTest {
             }
             awaitTextWithin("> m01", 2_000);
             awaitNoText("> b01");
+            tuiRef.get().dispatch(KeyEvent.ofChar('u', KeyModifiers.CTRL));
+            tuiRef.get().dispatch(KeyEvent.ofChar('2', KeyModifiers.ALT));
+            awaitText("session tab-2");
+            final var source = registry.active("tab-2").session().runtime();
+            final var selection = source.chatSettings().withModel("b03");
+            source.updateChatSettings(selection);
+
+            tuiRef.get().dispatch(KeyEvent.ofChar('n', KeyModifiers.CTRL));
+            awaitText("session tab-3");
+            assertEquals(selection, registry.active("tab-3").session().chatSettings());
+            tuiRef.get().dispatch(new PasteEvent("/new"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("session tab-4");
+            assertEquals(selection, registry.active("tab-4").session().chatSettings());
+            assertEquals(selection, source.chatSettings());
+            tuiRef.get().dispatch(new PasteEvent("first turn"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            assertEquals(selection, firstTurnSelection.get(5, TimeUnit.SECONDS));
+
+            tuiRef.get().dispatch(KeyEvent.ofChar('n', KeyModifiers.CTRL));
+            awaitText("session tab-5");
+            assertEquals(ChatSettings.EMPTY, registry.active("tab-5").session().chatSettings());
+            awaitText("test hook veto");
 
             quit();
         }

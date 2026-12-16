@@ -899,6 +899,12 @@ public class AgentLoop {
      * The predicate must be nonblocking and must not invoke hooks or acquire frontend locks.
      */
     public boolean updateChatSettings(final ChatSettings value, final BooleanSupplier cancelled) {
+        return updateChatSettings(value, cancelled, null);
+    }
+
+    /** Lets the caller surface a hook veto when the loop's shell is not registered yet. */
+    public boolean updateChatSettings(
+            final ChatSettings value, final BooleanSupplier cancelled, final Consumer<String> onRejection) {
         Objects.requireNonNull(cancelled, "cancelled");
         final var alt = value == null ? ChatSettings.EMPTY : value;
         if (systemPromptBuilder != null
@@ -933,10 +939,13 @@ public class AgentLoop {
                     hookResult));
             if (hookResult.forbidden()) {
                 if (!closed && !cancelled.getAsBoolean()) {
-                    emit(AgentEvent.Notice.warn(
-                            "Model switch rejected" + (hookResult.reason() == null ? "" : ": " + hookResult.reason()),
-                            currentSessionId,
-                            sessionWorkdir));
+                    final var message =
+                            "Model switch rejected" + (hookResult.reason() == null ? "" : ": " + hookResult.reason());
+                    if (onRejection == null) {
+                        emit(AgentEvent.Notice.warn(message, currentSessionId, sessionWorkdir));
+                    } else {
+                        onRejection.accept(message);
+                    }
                 }
                 return false;
             }

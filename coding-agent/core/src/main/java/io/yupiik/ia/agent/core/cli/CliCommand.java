@@ -1238,11 +1238,13 @@ public class CliCommand implements Runnable {
             final var root = sessionRuntimeFactory.resolveWorkdir(
                     fresh ? session.runtime().workdir() : null, fresh ? null : nextId);
             final var next = sessionRuntimeFactory.create(nextId, root, conf.sandbox());
+            final String selectionWarning;
             try {
                 sessionLifecycle.installGates(io.approvalGate(), io.feedbackGate(), next);
                 if (fresh) {
                     sessionStore.markProject(nextId, root.toString());
                 }
+                selectionWarning = fresh ? next.inheritChatSettings(session.chatSettings(), chatClient) : null;
             } catch (final RuntimeException e) {
                 disposeRuntime(null, next);
                 throw e;
@@ -1265,6 +1267,9 @@ public class CliCommand implements Runnable {
             coordinator.reset();
             coordinator.transcript().appendTranscript(transcript.markdown("", ""));
             outcome.applyTo(frontend);
+            if (selectionWarning != null) {
+                frontend.notice(AgentEvent.Notice.Level.WARN, selectionWarning);
+            }
         } catch (final RuntimeException e) {
             // /new allocates storage before root/runtime creation. Apply the existing empty-session
             // cleanup policy if that allocation never became the active session.

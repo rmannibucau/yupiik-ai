@@ -10,11 +10,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { call } from './api/rpc';
 
 const sessions = Array.from({ length: 24 }, (_, index) => ({ id: `s${index}`, title: `Session ${index} ${'long-title-'.repeat(12)}` }));
 vi.mock('./api/rpc', () => ({ call: vi.fn(async (method: string) => {
   if (method === 'sessions.restore') { return sessions.map(session => session.id); }
   if (method === 'sessions.list') { return sessions; }
+  if (method === 'sessions.create') { return { id: 'created' }; }
   return {};
 }) }));
 vi.mock('./pages/ChatPage', () => ({ ChatPage: () => <div className="flex h-full flex-col">
@@ -63,6 +65,14 @@ describe('viewport shell', () => {
     expect(tabs.contains(host.querySelector('[title="Sessions"]'))).toBe(false);
     expect(tabs.contains(host.querySelector('[title="Open a new session"]'))).toBe(false);
     expect(host.querySelector('.yca-app-content [data-test-pane]')).not.toBeNull();
+  });
+
+  it('creates a new tab using the selected session as its source', async () => {
+    const tabs = host.querySelector('[aria-label="Open sessions"]')!;
+    await act(async () => tabs.querySelector<HTMLButtonElement>('[title="' + sessions[1].title + '"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[title="Open a new session"]')!.click());
+    expect(call).toHaveBeenCalledWith('sessions.create', { sourceSessionId: 's1' });
+    expect(tabs.querySelector('[title="new session"]')).not.toBeNull();
   });
 
   it.skipIf(!existsSync(chrome)).each(['1280,800', '640,480'])('keeps oversized content internally scrollable at %s in Chrome', async (size) => {

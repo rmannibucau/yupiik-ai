@@ -81,11 +81,6 @@ class WebSlashCommandsTest {
     void setup(final JsonMapper mapper) {
         final var store = new SessionStore() {
             @Override
-            public String create() {
-                return "new-session";
-            }
-
-            @Override
             public List<SessionInfo> list() {
                 return List.of(new SessionInfo("saved", 0, 0));
             }
@@ -137,7 +132,10 @@ class WebSlashCommandsTest {
         };
         final var transcript = new ConversationTranscript();
         env = new ShellEnv(
-                new WebShellFrontend("parent", broker, transcript, mapper),
+                new WebShellFrontend("parent", broker, transcript, mapper, null, source -> {
+                    assertEquals("parent", source);
+                    return "new-session";
+                }),
                 null,
                 new ShellSession().sessionId("parent"),
                 transcript);
@@ -146,12 +144,7 @@ class WebSlashCommandsTest {
     @Test
     void containerInjectsCommandsWithSharedCallbacksAndWebOverrides(final JsonMapper mapper) {
         final var shared = commands.registry();
-        final var store = new SessionStore() {
-            @Override
-            public String create() {
-                return "container-session";
-            }
-        };
+        final var store = new SessionStore() {};
         try (final var container = ConfiguringContainer.of()
                         .register(new FusionModule() {
                             @Override
@@ -188,7 +181,7 @@ class WebSlashCommandsTest {
                     ShellOutcome.None.class,
                     injected.dispatch("/new", env).toCompletableFuture().join());
             assertEquals("open-session", events.getFirst().data().get("command"));
-            assertEquals("container-session", events.getFirst().data().get("id"));
+            assertEquals("new-session", events.getFirst().data().get("id"));
             events.clear();
             injected.dispatch("/tabs", env).toCompletableFuture().join();
             assertEquals("tabs", events.getFirst().data().get("command"));

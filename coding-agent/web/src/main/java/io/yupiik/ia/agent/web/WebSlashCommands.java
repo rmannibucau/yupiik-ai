@@ -99,7 +99,8 @@ public class WebSlashCommands {
                     }
                     return CompletableFuture.completedStage(theme(env, arg));
                 }));
-        commands.add(command(shared, "new", (arg, env) -> open(env, store.create())));
+        commands.add(
+                command(shared, "new", (arg, env) -> open(env, frontend(env).createSession())));
         commands.add(SlashCommand.of(
                 spec(shared, "resume"), ArgCompletion.from("session", ArgCompletion.Env::sessions), (arg, env) -> {
                     if (!arg.isBlank()) {
