@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
@@ -86,7 +87,9 @@ class GitBranchPollerTest {
             assertEquals("main", changes.poll(5, TimeUnit.SECONDS), "initial poll must publish the branch");
             assertEquals("main", poller.branch());
 
-            Files.writeString(head, "ref: refs/heads/feature\n");
+            // Like Git, publish HEAD with a rename so a poll cannot see a truncated file.
+            final var lock = Files.writeString(gitDir.resolve("HEAD.lock"), "ref: refs/heads/feature\n");
+            Files.move(lock, head, StandardCopyOption.ATOMIC_MOVE);
             assertEquals("feature", changes.poll(5, TimeUnit.SECONDS), "content change must be detected");
             assertEquals("feature", poller.branch());
 

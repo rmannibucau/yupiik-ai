@@ -17,8 +17,10 @@ import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
 import io.yupiik.ia.agent.bestie.ui.BestieVaultPrompts;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.ServerSocket;
@@ -31,6 +33,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -250,7 +253,8 @@ class BestieViewerLifecycleTest {
             throws Exception {
         try (final var socket = new Socket(Proxy.NO_PROXY)) {
             socket.connect(new InetSocketAddress(literal.getHost(), literal.getPort()), 1000);
-            socket.setSoTimeout(3000);
+            // Vault authentication still runs the password KDF for a removed user.
+            socket.setSoTimeout(Math.toIntExact(Duration.ofSeconds(15).toMillis()));
             final var request = "GET /api/reports HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n"
                     + (origin == null ? "" : "Origin: " + origin + "\r\n")
                     + (credentials == null
@@ -260,7 +264,18 @@ class BestieViewerLifecycleTest {
                                     + "\r\n")
                     + "\r\n";
             socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
-            return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            // Only status and headers are asserted; do not wait for the connection to close.
+            final var headers = new StringBuilder();
+            try (final var reader =
+                    new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII))) {
+                for (var line = reader.readLine(); line != null; line = reader.readLine()) {
+                    if (line.isEmpty()) {
+                        return headers.toString();
+                    }
+                    headers.append(line).append('\n');
+                }
+            }
+            throw new AssertionError("Incomplete HTTP response headers: " + headers);
         }
     }
 
