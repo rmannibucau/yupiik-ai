@@ -20,6 +20,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.llm.ChatClient;
+import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.llm.Usage;
 import io.yupiik.ia.agent.core.notifications.NotificationService;
@@ -213,7 +214,18 @@ public class WebSessionManager implements AutoCloseable {
      * desync after each prompt or change).
      */
     public WebSession attach(final String sessionId) {
-        return sessions.computeIfAbsent(sessionId, ignored -> createAttached(sessionId));
+        return sessions.computeIfAbsent(sessionId, ignored -> createAttached(sessionId, null));
+    }
+
+    /** Creates a fresh session, inheriting only chat settings from an attached source, if any. */
+    public String createSession(final String sourceSessionId) {
+        final var source = sourceSessionId == null ? null : sessions.get(sourceSessionId);
+        final var settings = source == null || source.closed ? null : source.runtime.chatSettings();
+        final var id = sessionStore.create();
+        if (settings != null && !ChatSettings.EMPTY.equals(settings)) {
+            sessions.computeIfAbsent(id, ignored -> createAttached(id, settings));
+        }
+        return id;
     }
 
     /**
@@ -226,11 +238,24 @@ public class WebSessionManager implements AutoCloseable {
         return attach(sessionId);
     }
 
-    private WebSession createAttached(final String sessionId) {
+    private WebSession createAttached(final String sessionId, final ChatSettings inheritedSettings) {
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, sessionId);
         final var runtime = sessionRuntimeFactory.create(sessionId, workdir, sandboxOverride);
+        final String selectionWarning;
+        try {
+            selectionWarning =
+                    inheritedSettings == null ? null : runtime.inheritChatSettings(inheritedSettings, chatClient);
+        } catch (final RuntimeException | Error failure) {
+            try {
+                runtime.close();
+            } catch (final RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
         final var transcript = new ConversationTranscript();
-        final var frontend = new WebShellFrontend(sessionId, broker, transcript, mapper, speakerLabels);
+        final var frontend =
+                new WebShellFrontend(sessionId, broker, transcript, mapper, speakerLabels, this::createSession);
         frontend.restoreSubagentInvocations(sessionStore.subagentInvocations(sessionId));
         final var session = new ShellSession()
                 .sessionId(sessionId)
@@ -257,7 +282,7 @@ public class WebSessionManager implements AutoCloseable {
         final var env = new ShellEnv(frontend, io, session, transcript);
         sessionLifecycle.installGates(io.approvalGate(), io.feedbackGate(), runtime);
         shellRegistry.register(sessionId, env);
-        return new WebSession(sessionId, runtime, env, transcript, io);
+        return new WebSession(sessionId, runtime, env, transcript, io, selectionWarning);
     }
 
     /** Detaches a session: unregisters its shell and closes its runtime. */
@@ -630,6 +655,11 @@ public class WebSessionManager implements AutoCloseable {
         broker.subscribe(sessionId, subscription);
         final var session = sessions.get(sessionId);
         if (session != null) {
+            if (session.selectionWarning != null) {
+                // Creation precedes navigation and the first subscription. A live broadcast would lose this.
+                subscription.push(broker.agentFrame(
+                        new WebEventDto("transcript", sessionId, null, null, session.selectionWarning, Map.of())));
+            }
             session.io.replayPending(subscription);
         }
     }
@@ -788,6 +818,7 @@ public class WebSessionManager implements AutoCloseable {
         private final ShellEnv env;
         private final ConversationTranscript transcript;
         private final WebShellIO io;
+        private final String selectionWarning;
         private final AtomicBoolean cancelled = new AtomicBoolean();
         // prompts typed while a turn runs, drained by the running loop at its next checkpoint
         // (mirrors the TUI's pending-prompts queue). Guarded by its own monitor: RPC threads may
@@ -805,12 +836,14 @@ public class WebSessionManager implements AutoCloseable {
                 final SessionRuntime runtime,
                 final ShellEnv env,
                 final ConversationTranscript transcript,
-                final WebShellIO io) {
+                final WebShellIO io,
+                final String selectionWarning) {
             this.sessionId = sessionId;
             this.runtime = runtime;
             this.env = env;
             this.transcript = transcript;
             this.io = io;
+            this.selectionWarning = selectionWarning;
         }
 
         public String sessionId() {

@@ -100,6 +100,11 @@ public class SseBroker {
         return frame("snapshot", snapshot).getBytes(StandardCharsets.UTF_8);
     }
 
+    /** Encodes an agent event for replay to a single subscription. */
+    public byte[] agentFrame(final WebEventDto event) {
+        return frame("agent", event).getBytes(StandardCharsets.UTF_8);
+    }
+
     /** Flattens an agent event and broadcasts it to the session. */
     public void pushAgentEvent(final String sessionId, final AgentEvent event) {
         broadcastRaw(

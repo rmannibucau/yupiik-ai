@@ -68,6 +68,7 @@ import io.yupiik.ia.agent.core.shell.ShellUnregistered;
 import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
+import io.yupiik.ia.agent.core.shell.slash.ConfigCommands;
 import io.yupiik.ia.agent.core.shell.slash.SessionCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
@@ -98,6 +99,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -448,6 +450,41 @@ class CliSessionSwitchTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void newKeepsSelectionForTheFirstTurnOrWarnsAndUsesDefaults(final boolean rejected, final JsonMapper mapper)
+            throws Exception {
+        final var f = new Fixture(home, mapper, configuration);
+        final var selection = new ChatSettings("secondary", "chosen-model", "chosen-variant", null);
+        f.rejectInheritedSelection = rejected;
+        f.input.add(() -> {
+            final var old = f.registry.active("A").session().runtime();
+            old.updateChatSettings(selection);
+            return "/mode build";
+        });
+        f.line("/mode plan");
+        f.line("/mode build");
+        f.input.add(() -> {
+            final var old = f.registry.active("A").session().runtime();
+            assertEquals(AgentMode.BUILD, old.permissions().mode());
+            assertEquals(selection, old.chatSettings());
+            return "/new";
+        });
+        f.input.add(() -> {
+            final var active = f.registry.active("new-1").session().runtime();
+            final var feedback = f.output.toString();
+            assertEquals(AgentMode.PLAN, active.permissions().mode());
+            assertEquals(rejected, feedback.contains("test hook veto"), feedback);
+            assertEquals(rejected, feedback.contains("default provider/model: test / cli-root-switch-exact"), feedback);
+            return "first turn";
+        });
+        f.line("/resume B");
+        f.line("resumed turn");
+        f.run();
+        assertEquals(List.of(rejected ? ChatSettings.EMPTY : selection, ChatSettings.EMPTY), f.turnSelections);
+        f.assertDisposed();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"missing", "root", "create", "gates"})
     void failedResumeLeavesTheOriginalSessionRuntimeTranscriptAndRouteIntact(
             final String failure, final JsonMapper mapper) throws Exception {
@@ -589,6 +626,7 @@ class CliSessionSwitchTest {
         private final List<PermissionsChangedEvent> hooks = new ArrayList<>();
         private final List<Created> created = new ArrayList<>();
         private final List<Turn> turns = new ArrayList<>();
+        private final List<ChatSettings> turnSelections = new ArrayList<>();
         private final List<TurnRunner.TurnRequest> requests = new ArrayList<>();
         private final Deque<Supplier<String>> input = new ArrayDeque<>();
         private final Deque<Supplier<String>> interactions = new ArrayDeque<>();
@@ -601,6 +639,7 @@ class CliSessionSwitchTest {
         private final ShellRegistry registry;
         private final Emitter emitter;
         private boolean failRoot;
+        private boolean rejectInheritedSelection;
         private boolean failCreate;
         private boolean failGates;
         private boolean failMarker;
@@ -837,6 +876,18 @@ class CliSessionSwitchTest {
                                     root);
                             final var loop = new AgentLoop(root, new DisabledSandbox(root)) {
                                 @Override
+                                public boolean updateChatSettings(
+                                        final ChatSettings value,
+                                        final BooleanSupplier cancelled,
+                                        final Consumer<String> onRejection) {
+                                    if (rejectInheritedSelection && id.startsWith("new-")) {
+                                        onRejection.accept("Model switch rejected: test hook veto");
+                                        return false;
+                                    }
+                                    return super.updateChatSettings(value, cancelled, onRejection);
+                                }
+
+                                @Override
                                 public String run(
                                         final String prompt,
                                         final String agent,
@@ -844,6 +895,7 @@ class CliSessionSwitchTest {
                                         final List<Message> history,
                                         final BooleanSupplier cancelled) {
                                     assertEquals(id, sessionId);
+                                    turnSelections.add(chatSettings());
                                     assertEquals("cli-root-switch-exact", chat.model(chatSettings()));
                                     assertEquals(0, owned.closed, "no turn may use a disposed runtime");
                                     permissions.setMode(AgentMode.BUILD);
@@ -1000,7 +1052,9 @@ class CliSessionSwitchTest {
                                 service,
                                 runner,
                                 mapper,
-                                new SlashRegistry(List.of(new SessionCommands(store, service, mapper))),
+                                new SlashRegistry(List.of(
+                                        new SessionCommands(store, service, mapper),
+                                        new ConfigCommands(service, chat, null, agents, null, null, null))),
                                 registry,
                                 coordinator,
                                 null,

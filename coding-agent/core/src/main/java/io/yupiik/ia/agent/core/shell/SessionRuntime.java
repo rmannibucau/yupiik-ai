@@ -22,6 +22,7 @@ import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.context.ContextCompression;
 import io.yupiik.ia.agent.core.context.ContextManager;
 import io.yupiik.ia.agent.core.context.UsageTracker;
+import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.memory.CanonicalKnowledgeAccess;
 import io.yupiik.ia.agent.core.memory.MemoryProductionPolicy;
@@ -266,6 +267,33 @@ public final class SessionRuntime {
             systemPromptBuilder.validateChatSettings(value);
         }
         return loop.updateChatSettings(value, cancelled);
+    }
+
+    /** Applies a source session selection to this fresh runtime and returns any feedback for the frontend. */
+    public String inheritChatSettings(final ChatSettings source, final ChatClient chatClient) {
+        if (source == null || ChatSettings.EMPTY.equals(source)) {
+            return null;
+        }
+        final var rejection = new StringBuilder();
+        try {
+            if (systemPromptBuilder != null) {
+                systemPromptBuilder.validateChatSettings(source);
+            }
+            if (loop.updateChatSettings(source, () -> false, rejection::append)) {
+                return null;
+            }
+        } catch (final RuntimeException e) {
+            final var reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            if (source.equals(chatSettings())) {
+                // A notification or quota refresh can fail after commit; the route was still inherited.
+                return "Inherited model selection, but could not finish setup: " + reason;
+            }
+            rejection.append(reason);
+        }
+        return "Could not inherit model selection: "
+                + (rejection.isEmpty() ? "selection was not applied" : rejection)
+                + ". Using the default provider/model: " + chatClient.providerId(ChatSettings.EMPTY)
+                + " / " + chatClient.model(ChatSettings.EMPTY) + ".";
     }
 
     /** Attaches the current provider's quota and pushes a UsageUpdated so the TUI/web gauges reflect it

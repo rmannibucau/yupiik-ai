@@ -37,6 +37,7 @@ import io.yupiik.ia.agent.core.codegraph.index.CodeGraphIndex;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ModelVariantConfiguration;
 import io.yupiik.ia.agent.core.context.BackoffSleeper;
+import io.yupiik.ia.agent.core.events.ModelSwitchingEvent;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
@@ -58,6 +59,7 @@ import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.SlashCommand;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -118,6 +120,7 @@ class WebSessionManagerPromptTest {
     private SessionStore sessionStore;
     private final AtomicInteger defaultRootResolutions = new AtomicInteger();
     private final Queue<SessionStartedEvent> started = new ConcurrentLinkedQueue<>();
+    private volatile boolean rejectModelSwitch;
 
     @BeforeEach
     void setup(final JsonMapper mapper) throws Exception {
@@ -157,6 +160,9 @@ class WebSessionManagerPromptTest {
                             public <T> void emit(final T event) {
                                 if (event instanceof final SessionStartedEvent start) {
                                     started.add(start);
+                                } else if (rejectModelSwitch
+                                        && event instanceof final ModelSwitchingEvent switchEvent) {
+                                    switchEvent.result().forbid("test hook veto");
                                 }
                             }
                         },
@@ -188,7 +194,19 @@ class WebSessionManagerPromptTest {
                 broker,
                 this.mapper,
                 new BtwAnswerer(
-                        null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null, null, null, null, null, null),
+                null,
+                new ChatClient() {
+                    @Override
+                    public String providerId(final ChatSettings settings) {
+                        return "default-provider";
+                    }
+
+                    @Override
+                    public String model(final ChatSettings settings) {
+                        return "default-model";
+                    }
+                });
     }
 
     @AfterEach
@@ -198,6 +216,86 @@ class WebSessionManagerPromptTest {
         } finally {
             broker.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void freshTabHasItsSelectionBeforeNavigationAndWarnsOnRejection(final boolean rejected) {
+        final var source = sessionStore.create();
+        final var sourceRuntime = manager.attach(source).runtime();
+        final var selection = new ChatSettings("chosen-provider", "chosen-model", "chosen-variant", null);
+        sourceRuntime.updateChatSettings(selection);
+        rejectModelSwitch = rejected;
+
+        final var target = completionRpc(null, new SlashRegistry() {})
+                .createSession(source)
+                .get("id");
+        final var expected = rejected ? ChatSettings.EMPTY : selection;
+        assertEquals(expected, manager.attachedRuntime(target).chatSettings());
+        assertEquals(selection, sourceRuntime.chatSettings());
+
+        // Neither the first connection nor a reconnect should miss a warning emitted at creation.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            final var frames = new ArrayList<WebEventDto>();
+            final SseBroker.SseSubscription subscription =
+                    frame -> frames.add(readEvent(new String(frame, StandardCharsets.UTF_8)));
+            manager.subscribe(target, subscription);
+            broker.unsubscribe(target, subscription);
+            if (rejected) {
+                assertEquals(1, frames.size());
+                final var warning = frames.getFirst();
+                assertEquals("transcript", warning.type());
+                assertEquals(target, warning.sessionId());
+                assertTrue(warning.message().contains("test hook veto"), warning.message());
+                assertTrue(warning.message().contains("default-provider / default-model"), warning.message());
+            } else {
+                assertTrue(frames.isEmpty(), frames.toString());
+            }
+        }
+        assertTrue(sessionStore.load(target).isEmpty());
+        assertTrue(manager.submit(target, "first prompt", null).join());
+        assertEquals(expected, turnRunner.lastSelection);
+    }
+
+    @Test
+    void newSlashCommandInheritsButResumeDoesNotOverwriteTheTarget() {
+        final var source = sessionStore.create();
+        final var selection = new ChatSettings("chosen-provider", "chosen-model", "chosen-variant", null);
+        manager.attach(source).runtime().updateChatSettings(selection);
+        final var saved = sessionStore.create();
+        final var savedSelection = new ChatSettings("saved-provider", "saved-model", null, null);
+        manager.attach(saved).runtime().updateChatSettings(savedSelection);
+
+        final var target = navigatedSession(source, "/new");
+        assertEquals(selection, manager.attachedRuntime(target).chatSettings());
+        assertEquals(saved, navigatedSession(source, "/resume " + saved));
+        assertEquals(savedSelection, manager.attachedRuntime(saved).chatSettings());
+        assertEquals(selection, manager.attachedRuntime(source).chatSettings());
+    }
+
+    @Test
+    void sourceLessCreationKeepsTheDefaultLazyStartup() {
+        final var rpc = completionRpc(null, new SlashRegistry() {});
+        final var target = rpc.createSession(null).get("id");
+        assertFalse(manager.isAttached(target));
+        assertEquals(ChatSettings.EMPTY, manager.attach(target).runtime().chatSettings());
+    }
+
+    private String navigatedSession(final String source, final String command) {
+        broker.frames.clear();
+        assertTrue(manager.slash(source, command).join());
+        final var event = broker.frames.stream()
+                .map(this::readEvent)
+                .filter(frame -> "open-session".equals(frame.data().get("command")))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(source, event.sessionId());
+        return (String) event.data().get("id");
+    }
+
+    private WebEventDto readEvent(final String frame) {
+        return mapper.fromString(
+                WebEventDto.class, frame.substring(frame.indexOf("data: ") + 6).strip());
     }
 
     @Test
@@ -884,6 +982,7 @@ class WebSessionManagerPromptTest {
     private static final class FakeTurnRunner extends TurnRunner {
         private volatile String lastPrompt;
         private volatile String lastAgent;
+        private volatile ChatSettings lastSelection;
         private CompletableFuture<Boolean> result = CompletableFuture.completedFuture(true);
 
         private FakeTurnRunner() {
@@ -894,6 +993,7 @@ class WebSessionManagerPromptTest {
         public CompletionStage<Boolean> submit(final TurnRequest request) {
             this.lastPrompt = request.prompt();
             this.lastAgent = request.agentName();
+            this.lastSelection = request.loop().chatSettings();
             return result;
         }
     }
