@@ -80,7 +80,7 @@ class WorkerClosureJoinTest {
         }
     }
 
-    @ParameterizedTest
+    @ParameterizedTest(name = "{0}")
     @ValueSource(
             strings = {
                 "status-only",
@@ -121,13 +121,39 @@ class WorkerClosureJoinTest {
                 try (final var service =
                         new ServiceControlServer(gate, () -> {}, () -> true, workers::verifyOwnership)) {
                     service.start(workers.boot());
-                    assertThrows(IOException.class, () -> new ServiceControlClient(gate).stopAdmissionsAndDrain(home));
-                    assertFalse(gate.state().closed());
-                    assertTrue(gate.state().fenced());
+                    assertDrainRefusedWithFence(gate);
+                    assertFalse(gate.workersKnownEmpty());
+                    assertEquals(0, closureCount(support));
                 }
             } finally {
                 stopDescendant();
             }
+        }
+    }
+
+    private void assertDrainRefusedWithFence(final ServiceAdmissionGate gate) throws InterruptedException {
+        final var client = new ServiceControlClient(gate);
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            final var refusal = assertThrows(IOException.class, () -> {
+                client.stopAdmissionsAndDrain(home).close();
+                fail("Unexpected drain lease with unresolved worker ownership");
+            });
+            final var state = gate.state();
+            assertFalse(state.closed(), "Unresolved worker ownership must not produce a closed fence");
+            final var message = refusal.getMessage();
+            if (state.fenced() && message != null && message.startsWith("Unconfirmed service drain:")) {
+                return;
+            }
+            // waitFor() doesn't join the launcher's onExit callback. Its reconciliation can still
+            // hold the gate while the control server or client attempts nonblocking acquisition.
+            if (System.nanoTime() >= deadline
+                    || !("Closed service control peer".equals(message)
+                            || "Service control deadline exceeded".equals(message)
+                            || "Service gate busy; drain refused".equals(message))) {
+                fail("Expected a durable fence and a refusal due to unconfirmed closure", refusal);
+            }
+            Thread.sleep(25);
         }
     }
 
