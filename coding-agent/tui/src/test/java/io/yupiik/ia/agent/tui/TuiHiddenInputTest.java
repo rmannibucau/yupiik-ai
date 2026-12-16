@@ -24,6 +24,7 @@ import dev.tamboui.tui.event.MouseEventKind;
 import dev.tamboui.tui.event.PasteEvent;
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellIO.SecretForm;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
@@ -363,7 +364,13 @@ class TuiHiddenInputTest {
                     .tickRate(Duration.ofMillis(1))
                     .pollTimeout(Duration.ofMillis(1))
                     .build());
-            state = (UiState) invoke(command, "newTab", new Class<?>[] {TuiRunner.class, String.class}, runner, "test");
+            state = (UiState) invoke(
+                    command,
+                    "newTab",
+                    new Class<?>[] {TuiRunner.class, String.class, ChatSettings.class},
+                    runner,
+                    "test",
+                    null);
             env = environment.get();
             assertFalse(env.io().hiddenInputAvailable(), "not available before interaction loop");
             final var started = new CompletableFuture<Void>();
