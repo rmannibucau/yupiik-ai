@@ -38,8 +38,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class SessionSystemPromptTest {
-    private static final String WORKSPACE_ELISION = "[...leading workspace context elided...]\n";
-
     @TempDir
     Path home;
 
@@ -56,6 +54,10 @@ class SessionSystemPromptTest {
                 withBash(
                         baseline.permissions(),
                         withReadOnlyPromptHints(baseline.permissions().bash(), hints)));
+    }
+
+    private static void assertAgentsOmitted(final String prompt) {
+        assertTrue(prompt.lines().anyMatch(line -> line.contains("omitted") && line.contains("AGENTS.md")));
     }
 
     @BeforeEach
@@ -93,8 +95,8 @@ class SessionSystemPromptTest {
             final var second = override.build();
             assertTrue(first.length() <= append.resolvedSystemPromptCap());
             assertTrue(second.length() <= override.resolvedSystemPromptCap());
-            assertFalse(first.contains(WORKSPACE_ELISION));
-            assertFalse(second.contains(WORKSPACE_ELISION));
+            assertFalse(first.contains("omitted"));
+            assertFalse(second.contains("omitted"));
             assertTrue(first.contains("You are yca"));
             assertTrue(first.contains("client-A"));
             assertTrue(first.contains("take precedence on conflict"));
@@ -117,7 +119,7 @@ class SessionSystemPromptTest {
         }
 
         @Test
-        void acceptedInstructionsSurviveLargeWorkspaceTruncationAndSmallBudgetsRejectUpFront() throws Exception {
+        void acceptedInstructionsSurviveWorkspaceOmissionAndSmallBudgetsRejectUpFront() throws Exception {
             Files.writeString(home.resolve("AGENTS.md"), "workspace-rule-".repeat(3000));
             final var config = promptConfiguration(
                     configuration, 24_000, configuration.permissions().bash().readOnlyPromptHints());
@@ -128,8 +130,10 @@ class SessionSystemPromptTest {
             final var rendered = builder.build();
             assertTrue(rendered.contains(instructions.text().getFirst()));
             assertTrue(rendered.contains("You are yca"));
-            assertTrue(rendered.contains(WORKSPACE_ELISION));
-            assertEquals(24_000, rendered.length(), "the elision marker must count towards the cap too");
+            assertAgentsOmitted(rendered);
+            assertFalse(rendered.contains("workspace-rule-"), "an oversized single paragraph cannot be split");
+            assertFalse(rendered.contains("</project-file>"));
+            assertTrue(rendered.length() <= 24_000, "the omission marker must count towards the cap too");
             final var small = promptConfiguration(
                     configuration, 6_000, configuration.permissions().bash().readOnlyPromptHints());
             final var rejected = new SystemPromptBuilder(small, null, null, null, null, null, null, null, null, home);
@@ -169,8 +173,10 @@ class SessionSystemPromptTest {
 
         @Test
         void longPlanPolicyAndClientContextFitAcrossModesAndPromptVariants() throws Exception {
+            final var opening = "workspace-front\na second line in the opening paragraph";
             Files.writeString(
-                    home.resolve("AGENTS.md"), "workspace-front-" + "workspace-rule-".repeat(3000) + "-workspace-tail");
+                    home.resolve("AGENTS.md"),
+                    opening + "\n\n" + "workspace-rule-".repeat(3000) + "\n\nworkspace-tail");
             final var extra = Files.createDirectory(home.resolve("extra"));
             final var hints = "policy-start-" + "h".repeat(10_000) + "-policy-end";
             final var config = promptConfiguration(configuration, 24000, hints);
@@ -186,16 +192,17 @@ class SessionSystemPromptTest {
                     for (final var request :
                             new String[] {null, "explain the code", "fix the code", "how do I fix the code?"}) {
                         final var rendered = builder.build(request);
-                        assertEquals(24_000, rendered.length(), "all retained blocks and the marker must fit");
-                        assertTrue(rendered.contains(WORKSPACE_ELISION));
+                        assertTrue(rendered.length() <= 24_000, "all retained blocks and the marker must fit");
+                        assertAgentsOmitted(rendered);
                         assertTrue(rendered.contains(clientText));
                         assertTrue(rendered.contains("- " + extra + '\n'));
                         assertTrue(rendered.contains("Relative paths still resolve against " + home));
                         assertTrue(rendered.contains("Directory context grants no access"));
-                        assertFalse(rendered.contains("workspace-front"));
-                        assertTrue(
-                                rendered.contains("workspace-tail"), "workspace truncation must still keep the tail");
-                        assertEquals("append".equals(instructionMode), rendered.startsWith("You are yca"));
+                        assertTrue(rendered.contains("path=\"" + home.resolve("AGENTS.md") + "\">\n" + opening));
+                        assertTrue(rendered.contains("</project-file>"));
+                        assertFalse(rendered.contains("workspace-rule-"));
+                        assertFalse(rendered.contains("workspace-tail"));
+                        assertEquals("append".equals(instructionMode), rendered.contains("You are yca"));
                         assertEquals(mode == AgentMode.PLAN, rendered.contains(hints));
                         assertEquals(mode == AgentMode.PLAN, rendered.contains("Repository mutations are forbidden"));
                         if (mode == AgentMode.PLAN) {
@@ -217,7 +224,8 @@ class SessionSystemPromptTest {
         }
 
         @Test
-        void exactRetainedBoundaryCountsHeadersRootExplanationDefaultsPolicyAndMarker() throws Exception {
+        void exactFitRetainsFullOutputAndCapsBelowRequiredContentRejectUpFront() throws Exception {
+            Files.writeString(home.resolve("AGENTS.md"), "workspace-exact-fit");
             final var extra = Files.createDirectory(home.resolve("extra"));
             final var hints = "policy-start-" + "h".repeat(10_000) + "-policy-end";
             for (final var instructions : new SessionMetadata.Instructions[] {
@@ -234,24 +242,27 @@ class SessionSystemPromptTest {
                 final var defaultsSize = full.indexOf("Environment:\n");
                 final var contextStart = full.indexOf("\nAdditional workspace directories (context only):\n");
                 assertTrue(defaultsSize >= 0 && contextStart > defaultsSize);
-                final var required = defaultsSize + full.length() - contextStart + WORKSPACE_ELISION.length();
-                final var tight = promptConfiguration(configuration, required, hints);
+                final var marker = "[...workspace context omitted...]\n";
+                final var required = defaultsSize + full.length() - contextStart + marker.length();
+                final var tight = promptConfiguration(configuration, full.length(), hints);
                 final var exact = builder(tight, permissions);
                 exact.configureSessionContext(List.of(extra), instructions);
                 final var rendered = exact.build("fix the code");
-                assertEquals(required, rendered.length());
-                assertEquals(
-                        full.substring(0, defaultsSize) + WORKSPACE_ELISION + full.substring(contextStart),
-                        rendered,
-                        "at the exact boundary only workspace text may be dropped, including its last character");
-                final var check = exact.check("fix the code", true);
+                assertTrue(full.contains("workspace-exact-fit"));
+                assertFalse(full.contains("omitted"));
+                assertEquals(full, rendered, "a prompt that exactly fits must be unchanged");
+                final var boundary = builder(promptConfiguration(configuration, required, hints), permissions);
+                boundary.configureSessionContext(List.of(extra), instructions);
+                final var capped = boundary.build("fix the code");
+                assertEquals(full.substring(0, defaultsSize) + marker + full.substring(contextStart), capped);
+                final var check = boundary.check("fix the code", true);
                 assertEquals(required, check.cap());
                 assertEquals("yca.llm.systemPromptMaxChars", check.capSource());
-                assertEquals(rendered.length(), check.promptChars());
+                assertEquals(capped.length(), check.promptChars());
                 assertEquals(0, check.keptChars());
                 assertEquals(contextStart - defaultsSize, check.droppedChars());
                 assertEquals(full.substring(defaultsSize, contextStart), check.droppedText());
-                assertEquals("", exact.check("fix the code", false).droppedText());
+                assertEquals("", boundary.check("fix the code", false).droppedText());
                 final var tooSmall = promptConfiguration(configuration, required - 1, hints);
                 final var rejected = builder(tooSmall, permissions);
                 assertThrows(
@@ -263,58 +274,38 @@ class SessionSystemPromptTest {
         }
 
         @Test
-        void checkReportsTheExactLegacyCutAndKeepsBothHalvesValidUnicode() throws Exception {
-            Files.writeString(home.resolve("AGENTS.md"), "prefix\uD83C\uDF31" + "x".repeat(200));
+        void checkReportsOnlyTheOmittedParagraphAndCountsPreservedWrappers() throws Exception {
+            final var omitted = "\uD83C\uDF31" + "x".repeat(500);
+            Files.writeString(home.resolve("AGENTS.md"), "Keep this paragraph.\n\n" + omitted);
             final var hints = configuration.permissions().bash().readOnlyPromptHints();
-            final var fullBuilder = builder(promptConfiguration(configuration, 64000, hints), null);
-            final var full = fullBuilder.build();
-            final var uncut = fullBuilder.check("", true);
-            assertEquals(full.length(), uncut.promptChars());
-            assertEquals(0, uncut.droppedChars());
-            assertEquals("", uncut.droppedText());
-            assertEquals(
-                    full.length(),
-                    uncut.sections().stream()
-                            .mapToInt(SystemPromptBuilder.PromptSection::keptChars)
-                            .sum());
-
-            final var boundary = full.indexOf("\uD83C\uDF31") + 1;
-            assertTrue(boundary > 0);
-            final var cap = full.length() - boundary;
-            final var tight = builder(promptConfiguration(configuration, cap, hints), null);
-            final var check = tight.check("", true);
+            final var wide = builder(promptConfiguration(configuration, 32_000, hints), null)
+                    .build();
+            final var tight = builder(promptConfiguration(configuration, wide.length() - 150, hints), null);
             final var rendered = tight.build();
-            assertEquals("System prompt body", check.scope());
-            assertEquals(cap - 1, check.keptChars());
-            assertEquals(boundary + 1, check.droppedChars());
+            final var check = tight.check("", true);
+            assertTrue(rendered.contains("Keep this paragraph.\n\n\n</project-file>"));
+            assertEquals("Workspace context", check.scope());
+            assertEquals(omitted, check.droppedText());
+            assertEquals(omitted.length(), check.droppedChars());
+            assertEquals(rendered.length(), check.promptChars());
             assertEquals(
                     rendered.length(),
                     check.sections().stream()
                             .mapToInt(SystemPromptBuilder.PromptSection::keptChars)
-                            .sum());
-            assertEquals(
-                    check.droppedChars(),
-                    check.sections().stream()
-                            .mapToInt(SystemPromptBuilder.PromptSection::droppedChars)
                             .sum());
             final var agents = check.sections().stream()
                     .filter(it -> "AGENTS.md".equals(it.name()))
                     .findFirst()
                     .orElseThrow();
             assertTrue(agents.keptChars() > 0);
-            assertTrue(agents.droppedChars() > 0);
-            assertEquals(full.substring(0, boundary + 1), check.droppedText());
-            assertEquals(full.substring(boundary + 1), rendered.substring(rendered.indexOf('\n') + 1));
-            assertEquals(rendered.length(), check.promptChars());
+            assertEquals(omitted.length(), agents.droppedChars());
         }
 
         @Test
-        void emptyClientContextKeepsLegacyCappingAndShortPromptsRemainUnelided() {
-            for (final var cap : List.of("1200", "32000")) {
+        void emptyClientContextKeepsTheBoundedFallbackAndDoesNotChangeFittingPrompts() {
+            for (final var cap : List.of(12, 1_200, 32_000)) {
                 final var config = promptConfiguration(
-                        configuration,
-                        Integer.parseInt(cap),
-                        configuration.permissions().bash().readOnlyPromptHints());
+                        configuration, cap, configuration.permissions().bash().readOnlyPromptHints());
                 final var permissions = new PermissionService(config, home);
                 for (final var mode : AgentMode.values()) {
                     permissions.setMode(mode);
@@ -323,15 +314,53 @@ class SessionSystemPromptTest {
                     configured.configureSessionContext(List.of(), null);
                     final var expected = unconfigured.build("fix the code");
                     assertEquals(expected, configured.build("fix the code"));
-                    if ("1200".equals(cap)) {
-                        assertTrue(expected.startsWith("[...system prompt exceeded the 1200 char budget;"));
-                        assertTrue(expected.length() > 1200, "legacy marker overhead is unchanged");
-                    } else {
+                    assertTrue(expected.length() <= cap);
+                    if (cap == 1_200) {
+                        assertTrue(expected.lines().findFirst().orElseThrow().contains("1200 char budget"));
+                    } else if (cap == 32_000) {
                         assertTrue(expected.startsWith("You are yca"));
                         assertFalse(expected.contains("elided"));
+                        assertFalse(expected.contains("omitted"));
                     }
                 }
             }
+        }
+
+        @Test
+        void sixteenThousandCharactersKeepsBothInstructionFilesAndSkipsTheWholeSkillCatalog() throws Exception {
+            final var nearest = "# Nearest project instructions\n\n"
+                    + "Apply the workspace conventions.\n".repeat(140)
+                    + "End of project instructions.";
+            final var global = "# Global instructions\n\n" + "Apply the global conventions.\n".repeat(55)
+                    + "End of global instructions.";
+            Files.writeString(home.resolve("AGENTS.md"), nearest);
+            final var storage = Files.createDirectories(home.resolve("storage"));
+            Files.writeString(storage.resolve("AGENTS.md"), global);
+            final var skill = Files.createDirectories(storage.resolve("skills/overflow-skill"));
+            Files.writeString(
+                    skill.resolve("SKILL.md"),
+                    "---\nname: overflow-skill\ndescription: " + "Skill catalog details. ".repeat(450) + "\n---\n");
+
+            final var hints = configuration.permissions().bash().readOnlyPromptHints();
+            final var wide = builder(promptConfiguration(configuration, 32_000, hints), null)
+                    .build("fix the code");
+            assertTrue(wide.length() > 16_000, "the fixture must overflow the 16k cap");
+            assertTrue(wide.contains("<skill><name>overflow-skill</name>"));
+
+            final var tight = builder(promptConfiguration(configuration, 16_000, hints), null)
+                    .build("fix the code");
+            assertTrue(tight.length() <= 16_000);
+            assertTrue(tight.startsWith("You are yca"));
+            assertTrue(tight.contains("- Working directory: " + home + "\n"));
+            assertTrue(tight.contains(nearest + "\n</project-file>"));
+            assertTrue(
+                    tight.contains(global + "\n</project-file>"),
+                    () -> "wide contains global: " + wide.contains(global) + "; tight size: " + tight.length());
+            assertTrue(tight.contains("omitted"));
+            assertFalse(tight.contains("<available_skills>"));
+            assertFalse(tight.contains("</available_skills>"));
+            assertFalse(tight.contains("overflow-skill"));
+            assertFalse(tight.contains("Skill catalog details."));
         }
     }
 
@@ -347,7 +376,7 @@ class SessionSystemPromptTest {
                             AppendAndOverrideAreIsolatedAndKeepWorkspaceGuidanceAndPlanPolicyTests.root
                                     .resolve("storage")
                                     .toString()),
-                    Map.entry("yca.skills.enabled", "false"),
+                    Map.entry("yca.skills.enabled", "true"),
                     Map.entry("yca.memory.enabled", "false")));
         }
     }

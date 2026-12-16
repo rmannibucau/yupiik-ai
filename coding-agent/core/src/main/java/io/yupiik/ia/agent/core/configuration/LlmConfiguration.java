@@ -145,9 +145,9 @@ public record LlmConfiguration(
         int streamRetriesMaxAttempts,
 
         @Property(
-                defaultValue = "16000",
+                defaultValue = "24000",
                 documentation =
-                        "Default maximum characters for system instructions: 16,000. Model settings take precedence over provider "
+                        "Default maximum characters for system instructions: 24,000. Model settings take precedence over provider "
                                 + "tuning, then this setting, then a limit based on the provider's context window. Small windows may need a lower "
                                 + "effective limit.")
         int systemPromptMaxChars) {}

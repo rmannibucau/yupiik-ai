@@ -88,6 +88,13 @@ class SystemPromptBuilderTest {
         }
     }
 
+    private static boolean hasAgentsOmission(final String prompt, final Path source) {
+        return prompt.lines()
+                .anyMatch(line -> line.contains("omitted")
+                        && (line.contains(source.toString())
+                                || line.contains(source.getFileName().toString())));
+    }
+
     private static TodoPromptResolver todoResolver() {
         return new TodoPromptResolver();
     }
@@ -221,8 +228,12 @@ class SystemPromptBuilderTest {
             final var cfg = withStorageHomeHomeWorkingDir(
                     configuration, storageHome.toString(), home.toString(), workdir.toString());
             for (final var instructions : List.of(ancestor.resolve("AGENTS.md"), global)) {
+                final var newline = instructions.equals(global) ? "\r\n" : "\n";
+                final var firstParagraph = "large-instructions-start" + newline + "still part of the opening paragraph";
                 Files.writeString(
-                        instructions, "large-instructions-start\n" + "x".repeat(40_000) + "\nlarge-instructions-end");
+                        instructions,
+                        firstParagraph + newline + newline + "x".repeat(40_000) + newline + newline
+                                + "large-instructions-end");
                 for (final var mode : List.of(AgentMode.BUILD, AgentMode.PLAN)) {
                     final var permissions = new PermissionService(cfg, workdir);
                     permissions.setMode(mode);
@@ -238,19 +249,23 @@ class SystemPromptBuilderTest {
                             null,
                             workdir);
                     final var prompt = builder.build("fix the code");
+                    assertEquals(24_000, builder.resolvedSystemPromptCap());
                     assertTrue(prompt.startsWith("You are yca, a terminal coding agent."));
                     assertTrue(prompt.contains("only if its exact name appears in the `tools` field"));
                     assertTrue(prompt.contains("<todo-guidance>"));
                     assertTrue(prompt.contains("- Working directory: " + workdir + "\n"));
                     assertTrue(prompt.contains("- Project directory (<project-dir>): " + workdir + "\n"));
-                    assertTrue(prompt.contains("[...leading workspace context elided...]"));
-                    assertTrue(prompt.contains("large-instructions-end"));
-                    assertFalse(prompt.contains("large-instructions-start"));
+                    assertTrue(prompt.contains("path=\"" + instructions + "\">\n" + firstParagraph + newline + newline
+                            + "\n</project-file>"));
+                    assertEquals(occurrences(prompt, "<project-file "), occurrences(prompt, "</project-file>"));
+                    assertTrue(hasAgentsOmission(prompt, instructions));
+                    assertFalse(prompt.contains("x".repeat(40)));
+                    assertFalse(prompt.contains("large-instructions-end"));
                     assertTrue(prompt.length() <= builder.resolvedSystemPromptCap());
                     assertEquals(mode == AgentMode.PLAN, prompt.contains("Mode: PLAN."));
                 }
                 // Keep an explicit local file for the global iteration so ancestor discovery cannot
-                // pick up ambient instructions outside this fixture and evict the global tail.
+                // pick up ambient instructions outside this fixture.
                 Files.writeString(instructions, "");
             }
         }
@@ -259,14 +274,18 @@ class SystemPromptBuilderTest {
         void oversizedGlobalInstructionsYieldToNearestProjectInstructions() throws Exception {
             final var ancestor = Files.createDirectories(project.resolve("ancestor"));
             final var workdir = Files.createDirectories(ancestor.resolve("workspace"));
-            Files.writeString(ancestor.resolve("AGENTS.md"), "nearest-project-instructions");
+            final var nearest = "nearest-project-instructions-" + "n".repeat(7_000);
+            Files.writeString(ancestor.resolve("AGENTS.md"), nearest);
             final var home = storageHome.resolve("home");
             final var global = home.resolve(".config/opencode/AGENTS.md");
             Files.createDirectories(global.getParent());
             final var cfg = withStorageHomeHomeWorkingDir(
                     configuration, storageHome.toString(), home.toString(), workdir.toString());
-            for (final var padding : List.of("", "x".repeat(40_000))) {
-                Files.writeString(global, "global-start\n" + padding + "\nglobal-end");
+            final var fitting = "global-start\n\nglobal-end";
+            // This first paragraph cannot fit alongside the nearest file, but the last one would fit by itself.
+            final var oversized = "global-start\n" + "x".repeat(17_000) + "\n\nglobal-end";
+            for (final var contents : List.of(fitting, oversized)) {
+                Files.writeString(global, contents);
                 for (final var mode : List.of(AgentMode.BUILD, AgentMode.PLAN)) {
                     final var permissions = new PermissionService(cfg, workdir);
                     permissions.setMode(mode);
@@ -282,11 +301,12 @@ class SystemPromptBuilderTest {
                             null,
                             workdir);
                     final var prompt = builder.build("fix the code");
-                    assertTrue(prompt.contains("nearest-project-instructions"));
-                    assertTrue(
-                            prompt.contains("global-end"), "global instructions must not be dropped unconditionally");
-                    assertEquals(padding.isEmpty(), prompt.contains("global-start"));
-                    assertEquals(!padding.isEmpty(), prompt.contains("[...leading workspace context elided...]"));
+                    assertTrue(prompt.contains(nearest + "\n</project-file>"));
+                    final var globalFits = contents.equals(fitting);
+                    assertEquals(globalFits, prompt.contains("path=\"" + global + "\">"));
+                    assertEquals(globalFits, prompt.contains("global-start"));
+                    assertEquals(globalFits, prompt.contains("global-end"));
+                    assertEquals(!globalFits, hasAgentsOmission(prompt, global));
                     assertTrue(prompt.startsWith("You are yca, a terminal coding agent."));
                     assertTrue(prompt.contains("- Working directory: " + workdir + "\n"));
                     assertEquals(mode == AgentMode.PLAN, prompt.contains("Mode: PLAN."));
@@ -1276,21 +1296,22 @@ class SystemPromptBuilderTest {
         static Path root;
 
         @Test
-        void systemPromptIsElidedWithMarkerWhenOverGlobalCap() {
+        void tinyCapKeepsTheRequiredTailWithTheMarkerInsideTheBudget() throws Exception {
+            Files.writeString(project.resolve("AGENTS.md"), "optional-workspace-rule");
+            final var skill = Files.createDirectories(storageHome.resolve("skills/tiny-cap-skill"));
+            Files.writeString(skill.resolve("SKILL.md"), "---\nname: tiny-cap-skill\n---\noptional skill metadata");
             final var cfg = withStorageHomeWorkingDir(configuration, storageHome.toString(), project.toString());
-            final var prompt =
-                    builder(cfg, todoResolver(), providerManager(cfg)).build();
-            assertTrue(prompt.contains("char budget"), "over-limit prompt should be elided with the marker");
-            assertTrue(
-                    prompt.length() < 2_000,
-                    "prompt must be capped to roughly the configured budget (tail 1200 + marker), but got "
-                            + prompt.length());
-            assertTrue(
-                    prompt.length() > 1_200,
-                    "the marker is prepended on top of the capped tail, so the result is just over the budget");
-            assertFalse(
-                    prompt.contains("You are yca, a terminal coding agent. You help the user"),
-                    "the leading preamble should be trimmed, keeping only the tail");
+            final var builder = builder(cfg, todoResolver(), providerManager(cfg));
+            final var prompt = builder.build();
+            assertEquals(1_200, builder.resolvedSystemPromptCap());
+            assertTrue(prompt.length() <= 1_200, "the fallback marker counts toward the hard cap");
+            assertTrue(prompt.lines().findFirst().orElseThrow().contains("1200 char budget"));
+            assertTrue(prompt.contains("- Working directory: " + project + "\n"));
+            assertFalse(prompt.contains("You are yca, a terminal coding agent."));
+            assertFalse(prompt.contains("optional-workspace-rule"));
+            assertFalse(prompt.contains("optional skill metadata"));
+            assertFalse(prompt.contains("</project-file>"));
+            assertFalse(prompt.contains("</available_skills>"));
         }
     }
 

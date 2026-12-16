@@ -167,7 +167,78 @@ class MemoryStoreTest {
             final var small = store.promptSection(null, 700, home);
             // the global (only 2 bullets, ~65 chars) fits in the budget: the section keeps content
             assertTrue(small.contains("- alpha"), "budgeted section must keep content: " + small);
-            assertTrue(small.length() <= 900, "budgeted section must stay small: " + small.length());
+            assertTrue(small.length() <= 700, "section must stay within the explicit budget: " + small.length());
+        }
+
+        @Test
+        void fitsBothScopesExactlyIncludingWrappers(@Fusion final CodingAgentConfiguration configuration)
+                throws Exception {
+            final var store = new MemoryStore(configuration);
+            final var global = "g".repeat(217);
+            final var project = "p".repeat(220);
+            writeFacts(store.globalFile(), "- " + global);
+            writeFacts(store.projectMemoryFile(home), "- " + project);
+            final var expected = "<memory>\n<global>\n- " + global + "\n</global>\n<project>\n- " + project
+                    + "\n</project>\n</memory>";
+            assertEquals(501, expected.length());
+            assertEquals(expected, store.promptSection(null, 501, home));
+            assertEquals(
+                    "<memory>\n<global>\n- " + global + "\n</global>\n</memory>", store.promptSection(null, 500, home));
+        }
+
+        @Test
+        void singleScopeSkipsOversizedFactsAndUsesSpareBudget(@Fusion final CodingAgentConfiguration configuration)
+                throws Exception {
+            final var store = new MemoryStore(configuration);
+            final var wrapper = "<memory>\n<project>\n- %s\n</project>\n</memory>";
+            final var fact = "a".repeat(500 - wrapper.formatted("").length());
+            final var project = store.projectMemoryFile(home);
+            writeFacts(store.globalFile());
+            writeFacts(project, "- " + fact + "z", "- " + fact);
+            assertEquals(wrapper.formatted(fact), store.promptSection(null, 500, home));
+            writeFacts(project, "- " + fact + "z");
+            assertEquals("", store.promptSection(null, 500, home));
+        }
+
+        @Test
+        void rankedSpilloverKeepsOnlyWholeUniqueFacts(@Fusion final CodingAgentConfiguration configuration)
+                throws Exception {
+            final var store = new MemoryStore(configuration);
+            final var preferred = "rounding " + "p".repeat(265);
+            writeFacts(store.globalFile(), "- rounding is explicit");
+            writeFacts(
+                    store.projectMemoryFile(home),
+                    "- " + "rounding ".repeat(80) + "is too long",
+                    "- rounding uses cents",
+                    MemoryStore.withMeta(5, null, null, preferred),
+                    "- rounding is explicit",
+                    "- unrelated fact");
+            final var section = store.promptSection("rounding", 500, home);
+            assertEquals(
+                    "<memory>\n<global>\n- rounding is explicit\n</global>\n<project>\n- " + preferred
+                            + "\n- rounding uses cents\n</project>\n</memory>",
+                    section);
+            assertEquals(section, store.promptSection("rounding", 500, home));
+        }
+
+        @Test
+        void fallbackKeepsAWholeGlobalDirectiveWithinRemainingBudget(
+                @Fusion final CodingAgentConfiguration configuration) throws Exception {
+            final var store = new MemoryStore(configuration);
+            final var project = "rounding " + "p".repeat(385);
+            writeFacts(store.globalFile(), "- " + "oversized ".repeat(70), "- use explicit transactions");
+            writeFacts(store.projectMemoryFile(home), "- " + project);
+            final var section = store.promptSection("rounding", 500, home);
+            assertEquals(
+                    "<memory>\n<global>\n- use explicit transactions\n</global>\n<project>\n- " + project
+                            + "\n</project>\n</memory>",
+                    section);
+            assertTrue(section.length() <= 500);
+        }
+
+        private static void writeFacts(final Path file, final String... facts) throws Exception {
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, MemoryStore.HEADER + String.join("\n", facts) + "\n");
         }
     }
 

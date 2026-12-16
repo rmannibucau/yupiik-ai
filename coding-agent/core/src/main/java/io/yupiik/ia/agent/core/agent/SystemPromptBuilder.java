@@ -51,23 +51,14 @@ public class SystemPromptBuilder {
                     + "move|split|rework)\\w*\\b");
 
     /**
-     * Files that used to be inlined eagerly into the system prompt as {@code <project-file>} blocks. Removed:
-     * README.md/CLAUDE.md are project *content*, not agent instructions - eager inlining of a large README (this
-     * project's is ~34 KB) can silently swallow the instruction prefix under {@code capSystemPrompt} (which keeps
-     * the tail) and leave the model with only noise. Like opencode, we read project docs on demand with the
-     * {@code read} tool instead. AGENTS.md (a real instructions file) is still injected.
-     */
-    private static final List<String> SIBLING_CONTEXT_FILES = List.of();
-
-    /**
      * Hard ceiling on the assembled system prompt (rules + environment + project AGENTS.md + skills
      * + agent prompt). It is message[0], preserved verbatim through compaction, so unbounded growth
-     * here would alone push a request over the window in a deep repository. Tail-kept with a leading
-     * marker so the durable instructions appended last (agent prompt, PLAN mode tail) survive.
+     * here would alone push a request over the window in a deep repository.
      */
     private static final int SYSTEM_PROMPT_CAP = 32_000;
 
-    private static final String WORKSPACE_ELISION = "[...leading workspace context elided...]\n";
+    private static final String WORKSPACE_ELISION = "[...workspace context omitted...]\n";
+    private static final Pattern FENCE = Pattern.compile("^ {0,3}(`{3,}|~{3,})(.*)$");
 
     private final CodingAgentConfiguration configuration;
     private final MemoryStore memoryStore;
@@ -361,9 +352,8 @@ public class SystemPromptBuilder {
         }
         sb.append("- Persist durable facts/decisions with memory_write.\n");
         sb.append("- Verify your work (compile/test) when feasible.\n");
-        sb.append("- Answer directly and concisely in markdown from what you already know. Keep responses clear "
-                + "and concise: lead with the outcome, not the steps you took to reach it; do not restate "
-                + "what is obvious or already in context, and do not pad with preamble or closing remarks.\n");
+        sb.append("- Answer directly in concise markdown. Lead with the outcome; omit redundant steps, preambles"
+                + " and closing remarks.\n");
         sb.append("- Work with absolute paths; resolve relative paths against their intended root before using a"
                 + " tool.\n");
         sb.append("- Temp files: only in <scratch>/<task-name>/; <scratch> is the runtime-provided session"
@@ -452,13 +442,11 @@ public class SystemPromptBuilder {
 
     public record PromptSection(String name, int keptChars, int droppedChars) {}
 
-    private record SectionEnd(String name, int offset) {}
-
     private record RenderedPrompt(String text, PromptCheck check) {}
 
     private record PromptCap(int chars, String source) {}
 
-    /** Inspect the same cap and cut used by an ordinary prompt build. */
+    /** Inspect the same cap and allocation used by an ordinary prompt build. */
     public PromptCheck check(final String prompt, final boolean includeDroppedText) {
         return render(prompt, null, includeDroppedText).check();
     }
@@ -472,9 +460,7 @@ public class SystemPromptBuilder {
         final var mode = permissionService == null ? AgentMode.BUILD : permissionService.mode();
         // Override replaces only default prose, not environment/AGENTS/skills/mode policy.
         final var defaults = keepDefaultInstructions ? defaultInstructions(selection, mode) : "";
-        final var sb = new StringBuilder(defaults);
-        final var sections = new ArrayList<SectionEnd>();
-        sections.add(new SectionEnd("Built-in instructions", sb.length()));
+        final var sb = new StringBuilder();
         sb.append("Environment:\n");
         sb.append("- Working directory: ").append(workdir).append('\n');
         sb.append("- Project directory (<project-dir>): ").append(workdir).append('\n');
@@ -489,38 +475,34 @@ public class SystemPromptBuilder {
                 .append(System.getProperty("os.version"))
                 .append('\n');
         sb.append("- Java: ").append(System.getProperty("java.version")).append('\n');
-        final var environmentEnd = sb.length();
-        sections.add(new SectionEnd("Environment", environmentEnd));
-        appendProjectContext(sb, sections, workdir);
+        final var environment = sb.toString();
+        final var instructions = projectContext(workdir);
+        final var optional = new ArrayList<String>();
         if (configuration.skills() != null && configuration.skills().enabled()) {
             if (cachedSkillsCatalog == null) {
                 cachedSkillsCatalog = SkillLocator.availableSkillsCatalog(configuration, workdir, knowledgeSelection);
             }
             if (!cachedSkillsCatalog.isBlank()) {
-                sb.append('\n').append(cachedSkillsCatalog).append('\n');
+                optional.add("\n" + cachedSkillsCatalog + '\n');
             }
         }
         if (mavenRepositoryKnowledge != null
                 && (configuration.skills() == null || !configuration.skills().exclusiveRoots())) {
             final var sessionSkills = mavenRepositoryKnowledge.sessionSkillBlocks(workdir);
             if (!sessionSkills.isEmpty()) {
-                sb.append('\n');
+                var separator = "\n";
                 for (final var block : sessionSkills) {
-                    sb.append(block).append('\n');
+                    optional.add(separator + block + '\n');
+                    separator = "";
                 }
             }
         }
-        sections.add(new SectionEnd("Skills and Maven knowledge", sb.length()));
+        var namedAgent = "";
         if (agent != null && agentProvider != null) {
             final var agentPrompt = agentProvider.resolvePrompt(agent);
             if (agentPrompt != null && !agentPrompt.isBlank()) {
-                sb.append("\n\n<agent name=\"")
-                        .append(agent.name())
-                        .append("\">\n")
-                        .append(agentPrompt)
-                        .append("\n</agent>\n");
+                namedAgent = "\n\n<agent name=\"" + agent.name() + "\">\n" + agentPrompt + "\n</agent>\n";
             }
-            sections.add(new SectionEnd("Agent prompt", sb.length()));
         }
         // durable memory lives in the stable prefix (message[0]) as a session-frozen snapshot built
         // once on the first build and reused verbatim on every turn. The current session never
@@ -530,95 +512,192 @@ public class SystemPromptBuilder {
         // mid-session memory refresh: a memory_write persists directly to disk and is already present
         // in this turn's conversation.
         final var memory = cachedMemorySection(prompt);
-        if (memory != null && !memory.isBlank()) {
-            sb.append('\n').append(memory).append('\n');
-        }
-        sections.add(new SectionEnd("Memory", sb.length()));
+        final var memoryBlock = memory == null || memory.isBlank() ? "" : "\n" + memory + '\n';
+        final var context = retainedContext;
         final var modeTail = mode == AgentMode.PLAN ? planPolicy(taskImpliesChanges(prompt)) : "";
-        sections.add(new SectionEnd("Session-supplied context", sb.length() + retainedContext.length()));
-        sections.add(new SectionEnd("PLAN policy", sb.length() + retainedContext.length() + modeTail.length()));
-        if (retainedContext.isEmpty()) {
-            // Large discovered instructions must not evict the agent rules or its session roots.
-            // Explicitly tiny caps can still be smaller than the required prefix itself.
-            final var workspaceBudget = cap.chars() - environmentEnd - modeTail.length();
-            if (workspaceBudget < WORKSPACE_ELISION.length()) {
-                return renderCapped("", sb.append(modeTail).toString(), "", cap, false, includeDroppedText, sections);
-            }
-            return renderCapped(
-                    sb.substring(0, environmentEnd),
-                    sb.substring(environmentEnd),
-                    modeTail,
-                    cap,
-                    true,
-                    includeDroppedText,
-                    sections);
-        }
-        // Only workspace content is tail-capped; accepted client text, defaults and mode policy survive intact.
-        return renderCapped(
-                defaults,
-                sb.substring(defaults.length()),
-                retainedContext + modeTail,
-                cap,
-                true,
-                includeDroppedText,
-                sections);
-    }
-
-    private RenderedPrompt renderCapped(
-            final String prefix,
-            final String body,
-            final String suffix,
-            final PromptCap cap,
-            final boolean workspaceOnly,
-            final boolean includeDroppedText,
-            final List<SectionEnd> sections) {
-        final var budget = cap.chars() - prefix.length() - suffix.length();
-        if (workspaceOnly && budget < WORKSPACE_ELISION.length()) {
-            throw new IllegalArgumentException("Session context exceeds system prompt budget");
-        }
-        var cut = 0;
-        var marker = "";
-        if (body.length() > budget) {
-            cut = body.length() - budget + (workspaceOnly ? WORKSPACE_ELISION.length() : 0);
-            // Both halves must remain valid Unicode so the omitted prefix can be exported as UTF-8.
-            if (cut < body.length() && Character.isSurrogatePair(body.charAt(cut - 1), body.charAt(cut))) {
+        final var fixedChars = defaults.length() + context.length() + modeTail.length();
+        final var workspaceBudget = cap.chars() - fixedChars - environment.length();
+        final var output = new PromptAllocation(includeDroppedText);
+        if (workspaceBudget < 0 && context.isEmpty()) {
+            // Even the required text overflows. Do not include discovered content in the tail cut.
+            final var required = defaults + environment + modeTail;
+            final var marker =
+                    "[...system prompt exceeded the " + cap.chars() + " char budget; leading chars elided...]\n";
+            final var notice = marker.length() < cap.chars() ? marker : "";
+            var cut = required.length() - (cap.chars() - notice.length());
+            if (cut < required.length() && Character.isSurrogatePair(required.charAt(cut - 1), required.charAt(cut))) {
                 cut++;
             }
-            marker = workspaceOnly
-                    ? WORKSPACE_ELISION
-                    : "[...system prompt exceeded the " + budget + " char budget; " + cut
-                            + " leading chars elided...]\n";
+            output.marker(notice);
+            output.tail("Built-in instructions", defaults, cut);
+            output.tail("Environment", environment, cut - defaults.length());
+            fitWorkspace(output, instructions, optional, namedAgent, memoryBlock, -1);
+            output.tail("PLAN policy", modeTail, cut - defaults.length() - environment.length());
+            return output.finish(cap, "System prompt body", 0);
         }
-        final var text = prefix + marker + body.substring(cut) + suffix;
-        return new RenderedPrompt(
-                text,
-                new PromptCheck(
-                        text.length(),
-                        cap.chars(),
-                        cap.source(),
-                        workspaceOnly ? "Workspace context" : "System prompt body",
-                        body.length() - cut,
-                        cut,
-                        includeDroppedText ? body.substring(0, cut) : "",
-                        sectionSizes(sections, prefix.length(), prefix.length() + cut, marker.length())));
+        output.whole("Built-in instructions", defaults, true);
+        output.whole("Environment", environment, workspaceBudget >= 0);
+        if (workspaceBudget < 0) {
+            // Accepted client context survives even when the roots do not fit.
+            output.marker(WORKSPACE_ELISION);
+        }
+        fitWorkspace(output, instructions, optional, namedAgent, memoryBlock, workspaceBudget);
+        output.whole("Session-supplied context", context, true);
+        output.whole("PLAN policy", modeTail, true);
+        return output.finish(cap, "Workspace context", fixedChars + (workspaceBudget >= 0 ? environment.length() : 0));
     }
 
-    private static List<PromptSection> sectionSizes(
-            final List<SectionEnd> sections, final int cutStart, final int cutEnd, final int markerSize) {
-        final var sizes = new ArrayList<PromptSection>();
-        var start = 0;
-        for (final var section : sections) {
-            final var size = section.offset() - start;
-            if (size > 0) {
-                final var dropped = Math.max(0, Math.min(section.offset(), cutEnd) - Math.max(start, cutStart));
-                sizes.add(new PromptSection(section.name(), size - dropped, dropped));
+    private static void fitWorkspace(
+            final PromptAllocation output,
+            final List<InstructionsFile> instructions,
+            final List<String> skills,
+            final String agent,
+            final String memory,
+            final int budget) {
+        final var fullSize =
+                instructions.stream().mapToLong(InstructionsFile::length).sum()
+                        + skills.stream().mapToLong(String::length).sum()
+                        + agent.length()
+                        + memory.length();
+        // Never slice a skill, named agent, or memory block. Keep explicit agent instructions first.
+        final var namedNotice = "[...workspace context omitted, including AGENTS.md...]\n";
+        final var keepAgent = agent.length() <= budget;
+        final var available = budget - (keepAgent ? agent.length() : 0);
+        final var reserve = fullSize <= budget
+                ? 0
+                : available >= namedNotice.length() && !instructions.isEmpty()
+                        ? namedNotice.length()
+                        : available >= WORKSPACE_ELISION.length() ? WORKSPACE_ELISION.length() : 0;
+        var remaining = available - reserve;
+        final var ends = new int[instructions.size()];
+        var instructionsOmitted = false;
+        // Allocate nearest first, but render ambient instructions before project instructions.
+        for (var i = instructions.size() - 1; i >= 0; i--) {
+            final var file = instructions.get(i);
+            if (file.length() <= remaining) {
+                ends[i] = file.content().length();
+            } else {
+                final var end = paragraphEnd(file.content(), remaining - file.overhead());
+                ends[i] = end == 0 ? -1 : end;
             }
-            start = section.offset();
+            if (ends[i] >= 0) {
+                remaining -= file.overhead() + ends[i];
+            }
+            instructionsOmitted |= ends[i] < file.content().length();
         }
-        if (markerSize > 0) {
-            sizes.add(new PromptSection("Elision marker", markerSize, 0));
+        if (reserve > 0) {
+            output.marker(instructionsOmitted && reserve == namedNotice.length() ? namedNotice : WORKSPACE_ELISION);
         }
-        return List.copyOf(sizes);
+        for (var i = 0; i < instructions.size(); i++) {
+            final var file = instructions.get(i);
+            if (ends[i] < 0) {
+                output.whole("AGENTS.md", file.render(file.content().length()), false);
+            } else {
+                output.append("AGENTS.md", file.render(ends[i]), file.content().substring(ends[i]));
+            }
+        }
+        for (final var skill : skills) {
+            final var keep = skill.length() <= remaining;
+            output.whole("Skills and Maven knowledge", skill, keep);
+            if (keep) {
+                remaining -= skill.length();
+            }
+        }
+        output.whole("Agent prompt", agent, keepAgent);
+        output.whole("Memory", memory, memory.length() <= remaining);
+    }
+
+    private static final class PromptAllocation {
+        private final StringBuilder text = new StringBuilder();
+        private final StringBuilder droppedText;
+        private final List<PromptSection> sections = new ArrayList<>();
+        private int droppedChars;
+        private int markerChars;
+
+        private PromptAllocation(final boolean includeDroppedText) {
+            droppedText = includeDroppedText ? new StringBuilder() : null;
+        }
+
+        private void marker(final String marker) {
+            append("Elision marker", marker, "");
+            markerChars += marker.length();
+        }
+
+        private void tail(final String name, final String original, final int cut) {
+            final var start = Math.clamp(cut, 0, original.length());
+            append(name, original.substring(start), original.substring(0, start));
+        }
+
+        private void whole(final String name, final String original, final boolean keep) {
+            append(name, keep ? original : "", keep ? "" : original);
+        }
+
+        private void append(final String name, final String kept, final String dropped) {
+            if (kept.isEmpty() && dropped.isEmpty()) {
+                return;
+            }
+            text.append(kept);
+            droppedChars += dropped.length();
+            if (droppedText != null) {
+                droppedText.append(dropped);
+            }
+            final var previous = sections.isEmpty() ? null : sections.getLast();
+            if (previous != null && previous.name().equals(name)) {
+                sections.set(
+                        sections.size() - 1,
+                        new PromptSection(
+                                name,
+                                previous.keptChars() + kept.length(),
+                                previous.droppedChars() + dropped.length()));
+            } else {
+                sections.add(new PromptSection(name, kept.length(), dropped.length()));
+            }
+        }
+
+        private RenderedPrompt finish(final PromptCap cap, final String scope, final int fixedChars) {
+            return new RenderedPrompt(
+                    text.toString(),
+                    new PromptCheck(
+                            text.length(),
+                            cap.chars(),
+                            cap.source(),
+                            scope,
+                            text.length() - markerChars - fixedChars,
+                            droppedChars,
+                            droppedText == null ? "" : droppedText.toString(),
+                            List.copyOf(sections)));
+        }
+    }
+
+    private static int paragraphEnd(final String content, final int budget) {
+        var end = 0;
+        var fence = "";
+        var seenContent = false;
+        for (var start = 0; start < budget; ) {
+            final var newline = content.indexOf('\n', start);
+            if (newline < 0 || newline >= budget) {
+                break;
+            }
+            final var lineEnd = newline > start && content.charAt(newline - 1) == '\r' ? newline - 1 : newline;
+            final var line = content.substring(start, lineEnd);
+            final var delimiter = FENCE.matcher(line);
+            if (delimiter.matches()) {
+                final var run = delimiter.group(1);
+                if (fence.isEmpty()
+                        && (run.charAt(0) == '~' || !delimiter.group(2).contains("`"))) {
+                    fence = run;
+                } else if (!fence.isEmpty()
+                        && run.startsWith(fence)
+                        && delimiter.group(2).isBlank()) {
+                    fence = "";
+                }
+            } else if (fence.isEmpty() && seenContent && line.isBlank()) {
+                end = newline + 1;
+            }
+            seenContent |= !line.isBlank();
+            start = newline + 1;
+        }
+        return end;
     }
 
     private String planPolicy(final boolean changes) {
@@ -893,59 +972,45 @@ public class SystemPromptBuilder {
         }
     }
 
-    private void appendProjectContext(final StringBuilder prompt, final List<SectionEnd> sections, final Path base) {
-        final var sb = new StringBuilder();
+    private List<InstructionsFile> projectContext(final Path base) {
+        final var files = new ArrayList<InstructionsFile>();
         for (final var path : agentsFiles(base)) {
-            if (path == null) {
-                continue;
-            }
-            append(sb, "AGENTS.md", path);
-        }
-        final var agentsEnd = sb.length();
-        for (final var name : SIBLING_CONTEXT_FILES) {
-            final var path = base.resolve(name);
-            if (Files.isRegularFile(path)) {
-                append(sb, name, path);
-            }
-        }
-        if (!sb.isEmpty()) {
-            prompt.append('\n');
-            final var start = prompt.length();
-            prompt.append(sb).append('\n');
-            if (agentsEnd == sb.length()) {
-                sections.add(new SectionEnd("AGENTS.md", prompt.length()));
-            } else {
-                if (agentsEnd > 0) {
-                    sections.add(new SectionEnd("AGENTS.md", start + agentsEnd));
-                }
-                sections.add(new SectionEnd("Other project files", prompt.length()));
+            try {
+                final var content = Files.readString(path);
+                files.add(new InstructionsFile(
+                        (files.isEmpty() ? "\n" : "") + "<project-file name=\"AGENTS.md\" path=\""
+                                + path.toAbsolutePath().normalize() + "\">\n",
+                        secretRedactor == null ? content : secretRedactor.redact(content, sessionId),
+                        "\n</project-file>\n"));
+            } catch (final IOException e) {
+                // Skip unreadable files.
             }
         }
+        if (!files.isEmpty()) {
+            final var last = files.removeLast();
+            files.add(new InstructionsFile(last.opening(), last.content(), last.closing() + "\n"));
+        }
+        return files;
     }
 
-    private void append(final StringBuilder sb, final String label, final Path path) {
-        try {
-            var content = Files.readString(path);
-            if (secretRedactor != null) {
-                // never let a hardcoded key in AGENTS.md/README/skills reach the provider
-                content = secretRedactor.redact(content, sessionId);
-            }
-            sb.append("<project-file name=\"")
-                    .append(label)
-                    .append("\" path=\"")
-                    .append(path.toAbsolutePath().normalize())
-                    .append("\">\n")
-                    .append(content)
-                    .append("\n</project-file>\n");
-        } catch (final IOException e) {
-            // skip unreadable
+    private record InstructionsFile(String opening, String content, String closing) {
+
+        private int overhead() {
+            return opening.length() + closing.length();
+        }
+
+        private int length() {
+            return overhead() + content.length();
+        }
+
+        private String render(final int end) {
+            return opening + content.substring(0, end) + closing;
         }
     }
 
     private List<Path> agentsFiles(final Path base) {
         final var found = new ArrayList<Path>();
-        // Workspace allocation keeps the tail: ambient instructions must yield to the nearest
-        // project's instructions, not evict them. Keep both sources when the budget permits.
+        // Render ambient instructions before project instructions.
         final var global = firstGlobalAgentsFile();
         if (global != null) {
             found.add(global);
