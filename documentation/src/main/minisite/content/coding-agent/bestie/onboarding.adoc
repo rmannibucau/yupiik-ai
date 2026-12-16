@@ -3,7 +3,7 @@
 WARNING: Bestie is not release-qualified; this guide distinguishes implemented local inspection from execution that still needs independent route/platform qualification and explicit authority.
 
 For the day-to-day workflow, start with xref:custom-tasks.adoc[creating, running and following custom tasks].
-Use the xref:release-matrix.adoc[release matrix] to check qualification boundaries rather than interpreting a packaged executable or a green component test as permission to run paid work.
+A packaged executable or a passing component test does not authorize paid work.
 Do not validate a configured provider, corporate VPN/proxy route, repository credential or service by making a trial request during setup.
 
 == Inspect an isolated home
@@ -16,7 +16,7 @@ Do not repair an unexpected existing directory's ownership or permissions merely
 The following commands are local inspection, not activation; replace every placeholder before using them.
 The JVM property options precede `-jar` deliberately.
 
-[source,shell]
+[source,bash]
 ----
 java -Dyca.bestie.home=/absolute/private/bestie-home \
      -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
@@ -64,7 +64,7 @@ Run the Bestie login command as the profile owner from a terminal.
 Use the same Bestie home, inherited base file, and scratch root as the runtime you want to sign in, and replace `codex-yupiik` with the exact ID of a Codex provider in that profile's merged configuration.
 The command uses browser authorization only; it does not start the Bestie service or send a model request.
 
-[source,shell]
+[source,bash]
 ----
 export YCA_BESTIE_HOME=/absolute/private/bestie-home
 export YCA_CONFIGURATION_JSON=/absolute/private/bestie-base.json
@@ -78,7 +78,7 @@ If you use the launcher function in xref:service-lifecycle.adoc#_choose_a_launch
 Open the printed authorization URL privately and wait for the command to exit successfully.
 Verify the login landed in the intended profile without displaying the credentials:
 
-[source,shell]
+[source,bash]
 ----
 test -s "$YCA_BESTIE_HOME/providers/codex-yupiik/codex.auth.json"
 ----
@@ -91,7 +91,7 @@ Daemon and worker invocations still cannot start interactive Codex login; a save
 Use the separate YCA executable only if the same Codex provider ID is already configured in the inherited base file; YCA does not read the Bestie overlay.
 Select the Bestie storage directory explicitly with `--storageHome`, then verify the same profile-specific file as above.
 
-[source,shell]
+[source,bash]
 ----
 yca acp --login true --provider codex-yupiik \
     --storageHome "$YCA_BESTIE_HOME" \
@@ -250,5 +250,4 @@ The xref:utility-qualification.adoc[32-case paired local corpus] is scripted pip
 |Protected retention capacity |Preserve pins and safety receipts and stop affected admissions instead of evicting unresolved evidence or reusable workspaces.
 |===
 
-The implementation and tests behind these boundaries are listed in the release matrix.
 A fresh model-free package smoke, both complete joined journeys, actual service lifecycle and independently authorized production-route checks remain separate gates; this guide does not mark them passed.

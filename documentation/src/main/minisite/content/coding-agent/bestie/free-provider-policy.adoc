@@ -73,5 +73,5 @@ The complete post-policy Bestie upstream reactor selection subsequently passed 6
 One actual JVM CLI/controller/worker task subsequently succeeded with two request reservations and one narrowly preauthorized report-output call.
 Its exact 165-byte script/attribute probe became a verified 497-byte sanitized publication; the task released claims and all recorded processes exited.
 The matching full native executable also completed the actual controller/worker/report journey against the approved route with the same verified sanitized output and positive closure.
-See xref:release-matrix.adoc[the release matrix] for subsequent full-suite and live-artifact evidence; neither result alone establishes full A-F readiness.
+Neither result alone establishes full A-F readiness.
 This policy currently applies to task workers; it does not automatically qualify the separate batch learner.

@@ -11,7 +11,7 @@ Use trusted environment variables, system properties or the global configuration
 The configuration root is `otel`, not `yca.opentelemetry`.
 A repository must not enable export, redirect its destination or replace its credentials.
 
-[source,shell]
+[source,bash]
 ----
 export OTEL_SDK_DISABLED=false
 export OTEL_SERVICE_NAME=yupiik-coding-agent
@@ -27,7 +27,7 @@ A signal-specific endpoint is used unchanged, including its path.
 Use TLS and trusted Collector authentication headers for a remote endpoint.
 Never put credentials into project configuration or task launch arguments.
 
-[source,shell]
+[source,bash]
 ----
 export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=development,service.namespace=yupiik
 export OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20example
@@ -104,7 +104,7 @@ service:
       exporters: [debug]
 ----
 
-[source,shell]
+[source,bash]
 ----
 docker run --rm --name yca-otel \
   --memory=256m --cpus=1 \
@@ -156,7 +156,7 @@ Scope closure is not proof that every descendant or backend workload has termina
 Focused protocol/observer tests use loopback HTTP servers and synthetic domain facts; they do not contact a model provider.
 An additional opt-in test sends valid gzipped JSON for all three signals to a real running Collector:
 
-[source,shell]
+[source,bash]
 ----
 mvn -pl coding-agent/core -am test \
   -Dtest=OpenTelemetryCollectorTest \

@@ -34,4 +34,4 @@ This boundary does not qualify arbitrary networked Bash, write-capable Git grant
 
 The recorded production-journey diagnostic reached authenticated worker admission, mandatory sandbox execution, a successful local Git read, and upstream write denial, but logical completion remained blocked by missing mediated effect qualification.
 Implementation and focused regression results for the distinct receipts must be joined with that journey before claiming successful end-to-end completion.
-The exact current-source root build and the remaining release-matrix gates are separate obligations.
+The exact current-source root build and the remaining qualification gates are separate obligations.

@@ -18,14 +18,14 @@ The presence of `CI`, including `CI=false`, selects `npm ci`; otherwise the defa
 
 For example, from the repository root:
 
-```sh
+```bash
 mvn -pl coding-agent/web,coding-agent/extensions/bestie -am verify
 ```
 
 Include `-am` when selecting consumers so that the setup module participates in the reactor.
 For backend-only/offline verification:
 
-```sh
+```bash
 mvn -o -pl coding-agent/web,coding-agent/extensions/bestie -am -Dskip.frontend=true verify
 ```
 

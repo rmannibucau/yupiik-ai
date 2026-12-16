@@ -8,7 +8,7 @@ See link:../README.adoc[the standalone build and distributions], link:../MIGRATI
 
 From the monorepo root:
 
-[source,shell]
+[source,bash]
 ----
 mvn -B -ntp -T2 -pl :yca-bin -am verify
 java -jar coding-agent/yca/target/yca-bin-1.0.0-SNAPSHOT-fatjar.jar completion bash
@@ -20,7 +20,7 @@ For the complete site, examples, release sources and native packaging, use the r
 
 Preview explicit session cleanup with dashed CLI options:
 
-[source,shell]
+[source,bash]
 ----
 yca maintenance sessions clean --older-than 3d --bigger-than 1M --dry-run true
 ----

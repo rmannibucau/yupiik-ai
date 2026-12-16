@@ -20,14 +20,14 @@ The home and inherited configuration are the same in all three modes.
 |===
 
 .Native bundle
-[source,shell]
+[source,bash]
 ----
 BESTIE_NATIVE=/absolute/path/to/release/bestie
 bestie() { "$BESTIE_NATIVE" bestie "$@"; }
 ----
 
 .Fat JAR
-[source,shell]
+[source,bash]
 ----
 BESTIE_JAVA=/absolute/path/to/jdk/bin/java
 BESTIE_FAT_JAR=/absolute/path/to/coding-agent-bestie-VERSION-fatjar.jar
@@ -41,7 +41,7 @@ bestie() {
 .Plain JAR
 From the matching source checkout's root, with the matching reactor dependencies already installed in the Maven repository, generate the runtime classpath:
 
-[source,shell]
+[source,bash]
 ----
 BESTIE_CP_FILE=/absolute/path/to/bestie-runtime.classpath
 mvn -pl coding-agent/extensions/bestie dependency:build-classpath \
@@ -73,14 +73,14 @@ Run each step separately and stop on any unexpected result.
 The installer supports a native executable or a fat JAR; choose the corresponding array for the examples below.
 The plain JAR can run the same CLI commands (including `bestie serve` in the foreground), but the installer does not accept a separate classpath for the managed unit.
 
-[source,shell]
+[source,bash]
 ----
 launcher=(--native-executable "$BESTIE_NATIVE")
 # Or, for the fat JAR:
 # launcher=(--java-executable "$BESTIE_JAVA" --fat-jar "$BESTIE_FAT_JAR")
 ----
 
-[source,shell]
+[source,bash]
 ----
 systemctl --user show-environment >/dev/null
 systemctl --user show bestie.service -p LoadState -p FragmentPath
@@ -109,7 +109,7 @@ The example uses a dedicated base file rather than altering the global YCA confi
 To inherit existing YCA settings instead, point to a compatible file using canonical nested properties and check it with `bestie configuration` before installation.
 After configuring a model and before enabling and starting the service, run `bestie config validate` with the same environment to check model routes and directory permissions.
 
-[source,shell]
+[source,bash]
 ----
 bestie service install --home "$YCA_BESTIE_HOME" \
     --base-configuration "$YCA_CONFIGURATION_JSON" "${launcher[@]}" --apply true
@@ -142,7 +142,7 @@ This variable holds only the path, not credential contents.
   Take any pre-change data backup while the service and other writers are stopped; the installer's recovery copy covers the unit, not your data, configuration, workspaces or credentials.
 . Point the `bestie` function and `launcher` array at the new release, preview the unit and check that only the intended launcher changes, then apply the owned replacement:
 +
-[source,shell]
+[source,bash]
 ----
 bestie service install --home "$YCA_BESTIE_HOME" \
     --base-configuration "$YCA_CONFIGURATION_JSON" "${launcher[@]}"
@@ -156,7 +156,7 @@ Replacement reloads the unit definition without starting the service or changing
 If the replacement is refused or fails, inspect the installed state rather than editing the unit or its ownership manifest to bypass the refusal.
 . With the unit still inactive, reopen admissions explicitly, then start and verify:
 +
-[source,shell]
+[source,bash]
 ----
 bestie service control --action resume --apply true
 bestie service control --action start --apply true
@@ -236,7 +236,7 @@ WARNING: Do not register an always-true drain provider to make removal work befo
 
 The CLI adapters default to dry-run/read-only behavior:
 
-[source,text]
+[source,bash]
 ----
 bestie service install --home /absolute/bestie --base-configuration /absolute/configuration.json --native-executable /absolute/bestie-executable
 bestie service install --home /absolute/bestie --base-configuration /absolute/configuration.json --native-executable /absolute/bestie-executable --apply true

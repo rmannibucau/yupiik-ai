@@ -9,7 +9,7 @@ Contributions are welcome: fork, branch, pull request.
 Use Java 25 and Maven 3.9.16 from the monorepo root.
 Maven 4 and a sibling Fusion checkout are not required.
 
-[source,shell]
+[source,bash]
 ----
 mvn -B -ntp -T2 clean install
 mvn -B -ntp -pl :a2a-server -am test

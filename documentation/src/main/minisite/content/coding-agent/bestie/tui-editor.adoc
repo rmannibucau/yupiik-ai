@@ -71,4 +71,4 @@ Deleting or resetting a definition does not prove already-running work stopped.
 The editor regression tests go through `BestieTuiContribution` and the real configuration service/management port in isolated temporary homes.
 They cover all supported trigger types, manual task creation, task/schedule edit/removal/reset, literal typed action inputs, complete settings replacement, preview-before-write, cancel-first confirmation, nested cancellation, stale revisions, receipt replay, redaction, hostile model-looking values and transient prompt/preview isolation.
 Prior full-screen management navigation and polling/conversation-isolation regressions are run alongside these tests.
-This focused editor qualification does not claim complete release-matrix, browser editor, native artifact, provider, billing-route or full A-F qualification.
+This focused editor qualification does not claim browser editor, native artifact, provider, billing-route or full A-F qualification.

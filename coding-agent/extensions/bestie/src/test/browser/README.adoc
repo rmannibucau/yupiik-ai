@@ -15,7 +15,7 @@ The focused `BrowserResourceCleanupTest` and `BrowserQualificationResultTest` JU
 They require Node on `PATH`, or an explicit `-Dbestie.browser.node=/absolute/path/to/node`.
 For tooling-only changes, run these tests and syntax-check the modules; do not rebuild all application or native artifacts solely to regenerate verification bookkeeping.
 
-[source,shell]
+[source,bash]
 ----
 mvn -o -pl coding-agent/extensions/bestie -Dskip.frontend=true -Dmaven.build.cache.enabled=false -Dtest=BrowserResourceCleanupTest,BrowserQualificationResultTest test
 node --check coding-agent/extensions/bestie/src/test/browser/firefox-qualification.mjs

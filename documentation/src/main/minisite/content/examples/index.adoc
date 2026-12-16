@@ -19,14 +19,14 @@ The launcher owns container shutdown; HTTP applications enable its shutdown hook
 
 After installing the reactor dependencies, run the JRE HTTP example from the monorepo root:
 
-[source,shell]
+[source,bash]
 ----
 mvn -q -pl :protocols-jre-example exec:exec
 ----
 
 Launch the ACP example directly so Maven's stream pumping does not interfere with stdio EOF handling:
 
-[source,shell]
+[source,bash]
 ----
 mvn -q -pl :acp-stdio-example dependency:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-classpath.txt
 java -cp "examples/acp-stdio/target/classes:$(cat examples/acp-stdio/target/runtime-classpath.txt)" io.yupiik.fusion.framework.api.main.Launcher

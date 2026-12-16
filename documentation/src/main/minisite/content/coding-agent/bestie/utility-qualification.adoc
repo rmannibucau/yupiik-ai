@@ -127,7 +127,7 @@ The new Java test also passed an isolated Spotless/Palantir 2.96.0 formatting ch
 
 Run these tests in an isolated checkout with the repository's normal compiler and test settings:
 
-[source,shell]
+[source,bash]
 ----
 mvn -o -f "$work/pom.xml" -pl coding-agent/extensions/bestie -am \
   -Dmaven.compiler.fork=true -Dskip.frontend=true \

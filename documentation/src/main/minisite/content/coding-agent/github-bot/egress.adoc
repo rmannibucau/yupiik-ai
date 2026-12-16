@@ -144,7 +144,7 @@ The dispatcher needs Docker control privileges, but must itself run as a dedicat
 
 Use the explicit Jib gateway profile from the repository root, after your trusted pipeline has installed reactor dependencies:
 
-[source,shell]
+[source,bash]
 ----
 mvn spotless:apply -pl coding-agent/extensions/bot-parent/github-bot -Pimage-egress compile jib:dockerBuild \
   -Dgithub-bot.egress.base-image=eclipse-temurin@sha256:YOUR_JRE_BASE_DIGEST \

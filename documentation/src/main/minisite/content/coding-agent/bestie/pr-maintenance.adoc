@@ -97,4 +97,3 @@ A selected capability that cannot be safely enforced or qualified must remain un
 
 Existing scripted worker/child, accounting, checkpoint, report, delivery, Git containment and credential fixtures establish particular local boundaries only.
 They do not establish this complete PR workflow against a real repository/provider, remote read-only credential attenuation, expected-head atomicity, service operation or review quality.
-The xref:release-matrix.adoc[release matrix] retains the joined audit/repair/continuation/publication scenarios as incomplete until their actual evidence is supplied.

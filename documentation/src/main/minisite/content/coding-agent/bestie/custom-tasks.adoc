@@ -14,7 +14,6 @@ Neither tool calls a model, writes an index to the project, reads project `.yca`
 The Maven tool neither resolves dependencies nor falls back to the operator's home repository.
 Definitions and credentials remain on the controller; policy, agent and task tool ceilings still apply.
 
-WARNING: Product-wide production qualification remains blocked as described in xref:release-matrix.adoc[the release matrix].
 This guide describes the implemented workflow, not permission to activate a service, spend money or publish to a remote repository.
 
 == Create a task in the management UI
@@ -77,7 +76,7 @@ Use the existing workspace and execution policy, show me the definition, and ask
 
 After configuring a private home, scratch directory and permitted provider route, the single-turn entry is:
 
-[source,shell]
+[source,bash]
 ----
 java -Dyca.bestie.home=/absolute/private/bestie-home \
      -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \

@@ -133,7 +133,7 @@ The script does not create the inventory or infer ownership from a runtime name 
 
 After reviewing and installing the sample as `/opt/yca-slack/uninstall.sh`:
 
-[source,sh]
+[source,bash]
 ----
 # Plan only; does not inspect or mutate the host.
 sh /opt/yca-slack/uninstall.sh
@@ -153,7 +153,7 @@ Secret revocation, certificate retirement and later image/network disposal are s
 
 From the repository root:
 
-[source,sh]
+[source,bash]
 ----
 java documentation/src/test/java/io/yupiik/ia/agent/documentation/ValidateBotSamples.java
 sh -n coding-agent/extensions/bot-parent/slack-bot/src/main/docker/controller.sh.example

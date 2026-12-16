@@ -74,7 +74,7 @@ The xref:installation.adoc#_conservative_server_local_removal_sample[removal sam
 For a fresh installation only, first choose an unused admission GID in `ADMISSION_GID`, verify UID/GID 10001 are free, and use the host's account tools to create the locked identities.
 The following Linux provisioning commands assume those checks, no existing installation or ledger, and a root-controlled non-symlink path hierarchy:
 
-[source,sh]
+[source,bash]
 ----
 : "${ADMISSION_GID:?Set the reviewed unused trusted-controller GID}"
 sudo groupadd --gid 10001 yca-slack
@@ -97,7 +97,7 @@ For an existing shared admission root, verify its recorded ownership/schema inst
 
 Create review copies as the operator, from the repository root, with `REVIEW_DIR` set to a new private directory outside the checkout:
 
-[source,sh]
+[source,bash]
 ----
 : "${REVIEW_DIR:?Set a new private absolute review directory outside the checkout}"
 umask 077
@@ -113,7 +113,7 @@ install -m 0600 "$SAMPLE/docker/Dockerfile.agent-ca.example" "$REVIEW_DIR/Docker
 Replace placeholders and review these copies through the following steps before installing them.
 After provisioning TLS and completing configuration/credential/lifecycle review, install only reviewed inputs (with `services.p12` supplied privately in the review directory):
 
-[source,sh]
+[source,bash]
 ----
 sudo install -o root -g root -m 0755 "$REVIEW_DIR/docker-controller" /opt/yca-slack/bin/docker-controller
 sudo install -o root -g yca-slack -m 0440 "$REVIEW_DIR/controller.env" /etc/yca-slack/controller.env
@@ -193,7 +193,7 @@ Never bypass TLS checks or assume a mounted public certificate is automatically 
 Use a reviewed source revision, JDK 25, the repository's supported Maven toolchain and an approved build environment.
 Run focused reactor tests separately from image creation, from the repository root:
 
-[source,sh]
+[source,bash]
 ----
 mvn -pl coding-agent/extensions/bot-parent/slack-bot -am test
 ----
@@ -221,7 +221,7 @@ Generate new immutable base references after these identity and CA changes; a la
 Set the four `VETTED_*_BASE_WITH_DIGEST` variables privately to reviewed `registry/repository@sha256:<64 lowercase hex digits>` references, and set `TARGET_ARCH` to the qualified `amd64` or `arm64` architecture.
 Then build all four matching artifacts:
 
-[source,sh]
+[source,bash]
 ----
 mvn install -DskipTests
 mvn -pl coding-agent/extensions/bot-parent/slack-bot -Pimage-all -DskipTests package \
@@ -354,7 +354,7 @@ The current long-running wrapper requires credentials and does not provide that 
 
 After the operator authorizes the controlled acceptance run and all private inputs are installed, validate and start the unit without enabling it for boot:
 
-[source,sh]
+[source,bash]
 ----
 sudo systemd-analyze verify /etc/systemd/system/yca-slack-controller.service
 sudo systemctl daemon-reload
@@ -378,7 +378,7 @@ Record at least the following in private acceptance results:
 After all acceptance gates pass and the installed wrapper/unit match the reviewed lifecycle contract, the operator may reload systemd, enable `yca-slack-controller.service` for boot and explicitly start it under observation.
 If the accepted service is still running, enable boot startup without restarting it:
 
-[source,sh]
+[source,bash]
 ----
 sudo systemctl enable yca-slack-controller.service
 systemctl is-enabled yca-slack-controller.service

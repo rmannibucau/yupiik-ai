@@ -23,7 +23,7 @@ The same `serve`/`publish` commands work for manual startup on other platforms; 
 Use JDK 25, Maven, GraalVM 25+ and the target platform's native compiler prerequisites.
 From the repository root, build YCA and the separate companion:
 
-[source,shell]
+[source,bash]
 ----
 mvn -pl coding-agent/yca,coding-agent/extensions/notifications-service -am install
 mvn -pl coding-agent/yca -Pnative arthur:native-image
@@ -70,7 +70,7 @@ Signing/notarization and OS security prompts for downloaded binaries remain the 
 Both server and publishers must use the same strong random authentication token of 32..256 characters.
 Store it once in a private UTF-8 file, keeping the credential itself out of argv, JSON, logs and version control:
 
-[source,sh]
+[source,bash]
 ----
 umask 077
 mkdir -p "$HOME/.yupiik/coding-agent"
@@ -94,7 +94,7 @@ For a different port, pass the same `--notification-service-port` value to both 
 
 Create the user-unit directory, without `sudo`:
 
-[source,shell]
+[source,bash]
 ----
 mkdir -p "$HOME/.config/systemd/user"
 ----
@@ -133,7 +133,7 @@ This is a desktop-session service, not a system daemon, machine-wide Windows ser
 
 From a terminal inside your logged-in graphical desktop:
 
-[source,shell]
+[source,bash]
 ----
 systemctl --user daemon-reload
 systemctl --user enable --now yca-notifications.service
@@ -146,7 +146,7 @@ That message confirms backend initialization, not that desktop policy guarantees
 The user manager must have the graphical session's display and session D-Bus environment.
 Desktop login normally imports this environment; if it is missing, import the display variables from a graphical terminal, not from SSH:
 
-[source,shell]
+[source,bash]
 ----
 systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 systemctl --user restart yca-notifications.service
@@ -155,7 +155,7 @@ systemctl --user restart yca-notifications.service
 For a steady attention state instead of blinking, append `--notification-service-blink false` to `ExecStart`, then reload the units and restart the service.
 After each binary rebuild, use the same restart command whether or not the server is already running:
 
-[source,shell]
+[source,bash]
 ----
 systemctl --user restart yca-notifications.service
 ----
@@ -201,7 +201,7 @@ Remove `yca.notifications.command` to restore the built-in best-effort desktop p
 
 With the service running, publish a synthetic reminder from a terminal:
 
-[source,shell]
+[source,bash]
 ----
 YCA_NOTIFICATION_SESSION=tray-setup-test \
 YCA_NOTIFICATION_TITLE='Tray setup test' \
@@ -230,7 +230,7 @@ Acknowledgements use the event timestamp captured in YCA, so delayed delivery ca
 
 To check failure reporting, stop the service and repeat the publication:
 
-[source,shell]
+[source,bash]
 ----
 systemctl --user stop yca-notifications.service
 # Repeat the publish command above: it must fail, not launch another tray.
@@ -297,7 +297,7 @@ Windows and macOS runtime and native-image builds remain unverified and require 
 
 To run without a native-image build, package the extension with JDK 25 and Maven:
 
-[source,shell]
+[source,bash]
 ----
 mvn -pl coding-agent/extensions/notifications-service -am package
 java --enable-native-access=ALL-UNNAMED \

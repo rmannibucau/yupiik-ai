@@ -64,5 +64,5 @@ Those fields cannot be inferred safely from file age or duplicated journal refer
 The existing seven-day routine-history ceiling and explicit exemptions remain visible, but no complete category-by-category retention inventory is claimed here.
 
 The TUI's consequential definition/settings inputs still use explicit JSON plus revisioned confirmation rather than the full trigger-specific structured editor required by the final specification.
-The focused tests do not qualify every management operation through both real frontends, complete worker/child/learner reconnection and cancellation/purge/recovery journeys, native artifacts, independent billing routes or the complete release matrix.
+The focused tests do not qualify every management operation through both real frontends, complete worker/child/learner reconnection and cancellation/purge/recovery journeys, native artifacts or independent billing routes.
 These are unresolved required behavior/qualification, not successful skips or permission to reduce release scope.

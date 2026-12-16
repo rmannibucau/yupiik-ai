@@ -31,7 +31,7 @@ The supported Maven range is 3.9.9 or newer in the Maven 3 series.
 Every POM uses model `4.0.0`, ordinary reactor modules and explicit parent coordinates/relative paths.
 Maven 4 is neither required nor supported by the build.
 
-[source,shell]
+[source,bash]
 ----
 mvn -B -ntp -T2 clean verify
 
@@ -81,14 +81,14 @@ The Tomcat example is an explicit opt-in and configures long-lived SSE with a ty
 The JVM distribution is `coding-agent/yca/target/yca-bin-1.0.0-SNAPSHOT-fatjar.jar`.
 For example, generate shell completion without making a provider call:
 
-[source,shell]
+[source,bash]
 ----
 java -jar coding-agent/yca/target/yca-bin-1.0.0-SNAPSHOT-fatjar.jar completion bash
 ----
 
 After installing the reactor, select GraalVM 25 as `JAVA_HOME` and build the native distribution:
 
-[source,shell]
+[source,bash]
 ----
 mvn -B -ntp -pl :yca-bin -Pnative \
   -Darthur.nativeImage="$JAVA_HOME/bin/native-image" arthur:native-image

@@ -53,7 +53,7 @@ At runtime, `MavenRepositoryKnowledgeService` keeps sidecars in a size-bounded l
 
 Use `code-graph-index` to index local jars without a Maven repository or project:
 
-[source,sh]
+[source,bash]
 ----
 yca code-graph-index \
   --code-graph-index-jars /path/to/lib.jar \

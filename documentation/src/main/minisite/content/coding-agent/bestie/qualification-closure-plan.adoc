@@ -3,18 +3,11 @@
 == Status and execution boundaries
 
 This is the 2026-11-30 closure plan, not evidence that the following gates have passed.
-See xref:production-closure-20261201.adoc[the 2026-12-01 production closure review] for the current ordered implementation/acceptance gates and newly executed frontend evidence.
-The xref:release-matrix.adoc[release matrix] remains the release authority and still says BLOCKED.
 Keep the existing controller, YCA worker, sandbox, journal, provider transport and frontend architecture.
 Do not introduce an outer worker sandbox, a second scheduler, a new agent loop or a test-only publication command to make a qualification pass.
 Heavy validation uses CPUs `0-13`, the existing eight-class / maximum-sixteen JUnit concurrency, unchanged production deadlines and the currently authorized finite harness waits.
 Do not run heavy lanes concurrently.
 
-The immediate authorized action is a fresh isolated offline full-root `verify` after the worker free-provider policy change.
-Two launch preflights on 2026-11-30 refused overlapping Maven work, so no new root build or test result was produced by this closure-planning step.
-The second launch-time blocker was a separate `/tmp/bestie-perf-isolated-20261130` packaging run; it was not terminated or treated as this plan's verification.
-See `/tmp/bestie-free-worker-root-blocked-PwmjDkqi/RESULTS.md` and `/tmp/bestie-policy-root-hestchyz/RESULTS.md` for those preflight records.
-Reserve an exclusive heavy-build lane before launching the outstanding root verification; neither preflight substitutes for that run.
 Planning below does not activate services, authorize additional provider requests, import real conversations or authorize remote Git writes.
 Provider and service execution require the specifically reviewed synthetic fixtures and explicit operational authorization before activation.
 No commits, resets or cleanup of unrelated work are part of this plan.
@@ -528,4 +521,4 @@ Standalone native PNG/JPEG success remains useful precursor evidence, not a repl
 
 Each result records source manifest, generated-binding identity, exact commands, platform, artifact/sidecar hashes, request/effect counts, expected versus observed outcomes, cleanup and remaining holds.
 A passing root suite is required but does not grant service/provider/Git activation or prove those operational journeys.
-A failed or pending scenario remains visible in the release matrix; a component pass, safety refusal or planning document never silently completes it.
+A component pass, safety refusal or planning document does not complete a failed or pending scenario.
