@@ -24,6 +24,8 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.AgentLoop;
+import io.yupiik.ia.agent.core.agent.SystemPromptBuilder.PromptCheck;
+import io.yupiik.ia.agent.core.agent.SystemPromptBuilder.PromptSection;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.llm.Message;
@@ -248,7 +250,7 @@ class SessionCommandsTest {
     void contextCompletionOffersModesAndPaths() {
         final var completion = contextCompletion();
         assertEquals(
-                List.of("compact", "llm-payload", "next-request", "prune", "transcript"),
+                List.of("check", "compact", "llm-payload", "next-request", "prune", "transcript"),
                 completion.complete("", "", new ArgCompletion.Env() {}).items());
         assertEquals(
                 "mode", completion.complete("", "", new ArgCompletion.Env() {}).label());
@@ -265,6 +267,12 @@ class SessionCommandsTest {
         assertEquals(
                 List.of("out.txt"),
                 completion.complete("llm-payload ", "ou", pathsEnv()).items());
+        assertEquals(
+                List.of("dropped"),
+                completion.complete("check ", "dr", pathsEnv()).items());
+        assertEquals(
+                List.of("out.txt"),
+                completion.complete("check dropped ", "ou", pathsEnv()).items());
     }
 
     @Test
@@ -322,11 +330,40 @@ class SessionCommandsTest {
     @Test
     void contextOperationsRejectAPath() {
         assertEquals(
-                "/context transcript|llm-payload|next-request|compact|prune [path]",
+                "/context [transcript|llm-payload|next-request [path] | compact|prune | check [dropped [path]]]",
                 ((ShellOutcome.Status) context("compact out.txt", contextEnv(null))).message());
         assertEquals(
-                "/context transcript|llm-payload|next-request|compact|prune [path]",
+                "/context [transcript|llm-payload|next-request [path] | compact|prune | check [dropped [path]]]",
                 ((ShellOutcome.Status) context("prune out.txt", contextEnv(null))).message());
+    }
+
+    @Test
+    void contextCheckReportsCountsAndExportsOnlyTheDroppedText(@TempDir final Path dir) throws IOException {
+        final var omitted = "\n  omitted ``` text\r\nlast line  ";
+        final var env = contextEnv(null, omitted);
+        final var summary = ((ShellOutcome.Transcript) context("check", env)).markdown();
+        assertTrue(summary.contains("System prompt: 100 chars rendered; effective cap 100 chars (default). "
+                + "Workspace context: 5 chars kept, " + omitted.length() + " chars dropped."));
+        assertTrue(summary.contains("Built-in instructions: 95 chars kept (95.0%)"));
+        assertTrue(summary.contains("AGENTS.md: 5 chars kept (5.0%), " + omitted.length() + " dropped"));
+        assertFalse(summary.contains(omitted));
+        assertEquals(
+                "/context check [dropped [path]]", ((ShellOutcome.Status) context("check out.txt", env)).message());
+        final var display = (ShellOutcome.Transcript) context("check dropped", env);
+        assertEquals("````text\n" + omitted + "\n````", display.markdown());
+
+        final var target = dir.resolve("sub").resolve("omitted text.txt");
+        final var written = (ShellOutcome.Status) context("CHECK DROPPED " + target, env);
+        assertEquals("context written to " + target, written.message());
+        assertEquals(omitted, Files.readString(target));
+
+        final var uncut = contextEnv(null, "");
+        assertEquals(
+                "No system prompt text was dropped.",
+                ((ShellOutcome.Status) context("check dropped", uncut)).message());
+        final var empty = dir.resolve("empty.txt");
+        context("check dropped " + empty, uncut);
+        assertEquals("", Files.readString(empty));
     }
 
     /** The captured payload the {@code llm-payload} tests start from. */
@@ -376,6 +413,10 @@ class SessionCommandsTest {
     }
 
     private ShellEnv contextEnv(final AgentLoop.LlmPayload payload) {
+        return contextEnv(payload, "");
+    }
+
+    private ShellEnv contextEnv(final AgentLoop.LlmPayload payload, final String omitted) {
         final var env = env();
         env.session().sessionId("s1");
         env.session()
@@ -383,6 +424,23 @@ class SessionCommandsTest {
                         new AgentLoop(testWorkdir, new DisabledSandbox(testWorkdir)) {
                             {
                                 lastLlmPayload = payload;
+                            }
+
+                            @Override
+                            public PromptCheck checkSystemPrompt(
+                                    final String sessionId, final boolean includeDroppedText) {
+                                assertEquals("s1", sessionId);
+                                return new PromptCheck(
+                                        100,
+                                        100,
+                                        "default",
+                                        "Workspace context",
+                                        5,
+                                        omitted.length(),
+                                        includeDroppedText ? omitted : "",
+                                        List.of(
+                                                new PromptSection("Built-in instructions", 95, 0),
+                                                new PromptSection("AGENTS.md", 5, omitted.length())));
                             }
                         },
                         new PermissionService(configuration, testWorkdir),

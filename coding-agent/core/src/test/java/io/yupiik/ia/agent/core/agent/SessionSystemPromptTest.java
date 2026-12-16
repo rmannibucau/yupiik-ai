@@ -244,6 +244,14 @@ class SessionSystemPromptTest {
                         full.substring(0, defaultsSize) + WORKSPACE_ELISION + full.substring(contextStart),
                         rendered,
                         "at the exact boundary only workspace text may be dropped, including its last character");
+                final var check = exact.check("fix the code", true);
+                assertEquals(required, check.cap());
+                assertEquals("yca.llm.systemPromptMaxChars", check.capSource());
+                assertEquals(rendered.length(), check.promptChars());
+                assertEquals(0, check.keptChars());
+                assertEquals(contextStart - defaultsSize, check.droppedChars());
+                assertEquals(full.substring(defaultsSize, contextStart), check.droppedText());
+                assertEquals("", exact.check("fix the code", false).droppedText());
                 final var tooSmall = promptConfiguration(configuration, required - 1, hints);
                 final var rejected = builder(tooSmall, permissions);
                 assertThrows(
@@ -252,6 +260,52 @@ class SessionSystemPromptTest {
                 // Failed validation leaves even a root-only setup retryable.
                 rejected.configureSessionContext(List.of(), null);
             }
+        }
+
+        @Test
+        void checkReportsTheExactLegacyCutAndKeepsBothHalvesValidUnicode() throws Exception {
+            Files.writeString(home.resolve("AGENTS.md"), "prefix\uD83C\uDF31" + "x".repeat(200));
+            final var hints = configuration.permissions().bash().readOnlyPromptHints();
+            final var fullBuilder = builder(promptConfiguration(configuration, 64000, hints), null);
+            final var full = fullBuilder.build();
+            final var uncut = fullBuilder.check("", true);
+            assertEquals(full.length(), uncut.promptChars());
+            assertEquals(0, uncut.droppedChars());
+            assertEquals("", uncut.droppedText());
+            assertEquals(
+                    full.length(),
+                    uncut.sections().stream()
+                            .mapToInt(SystemPromptBuilder.PromptSection::keptChars)
+                            .sum());
+
+            final var boundary = full.indexOf("\uD83C\uDF31") + 1;
+            assertTrue(boundary > 0);
+            final var cap = full.length() - boundary;
+            final var tight = builder(promptConfiguration(configuration, cap, hints), null);
+            final var check = tight.check("", true);
+            final var rendered = tight.build();
+            assertEquals("System prompt body", check.scope());
+            assertEquals(cap - 1, check.keptChars());
+            assertEquals(boundary + 1, check.droppedChars());
+            assertEquals(
+                    rendered.length(),
+                    check.sections().stream()
+                            .mapToInt(SystemPromptBuilder.PromptSection::keptChars)
+                            .sum());
+            assertEquals(
+                    check.droppedChars(),
+                    check.sections().stream()
+                            .mapToInt(SystemPromptBuilder.PromptSection::droppedChars)
+                            .sum());
+            final var agents = check.sections().stream()
+                    .filter(it -> "AGENTS.md".equals(it.name()))
+                    .findFirst()
+                    .orElseThrow();
+            assertTrue(agents.keptChars() > 0);
+            assertTrue(agents.droppedChars() > 0);
+            assertEquals(full.substring(0, boundary + 1), check.droppedText());
+            assertEquals(full.substring(boundary + 1), rendered.substring(rendered.indexOf('\n') + 1));
+            assertEquals(rendered.length(), check.promptChars());
         }
 
         @Test

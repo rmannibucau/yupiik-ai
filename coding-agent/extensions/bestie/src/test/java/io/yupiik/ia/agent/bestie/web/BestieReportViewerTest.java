@@ -550,7 +550,8 @@ class BestieReportViewerTest {
     private HttpResponse<String> browser(
             final HttpClient client, final URI uri, final String authorization, final String origin, final String site)
             throws Exception {
-        final var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5));
+        // Account-backed requests can revalidate the PKCS#12 vault under parallel test load.
+        final var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(15));
         if (authorization != null) {
             request.header("Authorization", authorization);
         }

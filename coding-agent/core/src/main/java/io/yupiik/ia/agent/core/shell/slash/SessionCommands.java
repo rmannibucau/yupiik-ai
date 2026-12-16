@@ -57,17 +57,16 @@ public class SessionCommands implements SlashCommandSet {
     private static final int RESUME_SUMMARY_WIDTH = 80;
 
     private static final String TRANSCRIPT = "transcript";
+    private static final String CHECK = "check";
+    private static final String DROPPED = "dropped";
 
-    /**
-     * What {@code /context} can dump. The first three are read-only views, the last two are the
-     * context operations; every one of them accepts an optional trailing file path.
-     */
     private static final List<String> CONTEXT_MODES =
-            List.of(TRANSCRIPT, "llm-payload", "next-request", "compact", "prune");
+            List.of(TRANSCRIPT, "llm-payload", "next-request", "compact", "prune", CHECK);
 
-    private static final String CONTEXT_MODES_USAGE = "[" + String.join("|", CONTEXT_MODES) + "] [path]";
+    private static final String CONTEXT_MODES_USAGE =
+            "[transcript|llm-payload|next-request [path] | compact|prune | check [dropped [path]]]";
 
-    private static final String CONTEXT_MODES_HINT = String.join("|", CONTEXT_MODES) + " [path]";
+    private static final String CHECK_USAGE = "/context check [dropped [path]]";
 
     private static final String LAST_REQUEST_NOTE = """
             This is the exact last request sent to the provider, captured right before the call: the \
@@ -126,6 +125,12 @@ public class SessionCommands implements SlashCommandSet {
      * {@code /context out.txt} still completes to files.
      */
     private static final ArgCompletion CONTEXT_COMPLETION = (arg, token, env) -> {
+        if (CHECK.equalsIgnoreCase(arg == null ? "" : arg.strip())) {
+            return ArgCompletion.fuzzyResult("option", List.of(DROPPED), token);
+        }
+        if (CHECK.equals(parseContext(arg).mode()) && !DROPPED.equalsIgnoreCase(ArgCompletion.previousToken(arg))) {
+            return ArgCompletion.NONE.complete(arg, token, env);
+        }
         if (!ArgCompletion.previousToken(arg).isEmpty()) {
             return ArgCompletion.PATH.complete(arg, token, env);
         }
@@ -167,7 +172,7 @@ public class SessionCommands implements SlashCommandSet {
                         new SlashCommandSpec(
                                 "/context",
                                 CONTEXT_MODES_USAGE,
-                                "dump the transcript or the real LLM payload to stdout or a file",
+                                "inspect context, check system prompt truncation, or compact/prune",
                                 SlashGroup.SESSION),
                         CONTEXT_COMPLETION,
                         SlashAction.sync(this::context)),
@@ -240,11 +245,14 @@ public class SessionCommands implements SlashCommandSet {
         final var mode = request.mode();
         final var path = request.path();
 
+        if (CHECK.equals(mode)) {
+            return checkContext(path, env);
+        }
         // context operations: /context compact|prune triggers the user-level context operation,
         // deferred when a turn is running
         if ("compact".equals(mode) || "prune".equals(mode)) {
             if (!path.isBlank()) {
-                return ShellOutcome.status("/context " + CONTEXT_MODES_HINT);
+                return ShellOutcome.status("/context " + CONTEXT_MODES_USAGE);
             }
             if (env.session().busy()) {
                 final var queued = env.session().runtime().loop().requestUserContextOperation(mode, null, 0, false);
@@ -282,6 +290,58 @@ public class SessionCommands implements SlashCommandSet {
                     env.session().sessionId(), env.session().runtime()));
         }
         return emit(markdown, path, env.session().runtime().workdir());
+    }
+
+    private ShellOutcome checkContext(final String arg, final ShellEnv env) {
+        final var parts = arg.split("\\s+", 2);
+        final var dropped = DROPPED.equalsIgnoreCase(parts[0]);
+        if (!arg.isEmpty() && !dropped) {
+            return ShellOutcome.status(CHECK_USAGE);
+        }
+        final var path = parts.length == 2 ? parts[1] : "";
+        final var runtime = env.session().runtime();
+        final var check = runtime.loop().checkSystemPrompt(env.session().sessionId(), dropped);
+        if (!dropped) {
+            final var summary = new StringBuilder()
+                    .append("System prompt: ")
+                    .append(check.promptChars())
+                    .append(" chars rendered; effective cap ")
+                    .append(check.cap())
+                    .append(" chars (")
+                    .append(check.capSource())
+                    .append("). ")
+                    .append(check.scope())
+                    .append(": ")
+                    .append(check.keptChars())
+                    .append(" chars kept, ")
+                    .append(check.droppedChars())
+                    .append(" chars dropped.\n\n");
+            for (final var section : check.sections()) {
+                final var share = check.promptChars() == 0 ? 0 : 100.0 * section.keptChars() / check.promptChars();
+                summary.append("- ")
+                        .append(section.name())
+                        .append(": ")
+                        .append(section.keptChars())
+                        .append(" chars kept (")
+                        .append(String.format(Locale.ROOT, "%.1f%%", share))
+                        .append(')');
+                if (section.droppedChars() > 0) {
+                    summary.append(", ").append(section.droppedChars()).append(" dropped");
+                }
+                summary.append('\n');
+            }
+            if (check.droppedChars() > 0) {
+                summary.append("\nUse `/context check dropped` to see the omitted text.");
+            }
+            return ShellOutcome.transcript(summary.toString());
+        }
+        if (!path.isEmpty()) {
+            return emit(check.droppedText(), path, runtime.workdir());
+        }
+        if (check.droppedChars() == 0) {
+            return ShellOutcome.status("No system prompt text was dropped.");
+        }
+        return ShellOutcome.transcript(fence(check.droppedText(), "text"));
     }
 
     /**
