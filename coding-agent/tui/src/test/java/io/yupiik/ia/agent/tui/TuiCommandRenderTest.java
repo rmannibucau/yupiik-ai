@@ -5528,13 +5528,15 @@ class TuiCommandRenderTest {
             awaitText("yca coding agent");
             awaitText("fix header padding");
 
-            // collapsed still renders the list in the narrow column
+            // Collapsing clips the row to the narrow column; wait for the full text to disappear,
+            // then check that the visible prefix remains in the list.
             tuiRef.get().dispatch(KeyEvent.ofChar('p', KeyModifiers.CTRL));
-            awaitText("fix header padding");
+            awaitTextGone("fix header padding");
+            awaitText("[> ] fix");
 
             // collapsed -> hidden drops the list
             tuiRef.get().dispatch(KeyEvent.ofChar('p', KeyModifiers.CTRL));
-            awaitTextGone("fix header padding");
+            awaitTextGone("[> ] fix");
 
             // hidden -> expanded brings it back
             tuiRef.get().dispatch(KeyEvent.ofChar('p', KeyModifiers.CTRL));

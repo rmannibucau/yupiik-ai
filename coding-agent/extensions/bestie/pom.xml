@@ -79,9 +79,6 @@
       <resource>
         <directory>src/main/resources</directory>
       </resource>
-      <resource>
-        <directory>${project.build.directory}/bestie-ui</directory>
-      </resource>
     </resources>
     <plugins>
       <plugin>
@@ -103,7 +100,8 @@
             <goals>
               <goal>npm</goal>
             </goals>
-            <phase>generate-resources</phase>
+            <!-- The bundle consumes Fusion metadata emitted by javac. -->
+            <phase>process-classes</phase>
             <configuration>
               <arguments>run build</arguments>
             </configuration>
@@ -116,6 +114,27 @@
             <phase>test</phase>
             <configuration>
               <arguments>test</arguments>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-resources-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>copy-bestie-ui</id>
+            <goals>
+              <goal>copy-resources</goal>
+            </goals>
+            <phase>process-classes</phase>
+            <configuration>
+              <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+              <resources>
+                <resource>
+                  <directory>${project.build.directory}/bestie-ui</directory>
+                </resource>
+              </resources>
             </configuration>
           </execution>
         </executions>

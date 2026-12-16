@@ -30,7 +30,11 @@ jobs:
           checkout-ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Build
-        run: mvn ${MAVEN_ARGS} clean verify
+        run: >-
+          mvn ${MAVEN_ARGS} --settings "$GITHUB_WORKSPACE/.github/maven/settings.xml"
+          -Daether.remoteRepositoryFilter.groupId=true
+          "-Daether.remoteRepositoryFilter.groupId.basedir=$GITHUB_WORKSPACE/.github/maven/filters"
+          clean verify
 
       - name: Upload Java test reports
         if: always()

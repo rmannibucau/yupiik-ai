@@ -24,11 +24,19 @@ jobs:
           checkout-fetch-depth: '0'
 
       - name: Verify and install the standalone reactor
-        run: mvn -B -ntp -Dmaven.build.cache.enabled=false -T2 clean install
+        run: >-
+          mvn -B -ntp -Dmaven.build.cache.enabled=false -T2
+          --settings "$GITHUB_WORKSPACE/.github/maven/settings.xml"
+          -Daether.remoteRepositoryFilter.groupId=true
+          "-Daether.remoteRepositoryFilter.groupId.basedir=$GITHUB_WORKSPACE/.github/maven/filters"
+          clean install
 
       - name: Build the native coding agent
         run: >-
           mvn -B -ntp -Dmaven.build.cache.enabled=false -pl :yca-bin -Pnative
+          --settings "$GITHUB_WORKSPACE/.github/maven/settings.xml"
+          -Daether.remoteRepositoryFilter.groupId=true
+          "-Daether.remoteRepositoryFilter.groupId.basedir=$GITHUB_WORKSPACE/.github/maven/filters"
           -Darthur.nativeImage="$JAVA_HOME/bin/native-image"
           arthur:native-image
 

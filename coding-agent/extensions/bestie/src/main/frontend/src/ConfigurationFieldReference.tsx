@@ -1,36 +1,8 @@
 import { useState } from 'react';
-import definitions from '../../../../../../../documentation/src/main/minisite/assets/jsonschema/bestie-configuration.jsonschema.json';
+import type { ConfigurationField } from '../configuration-fields';
 
-type Schema = {
-  type?: string | string[];
-  $ref?: string;
-  description?: string;
-  default?: unknown;
-  properties?: Record<string, Schema>;
-  items?: Schema;
-  additionalProperties?: boolean | Schema;
-};
-
-const schema: Schema & { $defs: Record<string, Schema> } = definitions;
-const fields = new Map<string, { description?: string; default?: unknown }>();
-
-function index(node: Schema, path: string, ancestors: ReadonlySet<string>) {
-  const ref = node.$ref?.startsWith('#/$defs/') ? node.$ref.slice('#/$defs/'.length) : undefined;
-  const target = ref && Object.hasOwn(schema.$defs, ref) ? schema.$defs[ref] : undefined;
-  if (path) {
-    fields.set(path, { description: node.description ?? target?.description, default: node.default ?? target?.default });
-  }
-  if (ref && ancestors.has(ref)) { return; }
-  const seen = ref ? new Set([...ancestors, ref]) : ancestors;
-  const shape = { ...target, ...node };
-  for (const [name, child] of Object.entries(shape.properties ?? {})) {
-    index(child, path ? `${path}.${name}` : name, seen);
-  }
-  if (shape.items) { index(shape.items, `${path}[]`, seen); }
-  if (typeof shape.additionalProperties === 'object') { index(shape.additionalProperties, `${path}.*`, seen); }
-}
-
-index(schema, '', new Set());
+declare const BESTIE_CONFIGURATION_FIELDS: Record<string, ConfigurationField>;
+const fields = new Map(Object.entries(BESTIE_CONFIGURATION_FIELDS));
 export const configurationField = (path: string) => fields.get(path);
 
 export function ConfigurationFieldReference() {
