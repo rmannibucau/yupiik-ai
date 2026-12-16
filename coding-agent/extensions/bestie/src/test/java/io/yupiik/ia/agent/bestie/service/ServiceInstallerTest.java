@@ -11,11 +11,50 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class ServiceInstallerTest {
+    @Test
+    void directoryBaseIsPassedToBothLaunchersWithoutFollowingSymlinks(@TempDir final Path directory) throws Exception {
+        final var home = Files.createDirectory(directory.resolve("home"));
+        final var overlay = Files.writeString(home.resolve("configuration.json"), "{}");
+        final var base = Files.createDirectory(directory.resolve("base %"));
+        Files.setPosixFilePermissions(base, PosixFilePermissions.fromString("rwx------"));
+        final var fragment = Files.writeString(base.resolve("10_config.sorted.yca.json"), "{}");
+        Files.setPosixFilePermissions(fragment, PosixFilePermissions.fromString("rw-------"));
+        Files.createSymbolicLink(base.resolve("20_link.sorted.yca.json"), overlay);
+        final var linkedBase = Files.createSymbolicLink(directory.resolve("linked-base"), base);
+        final var launcher = Files.writeString(directory.resolve("launcher"), "fixture; never executed");
+        assertTrue(launcher.toFile().setExecutable(true, true));
+        final var jar = Files.writeString(directory.resolve("bestie.jar"), "fixture; never executed");
+        final var installer = new ServiceInstaller();
+        final var escaped = base.toString().replace("%", "%%");
+        final var nativeUnit = installer
+                .generate(new ServiceInstaller.Request(home, base, launcher, null, null, null, null))
+                .files()
+                .get("bestie.service");
+        assertTrue(nativeUnit.contains("\"YCA_CONFIGURATION_JSON=" + escaped + "\""));
+        final var javaUnit = installer
+                .generate(new ServiceInstaller.Request(home, base, null, launcher, jar, null, null))
+                .files()
+                .get("bestie.service");
+        assertTrue(javaUnit.contains("\"-Dyca.configuration.json=" + escaped + "\""));
+        assertThrows(
+                JournalException.class,
+                () -> installer.generate(
+                        new ServiceInstaller.Request(home, linkedBase, launcher, null, null, null, null)));
+        assertThrows(
+                JournalException.class,
+                () -> installer.generate(new ServiceInstaller.Request(home, home, launcher, null, null, null, null)));
+        Files.setPosixFilePermissions(fragment, PosixFilePermissions.fromString("rw-rw-r--"));
+        assertThrows(
+                JournalException.class,
+                () -> installer.generate(new ServiceInstaller.Request(home, base, launcher, null, null, null, null)));
+    }
+
     @Test
     void jvmServiceUsesTheSameStartupRetryBoundaryAsItsWorkers(@TempDir final Path directory) throws Exception {
         final var home = Files.createDirectory(directory.resolve("home"));

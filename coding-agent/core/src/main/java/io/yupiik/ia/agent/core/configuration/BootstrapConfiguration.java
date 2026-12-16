@@ -9,7 +9,8 @@ public record BootstrapConfiguration(
         @Property(
                 value = "configuration.json",
                 documentation =
-                        "Path to the user-level JSON configuration file. Unset looks for `configuration.json` under `yca.storage.home` "
+                        "Path to the user-level JSON configuration file or a directory with `configuration.json` and/or `*.sorted.yca.json` fragments. "
+                                + "Unset looks for `configuration.json` under `yca.storage.home` "
                                 + "(default `~/.yupiik/coding-agent`). Set only through trusted CLI, environment, or system configuration.")
         String configurationFile,
 

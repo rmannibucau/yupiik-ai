@@ -32,6 +32,8 @@ java -Dyca.bestie.home=/absolute/private/bestie-home \
 ----
 
 The ordinary inherited configuration remains an input, so inspect the reported origins as well as the redacted effective settings.
+Set `--configuration-json` (or `YCA_CONFIGURATION_JSON`) to either a single base JSON file or a directory following the xref:../configuration.adoc#global-configuration-directory[YCA fragment ordering and merge rules].
+Bestie merges the directory into one read-only base before applying its separate owner overlay; configuration edits continue to target the overlay.
 A model-free configuration read does not prove that the configured endpoint, authentication, tokenizer, billing, sandbox route or native worker will work.
 
 Run `bestie config validate` after configuring a provider and saving tasks, with the same Bestie home, base configuration and overrides used to start Bestie.

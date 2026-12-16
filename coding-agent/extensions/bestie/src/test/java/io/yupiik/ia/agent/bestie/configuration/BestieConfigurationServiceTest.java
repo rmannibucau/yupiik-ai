@@ -133,6 +133,65 @@ class BestieConfigurationServiceTest {
     }
 
     @Test
+    void directoryBaseRetainsFragmentOriginsAndOnlyOverlayCanBeSaved() throws Exception {
+        // Even the special location normally reserved for a Bestie-owned file is read-only as a directory.
+        final var profile = ownedProfile();
+        Files.createDirectory(profile.home());
+        final var base = Files.createDirectory(profile.baseConfiguration());
+        final var first = Files.writeString(base.resolve("configuration.json"), """
+                {"yca":{"provider":{"model":"base","apiKey":"private-value"},
+                "bestie":{"execution":{"tempRoot":"scratch"}}},"x-disabled-providers":[]}
+                """);
+        final var last = Files.writeString(base.resolve("10_model.sorted.yca.json"), """
+                {"provider":{"model":"last"}}
+                """);
+        final var service = support.service(profile);
+        final var resolved = service.resolve();
+        assertEquals(last.toString(), resolved.snapshot().origins().get("provider.model"));
+        assertEquals(first.toString(), resolved.snapshot().origins().get("bestie.execution.tempRoot"));
+        assertEquals(base.resolve("scratch"), service.resolvePath(resolved, "bestie.execution.tempRoot", "scratch"));
+        assertEquals(
+                Map.of("model", "last", "apiKey", "private-value"),
+                resolved.effective().get("provider"));
+        assertFalse(resolved.effective().containsKey("x-disabled-providers"));
+
+        final var draft = service.configurationDraft();
+        final var revision = draft.get("revision").toString();
+        final var editorBase = object(draft.get("base"));
+        assertEquals(false, draft.get("baseEditable"));
+        assertFalse(support.mapper().toString(editorBase).contains("private-value"));
+        final var overlay = Map.<String, Object>of(
+                "provider", Map.of("model", "overlay"), "bestie", Map.of("execution", Map.of("tempRoot", "override")));
+        assertThrows(IllegalArgumentException.class, () -> service.saveConfiguration(revision, Map.of(), overlay));
+        service.saveConfiguration(revision, editorBase, overlay);
+        assertEquals(overlay, service.resolve().overlay());
+        assertEquals(
+                profile.home().resolve("override"),
+                service.resolvePath(service.resolve(), "bestie.execution.tempRoot", "override"));
+        assertTrue(Files.readString(first).contains("private-value"));
+        assertFalse(Files.readString(last).contains("overlay"));
+
+        final var saved = service.resolve().snapshot();
+        Files.move(last, base.resolve("20_model.sorted.yca.json"));
+        assertThrows(IllegalStateException.class, () -> service.importOverlay(saved.revision(), "{}"));
+    }
+
+    @Test
+    void invalidDirectoryFragmentIsDiagnosedEvenWhenItsValueWouldBeOverridden() throws Exception {
+        final var base = Files.createDirectory(directory.resolve("base"));
+        final var home = directory.resolve("bestie");
+        final var profile = new BestieProductProfile(directory, base, home, home.resolve("configuration.json"));
+        final var invalid = Files.writeString(base.resolve("configuration.json"), """
+                {"mode":"PLAN","mode":"BUILD"}
+                """);
+        Files.writeString(base.resolve("10_mode.sorted.yca.json"), "{\"mode\":\"PLAN\"}");
+        final var service = support.service(profile);
+        final var failure = assertThrows(IllegalArgumentException.class, service::resolve);
+        assertTrue(failure.getMessage().contains(invalid.toString()));
+        assertFalse(Files.exists(home));
+    }
+
+    @Test
     void onlyOneCooperatingWriterCanSaveTheSameRevision() throws Exception {
         final var service = service();
         final var revision = service.resolve().snapshot().revision();
@@ -749,10 +808,11 @@ class BestieConfigurationServiceTest {
                                 BestieConfigurationService.hash(overlay))
                         + '\n');
         Files.writeString(profile.overlay(), "{}");
-        assertThrows(IllegalStateException.class, () -> BestieConfigurationService.readDocuments(profile));
+        final var parser = new BestieConfigurationDocument(support.mapper());
+        assertThrows(IllegalStateException.class, () -> BestieConfigurationService.readDocuments(profile, parser));
         assertEquals("{}", Files.readString(profile.overlay()));
         Files.delete(profile.overlay());
-        final var recovered = BestieConfigurationService.readDocuments(profile);
+        final var recovered = BestieConfigurationService.readDocuments(profile, parser);
         assertEquals(next, recovered.base());
         assertEquals(overlay, recovered.overlay());
         assertFalse(Files.exists(intent));

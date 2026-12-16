@@ -10,10 +10,13 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieInvocationPolicy;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
+import io.yupiik.ia.agent.core.configuration.ConfigurationDirectory;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,13 +39,17 @@ public final class ServiceInstaller {
         }
         final var home = absolute(request.bestieHome());
         final var base = absolute(request.baseConfiguration());
+        final var baseDirectory = Files.isDirectory(base, LinkOption.NOFOLLOW_LINKS);
         if (!Files.isDirectory(home, LinkOption.NOFOLLOW_LINKS)
-                || !Files.isRegularFile(base, LinkOption.NOFOLLOW_LINKS)) {
+                || (!baseDirectory && !Files.isRegularFile(base, LinkOption.NOFOLLOW_LINKS))) {
             throw new JournalException(
                     "not-ready", "Bestie home and inherited configuration must exist before service generation");
         }
         if (!Files.isRegularFile(home.resolve("configuration.json"), LinkOption.NOFOLLOW_LINKS)) {
             throw new JournalException("not-ready", "Bestie overlay must exist before service generation");
+        }
+        if (baseDirectory) {
+            checkBaseDirectory(home, base);
         }
         final var argv = new ArrayList<String>();
         if (request.nativeExecutable() != null) {
@@ -111,6 +118,35 @@ public final class ServiceInstaller {
                         "Validate generated units with systemd-analyze verify before explicit installation.",
                         "Unit hardening is defense in depth, not a qualified task sandbox.",
                         "A running user manager/login session is required; logout persistence is owner-managed."));
+    }
+
+    private void checkBaseDirectory(final Path home, final Path base) {
+        if (base.equals(home)) {
+            throw new JournalException("invalid-definition", "Bestie overlay cannot be a base configuration fragment");
+        }
+        try {
+            checkBasePermissions(base);
+            // Use the same selection as runtime. No symlink targets or nested files become service input.
+            for (final var fragment : ConfigurationDirectory.files(base)) {
+                if (!Files.isRegularFile(absolute(fragment), LinkOption.NOFOLLOW_LINKS)
+                        || !Files.isReadable(fragment)) {
+                    throw new JournalException("not-ready", "Inherited configuration fragments must be readable files");
+                }
+                checkBasePermissions(fragment);
+            }
+        } catch (final IOException | UncheckedIOException | UnsupportedOperationException failure) {
+            throw new JournalException("not-ready", "Cannot verify inherited configuration directory or fragments");
+        }
+    }
+
+    private void checkBasePermissions(final Path path) throws IOException {
+        final var permissions = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS);
+        if (permissions.contains(PosixFilePermission.GROUP_WRITE)
+                || permissions.contains(PosixFilePermission.OTHERS_WRITE)) {
+            throw new JournalException(
+                    "invalid-definition",
+                    "Inherited configuration directory and fragments must not be group- or world-writable");
+        }
     }
 
     private String command(final List<String> prefix, final String command) {

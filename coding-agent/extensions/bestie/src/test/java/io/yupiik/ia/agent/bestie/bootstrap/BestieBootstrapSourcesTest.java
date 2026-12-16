@@ -16,6 +16,7 @@ import io.yupiik.fusion.framework.api.container.configuration.ConfigurationRegis
 import io.yupiik.fusion.framework.api.container.listener.FunctionalListener;
 import io.yupiik.fusion.framework.api.main.ArgsConfigSource;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,38 @@ import org.junit.jupiter.api.io.TempDir;
 class BestieBootstrapSourcesTest {
     @TempDir
     Path directory;
+
+    @Test
+    void configurationJsonOptionLoadsReadOnlyDropInsBeforeTheOverlay() throws Exception {
+        final var base = Files.createDirectory(directory.resolve("base"));
+        Files.writeString(base.resolve("configuration.json"), """
+                {"yca":{"provider":{"model":"base-model","baseUrl":"https://example.invalid/v1"},
+                "bestie":{"execution":{"tempRoot":"scratch"}}}}
+                """);
+        Files.writeString(base.resolve("2_model.sorted.yca.json"), "{\"provider\":{\"model\":\"second\"}}");
+        Files.writeString(base.resolve("10_model.sorted.yca.json"), "{\"provider\":{\"model\":\"tenth\"}}");
+        Files.writeString(base.resolve("unrelated.json"), "invalid");
+        Files.createSymbolicLink(base.resolve("99_link.sorted.yca.json"), base.resolve("unrelated.json"));
+        final var home = Files.createDirectory(directory.resolve("bestie"));
+        Files.writeString(
+                home.resolve("configuration.json"), "{\"provider\":{\"baseUrl\":\"https://overlay.invalid/v1\"}}");
+        final var args = new ArgsConfigSource(List.of(
+                "--storageHome", directory.resolve("ordinary").toString(),
+                "--configuration-json", base.toString(),
+                "--bestie-home", home.toString()));
+        try (final var container = ConfiguringContainer.of()
+                        .register(new ProvidedInstanceBean<>(DefaultScoped.class, ArgsConfigSource.class, () -> args))
+                        .start();
+                final var configuration = container.lookup(Configuration.class);
+                final var merged = container.lookup(BestieMergedConfiguration.class)) {
+            final var values = configuration.instance();
+            assertEquals("tenth", values.get("yca.provider.model").orElseThrow());
+            assertEquals(
+                    "https://overlay.invalid/v1",
+                    values.get("yca.provider.baseUrl").orElseThrow());
+            assertEquals(base.resolve("scratch").toString(), merged.instance().get("yca.bestie.execution.tempRoot"));
+        }
+    }
 
     @Test
     void preservesConfigurationSourceBeanPriorityAndDefaultJvmSources() {

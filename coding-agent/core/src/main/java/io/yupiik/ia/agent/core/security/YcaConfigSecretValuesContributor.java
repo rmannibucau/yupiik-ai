@@ -19,6 +19,7 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.configuration.ConfigurationDirectory;
 import io.yupiik.ia.agent.core.configuration.McpOAuthServerConfiguration;
 import java.io.IOException;
 import java.io.StringReader;
@@ -39,8 +40,8 @@ import java.util.logging.Logger;
  * Harvests secret values from the YCA {@code configuration.json} files: the project-local
  * {@code <workingDir>/.yca/configuration.json} and the global
  * {@code ~/.yupiik/coding-agent/configuration.json} (or the {@code yca.configuration.json} /
- * storage-home override). Both files are read directly from disk - even when a project-local file
- * without {@code $inherit} would otherwise shadow the global file in the resolved configuration - so
+ * storage-home override). The project file and each global file or fragment are read directly from disk,
+ * even when a later fragment or project file shadows them in the resolved configuration, so
  * no secret is missed. Every {@code *apiKey*} leaf value and every header value whose name matches
  * {@code yca.secrets.http.headerNames} (token-after-first-space rule) is harvested.
  *
@@ -55,8 +56,8 @@ import java.util.logging.Logger;
 public class YcaConfigSecretValuesContributor implements SecretValuesContributor {
 
     private static final Logger LOGGER = Logger.getLogger(YcaConfigSecretValuesContributor.class.getName());
-
     private static final String GLOBAL_CONFIG_KEY = "yca.configuration.json";
+
     private static final String STORAGE_HOME_KEY = "yca.storage.home";
     private static final String WORKING_DIR_KEY = "yca.workingDir";
     private static final String USER_HOME_KEY = "user.home";
@@ -135,14 +136,37 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
         return out;
     }
 
-    /** Auto-computed {@code configuration.json} files when no explicit ycaConfig locations are set. */
+    /** Auto-computed project file and global file or fragments when no explicit locations are set. */
     private List<Path> autoConfigurationFiles() {
         final var local = Path.of(rawConfiguration.get(WORKING_DIR_KEY).orElse("."))
                 .toAbsolutePath()
                 .normalize()
                 .resolve(".yca")
                 .resolve("configuration.json");
-        return List.of(local, globalConfigurationFile(rawConfiguration));
+        final var global = globalConfigurationFile(rawConfiguration);
+        if (!Files.isDirectory(global)) {
+            return List.of(local, global);
+        }
+        final var files = new ArrayList<Path>();
+        files.add(local);
+        files.addAll(ConfigurationDirectory.files(global));
+        return files;
+    }
+
+    private static Path globalConfigurationFile(final Configuration configuration) {
+        final var override = configuration.get(GLOBAL_CONFIG_KEY).orElse(null);
+        if (override != null && !override.isBlank()) {
+            return Path.of(override);
+        }
+        final var storageHome = configuration.get(STORAGE_HOME_KEY).orElse("").trim();
+        if (storageHome.isEmpty()) {
+            return Path.of(
+                    configuration.get(USER_HOME_KEY).orElse("."), ".yupiik", "coding-agent", "configuration.json");
+        }
+        final var expanded = storageHome.startsWith("~/")
+                ? configuration.get(USER_HOME_KEY).orElse(".") + storageHome.substring(1)
+                : storageHome;
+        return Path.of(expanded, "configuration.json");
     }
 
     /** Every {@code <storageHome>/providers/&lt;provider&gt;/codex.auth.json} file present on disk. */
@@ -185,22 +209,6 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
                 ? rawConfiguration.get(USER_HOME_KEY).orElse(".") + storageHome.substring(1)
                 : storageHome;
         return Path.of(expanded);
-    }
-
-    private static Path globalConfigurationFile(final Configuration configuration) {
-        final var override = configuration.get(GLOBAL_CONFIG_KEY).orElse(null);
-        if (override != null && !override.isBlank()) {
-            return Path.of(override);
-        }
-        final var storageHome = configuration.get(STORAGE_HOME_KEY).orElse("").trim();
-        if (storageHome.isEmpty()) {
-            return Path.of(
-                    configuration.get(USER_HOME_KEY).orElse("."), ".yupiik", "coding-agent", "configuration.json");
-        }
-        final var expanded = storageHome.startsWith("~/")
-                ? configuration.get(USER_HOME_KEY).orElse(".") + storageHome.substring(1)
-                : storageHome;
-        return Path.of(expanded, "configuration.json");
     }
 
     /** Walks one JSON file, harvesting apiKey leaves and secret-header values. */
