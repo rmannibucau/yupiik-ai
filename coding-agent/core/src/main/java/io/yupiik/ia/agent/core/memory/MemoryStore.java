@@ -47,6 +47,8 @@ import java.util.regex.Pattern;
 @ApplicationScoped
 public class MemoryStore {
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final String MEMORY_OPEN = "<memory>\n";
+    private static final String MEMORY_CLOSE = "</memory>";
     /** The header line of {@link #HEADER}: filtered out of the prompt sections (it is not a fact). */
     public static final String HEADER_LINE = "Durable facts, decisions and preferences. One bullet per line.";
 
@@ -195,27 +197,9 @@ public class MemoryStore {
     }
 
     /**
-     * Builds the {@code <memory>} section for the system prompt.
-     * <p>
-     * When a {@code prompt} is provided AND the combined memory exceeds the configured budget, the least
-     * relevant project entries (ranked with a lightweight BM25-style overlap against the prompt) are dropped
-     * first, while global facts are always kept. This bounds in-context memory cost without ever silently
-     * truncating high-value durable directives. When no prompt is available (eg. a context dump or resume),
-     * the full memory is returned capped at the configured budget, keeping the tail (most recent) lines.
-     *
-     * @param prompt the user prompt used to rank relevance; may be null
-     * @return the memory section, or empty when no memory is stored
-     */
-    /**
-     * Builds the {@code <memory>} section with an explicit character budget.
-     * {@code budget <= 0} (memory auto-disabled, eg. when the resolved ratio budget
-     * is too small) returns an empty section without reading the files.
-     */
-    /**
-     * Root-aware variant for a session working on a specific project directory: the project memory
-     * is read from {@code projectRoot/.yca/memory/MEMORY.md} instead of the process-wide working dir,
-     * so each session gets its own project memory. {@code projectRoot == null} falls back to the
-     * process-wide project file ({@link #promptSection(String, int)}).
+     * Builds the {@code <memory>} section for the given project within a character budget, including markup.
+     * Selects whole facts in relevance order, or file order when the prompt has no query terms.
+     * Budgets below 500 disable the section without reading the files.
      */
     public String promptSection(final String prompt, final int budget, final Path projectRoot) {
         return promptSection(prompt, budget, projectRoot, null);
@@ -260,98 +244,62 @@ public class MemoryStore {
     }
 
     private String buildMemorySection(
-            final String global, final String project, final String prompt, final int budget) {
-        return buildMemorySection(global, project, prompt, budget, null);
-    }
-
-    private String buildMemorySection(
             final String global,
             final String project,
             final String prompt,
             final int budget,
             final List<String> currentPaths) {
-        final var max = budget;
-        final var globalText = withScope("global", global);
-        final var projectText = withScope("project", project);
-        final var selected = select(globalText, projectText, prompt, max, currentPaths);
-        final var sb = new StringBuilder("<memory>\n");
-        if (!selected.global().isBlank()) {
-            sb.append("<global>\n").append(selected.global()).append("\n</global>\n");
+        final var globalText = factLines(global);
+        final var projectText = factLines(project);
+        final var query = prompt == null || prompt.isBlank() ? List.<String>of() : tokens(prompt);
+        final var globalEntries = query.isEmpty()
+                ? globalText.lines().map(MemoryStore::textOf).toList()
+                : ranked(globalText, query, true, currentPaths).stream()
+                        .map(entry -> textOf(entry.line()))
+                        .toList();
+        final var projectEntries = query.isEmpty()
+                ? projectText.lines().map(MemoryStore::textOf).toList()
+                : ranked(projectText, query, false, currentPaths).stream()
+                        .map(entry -> textOf(entry.line()))
+                        .toList();
+        var selectedGlobal = new ScopeSelection("global", globalEntries);
+        final var selectedProject = new ScopeSelection("project", projectEntries);
+        final var seen = new HashSet<String>();
+        final var available = budget - MEMORY_OPEN.length() - MEMORY_CLOSE.length();
+        final var half = available / 2;
+        var remaining = available - selectedGlobal.fill(half, seen) - selectedProject.fill(available - half, seen);
+        // Give each scope a share first, then let global directives use spare capacity first.
+        remaining -= selectedGlobal.fill(remaining, seen);
+        if (selectedGlobal.isEmpty() && !query.isEmpty() && !globalText.isEmpty()) {
+            // Best-effort directive floor when ranking found no fitting global fact.
+            selectedGlobal = new ScopeSelection(
+                    "global", globalText.lines().map(MemoryStore::textOf).toList());
+            remaining -= selectedGlobal.fill(Math.min(remaining, half * 2 / 3), seen);
         }
-        if (!selected.project().isBlank()) {
-            sb.append("<project>\n").append(selected.project()).append("\n</project>\n");
-        }
-        sb.append("</memory>");
-        return sb.toString();
-    }
-
-    private static String withScope(final String scope, final String content) {
-        if (content == null || content.isBlank()) {
+        selectedProject.fill(remaining, seen);
+        if (selectedGlobal.isEmpty() && selectedProject.isEmpty()) {
             return "";
         }
-        // strip the markdown header/blank lines and the file header line (not a fact),
-        // keep only the durable bullet lines, deduplicated on their bare text (the metadata
-        // envelope is stripped here and never shown to the model)
-        final var seen = new LinkedHashSet<String>();
-        for (final var line : content.lines().toList()) {
-            final var s = line.strip();
-            if (s.isEmpty()
-                    || s.startsWith("#")
-                    || HEADER_LINE.equals(s)
-                    || "Memory".equals(s)
-                    || ("-" + HEADER_LINE).equals(s)) {
-                continue;
-            }
-            final var rendered = "- " + textOf(s);
-            seen.add(rendered);
-        }
-        return String.join("\n", seen) + (seen.isEmpty() ? "" : "\n");
+        final var sb = new StringBuilder(MEMORY_OPEN);
+        selectedGlobal.appendTo(sb);
+        selectedProject.appendTo(sb);
+        return sb.append(MEMORY_CLOSE).toString();
     }
 
-    private static final int MARKUP_OVERHEAD = 57;
-
-    private ScopeSelection select(
-            final String globalText,
-            final String projectText,
-            final String prompt,
-            final int max,
-            final List<String> currentPaths) {
-        if (max <= 0) {
-            return new ScopeSelection("", "");
+    private static String factLines(final String content) {
+        final var facts = new LinkedHashMap<String, String>();
+        for (final var line : content.lines().toList()) {
+            final var stripped = line.strip();
+            if (stripped.isEmpty() || stripped.startsWith("#") || "Memory".equals(stripped)) {
+                continue;
+            }
+            final var text = textOf(stripped);
+            if (!text.isBlank() && !HEADER_LINE.equals(text)) {
+                // Keep the original envelope for ranking, but deduplicate on the displayed fact.
+                facts.putIfAbsent(text, stripped);
+            }
         }
-        // Both scopes get the same treatment: rank every bullet against the query (the latest
-        // user turn + todo items), keep the top scorers per scope, then spill the remaining
-        // budget to whichever scope has the most relevant leftovers. Global keeps a small
-        // recency tie-break (its file is the flat append-only store where the newest facts
-        // sit at the tail and would otherwise be starved by the older head).
-        final var query = prompt == null || prompt.isBlank() ? List.<String>of() : tokens(prompt);
-        if (query.isEmpty()) {
-            // no ranking signal (context dump, resume, bare prompt): keep the head of each scope,
-            // capped at half the budget - deterministic and still bounded.
-            return new ScopeSelection(
-                    bounded(globalText, max / 2, false),
-                    bounded(projectText, max - (max / 2) - MARKUP_OVERHEAD, false));
-        }
-        final var globalEntries = ranked(globalText, query, true, currentPaths);
-        final var projectEntries = ranked(projectText, query, false, currentPaths);
-        final var gSb = new StringBuilder();
-        final var pSb = new StringBuilder();
-        final var half = max / 2;
-        final var usedAfterFirst = fill(globalEntries, gSb, half) + fill(projectEntries, pSb, half);
-        final var remaining = max - usedAfterFirst - MARKUP_OVERHEAD - (gSb.length() > 0 && pSb.length() > 0 ? 1 : 0);
-        if (remaining > 0) {
-            // spillover: global first (directives are usually the higher-value), then project
-            final var afterGlobal = fill(globalEntries, gSb, half + remaining) + pSb.length();
-            fill(projectEntries, pSb, half + remaining + (afterGlobal - usedAfterFirst));
-        }
-        // durable-directive floor: even when no global bullet matches the query, keep the head of
-        // the global scope (the most established directives) so global memory is never fully
-        // dropped - only its stale tail is. This preserves the pre-ranking behavior when there is
-        // no query signal while still favoring relevance when there is one.
-        if (gSb.isEmpty() && !globalText.isBlank()) {
-            gSb.append(bounded(globalText, Math.min(globalText.length(), half * 2 / 3), false));
-        }
-        return new ScopeSelection(gSb.toString(), pSb.toString());
+        return String.join("\n", facts.values());
     }
 
     /** Deterministic ranked entries: score desc, then file line index asc (stable). */
@@ -396,37 +344,6 @@ public class MemoryStore {
         }
         boosted.sort(Comparator.comparingDouble(Entry::score).reversed().thenComparingInt(Entry::index));
         return boosted;
-    }
-
-    /** Adds entries until the budget is exhausted; returns the chars consumed. */
-    private int fill(final List<Entry> entries, final StringBuilder sb, final int budget) {
-        if (budget <= 0) {
-            return sb.length();
-        }
-        var remaining = budget;
-        for (final var entry : entries) {
-            final var line = entry.line();
-            final var add = line.length() + (sb.length() == 0 ? 0 : 1);
-            if (add > remaining) {
-                break;
-            }
-            if (sb.length() > 0) {
-                sb.append('\n');
-            }
-            sb.append(line);
-            remaining -= add;
-        }
-        return sb.length();
-    }
-
-    private static String bounded(final String content, final int limit, final boolean tail) {
-        if (content == null || content.isBlank() || limit <= 0) {
-            return "";
-        }
-        if (content.length() <= limit) {
-            return content;
-        }
-        return tail ? content.substring(content.length() - limit) : content.substring(0, limit);
     }
 
     /**
@@ -764,7 +681,51 @@ public class MemoryStore {
 
     private record Entry(String line, double score, int index) {}
 
-    private record ScopeSelection(String global, String project) {}
+    private static final class ScopeSelection {
+        private static final String BULLET = "- ";
+        private static final String EOL = "\n";
+
+        private final String open;
+        private final String close;
+        private final List<String> candidates;
+        private final Set<String> selected = new HashSet<>();
+
+        private ScopeSelection(final String scope, final List<String> candidates) {
+            this.open = "<" + scope + ">" + EOL;
+            this.close = "</" + scope + ">" + EOL;
+            this.candidates = candidates;
+        }
+
+        private boolean isEmpty() {
+            return selected.isEmpty();
+        }
+
+        /** Returns additional characters used, including the scope wrapper if newly opened. */
+        private int fill(final int budget, final Set<String> seen) {
+            var remaining = budget;
+            for (final var fact : candidates) {
+                final var overhead = BULLET.length() + EOL.length() + (isEmpty() ? open.length() + close.length() : 0);
+                if (fact.length() <= remaining - overhead && seen.add(fact)) {
+                    selected.add(fact);
+                    remaining -= fact.length() + overhead;
+                }
+            }
+            return budget - remaining;
+        }
+
+        private void appendTo(final StringBuilder out) {
+            if (!isEmpty()) {
+                out.append(open);
+                // Preserve candidate order even for facts first selected during spillover.
+                for (final var fact : candidates) {
+                    if (selected.contains(fact)) {
+                        out.append(BULLET).append(fact).append(EOL);
+                    }
+                }
+                out.append(close);
+            }
+        }
+    }
 
     /**
      * Direct, crash-safe on-disk write of facts into the given scope's file. Used by both the
