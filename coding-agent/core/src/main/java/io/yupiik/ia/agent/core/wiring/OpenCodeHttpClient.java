@@ -54,13 +54,23 @@ public final class OpenCodeHttpClient extends DelegatingHttpClient {
 
     /** Registers a profile and returns a request-local selector, never forwarded to the network. */
     public Consumer<HttpRequest.Builder> profile(final List<String> configured) {
+        final var key = profileKey(configured);
+        return builder -> builder.setHeader(MARKER, key);
+    }
+
+    /** Borrows the profile directly when a provider needs its own request listeners. */
+    public HttpClient profileTransport(final List<String> configured) {
+        return clients.get(profileKey(configured));
+    }
+
+    private String profileKey(final List<String> configured) {
         final var suites = configured == null ? OpenCodeCipherProfile.DEFAULT : List.copyOf(configured);
         lock.lock();
         try {
             if (closed) {
                 throw new IllegalStateException("HTTP transport is closed");
             }
-            final var key = profiles.computeIfAbsent(suites, profile -> {
+            return profiles.computeIfAbsent(suites, profile -> {
                 if (profile.isEmpty() || profile.stream().distinct().count() != profile.size()) {
                     throw new IllegalArgumentException("OpenCode cipher suites must be nonempty and unique");
                 }
@@ -74,7 +84,6 @@ public final class OpenCodeHttpClient extends DelegatingHttpClient {
                                 delegate.proxy().orElse(null)));
                 return id;
             });
-            return builder -> builder.setHeader(MARKER, key);
         } finally {
             lock.unlock();
         }

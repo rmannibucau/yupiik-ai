@@ -21,6 +21,7 @@ import io.yupiik.ia.agent.core.cli.slash.SlashCommandSpec;
 import io.yupiik.ia.agent.core.cli.slash.SlashGroup;
 import io.yupiik.ia.agent.core.maven.MavenRepositoryKnowledgeService;
 import io.yupiik.ia.agent.core.mcp.McpManager;
+import io.yupiik.ia.agent.core.mcp.McpOAuthStorageException;
 import io.yupiik.ia.agent.core.session.AgentSessionService;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
 import io.yupiik.ia.agent.core.shell.ShellOutcome;
@@ -310,7 +311,7 @@ public class MaintainCommands implements SlashCommandSet {
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             return ShellOutcome.error("MCP OAuth login interrupted");
-        } catch (final McpOAuth.EndpointFailure e) {
+        } catch (final McpOAuth.EndpointFailure | McpOAuthStorageException e) {
             return ShellOutcome.error(e.getMessage());
         } catch (final IOException | RuntimeException e) {
             // Discovery and token exchange failures can contain server-controlled text and secrets.

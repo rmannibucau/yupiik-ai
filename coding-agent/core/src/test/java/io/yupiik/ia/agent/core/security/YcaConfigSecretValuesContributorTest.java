@@ -167,6 +167,40 @@ class YcaConfigSecretValuesContributorTest {
         static Path tmp;
 
         @Test
+        void nonClearVaultDoesNotReadCredentialsDuringHarvest(
+                final JsonMapper mapper, @Fusion final CodingAgentConfiguration config) throws Exception {
+            writeCodexAuth(
+                    tmp.resolve("storage/providers/legacy/codex.auth.json"),
+                    "legacy-access-token",
+                    "legacy-refresh-token",
+                    "legacy-id-token",
+                    "legacy-api-key",
+                    null);
+            final var rawConfig = Configuration.of(Map.of(
+                    "yca.workingDir", tmp.resolve("workdir").toString(),
+                    "user.home", tmp.resolve("home").toString(),
+                    "yca.vault.mode", "OS"));
+            final var vault = new SensitiveDataVault() {
+                @Override
+                public byte[] read(final String key) {
+                    throw new AssertionError("Startup must not read a non-clear credential backend");
+                }
+
+                @Override
+                public void write(final String key, final byte[] value) {
+                    throw new AssertionError("Startup must not write credentials");
+                }
+
+                @Override
+                public boolean delete(final String key) {
+                    throw new AssertionError("Startup must not delete credentials");
+                }
+            };
+            final var values = new YcaConfigSecretValuesContributor(config, rawConfig, mapper, vault).values();
+            assertFalse(values.contains("legacy-refresh-token"));
+        }
+
+        @Test
         void harvestsCodexProviderAuthTokensFromEveryProviderDir(
                 final JsonMapper mapper, @Fusion final CodingAgentConfiguration config) throws Exception {
             // Hermetic: storage home is pinned to the temp dir, so the real user home is never touched.

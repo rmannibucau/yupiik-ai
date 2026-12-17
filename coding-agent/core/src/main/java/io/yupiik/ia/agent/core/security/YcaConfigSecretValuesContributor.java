@@ -15,6 +15,8 @@
  */
 package io.yupiik.ia.agent.core.security;
 
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+
 import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
@@ -45,7 +47,7 @@ import java.util.logging.Logger;
  * no secret is missed. Every {@code *apiKey*} leaf value and every header value whose name matches
  * {@code yca.secrets.http.headerNames} (token-after-first-space rule) is harvested.
  *
- * <p>It also harvests the Codex provider token files ({@code <storageHome>/providers/&lt;provider&gt;/
+ * <p>In clear mode it also harvests the Codex provider token files ({@code <storageHome>/providers/&lt;provider&gt;/
  * codex.auth.json}) so the OAuth tokens are redacted on the wire: the JWT matcher only catches
  * {@code eyJ...} access/id tokens, but the refresh token ({@code rt.1.&lt;base64url&gt;}) - and any
  * access/id token not starting with {@code eyJ} - would otherwise leak. The token-bearing leaves
@@ -59,21 +61,32 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
     private static final String GLOBAL_CONFIG_KEY = "yca.configuration.json";
 
     private static final String STORAGE_HOME_KEY = "yca.storage.home";
+    private static final String VAULT_MODE_KEY = "yca.vault.mode";
     private static final String WORKING_DIR_KEY = "yca.workingDir";
     private static final String USER_HOME_KEY = "user.home";
 
     private final CodingAgentConfiguration configuration;
     private final Configuration rawConfiguration;
     private final JsonMapper mapper;
+    private final SensitiveDataVault vault;
     private final Set<String> headerNames;
 
     public YcaConfigSecretValuesContributor(
             final CodingAgentConfiguration configuration,
             final Configuration rawConfiguration,
             final JsonMapper mapper) {
+        this(configuration, rawConfiguration, mapper, null);
+    }
+
+    public YcaConfigSecretValuesContributor(
+            final CodingAgentConfiguration configuration,
+            final Configuration rawConfiguration,
+            final JsonMapper mapper,
+            final SensitiveDataVault vault) {
         this.configuration = configuration;
         this.rawConfiguration = rawConfiguration;
         this.mapper = mapper;
+        this.vault = vault;
         this.headerNames = httpHeaderNames(configuration);
     }
 
@@ -108,6 +121,7 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
         for (final var file : files()) {
             visitor.visit(file);
         }
+        scanCodexAuth(visitor);
         return out;
     }
 
@@ -130,9 +144,6 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
         } else {
             out.addAll(autoConfigurationFiles());
         }
-        // Codex provider auth files are always harvested, whatever the config-file locations: they
-        // carry the refresh token (and other non-eyJ tokens) that no shape matcher catches.
-        out.addAll(codexAuthFiles());
         return out;
     }
 
@@ -169,27 +180,34 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
         return Path.of(expanded, "configuration.json");
     }
 
-    /** Every {@code <storageHome>/providers/&lt;provider&gt;/codex.auth.json} file present on disk. */
-    private List<Path> codexAuthFiles() {
-        final var providersHome = storageHomePath().resolve("providers");
-        if (!Files.isDirectory(providersHome)) {
-            return List.of();
+    /** Enumerate legacy keys only; the vault validates the paths and reads the contents. */
+    private void scanCodexAuth(final Visitor visitor) {
+        if (vault != null
+                && !"CLEAR"
+                        .equalsIgnoreCase(rawConfiguration
+                                .get(VAULT_MODE_KEY)
+                                .orElse("CLEAR")
+                                .strip())) {
+            // Opt-in modes register tokens at credential use instead of probing the vault here.
+            return;
         }
-        final var out = new ArrayList<Path>();
-        try (final var dirs = Files.newDirectoryStream(providersHome)) {
-            for (final var dir : dirs) {
-                if (!Files.isDirectory(dir)) {
-                    continue;
-                }
-                final var auth = dir.resolve("codex.auth.json");
-                if (Files.isRegularFile(auth)) {
-                    out.add(auth);
+        try {
+            final var home = storageHomePath();
+            final var clear = vault == null ? new ClearSensitiveDataVault(home) : vault;
+            final var providersHome = home.resolve("providers");
+            if (!Files.isDirectory(home, NOFOLLOW_LINKS) || !Files.isDirectory(providersHome, NOFOLLOW_LINKS)) {
+                return;
+            }
+            try (final var dirs = Files.newDirectoryStream(providersHome)) {
+                for (final var dir : dirs) {
+                    if (Files.isDirectory(dir, NOFOLLOW_LINKS)) {
+                        visitor.visitCodex(clear, "providers/" + dir.getFileName() + "/codex.auth.json");
+                    }
                 }
             }
-        } catch (final IOException e) {
-            LOGGER.log(Level.FINE, () -> "Cannot scan Codex providers dir " + providersHome + ": " + e.getMessage());
+        } catch (final IOException | RuntimeException e) {
+            LOGGER.fine("Cannot scan clear Codex sessions");
         }
-        return out;
     }
 
     /** Resolves the storage home directory (honouring {@code yca.storage.home} / {@code ~} expansion). */
@@ -224,6 +242,18 @@ public class YcaConfigSecretValuesContributor implements SecretValuesContributor
                 visitValue("", root);
             } catch (final IOException | RuntimeException e) {
                 LOGGER.log(Level.FINE, () -> "Cannot parse YCA config " + path + ": " + e.getMessage());
+            }
+        }
+
+        private void visitCodex(final SensitiveDataVault vault, final String key) {
+            try {
+                final var bytes = vault.read(key);
+                if (bytes != null) {
+                    visitValue("", mapper.fromBytes(Map.class, bytes));
+                }
+            } catch (final IOException | RuntimeException e) {
+                // JSON and vault diagnostics may contain secrets; continue with the other providers.
+                LOGGER.fine("Cannot read a clear Codex session for redaction");
             }
         }
 

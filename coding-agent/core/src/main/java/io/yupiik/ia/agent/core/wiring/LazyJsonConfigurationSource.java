@@ -61,6 +61,7 @@ import java.util.regex.Pattern;
  * {@code yca.storageHome}), so falling through is always correct.</p>
  */
 public class LazyJsonConfigurationSource implements ConfigurationSource {
+    public static final String PROJECT_PROVIDER_SETTINGS = "yca.configuration.project.providerSettings";
     private static final Pattern CUSTOM_ENVIRONMENT_SET =
             Pattern.compile("tools\\.custom\\.[0-9]+\\.environment\\.set");
     private static final String PREFIX = "yca.";
@@ -137,9 +138,19 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 : child;
         // Project $inherit:false must not discard trusted execution or telemetry policy.
         // In particular, a repository must never enable export or redirect credentials.
-        return key -> isSandboxKey(key) || isOpenTelemetryKey(key) || isCustomToolsKey(key) || isMcpOAuthKey(key)
-                ? (parent == null ? null : parent.get(key))
-                : ordinary.get(key);
+        return key -> {
+            if (PROJECT_PROVIDER_SETTINGS.equals(key)) {
+                return child.get(key);
+            }
+            return isSandboxKey(key)
+                            || isOpenTelemetryKey(key)
+                            || isCustomToolsKey(key)
+                            || isMcpOAuthKey(key)
+                            || isVaultKey(key)
+                            || isStorageHomeKey(key)
+                    ? (parent == null ? null : parent.get(key))
+                    : ordinary.get(key);
+        };
     }
 
     private static Path projectConfigurationFile(final Configuration configuration) {
@@ -193,6 +204,16 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         return "mcp.oauthServers".equals(normalized) || normalized.startsWith("mcp.oauthServers.");
     }
 
+    private static boolean isVaultKey(final String key) {
+        final var normalized = KEY_NORMALIZER.apply(key);
+        return "vault".equals(normalized) || normalized.startsWith("vault.");
+    }
+
+    private static boolean isStorageHomeKey(final String key) {
+        final var normalized = KEY_NORMALIZER.apply(key);
+        return "storageHome".equals(normalized) || "storage.home".equals(normalized);
+    }
+
     private static void rejectProjectTrustedSettings(final Object value, final String prefix, final Path path) {
         if (value instanceof Map<?, ?> map) {
             for (final var entry : map.entrySet()) {
@@ -214,6 +235,10 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 if (isMcpOAuthKey(key)) {
                     throw new IllegalArgumentException(
                             "Project configuration must not define MCP OAuth servers. Use trusted global configuration instead.");
+                }
+                if (isVaultKey(key) || isStorageHomeKey(key)) {
+                    throw new IllegalArgumentException(
+                            "Project configuration must not configure the credential vault or storage home. Use trusted global configuration instead.");
                 }
                 rejectProjectTrustedSettings(entry.getValue(), key, path);
             }
@@ -247,12 +272,30 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                         mapper.fromString(Object.class, new String(in.readAllBytes(), StandardCharsets.UTF_8));
                 if (project) {
                     rejectProjectTrustedSettings(document, "", path);
+                    final var source = jsonSource(mapper.toString(prepareCommandEnvironment(document, "")));
+                    final var providerSettings = hasProjectProviderSettings(document);
+                    return key -> PROJECT_PROVIDER_SETTINGS.equals(key)
+                            ? Boolean.toString(providerSettings)
+                            : source.get(key);
                 }
+
                 return jsonSource(mapper.toString(prepareCommandEnvironment(document, "")));
             }
         } catch (final IOException e) {
             throw new UncheckedIOException("Invalid configuration file: '" + path + "'", e);
         }
+    }
+
+    private static boolean hasProjectProviderSettings(final Object document) {
+        return document instanceof Map<?, ?> map
+                && map.entrySet().stream().anyMatch(entry -> {
+                    final var key = KEY_NORMALIZER.apply(entry.getKey().toString());
+                    return key.equals("provider")
+                            || key.startsWith("provider.")
+                            || key.equals("httpClient")
+                            || key.startsWith("httpClient.")
+                            || key.equals("yca") && hasProjectProviderSettings(entry.getValue());
+                });
     }
 
     private static ConfigurationSource jsonSource(final String json) {

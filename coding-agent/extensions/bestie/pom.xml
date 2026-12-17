@@ -231,7 +231,7 @@
               <fallbackMode>no</fallbackMode>
               <scanningExcludedArtifacts>*</scanningExcludedArtifacts>
               <reportUnsupportedElementsAtRuntime>false</reportUnsupportedElementsAtRuntime>
-              <customOptions>
+              <customOptions combine.children="append">
                 <customOption>--enable-native-access=ALL-UNNAMED</customOption>
                 <customOption>--future-defaults=all</customOption>
                 <customOption>-H:+AddAllCharsets</customOption>
@@ -293,6 +293,31 @@
             </configuration>
           </plugin>
         </plugins>
+      </build>
+    </profile>
+    <profile>
+      <id>native-linux</id>
+      <activation>
+        <os>
+          <name>Linux</name>
+        </os>
+      </activation>
+      <build>
+        <pluginManagement>
+          <plugins>
+            <plugin>
+              <groupId>org.apache.geronimo.arthur</groupId>
+              <artifactId>arthur-maven-plugin</artifactId>
+              <configuration>
+                <customOptions>
+                  <customOption>-H:+UnlockExperimentalVMOptions</customOption>
+                  <!-- Bestie also uses the shared YCA credential vault from core. -->
+                  <customOption>-H:ReachabilityMetadataResources=io/yupiik/ia/agent/core/security/libsecret-reachability-metadata.json</customOption>
+                </customOptions>
+              </configuration>
+            </plugin>
+          </plugins>
+        </pluginManagement>
       </build>
     </profile>
   </profiles>

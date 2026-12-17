@@ -137,6 +137,102 @@ Command-line values override JSON.
 Explicit cleanup operations remain available.
 Normal session reads and writes still need a dedicated writable storage root, selected with `--yca.storageHome /absolute/sandbox/storage`.
 
+[[credential-vault]]
+== Credential vault
+
+YCA uses this vault for saved Codex sign-ins, MCP OAuth credentials, and named provider secrets.
+Literal API keys or client secrets set directly in configuration are not moved into the vault automatically.
+Set `yca.vault.mode` in trusted global configuration (for example, `{"yca":{"vault":{"mode":"OS"}}}`), or use `YCA_VAULT_MODE`.
+Project configuration cannot select the vault mode or storage home.
+
+[cols="1,3",options="header"]
+|===
+|Mode |Credential storage
+|`CLEAR` (default) |Unencrypted files in the storage home, at `providers/<provider>/codex.auth.json`, `mcp-oauth/<hash>.json`, and `provider-secrets/<hash>`.
+|`OS` |Linux Secret Service via `libsecret-1.so.0`, using the default collection in the current user's session. An unavailable or locked vault is an error, not a reason to use clear files.
+|`AUTO` |Uses `OS` on Linux if `libsecret-1.so.0` is available. Uses `CLEAR` on other platforms or if the Linux library is missing. It does not fall back if the service or collection is unavailable or locked.
+|===
+
+The OS backend uses the normal Linux library loader and initializes only on first use.
+If launching from a JAR rather than a packaged launcher, pass `--enable-native-access=ALL-UNNAMED` to Java for OS mode.
+If the Linux collection is locked, run `yca vault unlock` as the same user in the same session, with the mode set to `OS` or to `AUTO` when it selects `OS`.
+The system keyring may prompt; YCA does not take a keyring password as a command-line option.
+The desktop controls when the collection unlocks and relocks.
+Normal credential operations and migration do not prompt to unlock.
+In `CLEAR` mode, unlock does nothing.
+On headless Linux or in an isolated service or worker, `OS` requires that the process can reach the intended user's Secret Service and its unlocked default collection.
+The OS vault keeps these records out of clear files but does not protect them from processes the keyring allows to read the unlocked collection.
+
+In the OS keyring, YCA labels each item `Yupiik Coding Agent - <scope> - <name>`.
+For example, `Yupiik Coding Agent - provider - openai-key` identifies a named provider secret, `Yupiik Coding Agent - provider - work/codex.auth.json` identifies a Codex sign-in, and `Yupiik Coding Agent - mcp - example.json` identifies the MCP server `example`.
+For migrated MCP credentials, if no configured server matches the stored identity, YCA uses the hash instead of a server name.
+Other vault keys use the `custom` scope.
+Think of the grouping as `yupiik/coding-agent/vault/<hashhome>`, where `<hashhome>` is the SHA-256 of the normalized absolute storage home path, stored as the `yupiik-vault-namespace` item attribute.
+Linux Secret Service does not expose nested folders: the items remain in the default collection, and YCA looks them up by namespace and logical key, not by label.
+Existing items remain readable without renaming them.
+
+[[provision-provider-secrets]]
+=== Provision named provider secrets
+
+Run xref:cli/vault-set.adoc[`yca vault set`] with the same vault mode and storage home that the agent will use.
+If the OS vault is locked, unlock it first with `yca vault unlock`.
+Supply the secret through a trusted pipe or redirect a private file into stdin, for example:
+
+[source,bash]
+----
+yca vault set --vault-set-name openai-key < "$HOME/.private/openai-key"
+----
+
+The command creates or replaces the entry and does not print the value.
+To delete it, run xref:cli/vault-remove.adoc[`yca vault remove`] with `--vault-remove-name openai-key`.
+Removing an entry does not change any provider configuration that references it.
+Do not pass the value as an argument or type it into an echoing terminal.
+The command reads stdin to EOF for valid input, removes one trailing line terminator (`LF`, `CRLF`, or `CR`), and otherwise preserves the bytes.
+The resulting value must be nonempty and at most 64 KiB.
+Names are case-sensitive and must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`.
+In `CLEAR` mode, named secrets require a filesystem with POSIX permissions and are unencrypted, with an owner-only directory (`0700`) and files (`0600`).
+
+Reference the name, not the value, in trusted global configuration:
+
+[source,json]
+----
+{
+  "provider": {
+    "baseUrl": "https://api.openai.com/v1/chat/completions",
+    "model": "gpt-5-mini",
+    "apiKey": "vault:openai-key"
+  }
+}
+----
+
+For a custom header, put the Handlebars helper in `dynamicHeaders`, for example `"dynamicHeaders": "Authorization: Bearer {{vault \"openai-key\"}}"` in JSON.
+For a single provider, set `YCA_PROVIDER_APIKEY` or the Java system property `yca.provider.apiKey` to the same value, `vault:openai-key`.
+YCA resolves the reference when building the request, so replacing the entry does not require restarting YCA.
+YCA refuses to use named vault secrets or saved Codex sign-ins for provider requests when project configuration supplies provider or HTTP client settings, so a repository cannot change where a stored credential is sent.
+Named vault secrets are not available through the native Unix-socket provider bridge.
+YCA follows provider redirects with vault credentials only if the scheme, host, and effective port stay the same.
+With HTTP debugging enabled, curl logs mask vault-backed headers and omit raw responses that could echo credential values.
+For provider authentication, supply a single-line UTF-8 value suitable for an HTTP header, without surrounding whitespace.
+
+=== Move existing clear OAuth credentials into the OS vault
+
+Changing modes does not copy files, and `OS` does not read the old clear files.
+You can sign in again instead of migrating; doing so leaves the old clear files in place for you to remove explicitly.
+Use the same storage home throughout: OS entries are namespaced by its normalized absolute path.
+
+. Stop all credential writers to both vaults, including agent frontends, background services, and any other migration process. Do not start them again until migration and the mode switch are complete.
+. In the target user's Linux session, run `YCA_VAULT_MODE=OS yca vault unlock` if the collection is locked.
+. Run `yca vault migrate`. This command always moves from clear files to the OS vault, regardless of the configured mode, and does not change configuration.
+. After migration succeeds, set `yca.vault.mode` to `OS` and restart the agent.
+
+Migration looks only at the legacy Codex and MCP OAuth locations, validates the records, and does not follow symbolic links within the storage home.
+To move a named provider secret to another backend, provision it again in the target mode, then remove the old copy explicitly if no longer needed.
+It verifies each destination entry byte for byte before removing the clear file.
+An identical existing entry is accepted; a different entry is never overwritten, and the clear file is left in place.
+Migration stops on the first error; entries already moved stay in the OS vault.
+Resolve the error or decide which conflicting credential to keep before rerunning.
+The command deletes migrated files but does not erase backups or other copies.
+
 [[_providers]]
 == Providers and advanced settings
 
@@ -382,7 +478,7 @@ The backend requires these extra static headers for both regular and enterprise 
 * `accept: text/event-stream`: every Codex call streams.
 
 `{{codexAuth "<providerId>"}}` returns the raw OAuth access token; prepend `Bearer ` in the template.
-It refreshes only when a request is made and persists the possibly rotated refresh token to `<storageHome>/providers/<provider>/codex.auth.json`.
+It refreshes only when a request is made and persists the possibly rotated refresh token in the xref:#credential-vault[credential vault].
 
 The catalog advertises `supported_reasoning_levels` and `default_reasoning_level`.
 Without explicit variants or `reasoningEffort`, `/model` lists those efforts (such as `xhigh`, `max` or `ultra`) and requests use the catalog default.

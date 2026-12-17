@@ -51,6 +51,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -144,6 +145,25 @@ public class HttpClientProducer {
         }
     }
 
+    private static ExtendedHttpClient providerVaultClient(
+            final HttpClient transport,
+            final List<RequestListener<?>> defaults,
+            final boolean debug,
+            final Set<String> secretHeaderNames) {
+        final var listeners = new ArrayList<>(defaults);
+        if (debug) {
+            final var masked = new HashSet<>(CurlLoggerListener.Configuration.DEFAULT_SENSITIVE_HEADERS);
+            masked.addAll(secretHeaderNames);
+            listeners.add(new CurlLoggerListener(new CurlLoggerListener.Configuration(Logger.getLogger("yca.http"))
+                    .setSensitiveHeaders(masked)
+                    // The server can echo credentials in response bodies, headers or errors.
+                    .setLogPayload(true, false)));
+        }
+        return new ExtendedHttpClient(new ExtendedHttpClientConfiguration()
+                .setDelegate(new SameOriginRedirectHttpClient(transport))
+                .setRequestListeners(listeners));
+    }
+
     public static final class SessionCapableClient extends ExtendedHttpClient {
         private final HttpClient transport;
         private final HttpClient base;
@@ -167,6 +187,19 @@ public class HttpClientProducer {
         }
 
         public ExtendedHttpClient openSession(final Set<String> secretHeaderNames) {
+            return new SessionMcpHttpClient(noRedirectTransport(), sessionListeners, debug, secretHeaderNames);
+        }
+
+        public ExtendedHttpClient forProviderVault(
+                final Set<String> secretHeaderNames, final HttpClient dedicatedTransport) {
+            return providerVaultClient(
+                    dedicatedTransport == null ? noRedirectTransport() : dedicatedTransport,
+                    sessionListeners,
+                    debug,
+                    secretHeaderNames);
+        }
+
+        private HttpClient noRedirectTransport() {
             lock.lock();
             try {
                 if (closed) {
@@ -189,7 +222,7 @@ public class HttpClientProducer {
                         sessionTransport = builder.build();
                     }
                 }
-                return new SessionMcpHttpClient(sessionTransport, sessionListeners, debug, secretHeaderNames);
+                return sessionTransport;
             } finally {
                 lock.unlock();
             }

@@ -37,7 +37,9 @@ yca.mcp.oauthServers.0.url=https://mcp.example.com/mcp
 Run `/mcp login example` in the CLI or TUI and open the authorization URL in a browser on the same machine as YCA.
 YCA receives the OAuth callback on a temporary loopback listener and reconnects the server after sign-in.
 Use `/mcp status` to check that the server connected and its tools were discovered.
-YCA stores credentials in the `mcp-oauth` directory under its storage home using private POSIX file permissions and refreshes the access token when the authorization server issues a refresh token.
+YCA saves credentials in the xref:../configuration.adoc#credential-vault[credential vault] and refreshes the access token when the authorization server issues a refresh token.
+In `CLEAR` mode, it stores the files in the `mcp-oauth` directory under its storage home using private POSIX file permissions.
+In every mode, MCP OAuth needs a writable, owner-controlled storage home and a private `mcp-oauth` directory on a POSIX filesystem for the refresh lock, which contains no credentials.
 Use `/mcp logout example` to disconnect and remove local credentials; to revoke authorization on the server, use the provider's account settings.
 
 === Choose an OAuth client registration method

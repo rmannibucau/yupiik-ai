@@ -16,16 +16,17 @@
 package io.yupiik.ia.agent.core.mcp;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
-import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
-import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
 import io.yupiik.ai.mcp.client.McpOAuth;
 import io.yupiik.ai.mcp.client.McpOAuth.Credentials;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.McpOAuthServerConfiguration;
+import io.yupiik.ia.agent.core.security.ClearSensitiveDataVault;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileLock;
+import java.nio.channels.FileLockInterruptionException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -35,86 +36,48 @@ import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.HexFormat;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 
 final class McpOAuthFileStore implements McpOAuth.Store {
     private static final Object[] REFRESH_LOCKS =
             java.util.stream.IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
-    private static final int MAX_BYTES = 64 * 1024;
     private static final String DIRECTORY_MODE = "rwx------";
     private static final String FILE_MODE = "rw-------";
     private final Path directory;
-    private final Path file;
+    private final Path lock;
+    private final String key;
+    private final String serverName;
+    private final SensitiveDataVault vault;
     private final JsonMapper mapper;
     private long generation;
 
     McpOAuthFileStore(final Path storageHome, final McpOAuthServerConfiguration server, final JsonMapper mapper) {
-        this.directory = storageHome.toAbsolutePath().normalize().resolve("mcp-oauth");
+        this(storageHome, server, mapper, new ClearSensitiveDataVault(storageHome));
+    }
+
+    McpOAuthFileStore(
+            final Path storageHome,
+            final McpOAuthServerConfiguration server,
+            final JsonMapper mapper,
+            final SensitiveDataVault vault) {
+        this.directory = storageHome.toAbsolutePath().normalize().resolve(McpOAuthCredentialKey.DIRECTORY);
         this.mapper = mapper;
-        try {
-            final var identity = new ArrayList<>(List.of(
-                    server.name(),
-                    server.url(),
-                    Objects.toString(server.clientId(), ""),
-                    server.scopes(),
-                    Objects.toString(server.resource(), ""),
-                    server.trustedOrigins()));
-            // Preserve existing confidential cache keys without hashing or persisting the client secret.
-            if (server.issuer() != null) {
-                identity.add(
-                        server.clientSecret() == null ? List.of("public-issuer", server.issuer()) : server.issuer());
-            }
-            if (server.clientMetadataDocument() != null) {
-                identity.add(List.of("client-metadata-document", server.clientMetadataDocument()));
-            }
-            final var key = mapper.toBytes(identity);
-            file = directory.resolve(HexFormat.of()
-                            .formatHex(MessageDigest.getInstance("SHA-256").digest(key)) + ".json");
-        } catch (final NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        this.vault = vault;
+        this.serverName = server.name();
+        this.key = McpOAuthCredentialKey.of(server, mapper);
+        this.lock = directory.getParent().resolve(key + ".lock");
     }
 
     @Override
     public synchronized Credentials load() throws IOException {
+        final byte[] bytes;
         try {
-            checkStorageHome();
-            checkPrivate(directory, true);
-            checkPrivate(file, false);
-            try (final var in = Files.newInputStream(file, NOFOLLOW_LINKS)) {
-                final var bytes = in.readNBytes(MAX_BYTES + 1);
-                if (bytes.length > MAX_BYTES) {
-                    throw new IOException("MCP OAuth credential file is too large");
-                }
-                final var values = mapper.fromString(Map.class, new String(bytes, StandardCharsets.UTF_8));
-                return new Credentials(
-                        (String) values.get("issuer"),
-                        (String) values.get("resource"),
-                        (String) values.get("tokenEndpoint"),
-                        (String) values.get("clientId"),
-                        (String) values.get("accessToken"),
-                        (String) values.get("refreshToken"),
-                        ((Number) values.get("expiresAt")).longValue(),
-                        values.get("requestedScopes") instanceof List<?> scopes
-                                ? scopes.stream().map(String.class::cast).toList()
-                                : List.of(),
-                        values.get("grantedScopes") instanceof List<?> scopes
-                                ? scopes.stream().map(String.class::cast).toList()
-                                : null);
-            } catch (final RuntimeException e) {
-                throw new IOException("Invalid MCP OAuth credential file");
-            }
-        } catch (final NoSuchFileException e) {
-            return null;
+            bytes = vault.read(key);
+        } catch (final IOException | RuntimeException ignored) {
+            throw McpOAuthStorageException.vaultUnavailable();
         }
+        return bytes == null ? null : McpOAuthCredentialRecord.decode(mapper, bytes);
     }
 
     @Override
@@ -126,13 +89,10 @@ final class McpOAuthFileStore implements McpOAuth.Store {
     synchronized boolean clear() throws IOException {
         generation++;
         try {
-            checkStorageHome();
-            checkPrivate(directory, true);
-        } catch (final NoSuchFileException e) {
-            return false;
+            return vault.delete(key);
+        } catch (final IOException | RuntimeException ignored) {
+            throw McpOAuthStorageException.vaultUnavailable();
         }
-        // Deleting a bad entry is safe: deleteIfExists never follows a final symlink.
-        return Files.deleteIfExists(file);
     }
 
     synchronized McpOAuth.Store forClient(final Credentials initial) {
@@ -167,26 +127,20 @@ final class McpOAuthFileStore implements McpOAuth.Store {
                         return current;
                     }
                     // FileChannel locks are process-wide; serialize same-JVM contenders before locking the file.
-                    synchronized (REFRESH_LOCKS[Math.floorMod(file.hashCode(), REFRESH_LOCKS.length)]) {
-                        final var lock = file.resolveSibling(file.getFileName() + ".lock");
-                        try (final var channel = FileChannel.open(
-                                lock,
-                                Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, NOFOLLOW_LINKS),
-                                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(FILE_MODE)))) {
-                            checkPrivate(lock, false);
-                            try (final var ignored = channel.lock()) {
-                                final var latest = load();
-                                if (!expected.equals(latest)) {
-                                    return latest;
-                                }
-                                final var fresh = exchange.apply(latest);
-                                if (!latest.equals(load())) {
-                                    throw new IOException("MCP OAuth credentials changed; reconnect before refreshing");
-                                }
-                                write(fresh);
-                                persisted = fresh;
-                                return fresh;
+                    synchronized (lockMonitor()) {
+                        try (final var channel = openRefreshLock();
+                                final var ignored = acquireRefreshLock(channel, true)) {
+                            final var latest = load();
+                            if (!expected.equals(latest)) {
+                                return latest;
                             }
+                            final var fresh = exchange.apply(latest);
+                            if (!latest.equals(load())) {
+                                throw new IOException("MCP OAuth credentials changed; reconnect before refreshing");
+                            }
+                            write(fresh);
+                            persisted = fresh;
+                            return fresh;
                         }
                     }
                 }
@@ -206,10 +160,69 @@ final class McpOAuthFileStore implements McpOAuth.Store {
         values.put("requestedScopes", credentials.requestedScopes());
         values.put("grantedScopes", credentials.grantedScopes());
         final var bytes = mapper.toBytes(values);
-        if (bytes.length > MAX_BYTES) {
+        if (bytes.length > McpOAuthCredentialRecord.MAX_BYTES) {
             throw new IOException("MCP OAuth credentials are too large");
         }
 
+        try {
+            vault.write(key, bytes, serverName);
+        } catch (final IOException | RuntimeException ignored) {
+            throw McpOAuthStorageException.vaultUnavailable();
+        }
+    }
+
+    void checkRefreshLock() throws IOException {
+        synchronized (lockMonitor()) {
+            // A lock held by another process is usable; do not wait for it before login.
+            try (final var channel = openRefreshLock();
+                    final var ignored = acquireRefreshLock(channel, false)) {
+                // Do not hold the lock across interactive authorization.
+            }
+        }
+    }
+
+    private Object lockMonitor() {
+        return REFRESH_LOCKS[Math.floorMod(lock.hashCode(), REFRESH_LOCKS.length)];
+    }
+
+    private FileChannel openRefreshLock() throws IOException {
+        try {
+            ensureLockDirectory();
+            try {
+                checkPrivate(lock, false);
+            } catch (final NoSuchFileException ignored) {
+                // Create the missing lock with private permissions.
+            }
+            final var channel = FileChannel.open(
+                    lock,
+                    Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, NOFOLLOW_LINKS),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(FILE_MODE)));
+            try {
+                checkPrivate(lock, false);
+                return channel;
+            } catch (final IOException | RuntimeException e) {
+                try (channel) {
+                    throw e;
+                }
+            }
+        } catch (final IOException | UnsupportedOperationException | SecurityException ignored) {
+            throw McpOAuthStorageException.refreshLockUnavailable();
+        }
+    }
+
+    private static FileLock acquireRefreshLock(final FileChannel channel, final boolean blocking) throws IOException {
+        try {
+            return blocking ? channel.lock() : channel.tryLock();
+        } catch (final FileLockInterruptionException interrupted) {
+            throw interrupted;
+        } catch (final IOException | UnsupportedOperationException | SecurityException ignored) {
+            throw McpOAuthStorageException.refreshLockUnavailable();
+        }
+    }
+
+    // Keep the legacy lock path for cross-process refresh. This file carries no credential data
+    // and is required even if the vault backend stores credentials outside the storage home.
+    private void ensureLockDirectory() throws IOException {
         Files.createDirectories(directory.getParent());
         checkStorageHome();
         try {
@@ -221,17 +234,6 @@ final class McpOAuthFileStore implements McpOAuth.Store {
             throw new IOException("MCP OAuth credential storage requires POSIX file permissions");
         }
         checkPrivate(directory, true);
-        final var temporary = Files.createTempFile(
-                directory,
-                "credentials-",
-                ".tmp",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(FILE_MODE)));
-        try {
-            Files.write(temporary, bytes, NOFOLLOW_LINKS, StandardOpenOption.WRITE);
-            Files.move(temporary, file, ATOMIC_MOVE, REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temporary);
-        }
     }
 
     private static void checkPrivate(final Path path, final boolean directory) throws IOException {

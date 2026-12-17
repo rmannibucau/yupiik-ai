@@ -34,6 +34,8 @@ import io.yupiik.ia.agent.core.context.ContextWindowCache;
 import io.yupiik.ia.agent.core.context.TokenEstimator;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
+import io.yupiik.ia.agent.core.security.VaultService;
+import io.yupiik.ia.agent.core.wiring.HttpClientProducer.SessionCapableClient;
 import io.yupiik.ia.agent.core.wiring.OpenCodeHttpClient;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.core.wiring.SessionAwareLogRecord;
@@ -452,23 +454,27 @@ public class ChatClient implements AutoCloseable {
             throw new IllegalStateException("resolved flavor and provider must be concrete");
         }
         return dialectClients.computeIfAbsent(new ClientKey(flavor, provider), key -> {
-            final var headers = headersCustomizer(provider);
-            final Consumer<HttpRequest.Builder> transport;
-            if (flavor == ApiFlavor.OPENCODE_FREE && httpClient.delegate() instanceof OpenCodeHttpClient selector) {
-                final var caps = provider.capabilities();
-                transport = selector.profile(
-                        caps == null || caps.opencode() == null
-                                ? null
-                                : caps.opencode().cipherSuites());
-            } else {
-                if (flavor == ApiFlavor.OPENCODE_FREE) {
+            final var headers = headersCustomizer(provider, flavor);
+            Consumer<HttpRequest.Builder> selectTransport = ignored -> {};
+            HttpClient dedicatedTransport = null;
+            if (flavor == ApiFlavor.OPENCODE_FREE) {
+                if (!(httpClient.delegate() instanceof OpenCodeHttpClient selector)) {
                     throw new IllegalStateException("OpenCode requires the shared OpenCode-selecting HTTP transport");
                 }
-                transport = ignored -> {};
+                final var caps = provider.capabilities();
+                final var suites = caps == null || caps.opencode() == null
+                        ? null
+                        : caps.opencode().cipherSuites();
+                if (usesProviderVault(provider, flavor)) {
+                    dedicatedTransport = selector.profileTransport(suites);
+                } else {
+                    selectTransport = selector.profile(suites);
+                }
             }
+            final var transport = selectTransport;
             final var spec = new ProviderSpec(
                     ChatRoutes.chatEndpoint(provider.baseUrl(), flavor),
-                    flavor == ApiFlavor.OPENCODE_FREE ? "public" : provider.resolveApiKey(),
+                    dialectApiKey(provider, flavor),
                     Duration.ofSeconds(provider.timeoutSeconds()),
                     providerManager.providerOptions(provider),
                     builder -> {
@@ -479,23 +485,71 @@ public class ChatClient implements AutoCloseable {
                     ? provider.maxConcurrent()
                     : configuration.llm().maxConcurrent();
             return new DialectLlmClient(
-                    dialect(flavor, spec, provider),
+                    dialect(flavor, spec, provider, providerTransport(provider, flavor, dedicatedTransport), true),
                     resiliences.computeIfAbsent(key, _ -> resilience(provider, bounds)));
         });
     }
 
+    private ExtendedHttpClient providerTransport(
+            final ProviderConfiguration provider, final ApiFlavor flavor, final HttpClient dedicatedTransport) {
+        if (!usesProviderVault(provider, flavor)) {
+            return httpClient;
+        }
+        if (UnixProviderProtocol.ENDPOINT
+                .getHost()
+                .equalsIgnoreCase(URI.create(ChatRoutes.chatEndpoint(provider.baseUrl(), flavor))
+                        .getHost())) {
+            throw new IllegalArgumentException(
+                    "Provider vault credentials are unavailable on the native provider bridge");
+        }
+        if (httpClient instanceof SessionCapableClient session) {
+            final var sensitiveHeaders = new HashSet<String>();
+            if (provider.dynamicHeaders() != null) {
+                provider.dynamicHeaders().forEach((name, template) -> {
+                    if (name != null && VaultTemplateHelper.usesHelper(template)) {
+                        sensitiveHeaders.add(name);
+                    }
+                });
+            }
+            return session.forProviderVault(sensitiveHeaders, dedicatedTransport);
+        }
+        if (dedicatedTransport != null || httpClient.delegate().followRedirects() != HttpClient.Redirect.NEVER) {
+            throw new IllegalArgumentException(
+                    "Provider vault credentials require the managed HTTP client or a custom transport without automatic redirects");
+        }
+        return httpClient;
+    }
+
+    private static boolean usesProviderVault(final ProviderConfiguration provider, final ApiFlavor flavor) {
+        return (flavor != ApiFlavor.OPENCODE_FREE && VaultService.isReference(provider.resolveApiKey()))
+                || (provider.dynamicHeaders() != null
+                        && provider.dynamicHeaders().values().stream().anyMatch(VaultTemplateHelper::usesHelper));
+    }
+
+    private static String dialectApiKey(final ProviderConfiguration provider, final ApiFlavor flavor) {
+        final var value = flavor == ApiFlavor.OPENCODE_FREE ? "public" : provider.resolveApiKey();
+        return VaultService.isReference(value) ? "" : value;
+    }
+
     /**
-     * The per-request header customizer for a provider: the static {@code headers} merged with the
-     * rendered {@code dynamicHeaders} handlebars templates. Templates are compiled once per provider
-     * (lazily, cached in a {@link ConcurrentHashMap}) and rendered at each request, so
-     * {@code {{exec ...}}} outputs refresh per its TTL cache; rendered blank values are skipped.
-     * Applied by the dialect AFTER its defaults with {@code setHeader}, so these headers win over
-     * the apiKey/version defaults when they target the same name.
+     * Applies provider authentication, static headers and rendered templates, in that order, after
+     * dialect defaults. Compiled templates are cached; their values are resolved on each request.
      */
-    private Consumer<HttpRequest.Builder> headersCustomizer(final ProviderConfiguration provider) {
+    private Consumer<HttpRequest.Builder> headersCustomizer(
+            final ProviderConfiguration provider, final ApiFlavor flavor) {
         final var staticHeaders = provider.headers() == null ? Map.<String, String>of() : provider.headers();
         final var dynamic = provider.dynamicHeaders() == null ? Map.<String, String>of() : provider.dynamicHeaders();
-        if (staticHeaders.isEmpty() && dynamic.isEmpty()) {
+        final var apiKey = flavor == ApiFlavor.OPENCODE_FREE ? "public" : provider.resolveApiKey();
+        final var vaultKey = VaultService.isReference(apiKey);
+        final var vaultHelper = customDynamicHeaderTemplateHelpers.stream()
+                .filter(VaultTemplateHelper.class::isInstance)
+                .map(VaultTemplateHelper.class::cast)
+                .findFirst()
+                .orElse(null);
+        if (vaultHelper == null && (vaultKey || dynamic.values().stream().anyMatch(VaultTemplateHelper::usesHelper))) {
+            throw new IllegalArgumentException("Provider vault credentials are unavailable on this client");
+        }
+        if (staticHeaders.isEmpty() && dynamic.isEmpty() && !vaultKey) {
             return _ -> {};
         }
         final var compiled = new ConcurrentHashMap<String, Template>();
@@ -509,11 +563,24 @@ public class ChatClient implements AutoCloseable {
             helpers.put("codexAccountId", codexAuthTemplateHelper.codexAccountId());
             helpers.put("codexFedramp", codexAuthTemplateHelper.codexFedramp());
         }
+        if (vaultHelper != null) {
+            helpers.put("vault", vaultHelper);
+        }
         // user-registered helpers come after the built-ins: the built-ins win on a name conflict
         for (final var custom : customDynamicHeaderTemplateHelpers) {
-            helpers.putIfAbsent(custom.name(), custom);
+            if (!"vault".equals(custom.name())) {
+                helpers.putIfAbsent(custom.name(), custom);
+            }
         }
         return builder -> {
+            if (vaultKey) {
+                final var value = vaultHelper.resolveReference(apiKey);
+                if (flavor == ApiFlavor.ANTHROPIC) {
+                    builder.setHeader("x-api-key", value);
+                } else {
+                    builder.setHeader("authorization", "Bearer " + value);
+                }
+            }
             staticHeaders.forEach((k, v) -> {
                 if (k != null && !k.isBlank() && v != null && !v.isBlank()) {
                     builder.setHeader(k, v);
@@ -546,17 +613,16 @@ public class ChatClient implements AutoCloseable {
         };
     }
 
-    private Dialect dialect(final ApiFlavor flavor, final ProviderSpec spec, final ProviderConfiguration provider) {
-        return dialect(flavor, spec, provider, httpClient, true);
-    }
-
     private Dialect dialect(
             final ApiFlavor flavor,
             final ProviderSpec spec,
             final ProviderConfiguration provider,
             final ExtendedHttpClient transport,
             final boolean recovery) {
-        final var debugLogger = configuration.httpClient().debug() ? Logger.getLogger("yca.http") : null;
+        // Raw SSE lines are response bodies too: the server can echo credential values in them.
+        final var debugLogger = configuration.httpClient().debug() && !usesProviderVault(provider, flavor)
+                ? Logger.getLogger("yca.http")
+                : null;
         return switch (flavor) {
             case OPENCODE_FREE -> new OpenCodeFreeDialect(mapper, transport, spec);
             case COMPLETIONS -> {
@@ -1909,6 +1975,7 @@ public class ChatClient implements AutoCloseable {
         // Deliberately no AUTO inference, model defaults, provider extras, catalog or dynamic helpers.
         if (provider == null
                 || provider.api() != ApiFlavor.COMPLETIONS
+                || VaultService.isReference(provider.resolveApiKey())
                 || ChatRoutes.detectFlavor(provider.baseUrl()) != ApiFlavor.COMPLETIONS
                 || (provider.dynamicHeaders() != null
                         && !provider.dynamicHeaders().isEmpty())
@@ -2220,11 +2287,11 @@ public class ChatClient implements AutoCloseable {
                 }
             }
         };
-        final var headers = headersCustomizer(provider);
+        final var headers = headersCustomizer(provider, flavor);
         final var timeout = Duration.ofSeconds(provider.timeoutSeconds() == 0 ? 300 : provider.timeoutSeconds());
         final var spec = new ProviderSpec(
                 endpoint.toString(),
-                provider.resolveApiKey(),
+                dialectApiKey(provider, flavor),
                 timeout,
                 providerManager.providerOptions(provider),
                 builder -> renderTaskHeaders(headers, builder, stopped, timeout));

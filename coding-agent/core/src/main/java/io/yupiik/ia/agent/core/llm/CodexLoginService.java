@@ -19,20 +19,14 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
 import io.yupiik.llm.client.codex.CodexAgentIdentityClient;
 import io.yupiik.llm.client.codex.CodexAgentIdentityConfig;
 import io.yupiik.llm.client.codex.CodexOAuthClient;
 import io.yupiik.llm.client.codex.CodexOAuthConfig;
 import io.yupiik.llm.client.codex.model.AgentIdentityRecord;
 import io.yupiik.llm.client.codex.model.CodexTokenStore;
-import java.io.IOException;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermission;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -43,8 +37,8 @@ import java.util.function.Predicate;
 
 /**
  * Owns the Codex login flow and token persistence, shared by the {@code /codex login} slash command
- * and the frontends' auto-login-on-first-use. Tokens are written to
- * {@code <storageHome>/providers/<provider>/codex.auth.json}, the exact location {@link
+ * and the frontends' auto-login-on-first-use. Tokens are written to the vault key
+ * {@code providers/<provider>/codex.auth.json}, the exact key {@link
  * CodexAuthTemplateHelper} reads for {@code {{codexAuth}}}, so a session created here is picked up
  * automatically on the next request.
  */
@@ -53,8 +47,7 @@ public class CodexLoginService {
 
     private final JsonMapper mapper;
     private final ExtendedHttpClient httpClient;
-    private final Path providersHome;
-    private final CodexSecretRegistration secretRegistration;
+    private final CodexCredentialStore credentials;
 
     public CodexLoginService(
             final JsonMapper mapper,
@@ -68,21 +61,18 @@ public class CodexLoginService {
             final ExtendedHttpClient httpClient,
             final CodingAgentConfiguration configuration,
             final CodexSecretRegistration secretRegistration) {
-        this.mapper = mapper;
-        this.httpClient = httpClient;
-        this.secretRegistration = secretRegistration;
-        final String home = configuration == null ? null : configuration.resolveStorageHome();
-        final String resolvedHome = home == null || home.isBlank() ? "~/.yupiik/coding-agent" : home;
-        this.providersHome = Path.of(resolveHome(resolvedHome)).resolve("providers");
+        this(mapper, httpClient, configuration, secretRegistration, CodexCredentialStore.clearVault(configuration));
     }
 
-    /** Expands a leading {@code ~} to the user home directory; POSIX-style, best effort. */
-    private static String resolveHome(final String path) {
-        if (path == null || path.isBlank() || !path.startsWith("~/")) {
-            return path;
-        }
-        final String userHome = System.getProperty("user.home");
-        return userHome == null || userHome.isBlank() ? path : userHome + path.substring(1);
+    public CodexLoginService(
+            final JsonMapper mapper,
+            final ExtendedHttpClient httpClient,
+            final CodingAgentConfiguration configuration,
+            final CodexSecretRegistration secretRegistration,
+            final SensitiveDataVault vault) {
+        this.mapper = mapper;
+        this.httpClient = httpClient;
+        this.credentials = new CodexCredentialStore(vault, mapper, secretRegistration);
     }
 
     /**
@@ -273,70 +263,19 @@ public class CodexLoginService {
 
     /** The token store for a provider, or {@code null} when no session exists yet. */
     public CodexTokenStore load(final String provider) {
-        final Path file = codexAuthFile(provider);
-        if (!Files.exists(file)) {
-            return null;
-        }
-        try {
-            final var store = mapper.fromBytes(CodexTokenStore.class, Files.readAllBytes(file));
-            secretRegistration.register(store);
-            return store;
-        } catch (final IOException e) {
-            throw new IllegalStateException("Cannot read the Codex auth file " + file + ": " + e.getMessage(), e);
-        }
+        return credentials.load(provider);
     }
 
-    /** Persists a session atomically (temp file + move, owner-only perms). */
+    /** Persists a session in the credential vault. */
     public void save(final String provider, final CodexTokenStore store) {
         save(provider, store, null);
     }
 
     private void save(final String provider, final CodexTokenStore store, final Predicate<Boolean> cancelled) {
         checkCancelled(cancelled);
-        secretRegistration.register(store);
-        final var file = codexAuthFile(provider);
-        final var tmp = stage(file, store);
-        try {
-            checkCancelled(cancelled);
-            replace(tmp, file);
-        } catch (final IOException e) {
-            throw new IllegalStateException("Cannot persist the Codex session to " + file + ": " + e.getMessage(), e);
-        } finally {
-            deleteStaged(tmp);
-        }
-    }
-
-    private Path stage(final Path file, final CodexTokenStore store) {
-        Path tmp = null;
-        try {
-            Files.createDirectories(file.getParent());
-            // Unique, owner-only staging files also permit concurrent services targeting one store.
-            tmp = Files.createTempFile(file.getParent(), "codex.auth-", ".tmp");
-            restrictToOwner(tmp);
-            Files.write(tmp, mapper.toBytes(store));
-            return tmp;
-        } catch (final IOException | RuntimeException | Error e) {
-            deleteStaged(tmp);
-            throw new IllegalStateException("Cannot stage the Codex session", e);
-        }
-    }
-
-    private void replace(final Path tmp, final Path file) throws IOException {
-        try {
-            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (final AtomicMoveNotSupportedException unsupported) {
-            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-        }
-    }
-
-    private void deleteStaged(final Path tmp) {
-        if (tmp != null) {
-            try {
-                Files.deleteIfExists(tmp);
-            } catch (final IOException ignored) {
-                // Best effort, like permission restriction on non-POSIX file systems.
-            }
-        }
+        final var bytes = credentials.prepare(store);
+        checkCancelled(cancelled);
+        credentials.commit(provider, bytes);
     }
 
     private static void checkCancelled(final Predicate<Boolean> cancelled) {
@@ -524,7 +463,6 @@ public class CodexLoginService {
             } finally {
                 guard.unlock();
             }
-            Path tmp = null;
             try {
                 checkActive();
                 notifyListener(l -> l.status(LoginStatus.AUTHORIZING));
@@ -540,26 +478,20 @@ public class CodexLoginService {
                 }
                 notifyListener(l -> l.status(LoginStatus.SAVING));
                 checkActive();
-                secretRegistration.register(store);
-                final var file = codexAuthFile(login.provider());
-                tmp = stage(file, store);
+                final var bytes = credentials.prepare(store);
                 guard.lock();
                 try {
                     checkActive();
-                    // Only the final replacement is guarded, not OAuth, enrollment, JSON or hooks.
-                    replace(tmp, file);
+                    // Vault write is the commit boundary; no OAuth, enrollment, JSON or hooks here.
+                    credentials.commit(login.provider(), bytes);
                     state = LoginState.SUCCEEDED;
                 } finally {
                     guard.unlock();
                 }
-            } catch (final IOException | RuntimeException | Error ignored) {
+            } catch (final RuntimeException | Error ignored) {
                 // Never publish provider bodies, exception messages/causes, credentials or hook errors.
             } finally {
-                try {
-                    deleteStaged(tmp);
-                } finally {
-                    finish();
-                }
+                finish();
             }
         }
 
@@ -581,19 +513,5 @@ public class CodexLoginService {
             drained.complete(null);
             completion.complete(result);
         }
-    }
-
-    /** Restricts the auth file to owner-only reads/writes (POSIX 0600); best effort on non-POSIX. */
-    private static void restrictToOwner(final Path path) {
-        try {
-            Files.setPosixFilePermissions(
-                    path, Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-        } catch (final UnsupportedOperationException | IOException ignored) {
-            // non-POSIX filesystem: no-op
-        }
-    }
-
-    private Path codexAuthFile(final String provider) {
-        return providersHome.resolve(provider).resolve("codex.auth.json");
     }
 }

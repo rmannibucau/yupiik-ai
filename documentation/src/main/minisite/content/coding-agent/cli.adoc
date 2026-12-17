@@ -24,6 +24,10 @@ Use the command directory below to open the *generated reference* for arguments,
 |Core |xref:cli/code-graph-index.adoc[`yca code-graph-index`] |Build a binary code graph index from a JAR.
 |Core |xref:cli/mcp-client-metadata-document.adoc[`yca mcp client-metadata-document`] |Print an OAuth Client ID Metadata Document for publication.
 |Core |xref:cli/completion-bash.adoc[`yca completion bash`] |Generate a Bash completion script.
+|Core |xref:cli/vault-unlock.adoc[`yca vault unlock`] |Unlock the configured credential vault.
+|Core |xref:cli/vault-set.adoc[`yca vault set`] |Create or replace a named provider secret from stdin.
+|Core |xref:cli/vault-remove.adoc[`yca vault remove`] |Remove a named provider secret from the configured vault.
+|Core |xref:cli/vault-migrate.adoc[`yca vault migrate`] |Move clear OAuth credential files into the OS vault explicitly.
 |TUI |xref:cli/tui.adoc[`yca tui`] |Start the full-screen terminal interface.
 |Web |xref:cli/web.adoc[`yca web`] |Serve the browser interface and its JSON-RPC/SSE API.
 |ACP |xref:cli/acp.adoc[`yca acp`] |Launch the ACP v1 stdio agent for Air; see xref:acp.adoc[setup and capabilities].
@@ -31,6 +35,18 @@ Use the command directory below to open the *generated reference* for arguments,
 
 These links point to build-generated pages, not a second handwritten option reference.
 For provider and shared agent settings, see xref:configuration.adoc[Configuration].
+For vault modes and the offline migration procedure, see xref:configuration.adoc#credential-vault[Credential vault].
+For an example using `yca vault set`, see xref:configuration.adoc#provision-provider-secrets[Provision named provider secrets].
+
+To remove a named provider secret, use the same vault mode and storage home you used to set it:
+
+[source,bash]
+----
+yca vault remove --vault-remove-name openai-key
+----
+
+The command takes only the name, reads nothing from stdin, and succeeds if the secret is already absent.
+It does not update provider configuration that references the removed name.
 
 == Run your first prompt
 

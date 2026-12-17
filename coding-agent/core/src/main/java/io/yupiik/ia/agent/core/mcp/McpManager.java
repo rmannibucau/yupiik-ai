@@ -32,6 +32,8 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.McpOAuthServerConfiguration;
 import io.yupiik.ia.agent.core.configuration.McpServerConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
+import io.yupiik.ia.agent.core.security.ClearSensitiveDataVault;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.SandboxIntegration;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
@@ -123,6 +125,17 @@ public class McpManager implements AutoCloseable {
             final SessionCapableClient httpClient,
             final ProcessService processes,
             final ExecutorService executor) {
+        this(configuration, mapper, localTools, httpClient, processes, executor, null);
+    }
+
+    public McpManager(
+            final CodingAgentConfiguration configuration,
+            final JsonMapper mapper,
+            final List<EmbeddedTool> localTools,
+            final SessionCapableClient httpClient,
+            final ProcessService processes,
+            final ExecutorService executor,
+            final SensitiveDataVault vault) {
         this.configuration = configuration;
         final var patterns = new LinkedHashMap<String, List<Pattern>>();
         final var servers = new ArrayList<McpServerConfiguration>();
@@ -143,8 +156,9 @@ public class McpManager implements AutoCloseable {
                             server.redirectUri() == null ? null : McpOAuthLoopback.fixedRedirect(server.redirectUri());
                     final var metadataDocument = oauthMetadataDocument(server, redirect);
                     final var transport = server.transportConfiguration();
-                    final var store =
-                            new McpOAuthFileStore(Path.of(configuration.resolveStorageHome()), server, mapper);
+                    final var home = Path.of(configuration.resolveStorageHome());
+                    final var store = new McpOAuthFileStore(
+                            home, server, mapper, vault == null ? new ClearSensitiveDataVault(home) : vault);
                     oauth.put(
                             server.name(),
                             new OAuthServer(
@@ -635,6 +649,7 @@ public class McpManager implements AutoCloseable {
         try {
             // Report local storage problems before contacting the server or opening the browser.
             server.store().load();
+            server.store().checkRefreshLock();
             try (final var browser = new McpOAuthLoopback(openBrowser, server.redirect())) {
                 oauth(server, server.store()).login(browser.redirect(), browser);
             }
@@ -764,7 +779,7 @@ public class McpManager implements AutoCloseable {
                 quietClose(client);
             }
             logger.warning("MCP server " + server.name() + " failed: "
-                    + (secured == null
+                    + (secured == null || e instanceof McpOAuthStorageException
                             ? e.getMessage()
                             : "OAuth connection failed; check configuration or sign in again"));
         }

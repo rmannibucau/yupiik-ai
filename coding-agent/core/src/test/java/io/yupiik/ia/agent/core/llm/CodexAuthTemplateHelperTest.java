@@ -41,6 +41,7 @@ import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
 import io.yupiik.ia.agent.core.security.SecretRedactor;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.security.SecretVault;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
 import io.yupiik.ia.agent.core.shell.CodexLoginDispatcherRegistrar;
 import io.yupiik.ia.agent.core.shell.ShellRegistry;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
@@ -56,8 +57,10 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -218,6 +221,45 @@ class CodexAuthTemplateHelperTest {
     @Nested
     @FusionSupport(modules = AuthModule.class)
     class ExpiredTokenRefreshesAndPersistsRotation {
+        @Test
+        void loginAndRefreshShareInjectedVaultWithoutWritingClearFiles(final JsonMapper mapper) {
+            final var records = new HashMap<String, byte[]>();
+            final var vault = new SensitiveDataVault() {
+                @Override
+                public byte[] read(final String key) {
+                    return records.get(key);
+                }
+
+                @Override
+                public void write(final String key, final byte[] value) {
+                    records.put(key, value);
+                }
+
+                @Override
+                public boolean delete(final String key) {
+                    return records.remove(key) != null;
+                }
+            };
+            final var registry = new SecretRegistry(configuration, List.of(), new SecretVault(), List.of());
+            final var login =
+                    new CodexLoginService(mapper, client, configuration, new CodexSecretRegistration(null), vault);
+            final var helper = new CodexAuthTemplateHelper(
+                    mapper, client, new CodexSecretRegistration(registry), vault, ignored -> Optional.empty());
+            helper.setOAuthConfig(oauthConfig());
+
+            login.save("vault-provider", new CodexTokenStore("stale-access", "refresh-tok", "acc", past(), "id"));
+            assertEquals(
+                    "refreshed", helper.resolveCredentials("vault-provider").accessToken());
+            assertEquals("rotated-token", login.load("vault-provider").refreshToken());
+            assertEquals(1, refreshCalls.get());
+            final var redactor = new SecretRedactor(registry, null);
+            for (final var value : List.of("stale-access", "refresh-tok", "refreshed", "rotated-token")) {
+                assertFalse(redactor.redact("value=" + value, null).contains(value));
+            }
+            assertEquals(List.of("providers/vault-provider/codex.auth.json"), List.copyOf(records.keySet()));
+            assertFalse(Files.exists(storage.resolve("providers/vault-provider/codex.auth.json")));
+        }
+
         @Test
         void expiredTokenRefreshesAndPersistsRotation(final JsonMapper mapper) throws Exception {
             seed(mapper, "p2", new CodexTokenStore("stale-access", "refresh-tok", "acc", past(), "id"));

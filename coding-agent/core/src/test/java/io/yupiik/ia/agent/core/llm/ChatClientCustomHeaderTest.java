@@ -33,6 +33,11 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
+import io.yupiik.ia.agent.core.security.SecretRegistry;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
+import io.yupiik.ia.agent.core.security.VaultService;
+import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
@@ -45,10 +50,17 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -69,6 +81,7 @@ class ChatClientCustomHeaderTest {
     private CodingAgentConfiguration configuration;
     private ChatClient client;
     private ExtendedHttpClient http;
+    private String secret = "first<&";
     private HttpClient delegate;
     private final CopyOnWriteArrayList<Map<String, List<String>>> seenHeaders = new CopyOnWriteArrayList<>();
 
@@ -81,8 +94,12 @@ class ChatClientCustomHeaderTest {
             @Fusion final CodingAgentConfiguration configuration,
             @Fusion final HttpServer server)
             throws IOException {
-        delegate = HttpClient.newBuilder().build();
-        http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration().setDelegate(delegate));
+        if (configuration.httpClient().debug()) {
+            http = new HttpClientProducer().httpClient(configuration, new NativeProviderConfiguration(null, null));
+        } else {
+            delegate = HttpClient.newBuilder().build();
+            http = new ExtendedHttpClient(new ExtendedHttpClientConfiguration().setDelegate(delegate));
+        }
         this.server = server;
         this.configuration = configuration;
         server.createContext("/v1/chat/completions", exchange -> {
@@ -116,6 +133,8 @@ class ChatClientCustomHeaderTest {
         }
         if (http != null) {
             http.close();
+        }
+        if (delegate != null) {
             delegate.shutdownNow();
             delegate.close();
         }
@@ -247,9 +266,147 @@ class ChatClientCustomHeaderTest {
                 null,
                 new ExecTemplateHelper(),
                 new CodexAuthTemplateHelper(mapper, http, configuration),
-                List.of(new CustomAuthTemplateHelper(), new CustomAuthHeaderOverride()),
+                List.of(
+                        new CustomAuthTemplateHelper(),
+                        new CustomAuthHeaderOverride(),
+                        new VaultTemplateHelper(new VaultService(
+                                new SensitiveDataVault() {
+                                    @Override
+                                    public byte[] read(final String key) {
+                                        assertEquals("provider-secrets/demo", key);
+                                        return secret.getBytes(StandardCharsets.UTF_8);
+                                    }
+
+                                    @Override
+                                    public void write(final String key, final byte[] value) {
+                                        throw new UnsupportedOperationException();
+                                    }
+
+                                    @Override
+                                    public boolean delete(final String key) {
+                                        throw new UnsupportedOperationException();
+                                    }
+                                },
+                                new SecretRegistry(null, List.of(), null, List.of()),
+                                key -> Optional.empty()))),
                 null,
                 null);
+    }
+
+    @Nested
+    @FusionSupport(modules = VaultCurlModule.class)
+    class VaultCurl {
+        @Test
+        void followsSameOriginRedirectAndMasksVaultHeadersInCurl() throws Exception {
+            final var original = "/v1/chat/completions";
+            server.removeContext(original);
+            server.createContext(original, exchange -> redirect(exchange, "/redirected"));
+            server.createContext("/redirected", exchange -> {
+                seenHeaders.add(exchange.getRequestHeaders());
+                exchange.getRequestBody().readAllBytes();
+                exchange.getResponseHeaders().set("x-echo", secret);
+                respond(
+                        exchange,
+                        200,
+                        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},"
+                                + "\"finish_reason\":\"stop\"}]}",
+                        "application/json");
+            });
+            final var records = new CopyOnWriteArrayList<String>();
+            final var logger = Logger.getLogger("yca.http");
+            final var handler = new Handler() {
+                @Override
+                public void publish(final LogRecord record) {
+                    records.add(record.getMessage());
+                }
+
+                @Override
+                public void flush() {}
+
+                @Override
+                public void close() {}
+            };
+            logger.addHandler(handler);
+            try {
+                assertEquals("hello", client.chat(request()).message().content());
+            } finally {
+                logger.removeHandler(handler);
+            }
+            assertEquals(
+                    "Bearer " + secret,
+                    seenHeaders.getFirst().get("authorization").getFirst());
+            assertEquals(
+                    "prefix " + secret, seenHeaders.getFirst().get("x-vault").getFirst());
+            final var logged = String.join("\n", records).toLowerCase(Locale.ROOT);
+            Assertions.assertTrue(logged.contains("x-vault: ******"), logged);
+            Assertions.assertTrue(logged.contains("authorization: ******"), logged);
+            Assertions.assertTrue(logged.contains("x-static: static-value"), logged);
+            assertFalse(logged.contains(secret.toLowerCase(Locale.ROOT)));
+            assertFalse(logged.contains("x-echo"));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = VaultRedirectModule.class)
+    class VaultRedirect {
+        @Test
+        void doesNotContactAnotherOrigin() throws Exception {
+            final var other = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            final var hits = new AtomicInteger();
+            other.createContext("/", exchange -> {
+                hits.incrementAndGet();
+                exchange.close();
+            });
+            other.start();
+            try {
+                final var original = "/v1/chat/completions";
+                server.removeContext(original);
+                server.createContext(
+                        original,
+                        exchange -> redirect(
+                                exchange,
+                                "http://localhost:" + other.getAddress().getPort() + "/"));
+                assertThrows(IOException.class, () -> client.chat(request()));
+                assertEquals(0, hits.get());
+            } finally {
+                other.stop(0);
+            }
+        }
+    }
+
+    private ChatCompletionRequest request() {
+        return new ChatCompletionRequest(
+                "test-model", List.of(Message.user("hi")), null, null, null, null, null, null, null, null);
+    }
+
+    private void redirect(final HttpExchange exchange, final String location) throws IOException {
+        try (exchange) {
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("location", location);
+            exchange.sendResponseHeaders(307, -1);
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = VaultModule.class)
+    class VaultHeaders {
+        @Test
+        void resolvesBothReferencesAgainOnEachRequest() throws Exception {
+            final var request = new ChatCompletionRequest(
+                    "test-model", List.of(Message.user("hi")), null, null, null, null, null, null, null, null);
+            client.chat(request);
+            secret = "second";
+            client.chat(request);
+            assertEquals(
+                    "Bearer first<&", seenHeaders.get(0).get("authorization").getFirst());
+            assertEquals("prefix first<&", seenHeaders.get(0).get("x-vault").getFirst());
+            assertEquals(
+                    "Bearer second", seenHeaders.get(1).get("authorization").getFirst());
+            assertEquals("prefix second", seenHeaders.get(1).get("x-vault").getFirst());
+            try (final var restricted = client.forPrivateClient(http)) {
+                assertThrows(IllegalArgumentException.class, () -> restricted.chat(request));
+            }
+        }
     }
 
     private static void respond(
@@ -306,7 +463,11 @@ class ChatClientCustomHeaderTest {
         }
 
         private ClientModule(final HttpServer server) {
-            super(values(server));
+            this(server, false);
+        }
+
+        private ClientModule(final HttpServer server, final boolean vault) {
+            super(values(server, vault));
             this.server = server;
         }
 
@@ -317,7 +478,7 @@ class ChatClientCustomHeaderTest {
                     Stream.of(new ProvidedInstanceBean<>(DefaultScoped.class, HttpServer.class, () -> server)));
         }
 
-        private static Map<String, String> values(final HttpServer server) {
+        private static Map<String, String> values(final HttpServer server, final boolean vault) {
             final var entries = new HashMap<String, String>();
             entries.put("yca.storageHome", tempDir.toString());
             entries.put("yca.provider.providers.length", "1");
@@ -325,14 +486,17 @@ class ChatClientCustomHeaderTest {
             entries.put(
                     "yca.provider.providers.0.baseUrl",
                     "http://localhost:" + server.getAddress().getPort() + "/v1");
-            entries.put("yca.provider.providers.0.apiKey", "test-key");
+            entries.put("yca.provider.providers.0.apiKey", vault ? "vault:demo" : "test-key");
+            entries.put("yca.httpClient.debug", Boolean.toString(vault));
             entries.put("yca.provider.providers.0.model", "test-model");
             entries.put("yca.provider.providers.0.api", "completions");
             entries.put("yca.provider.providers.0.contextWindow", "128000");
             entries.put("yca.provider.providers.0.timeoutSeconds", "5");
             entries.put(
                     "yca.provider.providers.0.dynamicHeaders",
-                    "x-custom: {{myHeader \"arg\"}}\nauthorization: Bearer {{myAuth \"arg\"}}");
+                    vault
+                            ? "x-vault: prefix {{vault \"demo\"}}"
+                            : "x-custom: {{myHeader \"arg\"}}\nauthorization: Bearer {{myAuth \"arg\"}}");
             entries.put("yca.provider.providers.0.headers", "x-static: static-value");
             entries.put("yca.llm.retriesMaxAttempts", "1");
             entries.put("yca.llm.retriesBaseDelayMs", "1");
@@ -340,6 +504,20 @@ class ChatClientCustomHeaderTest {
             entries.put("yca.llm.maxConcurrent", "1");
             return entries;
         }
+    }
+
+    public static class VaultModule extends ClientModule {
+        public VaultModule() throws IOException {
+            super(HttpServer.create(new InetSocketAddress("localhost", 0), 0), true);
+        }
+    }
+
+    public static class VaultCurlModule extends VaultModule {
+        public VaultCurlModule() throws IOException {}
+    }
+
+    public static class VaultRedirectModule extends VaultModule {
+        public VaultRedirectModule() throws IOException {}
     }
 
     public static class CodexModule extends ConfigurationTestModule {

@@ -223,7 +223,98 @@ public record CodingAgentConfiguration(
         SecretRedactionConfiguration secrets,
 
         @Property(documentation = "Display preferences shared by the command line, terminal UI, and web interface.")
-        ViewConfiguration view) {
+        ViewConfiguration view,
+
+        @Property(
+                documentation =
+                        "Credential vault settings. Set only in trusted configuration, not in project configuration.")
+        VaultConfiguration vault) {
+
+    public CodingAgentConfiguration {
+        if (vault == null) {
+            vault = new VaultConfiguration(VaultMode.CLEAR);
+        }
+    }
+
+    /** Retains the constructor used by embedders before vault configuration was added. */
+    public CodingAgentConfiguration(
+            final String storageHome,
+            final String home,
+            final String workingDir,
+            final String projectDir,
+            final ProviderListConfiguration provider,
+            final ModelConfiguration model,
+            final LlmConfiguration llm,
+            final CompactionConfiguration compaction,
+            final PruningConfiguration pruning,
+            final CompressConfiguration compression,
+            final MemoryConfiguration memory,
+            final TodoConfiguration todos,
+            final OptimizeConfiguration optimize,
+            final PermissionsConfiguration permissions,
+            final SandboxConfiguration sandbox,
+            final McpConfiguration mcp,
+            final MavenRepositoryKnowledgeConfiguration mavenRepositoryKnowledge,
+            final StructuralCodeGraphConfiguration structuralCodeGraph,
+            final SessionConfiguration sessions,
+            final SkillsConfiguration skills,
+            final List<AgentConfiguration> agents,
+            final AgentMode mode,
+            final HttpClientConfiguration httpClient,
+            final ToolsConfiguration tools,
+            final SubagentConfiguration subagents,
+            final int schedulerThreads,
+            final MetricsConfiguration metrics,
+            final int maxLineLength,
+            final List<String> resumeAliases,
+            final SlashCommandConfiguration slashcommands,
+            final PromptTemplateConfiguration prompt,
+            final LabelsConfiguration labels,
+            final LoggingConfiguration logging,
+            final HooksConfiguration hooks,
+            final NotificationsConfiguration notifications,
+            final SecretRedactionConfiguration secrets,
+            final ViewConfiguration view) {
+        this(
+                storageHome,
+                home,
+                workingDir,
+                projectDir,
+                provider,
+                model,
+                llm,
+                compaction,
+                pruning,
+                compression,
+                memory,
+                todos,
+                optimize,
+                permissions,
+                sandbox,
+                mcp,
+                mavenRepositoryKnowledge,
+                structuralCodeGraph,
+                sessions,
+                skills,
+                agents,
+                mode,
+                httpClient,
+                tools,
+                subagents,
+                schedulerThreads,
+                metrics,
+                maxLineLength,
+                resumeAliases,
+                slashcommands,
+                prompt,
+                labels,
+                logging,
+                hooks,
+                notifications,
+                secrets,
+                view,
+                null);
+    }
 
     /** Whether the typed input is a resume alias (see {@code yca.resumeAliases}). */
     public boolean isResumeAlias(final String input) {

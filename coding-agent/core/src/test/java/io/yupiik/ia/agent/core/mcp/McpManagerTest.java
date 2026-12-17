@@ -17,6 +17,7 @@ package io.yupiik.ia.agent.core.mcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,6 +39,7 @@ import io.yupiik.ia.agent.core.configuration.MetricsDisplayMode;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.configuration.ToolsConfiguration;
 import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -52,6 +54,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -670,6 +673,68 @@ class McpManagerTest {
             assertEquals(
                     McpManager.ServerState.LOGIN_REQUIRED,
                     manager.serverStatuses().getFirst().state());
+        }
+    }
+
+    @Test
+    void oauthLoginChecksRefreshLockBeforeContactingServer(@TempDir final Path home) throws IOException {
+        Assumptions.assumeTrue(Files.getFileStore(home).supportsFileAttributeView("posix"));
+        final var calls = new AtomicInteger();
+        bootProbeServer(calls, new CountDownLatch(0));
+        final var url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        final var oauth = new McpOAuthServerConfiguration("trusted", url, "client", List.of(), true, List.of());
+        final var config = configuration(new McpConfiguration(true, List.of(), 5, List.of(oauth)), home.toString());
+        // A missing clear credential is not an error, but an existing public lock is unsafe.
+        final var lock = home.resolve(McpOAuthCredentialKey.of(oauth, mapper) + ".lock");
+        Files.createDirectory(
+                lock.getParent(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Files.createFile(lock);
+        Files.setPosixFilePermissions(lock, PosixFilePermissions.fromString("rw-r--r--"));
+
+        try (final var manager = new McpManager(config, mapper, List.of(), null, null)) {
+            final var error = assertThrows(
+                    McpOAuthStorageException.class,
+                    () -> manager.login("trusted", ignored -> {
+                        throw new AssertionError("must not open a browser with an unusable refresh lock");
+                    }));
+            assertTrue(error.getMessage().contains("refresh lock"));
+            assertEquals(0, calls.get());
+        }
+    }
+
+    @Test
+    void oauthCommandsExposeOnlySafeVaultRecoveryGuidance(@TempDir final Path home) {
+        final var oauth = new McpOAuthServerConfiguration(
+                "trusted", "https://mcp.example/mcp", "client", List.of(), true, List.of());
+        final var config = configuration(new McpConfiguration(true, List.of(), 5, List.of(oauth)), home.toString());
+        final var unavailable = new SensitiveDataVault() {
+            @Override
+            public byte[] read(final String key) throws IOException {
+                throw new IOException("do-not-report-this");
+            }
+
+            @Override
+            public void write(final String key, final byte[] value) {
+                throw new AssertionError("must not write when the vault is unavailable");
+            }
+
+            @Override
+            public boolean delete(final String key) throws IOException {
+                throw new IOException("do-not-report-this");
+            }
+        };
+        try (final var manager = new McpManager(config, mapper, List.of(), null, null, null, unavailable)) {
+            final var login = assertThrows(
+                    McpOAuthStorageException.class,
+                    () -> manager.login("trusted", ignored -> {
+                        throw new AssertionError("must not open a browser when the vault is unavailable");
+                    }));
+            final var logout = assertThrows(McpOAuthStorageException.class, () -> manager.logout("trusted"));
+            assertEquals(login.getMessage(), logout.getMessage());
+            assertTrue(login.getMessage().contains("yca vault unlock"));
+            assertFalse(login.getMessage().contains("do-not-report-this"));
+            assertNull(login.getCause());
+            assertNull(logout.getCause());
         }
     }
 

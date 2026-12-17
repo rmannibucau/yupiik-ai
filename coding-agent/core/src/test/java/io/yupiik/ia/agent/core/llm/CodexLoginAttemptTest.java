@@ -390,9 +390,9 @@ class CodexLoginAttemptTest {
 
     @Nested
     @FusionSupport(modules = LoginModule.class)
-    class ConcurrentAttemptsAndServicesUseIndependentStagingFiles {
+    class ConcurrentAttemptsAndServicesPrepareIndependently {
         @Test
-        void concurrentAttemptsAndServicesUseIndependentStagingFiles(final JsonMapper mapper) throws Exception {
+        void concurrentAttemptsAndServicesPrepareIndependently(final JsonMapper mapper) throws Exception {
             final var bothSerializing = new CountDownLatch(2);
             final var release = new CountDownLatch(1);
             final var blockingMapper = interceptSerialization(mapper, () -> {
@@ -411,11 +411,7 @@ class CodexLoginAttemptTest {
                         otherService.newAttempt(request(true, false), null).start(executor);
                 try {
                     await(bothSerializing);
-                    try (final var files = Files.list(storage.resolve("providers/test"))) {
-                        assertEquals(
-                                2,
-                                files.filter(p -> p.toString().endsWith(".tmp")).count());
-                    }
+                    assertNull(service(mapper).load("test"));
                     release.countDown();
                     assertEquals(SUCCEEDED, await(first.completion()).state());
                     assertEquals(SUCCEEDED, await(second.completion()).state());
@@ -609,9 +605,9 @@ class CodexLoginAttemptTest {
 
     @Nested
     @FusionSupport(modules = LoginModule.class)
-    class SerializationFailureReleasesStagingFileWithoutEcho {
+    class SerializationFailureLeavesNoCredentialWithoutEcho {
         @Test
-        void serializationFailureReleasesStagingFileWithoutEcho(final JsonMapper mapper) throws Exception {
+        void serializationFailureLeavesNoCredentialWithoutEcho(final JsonMapper mapper) throws Exception {
             final var service = service(interceptSerialization(mapper, () -> {
                 throw new IllegalStateException("password-secret");
             }));
@@ -621,9 +617,7 @@ class CodexLoginAttemptTest {
                 assertEquals(new CodexLoginService.LoginResult(FAILED, false), await(attempt.completion()));
                 await(attempt.drained());
                 assertNull(service.load("test"));
-                try (final var files = Files.list(storage.resolve("providers/test"))) {
-                    assertEquals(0, files.count());
-                }
+                assertFalse(Files.exists(storage.resolve("providers/test")));
             }
         }
     }

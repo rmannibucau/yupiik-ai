@@ -25,11 +25,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import io.yupiik.ai.mcp.client.McpOAuth.Credentials;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.McpOAuthServerConfiguration;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.HashMap;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -71,6 +73,64 @@ class McpOAuthFileStoreTest {
         assertThrows(IOException.class, () -> client.save(credentials("late-refresh")));
         assertNull(store.load());
         assertFalse(store.clear());
+    }
+
+    @Test
+    void refreshThroughVaultRetainsLockAndLogoutInvalidatesClient(final JsonMapper mapper) throws Exception {
+        final var records = new HashMap<String, byte[]>();
+        final var vault = new SensitiveDataVault() {
+            @Override
+            public byte[] read(final String key) {
+                return records.get(key);
+            }
+
+            @Override
+            public void write(final String key, final byte[] value) {
+                throw new AssertionError("MCP writes must provide a display name");
+            }
+
+            @Override
+            public void write(final String key, final byte[] value, final String displayName) {
+                assertEquals("example", displayName);
+                records.put(key, value);
+            }
+
+            @Override
+            public boolean delete(final String key) {
+                return records.remove(key) != null;
+            }
+        };
+        final var server =
+                new McpOAuthServerConfiguration("example", "https://mcp.example/mcp", null, List.of(), true, List.of());
+        final var store = new McpOAuthFileStore(home, server, mapper, vault);
+        final var anotherStore = new McpOAuthFileStore(home, server, mapper, vault);
+        final var initial = credentials("initial");
+        final var rotated = credentials("rotated");
+        store.save(initial);
+        final var client = store.forClient(store.load());
+        final var otherClient = anotherStore.forClient(anotherStore.load());
+
+        final var key = records.keySet().iterator().next();
+        assertEquals("mcp-oauth/896f1a8a471e94a966994511de26bc2593e72e3aebee2644b4617257bf0b4149.json", key);
+        store.checkRefreshLock();
+        final var lock = home.resolve(key + ".lock");
+        Files.setPosixFilePermissions(lock, PosixFilePermissions.fromString("rw-r--r--"));
+        assertThrows(
+                McpOAuthStorageException.class,
+                () -> client.refresh(initial, ignored -> {
+                    throw new AssertionError("must not exchange a refresh token without a private lock");
+                }));
+        Files.setPosixFilePermissions(lock, PosixFilePermissions.fromString("rw-------"));
+        assertEquals(rotated, client.refresh(initial, ignored -> rotated));
+        assertEquals(rotated, otherClient.refresh(initial, ignored -> {
+            throw new AssertionError("The other client must reuse the rotated credentials");
+        }));
+        assertFalse(Files.exists(home.resolve(key)));
+        assertEquals(0, Files.size(lock));
+        assertTrue(store.clear());
+        assertTrue(records.isEmpty());
+        assertNull(client.load());
+        assertThrows(IOException.class, () -> client.save(rotated));
     }
 
     @Test

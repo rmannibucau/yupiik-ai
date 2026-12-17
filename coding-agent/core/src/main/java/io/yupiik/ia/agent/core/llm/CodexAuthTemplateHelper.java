@@ -15,24 +15,22 @@
  */
 package io.yupiik.ia.agent.core.llm;
 
+import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.handlebars.helper.HelperContext;
 import io.yupiik.fusion.framework.handlebars.helper.SafeString;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
+import io.yupiik.ia.agent.core.security.SensitiveDataVault;
+import io.yupiik.ia.agent.core.security.VaultService;
 import io.yupiik.llm.client.codex.CodexAgentIdentityClient;
 import io.yupiik.llm.client.codex.CodexAgentIdentityConfig;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
 import io.yupiik.llm.client.codex.CodexOAuthClient;
 import io.yupiik.llm.client.codex.CodexOAuthConfig;
 import io.yupiik.llm.client.codex.model.CodexTokenStore;
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermission;
-import java.util.Set;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -52,7 +50,7 @@ import java.util.function.Function;
  *       header, derived from the session (no manual configuration).</li>
  * </ul>
  *
- * <p>The token store is cached under {@code <storageHome>/providers/&lt;providerName&gt;/codex.auth.json}
+ * <p>The token store is cached under the vault key {@code providers/&lt;providerName&gt;/codex.auth.json}
  * (mirroring the Codex CLI {@code auth.json} {@code tokens} shape). Access tokens are short lived: the
  * helpers refresh lazily — only on render, i.e. only when a request for that provider is actually made
  * — and persist the possibly-rotated refresh token (preserving any attached Agent Identity
@@ -65,8 +63,9 @@ public class CodexAuthTemplateHelper {
 
     private final JsonMapper mapper;
     private final ExtendedHttpClient httpClient;
-    private final Path providersHome;
+    private final CodexCredentialStore credentials;
     private final CodexSecretRegistration secretRegistration;
+    private final Configuration configuration;
     private volatile CodexOAuthClient oauth;
     private volatile CodexAgentIdentityClient agentIdentity;
     private volatile CodexLoginDispatcher codexLoginDispatcher;
@@ -84,23 +83,27 @@ public class CodexAuthTemplateHelper {
             final ExtendedHttpClient httpClient,
             final CodingAgentConfiguration configuration,
             final CodexSecretRegistration secretRegistration) {
+        this(
+                mapper,
+                httpClient,
+                secretRegistration,
+                CodexCredentialStore.clearVault(configuration),
+                ignored -> Optional.empty());
+    }
+
+    public CodexAuthTemplateHelper(
+            final JsonMapper mapper,
+            final ExtendedHttpClient httpClient,
+            final CodexSecretRegistration secretRegistration,
+            final SensitiveDataVault vault,
+            final Configuration configuration) {
         this.mapper = mapper;
         this.httpClient = httpClient;
         this.secretRegistration = secretRegistration;
+        this.configuration = configuration;
+        this.credentials = new CodexCredentialStore(vault, mapper, secretRegistration);
         this.oauth = null; // built lazily on first use (or via setOAuthConfig in tests)
         this.agentIdentity = null; // built lazily on first use (or via setAgentIdentityConfig in tests)
-        final String home = configuration == null ? null : configuration.resolveStorageHome();
-        final String resolvedHome = home == null || home.isBlank() ? "~/.yupiik/coding-agent" : home;
-        this.providersHome = Path.of(resolveHome(resolvedHome)).resolve("providers");
-    }
-
-    /** Expands a leading {@code ~} to the user home directory; POSIX-style, best effort. */
-    private static String resolveHome(final String path) {
-        if (path == null || path.isBlank() || !path.startsWith("~/")) {
-            return path;
-        }
-        final String userHome = System.getProperty("user.home");
-        return userHome == null || userHome.isBlank() ? path : userHome + path.substring(1);
     }
 
     /**
@@ -185,6 +188,7 @@ public class CodexAuthTemplateHelper {
      * @return the {@code AgentAssertion {...}} header value.
      */
     public String resolveAgentAssertion(final String providerName) {
+        VaultService.requireTrustedProviderSettings(configuration);
         final CodexTokenStore store = ensureEnrolled(providerName, /*refreshWhenIdle*/ false);
         final var record = store.agentIdentity();
         if (record == null) {
@@ -211,18 +215,7 @@ public class CodexAuthTemplateHelper {
      * @return the helper function.
      */
     public Function<HelperContext, Object> codexAgentAssertion() {
-        return context -> {
-            final String providerName = providerName(context, "codexAgentAssertion");
-            // enroll lazily if needed, but do not force an OAuth refresh on a ready session
-            // (the assertion signs with the stored Ed25519 key only)
-            final CodexTokenStore store = ensureEnrolled(providerName, /*refreshWhenIdle*/ false);
-            final var record = store.agentIdentity();
-            if (record == null) {
-                throw new IllegalStateException("provider '" + providerName
-                        + "' could not resolve an Agent Identity; run /codex login <provider> --enterprise");
-            }
-            return new SafeString(agentIdentity().assertionHeader(record));
-        };
+        return context -> new SafeString(resolveAgentAssertion(helperProviderName(context, "codexAgentAssertion")));
     }
 
     /**
@@ -258,6 +251,7 @@ public class CodexAuthTemplateHelper {
      * @return the resolved credentials.
      */
     public CodexCredentials resolveCredentials(final String providerName) {
+        VaultService.requireTrustedProviderSettings(configuration);
         final CodexTokenStore store = resolveSession(providerName, /*refreshWhenIdle*/ true);
         return new CodexCredentials(
                 store.accessToken(),
@@ -290,7 +284,12 @@ public class CodexAuthTemplateHelper {
         };
     }
 
-    private static String providerName(final HelperContext context, final String helper) {
+    private String providerName(final HelperContext context, final String helper) {
+        VaultService.requireTrustedProviderSettings(configuration);
+        return helperProviderName(context, helper);
+    }
+
+    private static String helperProviderName(final HelperContext context, final String helper) {
         final var args = context.args();
         if (args == null || args.isEmpty()) {
             throw new IllegalArgumentException(helper + " expects the provider name as its single argument");
@@ -443,6 +442,7 @@ public class CodexAuthTemplateHelper {
 
     /** Recovers a rejected bearer under the refresh lock, without refreshing a newer session twice. */
     public void recoverUnauthorized(final String providerName, final String rejectedAuthorization) {
+        VaultService.requireTrustedProviderSettings(configuration);
         final Lock lock = refreshLocks.computeIfAbsent(providerName, k -> new ReentrantLock());
         lock.lock();
         try {
@@ -508,55 +508,12 @@ public class CodexAuthTemplateHelper {
     }
 
     private CodexTokenStore load(final String providerName) {
-        // Login (including another process) can replace or remove the file at any time. Always read
+        // Login (including another process) can replace or remove the record at any time. Always read
         // the current session rather than retaining credentials indefinitely in a process-local cache.
-        final Path file = codexAuthFile(providerName);
-        if (!Files.exists(file)) {
-            return null;
-        }
-        try {
-            final CodexTokenStore store = mapper.fromBytes(CodexTokenStore.class, Files.readAllBytes(file));
-            secretRegistration.register(store);
-            return store;
-        } catch (final IOException e) {
-            throw new IllegalStateException("Cannot read the Codex auth file " + file + ": " + e.getMessage(), e);
-        }
+        return credentials.load(providerName);
     }
 
     private void save(final String providerName, final CodexTokenStore store) {
-        secretRegistration.register(store);
-        final Path file = codexAuthFile(providerName);
-        try {
-            Files.createDirectories(file.getParent());
-            // write atomically: a temp file in the same dir followed by a move avoids a reader seeing a partial JSON
-            final Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-            Files.write(tmp, mapper.toBytes(store));
-            restrictToOwner(tmp);
-            try {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-            } catch (final IOException moveFailure) {
-                Files.deleteIfExists(tmp);
-                throw moveFailure;
-            }
-        } catch (final IOException e) {
-            throw new IllegalStateException("Cannot write the Codex auth file " + file + ": " + e.getMessage(), e);
-        }
-    }
-
-    /**
-     * Restricts {@code codex.auth.json} to owner-only reads/writes (POSIX 0600): the file holds the
-     * refresh token and the Agent Identity Ed25519 private key. Standard only, not enforced on FAT/exFAT.
-     */
-    private static void restrictToOwner(final Path path) {
-        try {
-            final PosixFilePermission[] owner = {PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE};
-            Files.setPosixFilePermissions(path, Set.of(owner));
-        } catch (final UnsupportedOperationException | IOException ignored) {
-            // non-POSIX filesystem: best effort
-        }
-    }
-
-    private Path codexAuthFile(final String providerName) {
-        return providersHome.resolve(providerName).resolve("codex.auth.json");
+        credentials.commit(providerName, credentials.prepare(store));
     }
 }
