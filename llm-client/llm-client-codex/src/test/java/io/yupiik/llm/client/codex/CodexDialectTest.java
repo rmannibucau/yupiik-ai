@@ -164,7 +164,7 @@ class CodexDialectTest {
                     200,
                     "{\"models\":["
                             + "{\"slug\":\"gpt-5.3-codex\",\"display_name\":\"GPT-5.3 Codex\","
-                            + "\"visibility\":\"list\",\"supported_in_api\":true,\"minimal_client_version\":[0,1,0],"
+                            + "\"visibility\":\"list\",\"supported_in_api\":true,\"minimal_client_version\":[0,999,0],"
                             + "\"context_window\":400000,\"max_context_window\":400000,"
                             + "\"default_reasoning_level\":\"medium\","
                             + "\"supported_reasoning_levels\":["
@@ -193,7 +193,7 @@ class CodexDialectTest {
 
         // the path requested the catalog with the client_version
         final String path = reqPath.get();
-        assertTrue(path.startsWith("/codex/models?client_version="), "unexpected path " + path);
+        assertEquals("/codex/models?client_version=0.999.0", path);
 
         // the OAuth bearer set by the headers customizer must be sent (the catalog is authenticated)
         assertEquals("Bearer oauth-live-token", reqAuth.get(), "the codexAuth token must reach the models request");

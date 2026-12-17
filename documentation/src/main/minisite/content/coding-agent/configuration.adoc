@@ -359,7 +359,7 @@ Names such as `gpt-6-luna` and `gpt-5.3-codex` are examples; availability change
         "contextWindow": 400000,
         "capabilities": {
           "codex": {
-            "clientVersion": 160,
+            "clientVersion": 999,
             "includeReasoning": false,
             "enableUsage": true
           }
@@ -473,7 +473,7 @@ For FedRAMP accounts, enrollment also stamps `X-OpenAI-Fedramp: true`, and every
 
 `capabilities.codex.clientVersion` controls model gating in the backend catalog.
 Use the whole version component: `160` for `0.160.x`, or `200` for `0.200.x`.
-It defaults to `160` and is consumed internally when listing models, never sent on the wire.
+It defaults to `999`, advertised as `client_version=0.999.0` when listing models, never in the chat request body.
 
 `capabilities.codex.includeReasoning: true` enables the encrypted-reasoning `include` directive.
 It defaults to `false` because ChatGPT/Codex and stricter Codex/government edges reject that directive.

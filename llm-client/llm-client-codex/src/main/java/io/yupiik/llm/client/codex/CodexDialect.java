@@ -55,7 +55,7 @@ import java.util.function.Function;
 public class CodexDialect extends OpenAIResponsesDialect {
 
     /** Default Codex client version advertised for model gating (whole part of 0.N.x). */
-    static final int DEFAULT_CLIENT_VERSION = 160;
+    static final int DEFAULT_CLIENT_VERSION = 999;
 
     /** The backend error marker for a workspace policy that rejects delegated (3p) OAuth access. */
     private static final String DELEGATED_ACCESS_POLICY = "3p_delegated_access_policy_denied";

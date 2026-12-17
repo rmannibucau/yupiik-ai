@@ -182,7 +182,7 @@ public record ProviderConfiguration(
     public CodexCapabilities codexCapabilities() {
         final var caps = capabilities;
         if (caps == null || caps.codex() == null) {
-            return new CodexCapabilities(160, false, false);
+            return new CodexCapabilities(999, false, false);
         }
         return caps.codex();
     }

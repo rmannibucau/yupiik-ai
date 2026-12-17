@@ -36,6 +36,18 @@ class CodingAgentConfigurationTest {
         }
 
         @Test
+        void codexClientVersionDefaultsTo999(@Fusion final CodingAgentConfiguration configuration) {
+            assertEquals(
+                    999,
+                    configuration
+                            .provider()
+                            .providers()
+                            .getFirst()
+                            .codexCapabilities()
+                            .clientVersion());
+        }
+
+        @Test
         void mcpCallTimeoutDefaultsAreInstanceScoped(@Fusion final CodingAgentConfiguration configuration) {
             assertEquals(60, configuration.mcp().callTimeoutSeconds());
         }

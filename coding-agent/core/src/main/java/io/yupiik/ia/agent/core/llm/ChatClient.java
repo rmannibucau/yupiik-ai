@@ -617,15 +617,15 @@ public class ChatClient implements AutoCloseable {
     /**
      * The Codex client version a provider advertises for model gating, read from its
      * {@code capabilities.codex.clientVersion} (formerly {@code providerSpecificOptions} key
-     * {@code codex_client_version}) and defaulting to 160. Only meaningful for codex-flavored
-     * providers; the value is internal (never sent on the wire).
+     * {@code codex_client_version}) and defaulting to 999. Only meaningful for codex-flavored
+     * providers; sent as {@code 0.N.0} in the catalog query, never in the chat request body.
      */
     private int codexClientVersion(final ProviderConfiguration provider) {
         if (provider == null) {
-            return 160;
+            return 999;
         }
         final var version = provider.codexCapabilities().clientVersion();
-        return version > 0 ? version : 160;
+        return version > 0 ? version : 999;
     }
 
     /**

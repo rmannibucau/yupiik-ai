@@ -26,8 +26,8 @@ import io.yupiik.fusion.framework.build.api.json.JsonModel;
 @JsonModel
 public record CodexCapabilities(
         @Property(
-                defaultValue = "160",
-                documentation = "Codex client version YCA uses to decide which models are available. Defaults to 160.")
+                defaultValue = "999",
+                documentation = "Codex client version YCA uses to decide which models are available. Defaults to 999.")
         int clientVersion,
 
         @Property(

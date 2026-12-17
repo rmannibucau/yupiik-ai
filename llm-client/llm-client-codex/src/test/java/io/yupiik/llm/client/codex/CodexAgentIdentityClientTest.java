@@ -121,7 +121,8 @@ class CodexAgentIdentityClientTest {
 
     @Test
     void registerAgentRuntimeWireFormat(final JsonMapper mapper) throws Exception {
-        final var codex = client(mapper);
+        final var codex = new CodexAgentIdentityClient(
+                mapper, client, new CodexAgentIdentityConfig(authApiUrl, authApiUrl, null, "codex-cli"));
         final var key = Ed25519Util.generate();
 
         final String runtimeId = codex.registerAgentRuntime("access-token-1", key, false);
@@ -131,6 +132,7 @@ class CodexAgentIdentityClientTest {
         assertEquals("POST", request.method());
         assertEquals("Bearer access-token-1", request.auth());
         final var body = request.body();
+        assertTrue(body.contains("\"agent_version\":\"0.999.0\""), "default ABOM version: " + body);
         assertTrue(body.contains("\"responsesapi\""), "capabilities must advertise responsesapi");
         assertFalse(body.contains("ttl"), "ttl must be omitted by default (matches codex ttl: None)");
         assertTrue(body.contains("\"agent_public_key\":\"" + key.publicKeySsh()), "ssh key echoed in body");
