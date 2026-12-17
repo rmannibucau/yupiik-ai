@@ -47,6 +47,8 @@ class BestiePreparationCleanupTest {
         assertEquals(
                 0L,
                 RecordingFile.readAllEvents(recordingPath).stream()
+                        .filter(event ->
+                                "jdk.FileRead".equals(event.getEventType().getName()))
                         .filter(event -> blob.toString().equals(event.getString("path")))
                         .mapToLong(event -> event.getLong("bytesRead"))
                         .sum());
