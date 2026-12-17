@@ -33,26 +33,24 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 
 class McpWorkflowTest {
-    @ParameterizedTest
-    @CsvSource({"'', stdio", "default, stdio", "low, stdio", "default, http", "low, sse"})
+    @Test
     @Timeout(60)
-    void clientServersAreIsolatedApprovedInvokedAndReaped(
-            final String variant, final String transport, @TempDir final Path tmp) throws Exception {
+    void clientServersAreIsolatedApprovedInvokedAndReaped(@TempDir final Path tmp) throws Exception {
         try (final var mapper = CodecsTest.mapper();
                 final var remote = new RemoteMcp(mapper)) {
             final var observed = new CopyOnWriteArrayList<String>();
             final var providerFailure = new AtomicReference<Throwable>();
             final var rejectPrompt = new AtomicBoolean();
+            final var effort = new AtomicReference<>("high");
             final var http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             http.createContext("/", exchange -> {
                 try (exchange) {
@@ -75,7 +73,7 @@ class McpWorkflowTest {
                         @SuppressWarnings("unchecked")
                         final var request = (Map<String, Object>) mapper.fromString(Object.class, body);
                         assertEquals("acp-model", request.get("model"));
-                        assertEquals("low".equals(variant) ? "low" : "high", request.get("reasoning_effort"));
+                        assertEquals(effort.get(), request.get("reasoning_effort"));
                         @SuppressWarnings("unchecked")
                         final var messages = (List<Map<String, Object>>) request.get("messages");
                         final var last = lastConversationMessage(messages);
@@ -195,9 +193,8 @@ class McpWorkflowTest {
                     "--yca-provider-providers-1-models-0-behavior-variants-0-reasoningEffort", "high",
                     "--yca-provider-providers-1-models-0-behavior-variants-1-name", "low",
                     "--yca-provider-providers-1-models-0-behavior-variants-1-reasoningEffort", "low"));
-            if (!variant.isEmpty()) {
-                command.addAll(List.of("--variant", variant));
-            }
+            // Compare the named CLI override with a wire reset to configured defaults in the same process.
+            command.addAll(List.of("--variant", "low"));
             final var process = new ProcessBuilder(command).start();
             final var readers = Executors.newVirtualThreadPerTaskExecutor();
             final var stderr = readers.submit(() -> {
@@ -211,30 +208,42 @@ class McpWorkflowTest {
             final var writer = new PrintWriter(process.getOutputStream(), true);
             final var reader =
                     new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+            final var lines = new LinkedBlockingQueue<String>(1024);
+            readers.submit(() -> {
+                try {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        lines.put(line);
+                    }
+                } catch (final Exception failure) {
+                    providerFailure.compareAndSet(null, failure);
+                } finally {
+                    lines.offer("");
+                }
+            });
             try {
                 send(mapper, writer, 1, "initialize", new Initialize(1, Map.of("terminal", false), null));
-                final var initialized = read(mapper, reader);
+                final var initialized = read(mapper, lines);
                 assertNull(initialized.error(), initialized.toString());
                 final var capabilities = mapper.fromString(Initialized.class, mapper.toString(initialized.result()))
                         .agentCapabilities()
                         .mcpCapabilities();
                 assertTrue(capabilities.http(), "ACP must advertise HTTP MCP support");
                 assertTrue(capabilities.sse(), "ACP must advertise SSE MCP support");
-                for (int index = 0; index < 2; index++) {
+                final var transports = List.of("stdio", "stdio", "http", "http", "sse", "sse");
+                for (int index = 0; index < transports.size(); index++) {
+                    final var transport = transports.get(index);
+                    final var second = index % 2 == 1;
                     final var cwd = Files.createDirectory(tmp.resolve("project" + index));
                     final var pidFile = tmp.resolve("pid" + index);
+                    final var child = FakeMcp.command(pidFile);
                     final var value = "session" + index + ":" + cwd;
                     final var server = "stdio".equals(transport)
                             ? McpServer.of(
                                     null,
                                     "air-server",
-                                    java,
-                                    List.of(
-                                            "-XX:TieredStopAtLevel=1",
-                                            "-cp",
-                                            cp,
-                                            FakeMcp.class.getName(),
-                                            pidFile.toString()),
+                                    child.getFirst(),
+                                    child.subList(1, child.size()),
                                     List.of(
                                             new Env("ACP_TEST_VALUE", "session" + index),
                                             new Env("ACP_TEST_SECRET", "never-expose-secret")))
@@ -251,7 +260,7 @@ class McpWorkflowTest {
                     send(mapper, writer, "new" + index, "session/new", new NewSession(cwd.toString(), List.of(server)));
                     Envelope created;
                     do {
-                        created = read(mapper, reader);
+                        created = read(mapper, lines);
                         if (created.id() == null) {
                             assertEquals("session/update", created.method(), created.toString());
                         }
@@ -269,21 +278,27 @@ class McpWorkflowTest {
                         pids.add(Long.parseLong(Files.readString(pidFile)));
                     }
                     Envelope message;
-                    // Exercise configuration codecs/routing in the existing packaged/native smoke test,
-                    // rather than adding another slow subprocess test.
+                    // Exercise all config routes once, then only change the values needed for each turn.
                     for (final var option : sessionInfo.configOptions()) {
+                        if (index != 0 && (second || !"variant".equals(option.id()))) {
+                            continue;
+                        }
+                        final var selection =
+                                switch (option.id()) {
+                                    case "mode" -> "build";
+                                    case "variant" -> "default";
+                                    default -> option.currentValue();
+                                };
                         send(
                                 mapper,
                                 writer,
                                 "select-" + option.id(),
                                 "session/set_config_option",
-                                new SetConfig(
-                                        session,
-                                        option.id(),
-                                        "mode".equals(option.id()) ? "build" : option.currentValue()));
+                                new SetConfig(session, option.id(), selection));
                         do {
-                            message = read(mapper, reader);
+                            message = read(mapper, lines);
                         } while (message.id() == null);
+                        assertEquals("select-" + option.id(), message.id());
                         assertNull(message.error(), message.toString());
                         assertEquals(
                                 4,
@@ -293,9 +308,11 @@ class McpWorkflowTest {
                     }
                     send(mapper, writer, "mode" + index, "session/set_mode", new SetMode(session, "build"));
                     do {
-                        message = read(mapper, reader);
+                        message = read(mapper, lines);
                     } while (message.id() == null);
+                    assertEquals("mode" + index, message.id());
                     assertNull(message.error(), message.toString());
+                    effort.set(second ? "low" : "high");
                     send(
                             mapper,
                             writer,
@@ -319,7 +336,7 @@ class McpWorkflowTest {
                     boolean text = false;
                     boolean thought = false;
                     while (true) {
-                        message = read(mapper, reader);
+                        message = read(mapper, lines);
                         if ("session/request_permission".equals(message.method())) {
                             assertFalse(approved, message.toString() + " requests=" + observed);
                             assertEquals(session, ((Map<?, ?>) message.params()).get("sessionId"));
@@ -354,11 +371,14 @@ class McpWorkflowTest {
                     assertTrue(observed.stream().anyMatch(s -> s.contains(expected)), observed.toString());
                     if (!"stdio".equals(transport)) {
                         assertEquals(1, remote.calls(value));
-                        remote.assertSessions(index + 1);
-                        // The second ACP session must not inherit the first session's tool result/history.
-                        if (index == 1) {
-                            assertFalse(observed.getLast().contains("MCP_OK:session0:"), observed.getLast());
-                        }
+                        remote.assertSessions(index - 1);
+                    }
+                    // Exercise history isolation for each pair including the real stdio children.
+                    if (second) {
+                        assertFalse(
+                                observed.getLast().contains("MCP_OK:session" + (index - 1) + ":"), observed.getLast());
+                    } else {
+                        continue;
                     }
                     // Multi-turn history, overlapping prompt/mode rejection, and cancellation while awaiting consent.
                     send(
@@ -368,7 +388,7 @@ class McpWorkflowTest {
                             "session/prompt",
                             new Prompt(session, List.of(Content.text("Use it again"))));
                     do {
-                        message = read(mapper, reader);
+                        message = read(mapper, lines);
                     } while (!"session/request_permission".equals(message.method()));
                     send(
                             mapper,
@@ -376,17 +396,21 @@ class McpWorkflowTest {
                             "overlap",
                             "session/prompt",
                             new Prompt(session, List.of(Content.text("overlap"))));
-                    assertEquals(-32602, read(mapper, reader).error().code());
+                    do {
+                        message = read(mapper, lines);
+                    } while (message.id() == null);
+                    assertEquals("overlap", message.id());
+                    assertEquals(-32602, message.error().code());
                     send(mapper, writer, "busy-mode", "session/set_mode", new SetMode(session, "plan"));
                     do {
-                        message = read(mapper, reader);
+                        message = read(mapper, lines);
                     } while (message.id() == null);
                     assertEquals("busy-mode", message.id());
                     assertNull(message.error(), message.toString());
                     writer.println(mapper.toString(
                             Envelope.of("2.0", null, "session/cancel", new Session(session), null, null)));
                     do {
-                        message = read(mapper, reader);
+                        message = read(mapper, lines);
                     } while (message.id() == null);
                     assertEquals("cancelled" + index, message.id());
                     assertEquals(
@@ -397,7 +421,7 @@ class McpWorkflowTest {
                     if (!"stdio".equals(transport)) {
                         assertEquals(1, remote.calls(value), "Cancellation while awaiting consent must not invoke MCP");
                     }
-                    if (index == 1) {
+                    if (index == transports.size() - 1) {
                         rejectPrompt.set(true);
                         send(
                                 mapper,
@@ -407,7 +431,7 @@ class McpWorkflowTest {
                                 new Prompt(session, List.of(Content.text("Trigger the provider failure"))));
                         final var updates = new StringBuilder();
                         do {
-                            message = read(mapper, reader);
+                            message = read(mapper, lines);
                             if ("session/update".equals(message.method())) {
                                 updates.append(mapper.toString(message.params()));
                             }
@@ -431,9 +455,7 @@ class McpWorkflowTest {
                 assertFalse(
                         observed.stream().anyMatch(s -> s.contains(RemoteMcp.SECRET)),
                         "Remote credentials leaked into provider context");
-                if ("http".equals(transport)) {
-                    remote.assertHttpClosed(2);
-                }
+                remote.assertHttpClosed(2);
                 if (executable == null && System.getProperty("yca.acp.jar") == null) {
                     assertTrue(logs.contains("direct-turn"), logs);
                     assertTrue(logs.contains("info-turn"), logs);
@@ -517,9 +539,10 @@ class McpWorkflowTest {
         writer.println(mapper.toString(Envelope.of("2.0", id, method, params, null, null)));
     }
 
-    private Envelope read(final JsonMapper mapper, final BufferedReader reader) throws Exception {
-        final var line = reader.readLine();
-        assertNotNull(line, "Unexpected ACP EOF");
+    private Envelope read(final JsonMapper mapper, final LinkedBlockingQueue<String> lines) throws Exception {
+        final var line = lines.poll(20, TimeUnit.SECONDS);
+        assertNotNull(line, "Timed out waiting for ACP output");
+        assertFalse(line.isEmpty(), "Unexpected ACP EOF");
         return mapper.fromString(Envelope.class, line);
     }
 }

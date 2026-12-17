@@ -21,6 +21,7 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.runtime.BestieWorkerCredentials;
 import io.yupiik.ia.agent.bestie.runtime.TaskSecretReferences;
+import io.yupiik.ia.agent.bestie.secrets.BestieVaultConfiguration;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieSecretsPage;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
@@ -316,6 +317,7 @@ class BestieSecretsJoinedJourneyTest {
                         public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
                             return (runtime, bean) -> bean instanceof ProvidedInstanceBean<?>
                                     || bean.type() == BestieVaultService.class
+                                    || bean.type() == BestieVaultConfiguration.class
                                     || bean.type() == BestieSecretsPage.class
                                     || bean.type() == BestieVaultPrompts.class
                                     || bean.type() == JsonMapper.class

@@ -942,16 +942,19 @@ class DockerRestrictedServicesTest {
     void tlsReadinessRetriesAndDeadlineFailureCleansWithoutAgentLaunch() throws Exception {
         nonRoot();
         final var settings = settings();
-        for (final var override :
-                List.of("if [ \"$1\" = exec ]; then exit 1; fi\n", "if [ \"$1\" = exec ]; then exec sleep 60; fi\n")) {
-            final var executable = fake(false, override);
+        for (final var hung : List.of(false, true)) {
+            final var executable = fake(
+                    false,
+                    hung
+                            ? "if [ \"$1\" = exec ]; then printf '%s' \"$$\" > \"$0.pid\"; exec sleep 60; fi\n"
+                            : "if [ \"$1\" = exec ]; then exit 1; fi\n");
             // Leave enough client budget to reach the readiness probe under parallel reactor load.
             // The hung probe still must time out, never launch the agent, and clean owned resources.
             assertTimeoutPreemptively(
                     Duration.ofSeconds(6),
                     () -> assertThrows(
                             IllegalStateException.class,
-                            () -> backend(executable, Duration.ofSeconds(1))
+                            () -> backend(executable, hung ? Duration.ofSeconds(1) : Duration.ofMillis(500))
                                     .execute(
                                             attempt(),
                                             "yca-notready",
@@ -966,6 +969,10 @@ class DockerRestrictedServicesTest {
             assertFalse(calls.stream().anyMatch(c -> c.startsWith("run ")));
             assertTrue(calls.contains("rm --force yca-notready-services"));
             assertTrue(calls.contains("network rm yca-notready-services-net"));
+            if (hung) {
+                final var pid = Long.parseLong(Files.readString(Path.of(executable + ".pid")));
+                assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
+            }
         }
         final var executable =
                 fake(false, "if [ \"$1\" = exec ] && [ ! -f \"$0.probed\" ]; then : > \"$0.probed\"; exit 1; fi\n");

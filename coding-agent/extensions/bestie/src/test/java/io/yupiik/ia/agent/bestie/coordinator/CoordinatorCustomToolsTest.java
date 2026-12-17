@@ -14,11 +14,15 @@ import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.observability.BestieObservation;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.runtime.BestieConfigurationFingerprint;
 import io.yupiik.ia.agent.bestie.runtime.BestieCustomTools;
 import io.yupiik.ia.agent.bestie.runtime.WorkerSessionPin;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
+import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
@@ -380,24 +384,27 @@ class CoordinatorCustomToolsTest {
                     custom.revalidate(spec);
                 }
             };
-            try (final var workers = WorkerLauncher.create(
-                            root.resolve("control"),
-                            mapper,
-                            List.of(
-                                    Path.of(System.getProperty("java.home"), "bin", "java")
-                                            .toString(),
-                                    "-XX:TieredStopAtLevel=1",
-                                    "-cp",
-                                    System.getProperty(
-                                            "surefire.test.class.path", System.getProperty("java.class.path")),
-                                    CustomToolWorkerProcess.class.getName(),
-                                    root.toString(),
-                                    mode),
-                            TestBestieEmitter.DISCARD);
+            final var receiptOnly = mode.startsWith("effects-") && !executable && !mode.equals("effects-missing");
+            try (final var workers = receiptOnly
+                            ? new CoordinatorReceiptWorker(root)
+                            : WorkerLauncher.create(
+                                    root.resolve("control"),
+                                    mapper,
+                                    List.of(
+                                            Path.of(System.getProperty("java.home"), "bin", "java")
+                                                    .toString(),
+                                            "-XX:TieredStopAtLevel=1",
+                                            "-cp",
+                                            System.getProperty(
+                                                    "surefire.test.class.path", System.getProperty("java.class.path")),
+                                            CustomToolWorkerProcess.class.getName(),
+                                            root.toString(),
+                                            mode),
+                                    TestBestieEmitter.DISCARD);
                     final var coordinator = new BestieCoordinator(
                             support.journal(),
                             mapper,
-                            controllerClock,
+                            receiptOnly ? Clock.fixed(controllerClock.instant(), ZoneOffset.UTC) : controllerClock,
                             () -> catalog,
                             authority,
                             workers,
@@ -409,6 +416,11 @@ class CoordinatorCustomToolsTest {
                             null,
                             custom,
                             longCall ? events : TestBestieEmitter.DISCARD)) {
+                if (workers instanceof CoordinatorReceiptWorker fixture) {
+                    checkReceiptJoin(root, mode, support, fixture, coordinator);
+                    assertEquals(0, calls.get(), "Reconciliation must never redispatch consumed invocations");
+                    return;
+                }
                 final var run = coordinator.runNow("owner", "once", "audit", "v1", Map.of());
                 coordinator.tick();
                 if (longCall) {
@@ -478,10 +490,11 @@ class CoordinatorCustomToolsTest {
                         }
                         assertTrue(finished.await(3, TimeUnit.SECONDS), "Executor did not finish");
                         awaitFile(root, "ready");
-                        final var consumed = support.journal().snapshot().entries().stream()
+                        final var entries = support.journal().snapshot().entries();
+                        final var consumed = entries.stream()
                                 .filter(entry -> entry.kind().equals("custom-invocation"))
                                 .toList();
-                        final var accepted = support.journal().snapshot().entries().stream()
+                        final var accepted = entries.stream()
                                 .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
                                 .toList();
                         assertEquals(1, consumed.size());
@@ -515,14 +528,15 @@ class CoordinatorCustomToolsTest {
                                         .state(run.id())
                                         .toolCalls(),
                                 "Polling/replay must not introduce another charge");
+                        final var settledEntries = support.journal().snapshot().entries();
                         assertEquals(
                                 1,
-                                support.journal().snapshot().entries().stream()
+                                settledEntries.stream()
                                         .filter(entry -> entry.kind().equals("custom-invocation"))
                                         .count());
                         assertEquals(
                                 "long-success".equals(mode) ? 1 : 0,
-                                support.journal().snapshot().entries().stream()
+                                settledEntries.stream()
                                         .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
                                         .count());
                     } finally {
@@ -623,68 +637,6 @@ class CoordinatorCustomToolsTest {
                             }
                         }
                     }
-                    if (!"effects-missing".equals(mode) && !executable) {
-                        for (var index = 0; index < consumed.size(); index++) {
-                            if (index == 0 && "effects-later-only".equals(mode)) {
-                                continue;
-                            }
-                            final var entry = consumed.get(index);
-                            final var binding = "effects-foreign-binding".equals(mode)
-                                    ? hash("different-attempt")
-                                    : entry.entityId();
-                            final var acceptance = support.journal()
-                                    .commit(
-                                            hash("custom-effect-acceptance|" + entry.transactionId()),
-                                            support.journal().snapshot().revision(),
-                                            "custom-effect-acceptance",
-                                            binding,
-                                            mapper.toBytes(Map.of(
-                                                    "version",
-                                                    1,
-                                                    "binding",
-                                                    binding,
-                                                    "invocation",
-                                                    entry.transactionId(),
-                                                    "success",
-                                                    !(index == 0 && "effects-malformed-acceptance".equals(mode)),
-                                                    "accepted",
-                                                    true)));
-                            if (index == 0 && "effects-purged-acceptance".equals(mode)) {
-                                support.journal()
-                                        .purge(
-                                                hash("purge-acceptance"),
-                                                support.journal().snapshot().revision(),
-                                                Set.copyOf(acceptance.digests()));
-                            }
-                        }
-                        if ("effects-purged-consumed".equals(mode)) {
-                            support.journal()
-                                    .purge(
-                                            hash("purge-consumed"),
-                                            support.journal().snapshot().revision(),
-                                            Set.copyOf(consumed.getFirst().digests()));
-                        }
-                        if ("effects-accepted".equals(mode)) {
-                            // Unaccepted debt belonging to another exact attempt must not interfere.
-                            final var foreign = hash("unrelated-attempt");
-                            final var invocation = hash("unrelated-invocation");
-                            support.journal()
-                                    .commit(
-                                            invocation,
-                                            support.journal().snapshot().revision(),
-                                            "custom-invocation",
-                                            foreign,
-                                            mapper.toBytes(Map.of(
-                                                    "version",
-                                                    1,
-                                                    "binding",
-                                                    foreign,
-                                                    "invocation",
-                                                    invocation,
-                                                    "consumed",
-                                                    true)));
-                        }
-                    }
                     // Exercise the journal's lossless recovery path, not disposable projections.
                     support.journal().checkpoint();
                     Files.writeString(root.resolve("continue"), "continue");
@@ -692,7 +644,7 @@ class CoordinatorCustomToolsTest {
                 workers.onExit().get(20, TimeUnit.SECONDS);
                 assertEquals(0, calls.get());
                 if (mode.startsWith("effects-")) {
-                    final var accepted = "effects-accepted".equals(mode) || "effects-executable".equals(mode);
+                    final var accepted = "effects-executable".equals(mode);
                     assertEquals(accepted ? "accepted" : "held", Files.readString(root.resolve("observed")), mode);
                     assertEquals(
                             accepted ? RunStatus.FINISHING : RunStatus.RECONCILIATION_REQUIRED,
@@ -738,6 +690,103 @@ class CoordinatorCustomToolsTest {
                 }
             }
         }
+    }
+
+    private static void checkReceiptJoin(
+            final Path root,
+            final String mode,
+            final ArtifactTestSupport support,
+            final CoordinatorReceiptWorker workers,
+            final BestieCoordinator coordinator)
+            throws Exception {
+        final var journal = support.journal();
+        final var mapper = support.mapper();
+        final var admitted = coordinator.runNow("owner", "once", "audit", "v1", Map.of());
+        coordinator.tick();
+        final var worker = workers.attempts().getFirst();
+        assertTrue(worker.send(
+                        WorkerProtocol.Operation.REGISTER, journal.snapshot().revision(), null, null)
+                .allowed());
+        final var run =
+                new CoordinatorRecords(journal, mapper).read().state().runs().get(admitted.id());
+        final var binding = hash(mapper.toString(List.of(
+                "custom-simple-json",
+                run.id(),
+                run.generation(),
+                run.invocation(),
+                run.attempt(),
+                BestieConfigurationFingerprint.digest(mapper, run.spec()))));
+        for (var index = 0; index < 2; index++) {
+            final var invocation = hash("fixture-invocation-" + index);
+            final var consumed = journal.commit(
+                    invocation,
+                    journal.snapshot().revision(),
+                    "custom-invocation",
+                    binding,
+                    mapper.toBytes(
+                            Map.of("version", 1, "binding", binding, "invocation", invocation, "consumed", true)));
+            if (index == 0 && mode.equals("effects-later-only")) {
+                continue;
+            }
+            final var receiptBinding = mode.equals("effects-foreign-binding") ? hash("different-attempt") : binding;
+            final var acceptance = journal.commit(
+                    hash("custom-effect-acceptance|" + invocation),
+                    journal.snapshot().revision(),
+                    "custom-effect-acceptance",
+                    receiptBinding,
+                    mapper.toBytes(Map.of(
+                            "version",
+                            1,
+                            "binding",
+                            receiptBinding,
+                            "invocation",
+                            invocation,
+                            "success",
+                            !(index == 0 && mode.equals("effects-malformed-acceptance")),
+                            "accepted",
+                            true)));
+            if (index == 0 && mode.equals("effects-purged-acceptance")) {
+                journal.purge(
+                        hash("purge-acceptance"), journal.snapshot().revision(), Set.copyOf(acceptance.digests()));
+            }
+            if (index == 0 && mode.equals("effects-purged-consumed")) {
+                journal.purge(hash("purge-consumed"), journal.snapshot().revision(), Set.copyOf(consumed.digests()));
+            }
+        }
+        final var accepted = mode.equals("effects-accepted");
+        if (accepted) {
+            final var foreign = hash("unrelated-attempt");
+            final var invocation = hash("unrelated-invocation");
+            journal.commit(
+                    invocation,
+                    journal.snapshot().revision(),
+                    "custom-invocation",
+                    foreign,
+                    mapper.toBytes(
+                            Map.of("version", 1, "binding", foreign, "invocation", invocation, "consumed", true)));
+        }
+        journal.checkpoint();
+        final var reopened = new BestieJournal(root.resolve("journal")).snapshot();
+        assertEquals(journal.snapshot(), reopened);
+        final var completion = new WorkerProtocol.Completion(
+                new TaskOutcome(TaskOutcome.Status.COMPLETED, "Done", List.of(), List.of(), null, null, null),
+                Map.of(),
+                true,
+                true);
+        assertEquals(
+                accepted,
+                worker.send(WorkerProtocol.Operation.COMPLETE, reopened.revision(), completion, null)
+                        .allowed(),
+                mode);
+        final var completed = coordinator.task(run.id());
+        assertEquals(accepted ? RunStatus.FINISHING : RunStatus.RECONCILIATION_REQUIRED, completed.status(), mode);
+        assertTrue(completed.claimsHeld(), mode);
+        if (!accepted) {
+            assertEquals("effects-unconfirmed", completed.reason(), mode);
+        }
+        coordinator.tick();
+        assertEquals(completed, coordinator.task(run.id()), mode);
+        assertEquals(1, workers.attempts().size(), mode);
     }
 
     private static void awaitFile(final Path root, final String name) throws Exception {

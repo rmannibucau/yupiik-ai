@@ -328,9 +328,11 @@ class GitPublicationTransportTest {
         final var received = new CountDownLatch(1);
         final var cancelled = new AtomicBoolean();
         final var broken = new AtomicBoolean();
+        // The deadline includes a cold TLS handshake; the peer must see the request before it expires.
         final var limit = new GitPublicationTransport.Limits(
-                1024, 4096, 1024, 16, Duration.ofMillis(mode.equals("deadline") ? 350 : 4000));
+                1024, 4096, 1024, 16, Duration.ofSeconds(mode.equals("deadline") ? 5 : 25));
         try (final var peer = new Peer(socket -> {
+            socket.setSoTimeout(25_000);
             final var request = readRequest(socket.getInputStream());
             assertNotNull(request);
             received.countDown();
@@ -348,7 +350,7 @@ class GitPublicationTransportTest {
                         })));
                 final var thread = Thread.ofVirtual().start(task);
                 try {
-                    assertTrue(received.await(3, TimeUnit.SECONDS));
+                    assertTrue(received.await(10, TimeUnit.SECONDS), "TLS peer never received the request");
                     switch (mode) {
                         case "cancel" -> cancelled.set(true);
                         case "interrupt" -> thread.interrupt();
@@ -358,14 +360,13 @@ class GitPublicationTransportTest {
                             /* The monotonic deadline closes the blocked read. */
                         }
                     }
-                    task.get(3, TimeUnit.SECONDS);
-                    thread.join(2000);
-                    assertFalse(thread.isAlive());
-                    assertTrue(peer.eof.await(2, TimeUnit.SECONDS));
+                    task.get(10, TimeUnit.SECONDS);
+                    assertTrue(peer.eof.await(5, TimeUnit.SECONDS));
+                    assertThrows(IllegalStateException.class, () -> transport.advertisement(() -> false));
                     assertEquals(1, peer.connections.get());
                 } finally {
                     transport.close();
-                    thread.join(2000);
+                    thread.join(5000);
                     assertFalse(thread.isAlive());
                 }
             } finally {
@@ -398,11 +399,10 @@ class GitPublicationTransportTest {
         final var accepted = new CountDownLatch(1);
         final var release = new CountDownLatch(1);
         final var cancelled = new AtomicBoolean();
-        final var limit =
-                new GitPublicationTransport.Limits(1024, 4096, 1024, 16, Duration.ofMillis(cancel ? 4000 : 350));
+        final var limit = new GitPublicationTransport.Limits(1024, 4096, 1024, 16, Duration.ofSeconds(cancel ? 25 : 5));
         try (final var peer = new Peer(socket -> {
             accepted.countDown();
-            assertTrue(release.await(5, TimeUnit.SECONDS));
+            assertTrue(release.await(25, TimeUnit.SECONDS));
         })) {
             final var transport =
                     transport(peer.uri(), limit, () -> fail("No auth before TLS"), () -> fail("No dispatch"));
@@ -411,16 +411,16 @@ class GitPublicationTransportTest {
                         () -> assertThrows(IOException.class, () -> transport.advertisement(cancelled::get)));
                 final var thread = Thread.ofVirtual().start(task);
                 try {
-                    assertTrue(accepted.await(2, TimeUnit.SECONDS));
+                    assertTrue(accepted.await(10, TimeUnit.SECONDS));
                     if (cancel) {
                         cancelled.set(true);
                     }
-                    task.get(2, TimeUnit.SECONDS);
+                    task.get(10, TimeUnit.SECONDS);
                     assertEquals(1, peer.connections.get());
                 } finally {
                     release.countDown();
                     transport.close();
-                    thread.join(2000);
+                    thread.join(5000);
                     assertFalse(thread.isAlive());
                 }
             } finally {

@@ -44,20 +44,15 @@ class SessionMcpTest {
 
     @Test
     @Timeout(30)
-    void paginatesRejectsCollisionsAndRollsBackStartup(@TempDir final Path tmp) throws Exception {
+    void discoversBothPagesAndPreservesLargeStdioFrames(@TempDir final Path tmp) throws Exception {
         try (final var mapper = CodecsTest.mapper()) {
             final var manager = new McpManager(configuration, mapper, List.of(), null, null);
             final var pid = tmp.resolve("pid");
+            final int padding = 8 * 1024 * 1024 + 1;
             final var descriptor = new McpManager.StdioServer(
                     "air",
-                    List.of(
-                            Path.of(System.getProperty("java.home"), "bin", "java")
-                                    .toString(),
-                            "-cp",
-                            System.getProperty("java.class.path"),
-                            FakeMcp.class.getName(),
-                            pid.toString()),
-                    List.of("ACP_TEST_VALUE=value with spaces", "ACP_TEST_PADDING=" + (8 * 1024 * 1024 + 1)));
+                    FakeMcp.command(pid),
+                    List.of("ACP_TEST_VALUE=value with spaces", "ACP_TEST_PADDING=" + padding));
             long child;
             try (final var owned = manager.openSession(List.of(descriptor), tmp)) {
                 child = Long.parseLong(Files.readString(pid));
@@ -79,11 +74,6 @@ class SessionMcpTest {
                         () -> false,
                         tmp,
                         new DisabledSandbox(tmp));
-                final var result = owned.tools().getFirst().execute(Map.of(), context);
-                assertTrue(result.success(), result.output());
-                final var output = result.output();
-                assertTrue(output.startsWith("MCP_OK:value with spaces:" + tmp));
-                assertTrue(output.length() > 8 * 1024 * 1024, "large MCP responses must not be capped");
                 final var base = new ToolRegistry(null) {
                     @Override
                     public List<EmbeddedTool> tools() {
@@ -96,21 +86,41 @@ class SessionMcpTest {
                 duplicates.add(owned.tools().getFirst());
                 assertThrows(IllegalArgumentException.class, () -> base.withTools(duplicates));
                 assertTrue(owned.tools().stream().allMatch(t -> t.name().length() <= 64 && !t.readonly()));
+                final var result = owned.tools().getFirst().execute(Map.of(), context);
+                assertTrue(result.success(), result.output());
+                final var output = result.output();
+                final var prefix = "MCP_OK:value with spaces:" + tmp;
+                assertTrue(output.startsWith(prefix), "MCP child must see the actual cwd and spaced environment value");
+                assertEquals(prefix.length() + padding, output.length(), "large MCP responses must not be capped");
             }
             assertFalse(ProcessHandle.of(child).map(ProcessHandle::isAlive).orElse(false));
-            assertThrows(
-                    IOException.class,
-                    () -> manager.openSession(
-                            List.of(
-                                    descriptor,
-                                    new McpManager.StdioServer(
-                                            "broken",
-                                            List.of(tmp.resolve("does-not-exist")
-                                                    .toString()),
-                                            List.of())),
-                            tmp));
-            final var rolledBack = Long.parseLong(Files.readString(pid));
-            assertFalse(ProcessHandle.of(rolledBack).map(ProcessHandle::isAlive).orElse(false));
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void startupFailureReapsTheEarlierStdioChild(@TempDir final Path tmp) throws Exception {
+        try (final var mapper = CodecsTest.mapper()) {
+            final var manager = new McpManager(configuration, mapper, List.of(), null, null);
+            final var pid = tmp.resolve("rollback-pid");
+            final var first = new McpManager.StdioServer("air", FakeMcp.command(pid), List.of());
+            final var broken = new McpManager.StdioServer(
+                    "broken", List.of(tmp.resolve("does-not-exist").toString()), List.of());
+            try {
+                assertThrows(IOException.class, () -> {
+                    try (final var unexpected = manager.openSession(List.of(first, broken), tmp)) {
+                        fail("Missing executable unexpectedly started");
+                    }
+                });
+                assertTrue(Files.isRegularFile(pid), "Earlier stdio child did not start");
+                final var rolledBack = Long.parseLong(Files.readString(pid));
+                assertFalse(
+                        ProcessHandle.of(rolledBack).map(ProcessHandle::isAlive).orElse(false));
+            } finally {
+                if (Files.exists(pid)) {
+                    ProcessHandle.of(Long.parseLong(Files.readString(pid))).ifPresent(ProcessHandle::destroyForcibly);
+                }
+            }
         }
     }
 }

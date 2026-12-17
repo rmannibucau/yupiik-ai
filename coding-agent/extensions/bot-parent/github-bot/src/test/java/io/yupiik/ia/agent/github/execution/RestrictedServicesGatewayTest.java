@@ -350,7 +350,7 @@ class RestrictedServicesGatewayTest {
         try (final var fixture = new Fixture()) {
             fixture.stall.set(true);
             try (final var gateway = new RestrictedServicesGateway(
-                            settings(fixture, 10, 30, 1024, 1024),
+                            settings(fixture, 2, 30, 1024, 1024),
                             Configuration.of(secrets()),
                             new ProviderBudgetConfiguration(null, null, null));
                     final var client = client();

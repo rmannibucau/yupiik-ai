@@ -94,6 +94,11 @@ class BestieRunDeliveryTest {
             assertEquals(BestieRunDelivery.Status.DELIVERED, first.status());
             assertEquals(1, first.contentRevision());
             final var id = first.inboxId();
+            final var deliveredRevision = support.journal().snapshot().revision();
+            assertEquals(
+                    BestieRunDelivery.Status.UNCHANGED, delivery.deliver("run").status());
+            assertEquals(deliveredRevision, support.journal().snapshot().revision());
+            assertTrue(inbox.get("owner", id).unread());
             inbox.acknowledge("ack1", support.journal().snapshot().revision(), "owner", id, 1);
             final var before = support.journal().snapshot().revision();
             assertEquals(
@@ -113,6 +118,7 @@ class BestieRunDeliveryTest {
             assertEquals(
                     List.of(
                             BestieRunDelivery.Status.DELIVERED,
+                            BestieRunDelivery.Status.UNCHANGED,
                             BestieRunDelivery.Status.UNCHANGED,
                             BestieRunDelivery.Status.DELIVERED),
                     events.events().stream()

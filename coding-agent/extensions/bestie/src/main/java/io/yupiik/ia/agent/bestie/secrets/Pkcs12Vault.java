@@ -61,7 +61,6 @@ public final class Pkcs12Vault implements AutoCloseable {
     public static final int MAX_REPORT_USERS = 128;
     public static final int MAX_REPORT_PASSWORD_CHARS = 1024;
     private static final Pattern REPORT_USERNAME = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}");
-    private static final int REPORT_ITERATIONS = 600_000;
     private static final int MAX_REPORT_PROOFS = 32;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
@@ -71,6 +70,7 @@ public final class Pkcs12Vault implements AutoCloseable {
     private final VaultUnlock backend;
     private final VaultUnlock.Policy policy;
     private final Runnable ownerAuthority;
+    private final int reportIterations;
     private final ReentrantLock mutex = new ReentrantLock();
     private UnlockedState unlocked;
     private CompletableFuture<Void> pending;
@@ -83,6 +83,17 @@ public final class Pkcs12Vault implements AutoCloseable {
             final VaultUnlock.Policy policy,
             final Runnable ownerAuthority)
             throws IOException {
+        this(privateDirectory, backend, policy, ownerAuthority, BestieVaultConfiguration.standalone());
+    }
+
+    public Pkcs12Vault(
+            final Path privateDirectory,
+            final VaultUnlock backend,
+            final VaultUnlock.Policy policy,
+            final Runnable ownerAuthority,
+            final BestieVaultConfiguration configuration)
+            throws IOException {
+        this.reportIterations = configuration.reportPbkdf2Iterations();
         files = new VaultFiles(privateDirectory);
         this.backend = Objects.requireNonNull(backend);
         this.policy = Objects.requireNonNull(policy);
@@ -151,7 +162,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         validReportUsername(username);
         validReportPassword(password);
         ownerAuthority.run();
-        try (final var account = ReportAccount.create(password, java.util.Objects.requireNonNull(role))) {
+        try (final var account = ReportAccount.create(password, Objects.requireNonNull(role), reportIterations)) {
             mutateReportUser(username, account, null, null);
         } catch (final Exception failure) {
             throw unavailable();
@@ -225,9 +236,10 @@ public final class Pkcs12Vault implements AutoCloseable {
         });
     }
 
-    private static boolean verifyReportPassword(final ReportAccount account, final String password) throws Exception {
+    private boolean verifyReportPassword(final ReportAccount account, final String password) throws Exception {
         // Spend the same KDF work for an unknown valid username.
-        final var actual = ReportAccount.hash(password, account == null ? new byte[16] : account.salt);
+        final var actual =
+                ReportAccount.hash(password, account == null ? new byte[16] : account.salt, reportIterations);
         try {
             return MessageDigest.isEqual(account == null ? new byte[32] : account.hash, actual) && account != null;
         } finally {
@@ -734,14 +746,14 @@ public final class Pkcs12Vault implements AutoCloseable {
         }
     }
 
-    private static KeyStore memory(final Data data) throws Exception {
+    private KeyStore memory(final Data data) throws Exception {
         final var store = KeyStore.getInstance("PKCS12", "SUN");
         store.load(null, null);
         insert(store, data, new char[0]);
         return store;
     }
 
-    private static byte[] store(final Data data, final char[] password) throws Exception {
+    private byte[] store(final Data data, final char[] password) throws Exception {
         final var store = KeyStore.getInstance("PKCS12", "SUN");
         store.load(null, password);
         insert(store, data, password);
@@ -755,7 +767,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         return result;
     }
 
-    private static void insert(final KeyStore store, final Data data, final char[] password) throws Exception {
+    private void insert(final KeyStore store, final Data data, final char[] password) throws Exception {
         final var bytes = encode(data);
         final var protection = new KeyStore.PasswordProtection(password);
         try {
@@ -766,7 +778,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         }
     }
 
-    private static Data load(final byte[] bytes, final char[] password) throws Exception {
+    private Data load(final byte[] bytes, final char[] password) throws Exception {
         final var store = KeyStore.getInstance("PKCS12", "SUN");
         store.load(new ByteArrayInputStream(bytes), password);
         if (store.size() != 1 || !store.containsAlias(ALIAS)) {
@@ -775,7 +787,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         return extract(store, password);
     }
 
-    private static Data extract(final KeyStore store, final char[] password) throws Exception {
+    private Data extract(final KeyStore store, final char[] password) throws Exception {
         final var protection = new KeyStore.PasswordProtection(password);
         byte[] bytes = null;
         try {
@@ -793,7 +805,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         }
     }
 
-    private static byte[] encode(final Data data) throws Exception {
+    private byte[] encode(final Data data) throws Exception {
         // Wipe the backing buffer as well as its returned copy.
         try (final var output = new WipingOutput();
                 final var stream = new DataOutputStream(output)) {
@@ -809,7 +821,7 @@ public final class Pkcs12Vault implements AutoCloseable {
             stream.writeInt(data.reportUsers.size());
             for (final var entry : data.reportUsers.entrySet()) {
                 stream.writeUTF(entry.getKey());
-                stream.writeInt(REPORT_ITERATIONS);
+                stream.writeInt(reportIterations);
                 stream.write(entry.getValue().salt);
                 stream.write(entry.getValue().hash);
                 stream.writeUTF(entry.getValue().role.name());
@@ -820,7 +832,7 @@ public final class Pkcs12Vault implements AutoCloseable {
         }
     }
 
-    private static Data parse(final byte[] bytes) throws Exception {
+    private Data parse(final byte[] bytes) throws Exception {
         final var data = new Data("", new LinkedHashMap<>());
         try (final var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
             final var version = input.readInt();
@@ -860,7 +872,7 @@ public final class Pkcs12Vault implements AutoCloseable {
                 for (int i = 0; i < count; i++) {
                     final var username = input.readUTF();
                     validReportUsername(username);
-                    if (data.reportUsers.containsKey(username) || input.readInt() != REPORT_ITERATIONS) {
+                    if (data.reportUsers.containsKey(username) || input.readInt() != reportIterations) {
                         throw unavailable();
                     }
                     final var salt = input.readNBytes(16);
@@ -1032,20 +1044,21 @@ public final class Pkcs12Vault implements AutoCloseable {
     }
 
     private record ReportAccount(byte[] salt, byte[] hash, ReportRole role, UUID revision) implements AutoCloseable {
-        private static ReportAccount create(final String password, final ReportRole role) throws Exception {
+        private static ReportAccount create(final String password, final ReportRole role, final int iterations)
+                throws Exception {
             final var salt = new byte[16];
             RANDOM.nextBytes(salt);
             try {
-                return new ReportAccount(salt, hash(password, salt), role, UUID.randomUUID());
+                return new ReportAccount(salt, hash(password, salt, iterations), role, UUID.randomUUID());
             } catch (final Exception failure) {
                 Arrays.fill(salt, (byte) 0);
                 throw failure;
             }
         }
 
-        private static byte[] hash(final String password, final byte[] salt) throws Exception {
+        private static byte[] hash(final String password, final byte[] salt, final int iterations) throws Exception {
             final var chars = password.toCharArray();
-            final var spec = new PBEKeySpec(chars, salt, REPORT_ITERATIONS, 256);
+            final var spec = new PBEKeySpec(chars, salt, iterations, 256);
             try {
                 return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
                         .generateSecret(spec)

@@ -21,7 +21,6 @@ import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -158,8 +157,11 @@ class BestieRunsTest {
                                     .toBytes(new State(
                                             Map.of("a", run("a", "reconciliation-required")), Map.of(), Map.of())));
             final var before = support.journal().snapshot();
-            final var command = new ArrayList<>(List.of(
+            final var command = List.of(
                     Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-XX:TieredStopAtLevel=1",
+                    "-XX:ActiveProcessorCount="
+                            + Math.min(2, Runtime.getRuntime().availableProcessors()),
                     "-cp",
                     System.getProperty("java.class.path"),
                     "io.yupiik.fusion.framework.api.main.CliLauncher",
@@ -169,7 +171,7 @@ class BestieRunsTest {
                     "--storageHome",
                     base.toString(),
                     "--bestie-execution-tempRoot",
-                    directory.resolve("scratch").toString()));
+                    directory.resolve("scratch").toString());
             final var output = directory.resolve("runs.json");
             final var error = directory.resolve("runs-error.txt");
             final var process = new ProcessBuilder(command)

@@ -24,6 +24,32 @@ class RunBudgetClockAcceptanceTest {
     private Path root;
 
     @Test
+    void settledDailyAllowanceRollsForwardButSameDayRollbackDeniesDispatch() {
+        final var first = ledger("2026-11-28T12:00:00Z");
+        first.pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 2, 1000, 1000));
+        openRun(first, "first");
+        first.reserveRequest("first-request", "first", "request", 10, 10);
+        first.settleRequest("first-receipt", "first", "request", 3, 2);
+
+        final var tomorrow = ledger("2026-11-29T12:00:00Z");
+        openRun(tomorrow, "tomorrow");
+        tomorrow.reserveRequest("tomorrow-request", "tomorrow", "request", 10, 10);
+        tomorrow.settleRequest("tomorrow-receipt", "tomorrow", "request", 3, 2);
+
+        // The new day has one slot left. Moving back one second must deny dispatch, not exhaust it.
+        final var rollback = ledger("2026-11-29T11:59:59Z");
+        openRun(rollback, "rollback");
+        assertEquals(
+                "not-ready",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> rollback.reserveRequest("rollback-request", "rollback", "request", 10, 10))
+                        .code());
+        assertTrue(rollback.state("rollback").requests().isEmpty());
+        tomorrow.reserveRequest("rollback-request", "rollback", "request", 10, 10);
+    }
+
+    @Test
     void restartAndSameDayRollbackCannotResurrectExpiredPriceButCanSettleDebt() {
         final var ledger = ledger("2026-11-28T12:00:00Z");
         ledger.pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 10, 1000, 1000));
@@ -92,6 +118,11 @@ class RunBudgetClockAcceptanceTest {
         assertEquals(
                 new RunBudgetLedger.Reservation(3, 2, true),
                 ledger.state("run").requests().get("first"));
+    }
+
+    private void openRun(final RunBudgetLedger ledger, final String run) {
+        ledger.open("open-" + run, run, new RunBudgetLedger.Limits("2099-01-01T00:00:00Z", 1, 2, 100, 100, 0));
+        ledger.beginInvocation("begin-" + run, run);
     }
 
     private RunBudgetLedger ledger(final String instant) {

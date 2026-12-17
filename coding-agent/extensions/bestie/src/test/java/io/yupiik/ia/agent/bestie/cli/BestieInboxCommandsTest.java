@@ -9,8 +9,10 @@ package io.yupiik.ia.agent.bestie.cli;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
+import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.TestStandardStreams;
+import io.yupiik.ia.agent.bestie.service.BestieRunDelivery;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -229,6 +231,23 @@ class BestieInboxCommandsTest {
                 assertEquals("not-found", failure.code());
             }
             assertEquals(expired, support.journal().snapshot(), "Expiry does not acknowledge or recreate content");
+        }
+    }
+
+    @Test
+    void missingDeliveryLeavesExistingInboxAndJournalUnchanged(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var inbox = inbox(support);
+            inbox.put("put", 0, "item", 0, content("Needs reconciliation", "reconciliation-required", true), null);
+            final var item = inbox.get("owner", "item");
+            final var journal = support.journal().snapshot();
+            final var delivery = new BestieRunDelivery(
+                    support.journal(), support.mapper(), inbox, support.clock(), TestBestieEmitter.DISCARD);
+            final var output = capture(new BestieInboxDeliverCommand(
+                    new BestieInboxDeliverCommand.Conf("missing"), delivery, support.mapper(), streams.stdout()));
+            assertEquals("NOT_FOUND", ((Map<?, ?>) support.mapper().fromString(Object.class, output)).get("status"));
+            assertEquals(journal, support.journal().snapshot());
+            assertEquals(List.of(item), inbox.list("owner", false, false));
         }
     }
 

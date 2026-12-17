@@ -26,10 +26,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.KeyStore;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -37,9 +35,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -92,7 +87,8 @@ class BestieEmbeddedGitJoinTest {
         final var home = Files.createDirectory(
                 root.resolve("controller"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-        final var tls = tls();
+        final var certificate = root.resolve("upstream.pem");
+        final var tls = GitTestTls.context(root, certificate);
         final var upstream = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         upstream.setHttpsConfigurator(new HttpsConfigurator(tls));
         final var calls = new AtomicInteger();
@@ -180,7 +176,7 @@ class BestieEmbeddedGitJoinTest {
                 command.environment().clear();
                 command.environment().putAll(capability.environment());
                 command.environment().put("PATH", "/usr/bin:/bin");
-                command.environment().put("GIT_SSL_CAINFO", certificate().toString());
+                command.environment().put("GIT_SSL_CAINFO", certificate.toString());
                 command.redirectErrorStream(true);
                 final var process = command.start();
                 try {
@@ -336,74 +332,5 @@ class BestieEmbeddedGitJoinTest {
                 null,
                 Map.of(),
                 null);
-    }
-
-    private Path certificate() {
-        return root.resolve("upstream.pem");
-    }
-
-    private SSLContext tls() throws Exception {
-        final var file = root.resolve("upstream.p12");
-        keytool(
-                "-genkeypair",
-                "-alias",
-                "local",
-                "-keyalg",
-                "RSA",
-                "-keysize",
-                "2048",
-                "-validity",
-                "2",
-                "-dname",
-                "CN=localhost",
-                "-ext",
-                "SAN=IP:127.0.0.1,DNS:localhost",
-                "-storetype",
-                "PKCS12",
-                "-keystore",
-                file.toString(),
-                "-storepass",
-                "test-password",
-                "-keypass",
-                "test-password",
-                "-noprompt");
-        keytool(
-                "-exportcert",
-                "-rfc",
-                "-alias",
-                "local",
-                "-keystore",
-                file.toString(),
-                "-storepass",
-                "test-password",
-                "-file",
-                certificate().toString());
-        final var store = KeyStore.getInstance("PKCS12");
-        try (final var input = Files.newInputStream(file)) {
-            store.load(input, "test-password".toCharArray());
-        }
-        final var keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keys.init(store, "test-password".toCharArray());
-        final var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(store);
-        final var tls = SSLContext.getInstance("TLS");
-        tls.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
-        return tls;
-    }
-
-    private void keytool(final String... arguments) throws Exception {
-        final var command = new ArrayList<String>();
-        command.add(Path.of(System.getProperty("java.home"), "bin", "keytool").toString());
-        command.addAll(List.of(arguments));
-        final var process = new ProcessBuilder(command)
-                .redirectErrorStream(true)
-                .redirectOutput(root.resolve("keytool.log").toFile())
-                .start();
-        try {
-            assertTrue(process.waitFor(20, TimeUnit.SECONDS));
-            assertEquals(0, process.exitValue());
-        } finally {
-            process.destroyForcibly();
-        }
     }
 }

@@ -45,6 +45,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -180,6 +182,7 @@ class ReadOnlyGitLocalReceiptTest {
     }
 
     @ParameterizedTest
+    @Execution(ExecutionMode.CONCURRENT)
     @MethodSource("localReceiptModes")
     @SuppressWarnings("try")
     void onlyExactBoundedAuthorityIssuesLocalReceipt(final TaskGitCapability.Authority authority, final String variant)
@@ -192,6 +195,7 @@ class ReadOnlyGitLocalReceiptTest {
             env.put("EXTRA", "value");
         }
         final var offline = "offline".equals(variant);
+        final var usesExtraBridge = "extra-bridge".equals(variant) || "wrong-bridge".equals(variant);
         final var snapshot = new SessionSandbox.Snapshot(
                 List.of(project, scratch),
                 List.of(project, scratch),
@@ -199,10 +203,12 @@ class ReadOnlyGitLocalReceiptTest {
                 List.of(),
                 "domains".equals(variant) ? List.of("example.invalid") : List.of());
         try (final var bridge = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
-                final var extra = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+                final var extra = usesExtraBridge ? ServerSocketChannel.open(StandardProtocolFamily.UNIX) : null) {
             bridge.bind(UnixDomainSocketAddress.of(socket));
             final var extraSocket = socket.resolveSibling("extra");
-            extra.bind(UnixDomainSocketAddress.of(extraSocket));
+            if (extra != null) {
+                extra.bind(UnixDomainSocketAddress.of(extraSocket));
+            }
             final var backend = new LinuxSandbox(Files.createDirectory(root.resolve("control")), "");
             final List<SandboxUnixSocketBridgeConfiguration> bridges = offline || "missing-bridge".equals(variant)
                     ? List.of()

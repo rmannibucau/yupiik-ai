@@ -53,6 +53,9 @@ class ManagedHttpsWorkerRouteTest {
                         List.of(
                                 Path.of(System.getProperty("java.home"), "bin", "java")
                                         .toString(),
+                                "-XX:TieredStopAtLevel=1",
+                                "-XX:ActiveProcessorCount=2",
+                                "-XX:+UseSerialGC",
                                 "-cp",
                                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                                 Child.class.getName(),
@@ -112,7 +115,7 @@ class ManagedHttpsWorkerRouteTest {
                 Files.writeString(
                         path,
                         ManagedHttpsInvocation.CONTRACT + "\nowner-1\naudit\nv1\nmonitor health " + "https://127.0.0.1:"
-                                + peer.getLocalPort() + "/status 4000 128\n");
+                                + peer.getLocalPort() + "/status 1000 128\n");
                 Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
                 coordinator.runNow("owner", "admitted", "audit", "v1", Map.of());
                 coordinator.tick();
@@ -123,13 +126,10 @@ class ManagedHttpsWorkerRouteTest {
                             1,
                             journal.readEntries(ManagedHttpsEvidence.RUN_PENDING)
                                     .size());
-                    // Stall TLS with a synthetic TCP peer. No real trust material is configured.
-                    final var end = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
-                    final var result = root.resolve("classified");
-                    while ((!Files.exists(result) || Files.size(result) == 0) && System.nanoTime() < end) {
-                        Thread.sleep(25);
-                    }
-                    assertEquals("managed-https-TIMED_OUT;duplicate-refused", Files.readString(result));
+                    // Stall TLS with a synthetic TCP peer until the child writes its result and exits.
+                    workers.onExit().get(12, TimeUnit.SECONDS);
+                    assertEquals(
+                            "managed-https-TIMED_OUT;duplicate-refused", Files.readString(root.resolve("classified")));
                 }
                 assertEquals(
                         1, journal.readEntries(ManagedHttpsEvidence.RUN_PENDING).size());

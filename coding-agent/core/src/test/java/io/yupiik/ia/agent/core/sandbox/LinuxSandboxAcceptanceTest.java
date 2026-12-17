@@ -60,6 +60,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,12 +71,19 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 @SuppressWarnings("restricted")
 @FusionSupport(modules = ConfigurationTestModule.class)
 class LinuxSandboxAcceptanceTest {
+    private static final FutureTask<String> QUALIFICATION = new FutureTask<>(LinuxSandboxAcceptanceTest::qualify);
+
+    @TempDir
+    static Path probeRoot;
+
     @TempDir
     Path root;
 
@@ -95,21 +103,45 @@ class LinuxSandboxAcceptanceTest {
     }
 
     @BeforeEach
-    void prerequisites() throws Exception {
-        assumeTrue("Linux".equals(System.getProperty("os.name")), "Linux backend only");
-        assumeTrue(
-                Files.isExecutable(Path.of("/usr/bin/bwrap")) && Files.isExecutable(Path.of("/bin/bash")),
-                "bubblewrap and bash required");
-        assumeTrue(
-                List.of("amd64", "x86_64", "aarch64").contains(System.getProperty("os.arch")),
-                "seccomp profile requires x86_64 or aarch64");
+    void prerequisites() throws Throwable {
+        // Qualify once, but keep the assumption on each invocation so unsupported hosts report the same skips.
+        QUALIFICATION.run();
+        final String unavailable;
+        try {
+            unavailable = QUALIFICATION.get();
+        } catch (final ExecutionException e) {
+            throw e.getCause();
+        }
+        assumeTrue(unavailable == null, unavailable);
+
+        final var control = Files.createDirectory(root.resolve("controller"));
+        backend = new LinuxSandbox(control, System.getProperty("yca.test.sandbox.helper.executable", ""));
+        project = Files.createDirectory(root.resolve("project"));
+        scratch = Files.createDirectory(root.resolve("scratch"));
+    }
+
+    private static String qualify() throws Exception {
+        if (!"Linux".equals(System.getProperty("os.name"))) {
+            return "Linux backend only";
+        }
+        if (!Files.isExecutable(Path.of("/usr/bin/bwrap")) || !Files.isExecutable(Path.of("/bin/bash"))) {
+            return "bubblewrap and bash required";
+        }
+        if (!List.of("amd64", "x86_64", "aarch64").contains(System.getProperty("os.arch"))) {
+            return "seccomp profile requires x86_64 or aarch64";
+        }
         final var java = Path.of(System.getProperty("java.home")).toRealPath().resolve("bin/java");
-        assumeTrue(Files.isExecutable(java), "current JDK required");
+        if (!Files.isExecutable(java)) {
+            return "current JDK required";
+        }
         final var actions = Path.of("/proc/sys/kernel/seccomp/actions_avail");
-        assumeTrue(Files.isReadable(actions), "kernel seccomp filter support required");
+        if (!Files.isReadable(actions)) {
+            return "kernel seccomp filter support required";
+        }
         final var supported = List.of(Files.readString(actions).trim().split("\\s+"));
-        assumeTrue(
-                supported.containsAll(List.of("allow", "errno", "kill_process")), "kernel seccomp actions unavailable");
+        if (!supported.containsAll(List.of("allow", "errno", "kill_process"))) {
+            return "kernel seccomp actions unavailable";
+        }
         final var probe = new ProcessBuilder(
                         "/usr/bin/bwrap",
                         "--unshare-all",
@@ -135,14 +167,16 @@ class LinuxSandboxAcceptanceTest {
         try {
             assertTrue(probe.waitFor(10, TimeUnit.SECONDS), "namespace prerequisite probe timed out");
             final var diagnostic = new String(probe.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            assumeTrue(probe.exitValue() == 0, "user/network/PID namespaces unavailable: " + diagnostic);
+            if (probe.exitValue() != 0) {
+                return "user/network/PID namespaces unavailable: " + diagnostic;
+            }
         } finally {
             probe.destroyForcibly();
             probe.waitFor();
         }
-        final var control = Files.createDirectory(root.resolve("controller"));
+        final var control = Files.createTempDirectory(probeRoot, "controller-");
         final var configuredHelper = System.getProperty("yca.test.sandbox.helper.executable", "");
-        backend = new LinuxSandbox(control, configuredHelper);
+        new LinuxSandbox(control, configuredHelper); // Stage the same helper that the tests will launch.
         final var helperCommand = configuredHelper.isBlank()
                 ? List.of(
                         java.toString(),
@@ -162,8 +196,7 @@ class LinuxSandboxAcceptanceTest {
             filter.destroyForcibly();
             filter.waitFor();
         }
-        project = Files.createDirectory(root.resolve("project"));
-        scratch = Files.createDirectory(root.resolve("scratch"));
+        return null;
     }
 
     @Test
@@ -337,6 +370,7 @@ class LinuxSandboxAcceptanceTest {
     }
 
     @ParameterizedTest
+    @Execution(ExecutionMode.CONCURRENT)
     @ValueSource(strings = {"offline", "network", "environment", "socket", "foreground", "nonzero"})
     @SuppressWarnings("try") // Assert receipt state after closure while retaining failure-path cleanup.
     void commandOwnerIssuesOnlyNarrowOfflineReceipts(final String variant) throws Exception {
@@ -462,15 +496,19 @@ class LinuxSandboxAcceptanceTest {
                 new SandboxUnixConfiguration(List.of()));
         final var permissions = new PermissionService(configured, project);
         try (final var sandbox = new SessionSandbox(rootPolicy, permissions, policy)) {
-            assumeTrue(!run(sandbox, "command -v git || true").isBlank(), "git required in sandbox PATH");
-            final var script = "set -eu; git init -q .; echo task > file; git add file; "
+            // Probe Git in the task namespace without a separate sandbox launch.
+            final var script = "set -eu; if [ -z \"$(command -v git || true)\" ]; then "
+                    + "echo native-task-git-missing; exit 0; fi; "
+                    + "git init -q .; echo task > file; git add file; "
                     + "git -c user.name=Task -c user.email=task@example.invalid commit -qm initial; "
                     + "git clone -q . clone; test -f clone/file; "
                     + "if git init -q ../sibling 2>/dev/null; then exit 91; fi; "
                     + "if git -C .. init -q 2>/dev/null; then exit 92; fi; "
                     + "if (echo unsafe > '" + root.resolve("controller/unsafe") + "') 2>/dev/null; then exit 93; fi; "
                     + "echo scratch > \"$TMPDIR/scratch-file\"; echo native-task-ok";
-            assertEquals("native-task-ok\n", run(sandbox, script));
+            final var output = run(sandbox, script);
+            assumeTrue(!"native-task-git-missing\n".equals(output), "git required in sandbox PATH");
+            assertEquals("native-task-ok\n", output);
             assertEquals("task\n", Files.readString(project.resolve("clone/file")));
             assertEquals("scratch\n", Files.readString(attempt.resolve("scratch-file")));
             final var childScratch = sandbox.createChildScratch();
@@ -519,12 +557,15 @@ class LinuxSandboxAcceptanceTest {
             """);
         Files.writeString(root.resolve("host-secret"), "outside");
         try (final var sandbox = defaultSandbox(configuration)) {
+            // Only cap the build fixture's worker pools; keep the sandbox helper and JVM startup probe unchanged.
+            final var cpuLimit = "-XX:ActiveProcessorCount="
+                    + Math.min(2, Runtime.getRuntime().availableProcessors());
             final var script = "set -eu; test ! -s .env; test ! -s nested/.env.local; if (echo changed > AGENTS.md)"
                     + " 2>/dev/null; then exit 91; fi; if (echo changed > nested/AGENTS.md) 2>/dev/null;"
                     + " then exit 92; fi; if (echo changed > .git/config) 2>/dev/null; then exit 93; fi;"
-                    + " test ! -e ../host-secret; mkdir -p target; javac -d target Main.java; jar"
-                    + " --create --file target/app.jar --main-class Main -C target Main.class; java -jar"
-                    + " target/app.jar";
+                    + " test ! -e ../host-secret; mkdir -p target; javac -J" + cpuLimit + " -d target Main.java;"
+                    + " jar -J" + cpuLimit + " --create --file target/app.jar --main-class Main -C target Main.class;"
+                    + " java " + cpuLimit + " -jar target/app.jar";
             assertEquals("default-policy-build-ok\n", run(sandbox, script));
             assertTrue(Files.exists(project.resolve("target/app.jar")));
             assertEquals("root-secret", Files.readString(project.resolve(".env")));
@@ -536,6 +577,7 @@ class LinuxSandboxAcceptanceTest {
     }
 
     @Test
+    @Execution(ExecutionMode.CONCURRENT)
     void snapshotGlobDenialsRefreshOnNextCommandRatherThanClaimingRuntimeMediation(
             @Fusion final CodingAgentConfiguration configuration) throws Exception {
         try (final var sandbox = defaultSandbox(configuration)) {

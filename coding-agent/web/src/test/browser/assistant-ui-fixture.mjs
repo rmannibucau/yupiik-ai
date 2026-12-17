@@ -17,6 +17,8 @@ export function installFixture() {
   };
   const agent = (type, message, data, extra) => emit('agent', event(type, message, data, extra));
   const request = (id, method, params) => emit('rpc', { jsonrpc: '2.0', id, method, params });
+  // Dispatch in a later browser task, like EventSource, without simulating network latency.
+  const dispatchLater = callback => setTimeout(callback, 0);
   class FixtureEventSource extends EventTarget {
     static CONNECTING = 0;
     static OPEN = 1;
@@ -30,14 +32,14 @@ export function installFixture() {
       }
       this.url = parsed.href;
       streams.add(this);
-      setTimeout(() => {
+      dispatchLater(() => {
         if (!streams.has(this)) { return; }
         this.readyState = 1;
         this.onopen?.(new Event('open'));
         this.dispatchEvent(new Event('open'));
         this.dispatchEvent(new MessageEvent('snapshot', { data: JSON.stringify({ events: history.slice(-128), total: history.length }) }));
         this.dispatchEvent(new MessageEvent('agent', { data: JSON.stringify(event('settings', '', { showThinking: true, showToolOutput: 'shown' })) }));
-      }, 50);
+      });
     }
     close() { this.readyState = 2; streams.delete(this); }
   }
@@ -74,11 +76,16 @@ export function installFixture() {
       case 'session.resolve': resolutions.push(params); result = { resolved: true }; break;
       case 'session.cancel': case 'session.cancelAll': result = { cancelled: true }; break;
       case 'sessions.delete': result = { deleted: true }; break;
-      case 'session.slash':
-        if (params.text === '/help') { setTimeout(() => agent('transcript', 'Fixture help: /model /theme /help'), 10); }
-        if (params.text === '/model') { setTimeout(() => request(900, 'session.ask', { prompt: 'Select model', options: ['fixture-model', 'other-model'] }), 10); }
-        if (params.text.startsWith('/theme ')) { setTimeout(() => agent('web-command', '', { command: 'theme', arg: params.text.split(' ')[1] }), 10); }
-        result = { dispatched: true };
+      case 'session.slash': result = { dispatched: true }; break;
+      case 'session.input':
+        if (params.text === '/help') { dispatchLater(() => agent('transcript', 'Fixture help: /model /theme /help')); }
+        else if (params.text === '/model') { dispatchLater(() => request(900, 'session.ask', { prompt: 'Select model', options: ['fixture-model', 'other-model'] })); }
+        else if (params.text?.startsWith('/theme ')) { dispatchLater(() => agent('web-command', '', { command: 'theme', arg: params.text.split(' ')[1] })); }
+        else {
+          unknown.push(`${method}: ${params.text}`);
+          return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: `Unimplemented fixture input: ${params.text}` } });
+        }
+        result = { disposition: 'accepted' };
         break;
       default:
         unknown.push(method ?? 'response-envelope');

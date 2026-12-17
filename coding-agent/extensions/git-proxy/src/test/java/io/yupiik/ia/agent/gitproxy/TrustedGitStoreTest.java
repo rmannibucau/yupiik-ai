@@ -590,8 +590,11 @@ class TrustedGitStoreTest {
                         worker.toString());
                 assertTrue(gets.get() > 0);
                 assertTrue(posts.get() > 0);
-                assertEquals(fixture.head(), git(worker, "rev-parse", "HEAD").strip());
-                assertEquals(base, git(worker, "rev-parse", "refs/heads/base").strip());
+                assertEquals(
+                        List.of(fixture.head(), base),
+                        git(worker, "rev-parse", "HEAD", "refs/heads/base")
+                                .lines()
+                                .toList());
                 assertEquals(base, read(store, view, "rev-parse", "BASE").strip());
                 final var diff = read(store, view, "diff", "BASE...HEAD");
                 assertEquals(git(worker, "diff", "refs/heads/base...HEAD"), diff);

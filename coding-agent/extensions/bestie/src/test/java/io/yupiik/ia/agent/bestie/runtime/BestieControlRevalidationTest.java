@@ -66,6 +66,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import jdk.jfr.Event;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
 import org.junit.jupiter.api.Test;
@@ -81,16 +82,19 @@ class BestieControlRevalidationTest {
         try (final var fixture = new Fixture();
                 final var recording = new Recording()) {
             recording.enable("jdk.ProcessStart");
+            recording.enable(ProbeWindow.class);
             recording.start();
+            final var admission = new ProbeWindow();
+            admission.begin();
             final var admitted = fixture.authority.authorize(fixture.catalog.get(), "review", fixture.task, Map.of());
+            admission.commit();
             final var spec = fixture.spec(admitted);
-            assertEquals(1, probes(recording, "admission"), "admission must exercise the actual command backend");
-            for (var i = 0; i < 8; i++) {
-                fixture.authority.revalidate(spec);
-            }
-            assertEquals(1, probes(recording, "controls"), "ongoing checks must not launch health probes");
+            fixture.authority.revalidate(spec);
+            fixture.authority.revalidate(spec);
+            final var qualification = new ProbeWindow();
+            qualification.begin();
             fixture.workers.qualify(spec);
-            assertEquals(2, probes(recording, "qualify"), "full qualification must remain full");
+            qualification.commit();
             assertEquals(0, fixture.secretReads.get());
 
             final var original = fixture.settings.get();
@@ -130,7 +134,7 @@ class BestieControlRevalidationTest {
                     fixture.records.revision(),
                     selected.documents().getFirst().id());
             assertThrows(RuntimeException.class, () -> fixture.authority.revalidate(spec));
-            assertEquals(2, probes(recording, "negatives"));
+            assertOnlyQualificationProbes(recording);
             assertEquals(0, fixture.secretReads.get());
         }
     }
@@ -298,17 +302,32 @@ class BestieControlRevalidationTest {
         }
     }
 
-    private long probes(final Recording recording, final String stage) throws Exception {
-        final var file = root.resolve(stage + ".jfr");
+    private static final class ProbeWindow extends Event {}
+
+    private void assertOnlyQualificationProbes(final Recording recording) throws Exception {
+        final var file = root.resolve("probes.jfr");
         recording.dump(file);
-        final var commands = RecordingFile.readAllEvents(file).stream()
-                .filter(event -> "jdk.ProcessStart".equals(event.getEventType().getName()))
-                .map(event -> event.getString("command"))
-                .filter(command -> command.contains(root.resolve("scratch") + "/"))
+        final var events = RecordingFile.readAllEvents(file);
+        final var windows = events.stream()
+                .filter(event ->
+                        ProbeWindow.class.getName().equals(event.getEventType().getName()))
                 .toList();
-        return commands.stream()
-                .filter(command -> command.contains("/bin/true"))
-                .count();
+        assertEquals(2, windows.size());
+        final var probes = events.stream()
+                .filter(event -> "jdk.ProcessStart".equals(event.getEventType().getName()))
+                .filter(event -> event.getString("command").contains(root.resolve("scratch") + "/"))
+                .filter(event -> event.getString("command").contains("/bin/true"))
+                .toList();
+        assertEquals(2, probes.size(), "ongoing checks must not launch health probes");
+        for (final var window : windows) {
+            assertEquals(
+                    1,
+                    probes.stream()
+                            .filter(probe -> !probe.getStartTime().isBefore(window.getStartTime())
+                                    && !probe.getStartTime().isAfter(window.getEndTime()))
+                            .count(),
+                    "admission and full qualification must each launch one probe");
+        }
     }
 
     private final class Fixture implements AutoCloseable {

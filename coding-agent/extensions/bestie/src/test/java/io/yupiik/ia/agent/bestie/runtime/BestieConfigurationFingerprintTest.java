@@ -196,6 +196,8 @@ class BestieConfigurationFingerprintTest {
     private void assertChildOutput(final String expected, final String kind) throws Exception {
         final var process = new ProcessBuilder(
                         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "-XX:TieredStopAtLevel=1",
+                        "-XX:ActiveProcessorCount=2",
                         "-cp",
                         System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                         DigestProcess.class.getName(),

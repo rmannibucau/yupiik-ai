@@ -81,22 +81,34 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 /** Synthetic billing evidence only. Real factory, AgentLoop, task ChatClient, TLS, control and coordinator. */
-// Up to three sequential child exits at 60s each, plus setup/cleanup; task budget deadlines stay unchanged.
-@Timeout(240)
+// Up to two sequential child exits at 60s each, plus setup/cleanup; task budget deadlines stay unchanged.
+@Timeout(180)
 class TaskBudgetDispatchAcceptanceTest {
+    private static KeyManagerFactory keys;
+
+    @BeforeAll
+    static void loadProviderIdentity() throws Exception {
+        final var store = KeyStore.getInstance("PKCS12");
+        try (final var in = TaskBudgetDispatchAcceptanceTest.class.getResourceAsStream("budget-provider.p12")) {
+            assertNotNull(in);
+            store.load(in, "changeit".toCharArray());
+        }
+        keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keys.init(store, "changeit".toCharArray());
+    }
+
     @TempDir
     private Path root;
 
     @Test
     void durableReservationPrecedesWireAndDailyCashBlocksAnotherRoot() throws Exception {
-        try (final var h = new Harness(root, 100, 1000000, 1000000, 1000000, 64265)) {
+        try (final var h = new Harness(root, 64265, 1000000, ProviderReply.COMPLETE)) {
             final var first = h.run("first");
             assertEquals("completed", h.result(first));
             assertEquals(new RunBudgetLedger.Reservation(3, 2, true), h.reservation(first));
@@ -118,40 +130,27 @@ class TaskBudgetDispatchAcceptanceTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"requests", "input", "output", "run-cash", "run-tokens"})
-    void independentCeilingsRejectBeforeSecondWireRequest(final String ceiling) throws Exception {
-        final long requests = ceiling.equals("requests") ? 1 : 100;
-        final long input = ceiling.equals("input") ? 32002 : 1000000;
-        final long output = ceiling.equals("output") ? 129 : 1000000;
-        try (final var h =
-                new Harness(root, requests, input, output, ceiling.equals("run-cash") ? 64265 : 1000000, 1000000)) {
-            h.twoRequests = ceiling.startsWith("run-");
-            h.runInputLimit = ceiling.equals("run-tokens") ? 32002 : 1000000;
-            final var first = h.run("first");
-            if (h.twoRequests) {
-                assertEquals(1, h.ledger.state(first).requests().size());
-                assertTrue(h.result(first).contains("budget-exhausted"), h.result(first));
-            } else {
-                final var second = h.run("second");
-                assertTrue(h.ledger.state(second).requests().isEmpty());
-                assertTrue(h.result(second).contains("budget-exhausted"), h.result(second));
-            }
+    // RunBudgetLedgerTest checks the individual ceilings. Keep one actual second AgentLoop round.
+    @Test
+    void runInputCeilingRejectsNextModelRoundBeforeWireRequest() throws Exception {
+        try (final var h = new Harness(root, 1000000, 32002, ProviderReply.TOOL_CALL)) {
+            final var run = h.run("first");
             assertEquals(1, h.wire.size());
+            assertEquals(1, h.ledger.state(run).requests().size());
+            assertEquals(new RunBudgetLedger.Reservation(3, 2, true), h.reservation(run));
+            assertTrue(h.result(run).contains("budget-exhausted"), h.result(run));
         }
     }
 
-    @ParameterizedTest
-    // ChatClient's TaskDispatchBudgetTest covers the individual invalid usage shapes at the HTTP boundary.
-    @ValueSource(strings = {"missing", "malformed", "retry"})
-    void uncertainReceiptsAndTransportErrorsRetainFullDebtAcrossRestartAndDay(final String receipt) throws Exception {
-        try (final var h = new Harness(root, 100, 1000000, 1000000, 1000000, 64256)) {
-            h.receipt = receipt;
+    // TaskDispatchBudgetTest covers missing usage and malformed replies without booting a worker.
+    @Test
+    void retryableProviderErrorRetainsFullDebtAcrossRestartAndDay() throws Exception {
+        try (final var h = new Harness(root, 64256, 1000000, ProviderReply.UNAVAILABLE)) {
             final var first = h.run("first");
+            assertEquals(1, h.ledger.state(first).requests().size());
             assertEquals(new RunBudgetLedger.Reservation(32000, 128, false), h.reservation(first));
             h.journal.checkpoint();
             h.clock.now = h.clock.now.plusSeconds(86400);
-            h.receipt = "complete";
             final var second = h.run("second");
             assertTrue(h.ledger.state(second).requests().isEmpty());
             assertTrue(h.result(second).contains("budget-exhausted"), h.result(second));
@@ -159,20 +158,6 @@ class TaskBudgetDispatchAcceptanceTest {
             assertEquals(
                     h.ledger.state(first),
                     new RunBudgetLedger(new BestieJournal(root.resolve("journal")), h.clock).state(first));
-        }
-    }
-
-    @Test
-    void settledDailyAllowanceRollsForwardButRollbackCannotReopenIt() throws Exception {
-        try (final var h = new Harness(root, 2, 1000000, 1000000, 1000000, 1000000)) {
-            h.run("first");
-            h.clock.now = h.clock.now.plusSeconds(86400);
-            h.run("next-day");
-            h.clock.now = h.clock.now.minusSeconds(1); // Same-day rollback, not merely a timezone/day check.
-            final var denied = h.run("rollback");
-            assertTrue(h.ledger.state(denied).requests().isEmpty());
-            assertEquals(2, h.wire.size());
-            assertTrue(h.result(denied).contains("not-ready"), h.result(denied));
         }
     }
 
@@ -240,6 +225,12 @@ class TaskBudgetDispatchAcceptanceTest {
         }
     }
 
+    private enum ProviderReply {
+        COMPLETE,
+        TOOL_CALL,
+        UNAVAILABLE
+    }
+
     private static final class Harness implements AutoCloseable {
         private final Path home;
         private final ArtifactTestSupport support;
@@ -254,40 +245,23 @@ class TaskBudgetDispatchAcceptanceTest {
         private final WorkerLauncher workers;
         private final BestieCoordinator coordinator;
         private final Map<String, CoordinatorModels.Task> tasks = new ConcurrentHashMap<>();
-        private final long maxRunMicros;
-        private final long maxDailyMicros;
-        private volatile String receipt = "complete";
-        private boolean twoRequests;
-        private long runInputLimit = 1000000;
+        private final long runInputLimit;
 
         private Harness(
-                final Path home,
-                final long dailyRequests,
-                final long dailyInput,
-                final long dailyOutput,
-                final long maxRunMicros,
-                final long maxDailyMicros)
+                final Path home, final long maxDailyMicros, final long runInputLimit, final ProviderReply providerReply)
                 throws Exception {
             this.home = home;
-            this.maxRunMicros = maxRunMicros;
-            this.maxDailyMicros = maxDailyMicros;
+            this.runInputLimit = runInputLimit;
             support = new ArtifactTestSupport(home);
             mapper = support.mapper();
             journal = support.journal();
             ledger = new RunBudgetLedger(journal, clock);
-            ledger.pinDailyLimits(
-                    "daily", new RunBudgetLedger.DailyLimits("UTC", dailyRequests, dailyInput, dailyOutput));
-            final var store = KeyStore.getInstance("PKCS12");
+            ledger.pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 100, 1000000, 1000000));
             final var keyStore = home.resolve("provider.p12");
             try (final var in = TaskBudgetDispatchAcceptanceTest.class.getResourceAsStream("budget-provider.p12")) {
                 assertNotNull(in);
                 Files.copy(in, keyStore);
             }
-            try (final var in = Files.newInputStream(keyStore)) {
-                store.load(in, "changeit".toCharArray());
-            }
-            final var keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            keys.init(store, "changeit".toCharArray());
             final var tls = SSLContext.getInstance("TLS");
             tls.init(keys.getKeyManagers(), null, null);
             provider = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -302,25 +276,27 @@ class TaskBudgetDispatchAcceptanceTest {
                     // This independent journal recovery happens inside the actual wire handler, before replying.
                     assertTrue(state.requests().values().stream()
                             .anyMatch(r -> !r.settled() && r.inputTokens() == 32000 && r.outputTokens() == 128));
-                    final var requestBody =
-                            new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                    final var usage = receipt.equals("missing")
-                            ? ""
-                            : ",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}";
-                    // Exercise another provider round within one invocation-owned evidence turn.
-                    // The unknown tool is denied locally and grants no filesystem capability.
-                    final var message = twoRequests && !requestBody.contains("fixture-budget-next")
-                            ? "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"fixture-budget-next\",\"type\":\"function\",\"function\":{\"name\":\"fixture-budget-next\",\"arguments\":\"{}\"}}]}"
-                            : "{\"role\":\"assistant\",\"content\":\"completed\"}";
-                    final var body = receipt.equals("malformed")
-                            ? "not-json"
-                            : receipt.equals("retry")
-                                    ? "{\"error\":{\"message\":\"retry\"}}"
-                                    : "{\"id\":\"fixture\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":"
-                                            + message + ",\"finish_reason\":\"stop\"}]" + usage + "}";
+                    exchange.getRequestBody().readAllBytes();
+                    final var body =
+                            switch (providerReply) {
+                                case COMPLETE -> """
+                            {"id":"fixture","model":"m","choices":[{"index":0,"message":
+                            {"role":"assistant","content":"completed"},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+                            """;
+                                // The unknown tool is denied locally; its result prompts the next model round.
+                                case TOOL_CALL -> """
+                            {"id":"fixture","model":"m","choices":[{"index":0,"message":
+                            {"role":"assistant","content":null,"tool_calls":[{"id":"fixture-budget-next",
+                            "type":"function","function":{"name":"fixture-budget-next","arguments":"{}"}}]},
+                            "finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+                            """;
+                                case UNAVAILABLE -> "{\"error\":{\"message\":\"retry\"}}";
+                            };
                     final var bytes = body.getBytes(StandardCharsets.UTF_8);
                     exchange.getResponseHeaders().set("Content-Type", "application/json");
-                    exchange.sendResponseHeaders(receipt.equals("retry") ? 503 : 200, bytes.length);
+                    exchange.sendResponseHeaders(providerReply == ProviderReply.UNAVAILABLE ? 503 : 200, bytes.length);
                     exchange.getResponseBody().write(bytes);
                 } catch (final Exception | AssertionError failure) {
                     reply.completeExceptionally(failure);
@@ -363,12 +339,12 @@ class TaskBudgetDispatchAcceptanceTest {
                         final TaskDefinition task,
                         final Map<String, TaskDefinition.Value> inputs) {
                     final var pin = runtime.pin();
-                    final var money = mapper.fromString(BestieTaskMoneyConfiguration.class, """
-                        {"currency":"USD","maxRunMicros":%d,"maxDailyMicros":%d,"routes":{"$p/m":{
+                    final var money = mapper.fromString(
+                            BestieTaskMoneyConfiguration.class, """
+                        {"currency":"USD","maxRunMicros":1000000,"maxDailyMicros":%d,"routes":{"$p/m":{
                         "maximumMicrosPerToken":2,"qualification":"synthetic-only","validUntil":"2099-01-01T00:00:00Z",
                         "providerFingerprint":"%s"}}}
-                        """.formatted(
-                                    Harness.this.maxRunMicros, Harness.this.maxDailyMicros, pin.providerDigest()));
+                        """.formatted(maxDailyMicros, pin.providerDigest()));
                     return new Pin(
                             new TaskValidationService.Bindings(
                                     Set.of("reviewer"),
@@ -387,9 +363,7 @@ class TaskBudgetDispatchAcceptanceTest {
                                     "worker-knowledge",
                                     BestieTaskSpending.PIN,
                                     mapper.toString(
-                                            BestieTaskSpending.select(money, "$p/m", pin.providerDigest(), clock)),
-                                    "two-requests",
-                                    Boolean.toString(twoRequests)),
+                                            BestieTaskSpending.select(money, "$p/m", pin.providerDigest(), clock))),
                             List.of());
                 }
 

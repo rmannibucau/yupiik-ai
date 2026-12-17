@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { installFixture } from './assistant-ui-fixture.mjs';
 
@@ -25,7 +26,6 @@ if (process.env.YCA_TEST_ARTIFACT) {
   report.artifact = { path: process.env.YCA_TEST_ARTIFACT, sha256: createHash('sha256').update(await readFile(process.env.YCA_TEST_ARTIFACT)).digest('hex') };
 }
 let chrome, profile, cdp, sessionId, cleanupPromise;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const boundedFetch = (url, init = {}) => fetch(url, { ...init, signal: AbortSignal.timeout(10000) });
 async function rpc(method, params = {}) {
   const response = await boundedFetch(new URL('/api/rpc', base), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
@@ -39,7 +39,7 @@ async function waitFor(label, action, timeout = 15000) {
   while (Date.now() < deadline) {
     const value = await action();
     if (value) { return value; }
-    await sleep(100);
+    await delay(Math.max(0, Math.min(100, deadline - Date.now())));
   }
   throw new Error(`Timed out (${timeout}ms): ${label}`);
 }
@@ -85,6 +85,28 @@ const evaluate = async expression => {
   assert(!result.exceptionDetails, `Browser evaluation failed: ${JSON.stringify(result.exceptionDetails)}`);
   return result.result.value;
 };
+const transcriptViewport = `(() => {
+  let node = [...document.querySelectorAll('[data-yca-message-id]')].at(-1);
+  while (node && !(node.scrollHeight > node.clientHeight + 100 && /auto|scroll/.test(getComputedStyle(node).overflowY))) { node = node.parentElement; }
+  return node;
+})()`;
+const waitForFollowAtTail = () => waitFor('Follow resumed at the transcript tail', () => evaluate(`(() => {
+  const viewport = ${transcriptViewport};
+  return !!document.querySelector('button[title^="Following output"]') && !!viewport &&
+    viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 2;
+})()`));
+const loadEarlier = `[...document.querySelectorAll('button')].find(b => b.textContent.includes('Load earlier') && !b.disabled)`;
+const firstMessageId = `document.querySelector('[data-yca-message-id]')?.dataset.ycaMessageId`;
+const fetchedHistory = `window.__browserFixture.calls.some(c => c.method === 'session.loadEarlier')`;
+async function revealEarlierHistory({ allowServerRequest = false } = {}) {
+  await waitFor('enabled history load control', () => evaluate(`!!(${loadEarlier})`));
+  const previous = await evaluate(`(() => {
+    const id = ${firstMessageId};
+    (${loadEarlier}).click();
+    return id;
+  })()`);
+  await waitFor('history page advanced', () => evaluate(`(${firstMessageId}) !== ${JSON.stringify(previous)}${allowServerRequest ? ` || ${fetchedHistory}` : ''}`));
+}
 const ready = () => waitFor('restored conversation and writable composer', () => evaluate(`!!document.querySelector('textarea[placeholder^="Ask the agent"]:not([readonly])') && !document.body.innerText.includes('restoring session history')`));
 const buttonExpression = (text, scope = 'document') => `[...${scope}.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled)`;
 async function click(text, scope) {
@@ -270,45 +292,43 @@ async function fixtureChecks() {
     await evaluate(`${follow}.click()`);
     await waitFor('Follow paused', () => evaluate(`!!document.querySelector('button[title^="Paused"]')`));
     await evaluate(`document.querySelector('button[title^="Paused"]').click()`);
-    await waitFor('Follow resumed', () => evaluate(`!!document.querySelector('button[title^="Following output"]')`));
+    await waitForFollowAtTail();
     // A real wheel input, not a synthetic scroll event, must also pause Follow.
-    await sleep(300);
     const point = await evaluate(`(() => {
-      let node = [...document.querySelectorAll('[data-yca-kind]')].at(-1);
-      while (node && !(node.scrollHeight > node.clientHeight + 100 && /auto|scroll/.test(getComputedStyle(node).overflowY))) { node = node.parentElement; }
-      if (!node) { throw new Error('Scrollable transcript not found'); }
-      const rect = node.getBoundingClientRect();
+      const rect = (${transcriptViewport}).getBoundingClientRect();
       return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
     })()`);
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY: -500 });
     await waitFor('manual scroll pauses Follow', () => evaluate(`!!document.querySelector('button[title^="Paused"]')`));
     await screenshot('fixture-manual-pause');
     await evaluate(`document.querySelector('button[title^="Paused"]').click()`);
-    await sleep(300);
+    await waitForFollowAtTail();
     await evaluate(`(() => {
-      const last = [...document.querySelectorAll('[data-yca-message-id]')].at(-1);
-      let viewport = last;
-      while (viewport && !(viewport.scrollHeight > viewport.clientHeight + 100 && /auto|scroll/.test(getComputedStyle(viewport).overflowY))) { viewport = viewport.parentElement; }
+      const viewport = ${transcriptViewport};
       const top = viewport.getBoundingClientRect().top;
-      const node = [...viewport.querySelectorAll('[data-yca-message-id]')].find(el => el.getBoundingClientRect().bottom > top);
+      const node = [...viewport.querySelectorAll('[data-yca-message-id]')].find(el => el.getBoundingClientRect().bottom >= top);
       window.__historyAnchorProbe = { node, top: node.getBoundingClientRect().top };
     })()`);
-    await waitFor('history load control', () => evaluate(`!![...document.querySelectorAll('button')].find(b => b.textContent.includes('Load earlier'))`));
+    assert(!await evaluate(fetchedHistory), 'Server history should not have been requested before clicking Load earlier');
     for (let i = 0; i < 4; i++) {
-      if (await evaluate(`window.__browserFixture.calls.some(c => c.method === 'session.loadEarlier')`)) { break; }
-      await evaluate(`[...document.querySelectorAll('button')].find(b => b.textContent.includes('Load earlier'))?.click()`);
-      await sleep(150);
+      await revealEarlierHistory({ allowServerRequest: true });
+      if (await evaluate(fetchedHistory)) { break; }
     }
-    await waitFor('server history fetched', () => evaluate(`window.__browserFixture.calls.some(c => c.method === 'session.loadEarlier')`));
-    await sleep(350);
-    const anchorDelta = await evaluate(`Math.abs(window.__historyAnchorProbe.node.getBoundingClientRect().top - window.__historyAnchorProbe.top)`);
+    assert(await evaluate(fetchedHistory), 'Load earlier should request server history after revealing the local buffer');
+    // Answer 1035 precedes the fixture's initial 128-event snapshot. An RPC call alone
+    // does not prove its history reached the DOM. Allow layout/ResizeObserver work before measuring.
+    await waitFor('server history rendered', () => evaluate(`document.body.innerText.includes('History answer 1035')`));
+    const anchorDelta = await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+      const { node, top } = window.__historyAnchorProbe;
+      resolve(node.isConnected ? Math.abs(node.getBoundingClientRect().top - top) : null);
+    })))`);
+    assert.notEqual(anchorDelta, null, 'History prepend must preserve the reading anchor node');
     assert(anchorDelta < 2, `History prepend moved the reading anchor by ${anchorDelta}px`);
     report.historyAnchorDeltaPx = anchorDelta;
     // Enlarge the local render window until the first of >1024 history blocks is reachable.
     for (let i = 0; i < 40; i++) {
       if (await evaluate(`document.body.innerText.includes('History prompt 0')`)) { break; }
-      await evaluate(`[...document.querySelectorAll('button')].find(b => b.textContent.includes('Load earlier'))?.click()`);
-      await sleep(100);
+      await revealEarlierHistory();
     }
     assert(await evaluate(`document.body.innerText.includes('History prompt 0')`), 'Earliest history must remain accessible');
   });
@@ -331,12 +351,16 @@ async function fixtureChecks() {
     assert(await evaluate(`document.body.innerText.includes('https://mcp.example.test/api')`), 'Sidebar server exposes connection details');
     assert(await evaluate(`!!document.querySelector('[data-yca-kind="text"] table') && !!document.querySelector('[data-yca-kind="text"] pre code')`), 'Markdown table and fenced code rendered');
     await evaluate(`(() => { const b = document.querySelector('.yca-tool-completed [data-slot="tool-call-trigger"]'); if (b.getAttribute('aria-expanded') !== 'true') { b.click(); } })()`);
+    const lastByte = `document.body.innerText.includes('HUGE_OUTPUT_END')`;
+    const more = `document.querySelector('button[aria-label="Show more Fetched content"]')`;
+    const range = `(${more})?.parentElement.querySelector('[aria-live="polite"]')?.textContent`;
     for (let i = 0; i < 50; i++) {
-      if (await evaluate(`document.body.innerText.includes('HUGE_OUTPUT_END')`)) { break; }
-      await evaluate(`document.querySelector('button[aria-label="Show more Fetched content"]')?.click()`);
-      await sleep(100);
+      await waitFor('enabled Show more or final output', () => evaluate(`${lastByte} || !!(${more} && !(${more}).disabled)`));
+      if (await evaluate(lastByte)) { break; }
+      const previous = await evaluate(`(() => { const range = ${range}; (${more}).click(); return range; })()`);
+      await waitFor('next tool output character range', () => evaluate(`${lastByte} || (!!(${range}) && (${range}) !== ${JSON.stringify(previous)})`));
     }
-    assert(await evaluate(`document.body.innerText.includes('HUGE_OUTPUT_END')`), 'Last byte of huge tool output reachable');
+    assert(await evaluate(lastByte), 'Last byte of huge tool output reachable');
   });
   await step('fixture-questions-approval', async () => {
     await evaluate(`window.__browserFixture.request(701, 'session.question', { questions: [{id:'color', prompt:'Choose a color', options:['Amber','Teal'], multiple:false}] })`);
@@ -408,6 +432,20 @@ async function selfTest() {
   });
   report.gaps.push('Self-test only: no Java app, production assets, or application behavior validated.');
 }
+function signalChromeAndWait(signal, timeout) {
+  if (!chrome?.pid || chrome.exitCode !== null || chrome.signalCode !== null) { return Promise.resolve(true); }
+  return new Promise(resolve => {
+    const finish = exited => {
+      clearTimeout(timer);
+      chrome.off('exit', onExit);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeout);
+    chrome.once('exit', onExit);
+    chrome.kill(signal);
+  });
+}
 async function cleanup() {
   if (cleanupPromise) { return cleanupPromise; }
   cleanupPromise = (async () => {
@@ -418,12 +456,11 @@ async function cleanup() {
       }
     }
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGTERM');
-      await Promise.race([new Promise(r => chrome.once('exit', r)), sleep(2000)]);
-      if (chrome.exitCode === null) { chrome.kill('SIGKILL'); await sleep(200); }
-    }
-    if (profile) {
+    const exited = await signalChromeAndWait('SIGTERM', 2000) || await signalChromeAndWait('SIGKILL', 2000);
+    if (!exited) {
+      report.cleanupErrors ??= [];
+      report.cleanupErrors.push(`Chrome did not exit after SIGKILL; profile retained at ${profile}`);
+    } else if (profile) {
       try { await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
       catch (error) { report.cleanupErrors ??= []; report.cleanupErrors.push(`Remove Chrome profile: ${error.message}`); }
     }

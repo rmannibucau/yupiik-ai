@@ -211,19 +211,21 @@ class BestieForegroundJoinedJourneyTest {
                             20, accounted.promptTokens(), "All ten synthetic root/descendant/BTW requests, once each");
                     assertEquals(30, accounted.completionTokens());
                     assertEquals(50, accounted.totalTokens());
-                    source = sources.all().stream()
+                    final var histories = sources.all();
+                    source = histories.stream()
                             .filter(s -> s.session().equals(attachment.id()))
                             .findFirst()
                             .orElseThrow()
                             .id();
-                    final var descendants = sources.all().stream()
+                    final var descendants = histories.stream()
                             .filter(s -> s.purpose() == LearningSources.Purpose.SUBAGENT)
                             .toList();
                     assertEquals(3, descendants.size(), "Actual child, grandchild and BTW histories");
-                    assertTrue(store.load(attachment.id()).stream()
+                    final var rootMessages = store.load(attachment.id());
+                    assertTrue(rootMessages.stream()
                             .anyMatch(m -> "root-read".equals(m.toolCallId())
                                     && m.content().toString().contains("actual-local-read-marker")));
-                    assertFalse(store.load(attachment.id()).stream().anyMatch(m -> "side-read".equals(m.toolCallId())));
+                    assertFalse(rootMessages.stream().anyMatch(m -> "side-read".equals(m.toolCallId())));
                     for (final var child : descendants) {
                         assertFalse(child.boundaries().isEmpty());
                         assertFalse(child.inherited().independentWitness());

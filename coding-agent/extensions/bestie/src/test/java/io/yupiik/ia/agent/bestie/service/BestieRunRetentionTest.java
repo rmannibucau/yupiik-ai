@@ -560,6 +560,8 @@ class BestieRunRetentionTest {
         final var process = new ProcessBuilder(
                         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                         "-XX:TieredStopAtLevel=1",
+                        "-XX:ActiveProcessorCount=2",
+                        "-XX:+UseSerialGC",
                         "-cp",
                         System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                         BestieRunRetentionTest.class.getName(),
@@ -585,16 +587,15 @@ class BestieRunRetentionTest {
     }
 
     public static void main(final String[] args) {
-        try (final var support = new ArtifactTestSupport(Path.of(args[0]))) {
-            if (args[1].equals("hold")) {
-                support.journal()
-                        .commit(
-                                "other-jvm-hold",
-                                support.journal().snapshot().revision(),
-                                "safety-hold",
-                                "terminal",
-                                new byte[] {1});
-            } else if (args[1].equals("migrate-legacy")) {
+        final var directory = Path.of(args[0]);
+        if (args[1].equals("hold")) {
+            // This child writes an opaque receipt; it needs the real journal, not Fusion or JSON codecs.
+            final var journal = new BestieJournal(directory.resolve("journal"));
+            journal.commit("other-jvm-hold", journal.snapshot().revision(), "safety-hold", "terminal", new byte[] {1});
+            return;
+        }
+        try (final var support = new ArtifactTestSupport(directory)) {
+            if (args[1].equals("migrate-legacy")) {
                 support.clock().set(TERMINAL.plus(Duration.ofDays(7)).toEpochMilli());
                 assertTrue(new BestieRunRetention(support.journal(), support.mapper(), support.clock(), 1000)
                                 .maintain(RULES, 128)

@@ -55,6 +55,7 @@ import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.bestie.ui.BestieCoordinatorPages;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
+import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
@@ -158,11 +159,12 @@ class BestieCoordinatorTest {
     @ValueSource(strings = {"drain-exit-unknown", "drain-exit-report"})
     void qualifiedFailurePermitsManualAndScheduledSuccessorsWithoutRetryingTheOriginal(final String fixture)
             throws Exception {
-        try (final var h = new Harness(root, fixture)) {
+        final var workers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, fixture, 2, false, 3, workers)) {
             h.clock.freeze();
             final var original = h.coordinator.runNow("owner", "original", "audit", "task-v1", Map.of());
             h.coordinator.tick();
-            h.workers.onExit().get(15, TimeUnit.SECONDS);
+            qualifyFailedExit(h, workers.attempts().getFirst());
             h.coordinator.tick();
             final var failure = h.coordinator.task(original.id());
             assertEquals(RunStatus.FAILED, failure.status());
@@ -172,7 +174,7 @@ class BestieCoordinatorTest {
             final var manual = h.coordinator.runNow("owner", "manual", "audit", "task-v1", Map.of());
             assertEquals(RunStatus.QUEUED, manual.status());
             h.coordinator.tick();
-            h.workers.onExit().get(15, TimeUnit.SECONDS);
+            qualifyFailedExit(h, workers.attempts().getLast());
             h.coordinator.tick();
             assertEquals(RunStatus.FAILED, h.coordinator.task(manual.id()).status());
 
@@ -192,9 +194,37 @@ class BestieCoordinatorTest {
             h.clock.advance(30);
             h.coordinator.tick();
             assertEquals(3, h.coordinator.list().size());
+            final var scheduled = h.coordinator.list().stream()
+                    .filter(run -> run.source().equals("scheduled"))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("audit", scheduled.taskId());
+            assertEquals("task-v1", scheduled.taskRevision());
+            final var scheduledRun = new CoordinatorRecords(h.journal, h.mapper)
+                    .read()
+                    .state()
+                    .runs()
+                    .get(scheduled.id());
+            assertEquals("audit-schedule", scheduledRun.spec().pins().get("bestie.automation.id"));
+            assertEquals(workers.attempts().getLast().runId(), scheduled.id());
+            assertEquals(
+                    List.of(original.id(), manual.id(), scheduled.id()),
+                    workers.attempts().stream()
+                            .map(CoordinatorReceiptWorker.Attempt::runId)
+                            .toList());
             assertEquals(failure, h.coordinator.task(original.id()));
             assertEquals(1, h.ledger.state(original.id()).invocations());
         }
+    }
+
+    private static void qualifyFailedExit(final Harness harness, final CoordinatorReceiptWorker.Attempt attempt) {
+        assertTrue(attempt.send(
+                        WorkerProtocol.Operation.REGISTER,
+                        harness.journal.snapshot().revision(),
+                        null,
+                        null)
+                .allowed());
+        attempt.qualifiedExit(1, false);
     }
 
     @Test
@@ -306,7 +336,7 @@ class BestieCoordinatorTest {
     @Test
     @SuppressWarnings("try")
     void lateAuthenticatedUsageSettlesWithoutReopeningFencedDispatchOrRenewingLease() throws Exception {
-        for (final var fixture : List.of("late-settlement", "late-settlement-unknown", "late-settlement-generation")) {
+        for (final var fixture : List.of("late-settlement", "late-settlement-generation")) {
             try (final var h = new Harness(Files.createTempDirectory(root, "receipt-"), fixture);
                     final var signal = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
                 signal.setSoTimeout(10000);
@@ -324,6 +354,7 @@ class BestieCoordinatorTest {
                     h.clock.advance(3600);
                     h.denied.set(true);
                     try (final var exclusion = h.coordinator.serviceGate().exclusive()) {
+                        exclusion.verify();
                         h.coordinator.serviceGate().publish("receipt-drain", true, "receipt-drain", false);
                     }
                     handshake.getOutputStream().write(1);
@@ -338,8 +369,9 @@ class BestieCoordinatorTest {
                 assertEquals(fixture.equals("late-settlement"), receipt.settled());
                 assertEquals(fixture.equals("late-settlement") ? 10 : 100, receipt.inputTokens());
                 assertEquals(fixture.equals("late-settlement") ? 5 : 20, receipt.outputTokens());
-                assertEquals(before, h.coordinator.task(run.id()), "Settlement must not mutate run state or lease");
-                assertTrue(h.coordinator.task(run.id()).claimsHeld(), "Accounting is not termination evidence");
+                final var after = h.coordinator.task(run.id());
+                assertEquals(before, after, "Settlement must not mutate run state or lease");
+                assertTrue(after.claimsHeld(), "Accounting is not termination evidence");
                 final var budgetEvents = h.events.events().stream()
                         .filter(BestieObservation.BudgetChanged.class::isInstance)
                         .map(BestieObservation.BudgetChanged.class::cast)
@@ -355,6 +387,63 @@ class BestieCoordinatorTest {
                     assertEquals(10, budgetEvents.getLast().inputTokens());
                     assertEquals(5, budgetEvents.getLast().outputTokens());
                 }
+            }
+        }
+    }
+
+    @Test
+    void lateReceiptForAnUnknownReservationDoesNotChangeAccountingOrLease() throws Exception {
+        final var home = Files.createTempDirectory(root, "receipt-");
+        final var workers = new CoordinatorReceiptWorker(home);
+        try (final var h = new Harness(home, "late-settlement-unknown", 2, false, 3, workers)) {
+            h.clock.freeze();
+            final var run = h.coordinator.runNow("owner", "receipt", "audit", "task-v1", Map.of());
+            h.coordinator.tick();
+            final var attempt = workers.attempts().getFirst();
+            assertTrue(attempt.send(
+                            WorkerProtocol.Operation.REGISTER,
+                            h.journal.snapshot().revision(),
+                            null,
+                            null)
+                    .allowed());
+            assertTrue(attempt.account(
+                            WorkerProtocol.Operation.REQUEST,
+                            h.journal.snapshot().revision(),
+                            false,
+                            "reserved",
+                            100,
+                            20)
+                    .allowed());
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var before = records.read().state().runs().get(run.id());
+            h.clock.advance(3600);
+            h.denied.set(true);
+            try (final var exclusion = h.coordinator.serviceGate().exclusive()) {
+                exclusion.verify();
+                h.coordinator.serviceGate().publish("receipt-drain", true, "receipt-drain", false);
+            }
+            for (final var wrongGeneration : List.of(false, true)) {
+                final var denied = attempt.account(
+                        WorkerProtocol.Operation.SETTLE,
+                        h.journal.snapshot().revision(),
+                        wrongGeneration,
+                        wrongGeneration ? "reserved" : "unreserved",
+                        10,
+                        5);
+                assertFalse(denied.allowed());
+                assertNull(denied.leaseUntil());
+                assertEquals(before, records.read().state().runs().get(run.id()));
+                assertTrue(h.coordinator.task(run.id()).claimsHeld());
+                assertEquals(
+                        List.of(new RunBudgetLedger.Reservation(100, 20, false)),
+                        List.copyOf(h.ledger.state(run.id()).requests().values()));
+                assertEquals(
+                        List.of(BestieObservation.BudgetStage.RESERVED),
+                        h.events.events().stream()
+                                .filter(BestieObservation.BudgetChanged.class::isInstance)
+                                .map(BestieObservation.BudgetChanged.class::cast)
+                                .map(BestieObservation.BudgetChanged::stage)
+                                .toList());
             }
         }
     }
@@ -586,7 +675,7 @@ class BestieCoordinatorTest {
             assertEquals(
                     RunStatus.SUCCEEDED,
                     h.coordinator.task(run.id()).status(),
-                    h.coordinator.snapshot().toString());
+                    () -> h.coordinator.snapshot().toString());
             final var published = h.reports.list();
             assertEquals(1, published.size());
             final var report = published.getFirst();
@@ -1148,10 +1237,47 @@ class BestieCoordinatorTest {
     @Test
     void unreferencedCheckpointsCannotBypassBoundsOrIdentityValidation() throws Exception {
         for (final var fixture : List.of("oversized-checkpoint", "invalid-checkpoint", "empty-checkpoint")) {
-            try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), fixture)) {
+            final var home = Files.createTempDirectory(root, "harness-");
+            // Keep one malformed completion over the actual worker codec and control socket.
+            final var workers = fixture.equals("invalid-checkpoint") ? null : new CoordinatorReceiptWorker(home);
+            try (final var h = new Harness(home, fixture, 2, false, 3, workers)) {
+                h.clock.freeze();
                 final var run = h.coordinator.runNow("cli", "checkpoint", "audit", "task-v1", Map.of());
                 h.coordinator.tick();
-                h.workers.onExit().get(15, TimeUnit.SECONDS);
+                if (workers == null) {
+                    h.workers.onExit().get(15, TimeUnit.SECONDS);
+                } else {
+                    final var attempt = workers.attempts().getFirst();
+                    assertTrue(attempt.send(
+                                    WorkerProtocol.Operation.REGISTER,
+                                    h.journal.snapshot().revision(),
+                                    null,
+                                    null)
+                            .allowed());
+                    final var completion = new WorkerProtocol.Completion(
+                            new TaskOutcome(
+                                    TaskOutcome.Status.COMPLETED,
+                                    "Unreferenced checkpoint",
+                                    List.of(),
+                                    List.of(),
+                                    null,
+                                    null,
+                                    null),
+                            Map.of("checkpoint", fixture.equals("oversized-checkpoint") ? "x".repeat(65537) : ""),
+                            true,
+                            true);
+                    assertFalse(
+                            attempt.send(
+                                            WorkerProtocol.Operation.COMPLETE,
+                                            h.journal.snapshot().revision(),
+                                            completion,
+                                            null)
+                                    .allowed(),
+                            fixture);
+                    assertEquals(
+                            "invalid-completion", h.coordinator.task(run.id()).reason(), fixture);
+                    attempt.qualifiedExit(1, true);
+                }
                 h.coordinator.tick();
                 assertEquals(RunStatus.FAILED, h.coordinator.task(run.id()).status(), fixture);
                 assertFalse(h.coordinator.task(run.id()).claimsHeld(), fixture);
@@ -1257,10 +1383,9 @@ class BestieCoordinatorTest {
                             h.root.resolve("control/capacity-resource-" + first.id()), StandardOpenOption.WRITE)) {
                         assertNull(resource.tryLock(), "The actual child still owns its fixture resource");
                         h.coordinator.tick();
-                        assertEquals(
-                                RunStatus.QUEUED,
-                                h.coordinator.task(independent.id()).status());
-                        assertEquals(0, h.coordinator.task(independent.id()).generation());
+                        final var queued = h.coordinator.task(independent.id());
+                        assertEquals(RunStatus.QUEUED, queued.status());
+                        assertEquals(0, queued.generation());
                         assertNull(h.ledger.state(independent.id()));
                         assertEquals(
                                 RunStatus.QUEUED,
@@ -1280,10 +1405,9 @@ class BestieCoordinatorTest {
                     h.coordinator.tick();
                     assertEquals(
                             RunStatus.FINISHING, h.coordinator.task(first.id()).status());
-                    assertEquals(
-                            RunStatus.QUEUED,
-                            h.coordinator.task(independent.id()).status());
-                    assertEquals(0, h.coordinator.task(independent.id()).generation());
+                    final var queued = h.coordinator.task(independent.id());
+                    assertEquals(RunStatus.QUEUED, queued.status());
+                    assertEquals(0, queued.generation());
                     assertNull(h.ledger.state(independent.id()));
                     assertEquals(
                             RunStatus.QUEUED, h.coordinator.task(conflict.id()).status());
@@ -1294,9 +1418,9 @@ class BestieCoordinatorTest {
                             0, h.coordinator.serviceGate().workerExitCode(running.attempt(), running.generation()));
                     assertTrue(
                             h.coordinator.serviceGate().workerEffectsResolved(running.attempt(), running.generation()));
-                    assertEquals(
-                            RunStatus.WAITING, h.coordinator.task(first.id()).status());
-                    assertTrue(h.coordinator.task(first.id()).claimsHeld());
+                    final var waiting = h.coordinator.task(first.id());
+                    assertEquals(RunStatus.WAITING, waiting.status());
+                    assertTrue(waiting.claimsHeld());
                     try (final var next = capacityWorker(server)) {
                         try {
                             assertEquals(1, capacityStage(next));
@@ -1304,10 +1428,9 @@ class BestieCoordinatorTest {
                                     RunStatus.RUNNING,
                                     h.coordinator.task(independent.id()).status());
                             assertEquals(1, h.ledger.state(independent.id()).invocations());
-                            assertEquals(
-                                    RunStatus.QUEUED,
-                                    h.coordinator.task(conflict.id()).status());
-                            assertEquals(0, h.coordinator.task(conflict.id()).generation());
+                            final var blocked = h.coordinator.task(conflict.id());
+                            assertEquals(RunStatus.QUEUED, blocked.status());
+                            assertEquals(0, blocked.generation());
                             assertNull(h.ledger.state(conflict.id()));
                             next.write(ByteBuffer.wrap(new byte[] {1}));
                             assertEquals(2, capacityStage(next));
@@ -1910,6 +2033,17 @@ class BestieCoordinatorTest {
                 final boolean withGit,
                 final int invocationSlots)
                 throws Exception {
+            this(root, fixture, capacity, withGit, invocationSlots, null);
+        }
+
+        private Harness(
+                final Path root,
+                final String fixture,
+                final int capacity,
+                final boolean withGit,
+                final int invocationSlots,
+                final CoordinatorReceiptWorker receiptWorker)
+                throws Exception {
             // The caller owns deletion even if construction or shutdown fails.
             this.root = root.toRealPath();
             journal = new BestieJournal(this.root.resolve("state"));
@@ -2010,7 +2144,6 @@ class BestieCoordinatorTest {
                 }
             };
             final var directChild = List.of(
-                            "startup-crash",
                             "bad-credential",
                             "stale-generation",
                             "late-settlement",
@@ -2018,23 +2151,32 @@ class BestieCoordinatorTest {
                             "late-settlement-generation",
                             "waiting-capacity")
                     .contains(fixture);
-            if (!directChild) {
+            final var startupCrash = fixture.equals("startup-crash");
+            if (receiptWorker == null && !directChild && !startupCrash) {
                 final var serviceFile = root.resolve("spi/META-INF/services/" + FusionModule.class.getName());
                 Files.createDirectories(serviceFile.getParent());
                 Files.writeString(serviceFile, WorkerFixtureModule.class.getName());
             }
-            command = List.of(
-                    Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                    "-XX:TieredStopAtLevel=1",
-                    "-Dbestie.worker.fixture=" + fixture,
-                    "-cp",
-                    directChild
-                            ? System.getProperty("java.class.path")
-                            : root.resolve("spi") + java.io.File.pathSeparator + System.getProperty("java.class.path"),
-                    directChild
-                            ? WorkerFixtureBootstrap.class.getName()
-                            : "io.yupiik.fusion.framework.api.main.Launcher");
-            workers = WorkerLauncher.create(root.resolve("control"), mapper, command, events);
+            // Startup recovery only needs a real nonzero exit before registration. Drain the launch pipe first.
+            command = startupCrash
+                    ? List.of("/bin/sh", "-c", "/bin/cat >/dev/null || exit 1; exit 23")
+                    : List.of(
+                            Path.of(System.getProperty("java.home"), "bin", "java")
+                                    .toString(),
+                            "-XX:TieredStopAtLevel=1",
+                            "-Dbestie.worker.fixture=" + fixture,
+                            "-cp",
+                            directChild
+                                    ? System.getProperty("java.class.path")
+                                    : root.resolve("spi")
+                                            + java.io.File.pathSeparator
+                                            + System.getProperty("java.class.path"),
+                            directChild
+                                    ? WorkerFixtureBootstrap.class.getName()
+                                    : "io.yupiik.fusion.framework.api.main.Launcher");
+            workers = receiptWorker == null
+                    ? WorkerLauncher.create(root.resolve("control"), mapper, command, events)
+                    : receiptWorker;
             final BestieCoordinator.ReportFactory reportFactory;
             if (fixture.startsWith("report")) {
                 journal.commit(

@@ -34,7 +34,6 @@ import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
@@ -48,9 +47,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.DeflaterOutputStream;
-import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -139,7 +136,7 @@ class BestieGitReconciliationTest {
                 "anonymous"
             })
     void deniesSubstitutionAndLostAuthorityBeforeAnyNetworkOrLedgerMutation(final String change) throws Exception {
-        try (final var fixture = new Fixture()) {
+        try (final var fixture = new Fixture(false)) {
             String run = "run";
             String operation = "operation";
             switch (change) {
@@ -346,7 +343,7 @@ class BestieGitReconciliationTest {
         private final Pkcs12Vault vault;
         private final BestieGitPolicy policy;
         private final HttpsServer receiver;
-        private final java.util.concurrent.ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+        private final java.util.concurrent.ExecutorService executor;
         private final SSLContext tls;
         private final String upstream;
         private final String candidate;
@@ -360,61 +357,26 @@ class BestieGitReconciliationTest {
         private Run run;
 
         private Fixture() throws Exception {
+            this(true);
+        }
+
+        private Fixture(final boolean wire) throws Exception {
             Files.setPosixFilePermissions(home, PosixFilePermissions.fromString("rwx------"));
-            tls = tls();
             candidate = objectId(COMMIT);
-            receiver = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
-            receiver.setHttpsConfigurator(new HttpsConfigurator(tls));
-            receiver.setExecutor(executor);
-            upstream = "https://localhost:" + receiver.getAddress().getPort() + "/repository.git";
-            receiver.createContext("/repository.git/", exchange -> {
-                try (exchange) {
-                    if (!AUTH.equals(exchange.getRequestHeaders().getFirst("Authorization"))
-                            || responseMode.equals("remote-credential")) {
-                        exchange.sendResponseHeaders(401, -1);
-                        return;
-                    }
-                    final byte[] bytes;
-                    final String type;
-                    if (exchange.getRequestURI().getPath().endsWith("/info/refs")) {
-                        final var count = discoveries.incrementAndGet();
-                        assertEquals("GET", exchange.getRequestMethod());
-                        assertEquals(
-                                "service=git-receive-pack",
-                                exchange.getRequestURI().getRawQuery());
-                        final var head =
-                                responseMode.equals("wrong-head") || responseMode.equals("recheck") && count == 2
-                                        ? "b".repeat(40)
-                                        : candidate;
-                        bytes = advertisement(head);
-                        type = "application/x-git-receive-pack-advertisement";
-                    } else if (exchange.getRequestURI().getPath().endsWith("/git-upload-pack")) {
-                        fetches.incrementAndGet();
-                        assertEquals("POST", exchange.getRequestMethod());
-                        assertEquals(
-                                "0032want " + candidate + "\n00000009done\n",
-                                new String(exchange.getRequestBody().readNBytes(1024), US_ASCII));
-                        if (responseMode.equals("revoked-during-fetch")) {
-                            changeGrant(grant(false, upstream, REF, "v1", false));
-                        }
-                        bytes = fetchResponse(
-                                responseMode.equals("wrong-tree")
-                                        ? ("tree " + "b".repeat(40) + "\n\nwrong\n").getBytes(US_ASCII)
-                                        : COMMIT);
-                        type = "application/x-git-upload-pack-result";
-                    } else {
-                        writes.incrementAndGet();
-                        exchange.sendResponseHeaders(405, -1);
-                        return;
-                    }
-                    exchange.getResponseHeaders().set("Content-Type", type);
-                    exchange.sendResponseHeaders(200, bytes.length);
-                    exchange.getResponseBody().write(bytes);
-                } catch (final Exception failure) {
-                    throw new IOException(failure);
-                }
-            });
-            receiver.start();
+            if (wire) {
+                tls = GitTestTls.context(home);
+                receiver = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
+                executor = Executors.newVirtualThreadPerTaskExecutor();
+                receiver.setHttpsConfigurator(new HttpsConfigurator(tls));
+                receiver.setExecutor(executor);
+                upstream = "https://localhost:" + receiver.getAddress().getPort() + "/repository.git";
+                startReceiver();
+            } else {
+                tls = null;
+                receiver = null;
+                executor = null;
+                upstream = "https://localhost:1/repository.git";
+            }
             vault = new Pkcs12Vault(
                     Files.createDirectory(
                             home.resolve("vault"),
@@ -471,6 +433,57 @@ class BestieGitReconciliationTest {
                     "attempt",
                     new BestieGitReadOnlyReceipt(
                             1, identity, "session", selection, "old-scope", BestieGitReadOnlyReceipt.State.PENDING));
+        }
+
+        private void startReceiver() {
+            receiver.createContext("/repository.git/", exchange -> {
+                try (exchange) {
+                    if (!AUTH.equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                            || responseMode.equals("remote-credential")) {
+                        exchange.sendResponseHeaders(401, -1);
+                        return;
+                    }
+                    final byte[] bytes;
+                    final String type;
+                    if (exchange.getRequestURI().getPath().endsWith("/info/refs")) {
+                        final var count = discoveries.incrementAndGet();
+                        assertEquals("GET", exchange.getRequestMethod());
+                        assertEquals(
+                                "service=git-receive-pack",
+                                exchange.getRequestURI().getRawQuery());
+                        final var head =
+                                responseMode.equals("wrong-head") || responseMode.equals("recheck") && count == 2
+                                        ? "b".repeat(40)
+                                        : candidate;
+                        bytes = advertisement(head);
+                        type = "application/x-git-receive-pack-advertisement";
+                    } else if (exchange.getRequestURI().getPath().endsWith("/git-upload-pack")) {
+                        fetches.incrementAndGet();
+                        assertEquals("POST", exchange.getRequestMethod());
+                        assertEquals(
+                                "0032want " + candidate + "\n00000009done\n",
+                                new String(exchange.getRequestBody().readNBytes(1024), US_ASCII));
+                        if (responseMode.equals("revoked-during-fetch")) {
+                            changeGrant(grant(false, upstream, REF, "v1", false));
+                        }
+                        bytes = fetchResponse(
+                                responseMode.equals("wrong-tree")
+                                        ? ("tree " + "b".repeat(40) + "\n\nwrong\n").getBytes(US_ASCII)
+                                        : COMMIT);
+                        type = "application/x-git-upload-pack-result";
+                    } else {
+                        writes.incrementAndGet();
+                        exchange.sendResponseHeaders(405, -1);
+                        return;
+                    }
+                    exchange.getResponseHeaders().set("Content-Type", type);
+                    exchange.sendResponseHeaders(200, bytes.length);
+                    exchange.getResponseBody().write(bytes);
+                } catch (final Exception failure) {
+                    throw new IOException(failure);
+                }
+            });
+            receiver.start();
         }
 
         private void repinRun() {
@@ -588,21 +601,32 @@ class BestieGitReconciliationTest {
                     records,
                     gate,
                     ledger,
-                    () -> new BestieGitPublisher(
-                            ledger,
-                            this::revision,
-                            home.resolve("unused-scratch"),
-                            new GitPackNativeIndex(
-                                    Path.of("/usr/bin/git"), Path.of("/usr/bin/bwrap"), Path.of("/usr/bin/prlimit")),
-                            new GitOutboundPack(
-                                    Path.of("/usr/bin/git"), Path.of("/usr/bin/bwrap"), Path.of("/usr/bin/prlimit")),
-                            tls));
+                    () -> {
+                        if (receiver == null) {
+                            throw new AssertionError("Preflight denial must not construct an observation transport");
+                        }
+                        return new BestieGitPublisher(
+                                ledger,
+                                this::revision,
+                                home.resolve("unused-scratch"),
+                                new GitPackNativeIndex(
+                                        Path.of("/usr/bin/git"),
+                                        Path.of("/usr/bin/bwrap"),
+                                        Path.of("/usr/bin/prlimit")),
+                                new GitOutboundPack(
+                                        Path.of("/usr/bin/git"),
+                                        Path.of("/usr/bin/bwrap"),
+                                        Path.of("/usr/bin/prlimit")),
+                                tls);
+                    });
         }
 
         @Override
         public void close() {
-            receiver.stop(0);
-            executor.close();
+            if (receiver != null) {
+                receiver.stop(0);
+                executor.close();
+            }
             vault.close();
             support.close();
         }
@@ -659,55 +683,5 @@ class BestieGitReconciliationTest {
         out.writeBytes(body);
         out.writeBytes(MessageDigest.getInstance("SHA-1").digest(body));
         return out.toByteArray();
-    }
-
-    private SSLContext tls() throws Exception {
-        final var file = home.resolve("tls.p12");
-        final var process = new ProcessBuilder(
-                        Path.of(System.getProperty("java.home"), "bin", "keytool")
-                                .toString(),
-                        "-genkeypair",
-                        "-alias",
-                        "local",
-                        "-keyalg",
-                        "RSA",
-                        "-keysize",
-                        "2048",
-                        "-validity",
-                        "2",
-                        "-dname",
-                        "CN=localhost",
-                        "-ext",
-                        "SAN=DNS:localhost",
-                        "-storetype",
-                        "PKCS12",
-                        "-keystore",
-                        file.toString(),
-                        "-storepass",
-                        "test-password",
-                        "-keypass",
-                        "test-password",
-                        "-noprompt")
-                .redirectErrorStream(true)
-                .redirectOutput(home.resolve("keytool.log").toFile())
-                .start();
-        try {
-            assertTrue(process.waitFor(20, TimeUnit.SECONDS));
-            assertEquals(0, process.exitValue());
-        } finally {
-            process.destroyForcibly();
-            assertTrue(process.waitFor(5, TimeUnit.SECONDS));
-        }
-        final var store = KeyStore.getInstance("PKCS12");
-        try (final var input = Files.newInputStream(file)) {
-            store.load(input, "test-password".toCharArray());
-        }
-        final var keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keys.init(store, "test-password".toCharArray());
-        final var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(store);
-        final var result = SSLContext.getInstance("TLS");
-        result.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
-        return result;
     }
 }

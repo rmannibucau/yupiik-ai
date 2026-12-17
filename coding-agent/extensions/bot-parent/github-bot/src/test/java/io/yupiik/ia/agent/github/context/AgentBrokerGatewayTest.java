@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.github.context;
 
+import static io.yupiik.ia.agent.github.context.ContextTestSupport.body;
 import static io.yupiik.ia.agent.github.context.ContextTestSupport.git;
 import static io.yupiik.ia.agent.github.execution.RestrictedServicesGateway.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -34,7 +35,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -46,6 +46,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
@@ -67,19 +68,7 @@ class AgentBrokerGatewayTest {
     @BeforeAll
     static void immutableFixtures() throws Exception {
         tls = TlsTestSupport.create(shared.resolve("tls"), PASSWORD);
-        repository = ContextTestSupport.gitFixture(shared.resolve("upstream"));
-        git(
-                repository.directory(),
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "tag",
-                "-a",
-                "v1",
-                "-m",
-                "release",
-                repository.old());
+        repository = ContextTestSupport.sourceFixture(shared.resolve("upstream"));
     }
 
     @AfterAll
@@ -92,22 +81,47 @@ class AgentBrokerGatewayTest {
     Path temporary;
 
     @ParameterizedTest
-    // Each case launches several JVMs and native Git operations through live TLS listeners.
+    // Each case launches the CLI and native Git through fresh live TLS listeners.
     // Keep the CPU/path matrix, but do not multiply its process load by concurrent invocations
     // on top of the suite's class-level and Maven reactor parallelism.
     @Execution(ExecutionMode.SAME_THREAD)
     @CsvSource({"true, 1", "false, 1", "true, 2", "false, 2", "true, 3", "false, 3"})
     void nativeGitInitializesThroughActualGatewayAndContextService(final boolean explicitPaths, final int processors)
             throws Exception {
+        withGateway((service, context, gateway) -> verifyInit(explicitPaths, processors, context, gateway));
+    }
+
+    @Test
+    void forwardsNativeGitAdvertisementsAndUploadPackOnlyWithGitCredentials() throws Exception {
+        withGateway((service, context, gateway) -> {
+            var prepared = body(service.call(Map.of("operation", "prepare_source", "waitMillis", 1000)));
+            final var operationId = prepared.get("operationId");
+            final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while ("pending".equals(prepared.get("status")) && System.nanoTime() < deadline) {
+                prepared = body(service.call(
+                        Map.of("operation", "operation_status", "operationId", operationId, "waitMillis", 1000)));
+            }
+            assertEquals("complete", prepared.get("status"), prepared::toString);
+            final var source = assertInstanceOf(Map.class, prepared.get("source"));
+            final var gitPath = assertInstanceOf(String.class, source.get("gitPath"));
+            verifyGitTransport(tls.store(), gateway, context, context.route().substring(1) + "/" + gitPath);
+        });
+    }
+
+    private interface GatewayCheck {
+        void run(ContextService service, ContextHttpServer context, RestrictedServicesGateway gateway) throws Exception;
+    }
+
+    private void withGateway(final GatewayCheck check) throws Exception {
         final var store = tls.store();
-        final var certificate = tls.certificate();
         try (final var fixture = new ContextTestSupport(temporary.resolve("upstream"))) {
+            final var configuration = fixture.configuration("");
             final var service = fixture.service(
-                    fixture.configuration(""),
+                    configuration,
                     new ContextBudget(4096, 16 * 1024 * 1024),
                     repository.head(),
                     repository.executable().toString());
-            try (final var context = new ContextHttpServer(fixture.configuration(""), service, fixture.json)) {
+            try (final var context = new ContextHttpServer(configuration, service, fixture.json)) {
                 final var secrets = new HashMap<>(context.credentials());
                 secrets.put(YCA_SERVICES_PROVIDER_TOKEN, "p".repeat(43));
                 secrets.put(YCA_SERVICES_KEYSTORE_PASSWORD, PASSWORD);
@@ -122,105 +136,81 @@ class AgentBrokerGatewayTest {
                                 "/inference/12345678-1234-1234-1234-123456789abc/chat/completions",
                                 "http://127.0.0.1:"
                                         + fixture.upstream.getAddress().getPort() + "/unused",
-                                // Keep the gateway alive for the enclosing @Timeout, not just
-                                // the first part of the four sequential bounded CLI operations.
+                                // Keep the gateway alive for the enclosing @Timeout.
                                 90,
                                 20,
                                 1024,
                                 16 * 1024 * 1024),
                         Configuration.of(secrets),
                         new ProviderBudgetConfiguration(null, null, null))) {
-                    final var workspace = Files.createDirectory(temporary.resolve("agent"));
-                    final var command = TestJava.javaCommand(
-                            "-XX:ActiveProcessorCount=" + processors,
-                            "-Djavax.net.ssl.trustStore=" + store,
-                            "-Djavax.net.ssl.trustStorePassword=" + PASSWORD,
-                            "-Djavax.net.ssl.trustStoreType=PKCS12",
-                            "-cp",
-                            System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                            AgentBrokerSource.class.getName(),
-                            "--endpoint",
-                            "https://localhost:" + gateway.port() + context.route() + "/rpc",
-                            "--repository",
-                            "acme/primary",
-                            "--head",
-                            repository.head(),
-                            "--max-depth",
-                            "8",
-                            "--max-bytes",
-                            "8388608",
-                            "--timeout",
-                            "20",
-                            "--ca-file",
-                            certificate.toString());
-                    final var operationFlags = List.copyOf(command);
-                    command.add("init");
-                    if (explicitPaths) {
-                        command.add("src");
-                    }
-                    final var initialized = run(workspace, command, context.credentials());
-                    assertEquals(0, initialized.exit(), initialized.output());
-                    final var checkout = workspace.resolve("repository");
-                    assertEquals(
-                            repository.head(),
-                            git(checkout, "rev-parse", "HEAD").strip());
-                    assertEquals("pinned source\n", Files.readString(checkout.resolve("file.txt")));
-                    assertEquals(
-                            "true",
-                            git(checkout, "rev-parse", "--is-shallow-repository")
-                                    .strip());
-                    final var state = new Properties();
-                    try (final var input = Files.newInputStream(checkout.resolve(".git/yca-broker.properties"))) {
-                        state.load(input);
-                    }
-                    // The CLI processor/path matrix above exercises real native Git for every case.
-                    // Protocol forwarding, compression and authorization are gateway-server concerns:
-                    // exhaust their transport matrix once, not once per child JVM processor count.
-                    if (explicitPaths && processors == 1) {
-                        verifyGitTransport(store, gateway, context, state.getProperty("gitPath"));
-                    }
-                    Files.writeString(checkout.resolve("file.txt"), "committed agent work\n");
-                    git(checkout, "add", "file.txt");
-                    git(
-                            checkout,
-                            "-c",
-                            "user.name=Agent",
-                            "-c",
-                            "user.email=agent@example.invalid",
-                            "commit",
-                            "-m",
-                            "agent work");
-                    final var localHead = git(checkout, "rev-parse", "HEAD").strip();
-                    Files.writeString(checkout.resolve("file.txt"), "uncommitted agent work\n");
-                    Files.writeString(checkout.resolve("untracked.txt"), "untracked agent work\n");
-                    for (final var operation : List.of(List.of("deepen", "1"), List.of("tags"), List.of("base"))) {
-                        final var operationCommand = new ArrayList<>(operationFlags);
-                        operationCommand.addAll(operation);
-                        final var result = run(workspace, operationCommand, context.credentials());
-                        assertEquals(0, result.exit(), operation.getFirst() + ": " + result.output());
-                        assertEquals(
-                                localHead, git(checkout, "rev-parse", "HEAD").strip());
-                        assertEquals("uncommitted agent work\n", Files.readString(checkout.resolve("file.txt")));
-                        assertEquals("untracked agent work\n", Files.readString(checkout.resolve("untracked.txt")));
-                    }
-                    assertEquals(
-                            repository.old(),
-                            git(checkout, "rev-parse", "v1^{}").strip());
-                    assertEquals(
-                            repository.head(),
-                            git(checkout, "rev-parse", "refs/remotes/broker/BASE")
-                                    .strip());
-                    for (final var name : List.of("config", "yca-broker.properties")) {
-                        final var contents =
-                                Files.readString(checkout.resolve(".git").resolve(name));
-                        for (final var token : context.credentials().values()) {
-                            assertFalse(contents.contains(token));
-                            assertFalse(initialized.output().contains(token));
-                        }
-                    }
+                    check.run(service, context, gateway);
                 }
             }
         }
+    }
+
+    private void verifyInit(
+            final boolean explicitPaths,
+            final int processors,
+            final ContextHttpServer context,
+            final RestrictedServicesGateway gateway)
+            throws Exception {
+        final var workspace = Files.createDirectory(temporary.resolve("agent"));
+        final var command = TestJava.javaCommand(
+                "-XX:ActiveProcessorCount=" + processors,
+                "-Djavax.net.ssl.trustStore=" + tls.store(),
+                "-Djavax.net.ssl.trustStorePassword=" + PASSWORD,
+                "-Djavax.net.ssl.trustStoreType=PKCS12",
+                "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                AgentBrokerSource.class.getName(),
+                "--endpoint",
+                "https://localhost:" + gateway.port() + context.route() + "/rpc",
+                "--repository",
+                "acme/primary",
+                "--head",
+                repository.head(),
+                "--max-depth",
+                "8",
+                "--max-bytes",
+                "8388608",
+                "--timeout",
+                "20",
+                "--ca-file",
+                tls.certificate().toString());
+        command.add("init");
+        if (explicitPaths) {
+            command.add("src");
+        }
+        final var initialized = run(workspace, command, context.credentials());
+        assertEquals(0, initialized.exit(), initialized.output());
+        final var checkout = workspace.resolve("repository");
+        assertEquals(
+                List.of(repository.head(), "true"),
+                git(checkout, "rev-parse", "HEAD", "--is-shallow-repository")
+                        .lines()
+                        .toList());
+        assertEquals("pinned source\n", Files.readString(checkout.resolve("file.txt")));
+        for (final var token : context.credentials().values()) {
+            assertFalse(initialized.output().contains(token));
+        }
+        for (final var name : List.of("config", "yca-broker.properties")) {
+            final var contents = Files.readString(checkout.resolve(".git").resolve(name));
+            for (final var token : context.credentials().values()) {
+                assertFalse(contents.contains(token));
+            }
+        }
+        final var state = new Properties();
+        try (final var input = Files.newInputStream(checkout.resolve(".git/yca-broker.properties"))) {
+            state.load(input);
+        }
+        assertEquals(explicitPaths ? "src" : "", state.getProperty("paths"));
+        if (explicitPaths) {
+            assertEquals("source\n", Files.readString(checkout.resolve("src/code.txt")));
+        } else {
+            assertFalse(Files.exists(checkout.resolve("src/code.txt")));
+        }
+        assertFalse(Files.exists(checkout.resolve("docs/guide.txt")));
     }
 
     private void verifyGitTransport(

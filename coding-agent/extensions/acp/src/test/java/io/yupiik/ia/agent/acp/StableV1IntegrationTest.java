@@ -1059,7 +1059,12 @@ class StableV1IntegrationTest {
                 f.response("turn");
                 f.send("close", "session/close", Map.of("sessionId", id));
                 f.response("close");
-                assertFalse(pending.containsKey(create.get("id")));
+                // The close response and late-create cleanup run on different workers.
+                final var cleanupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (pending.containsKey(create.get("id")) && System.nanoTime() - cleanupDeadline < 0) {
+                    TimeUnit.MILLISECONDS.sleep(5);
+                }
+                assertFalse(pending.containsKey(create.get("id")), "Late terminal creation must not leave a tombstone");
             }
         }
 

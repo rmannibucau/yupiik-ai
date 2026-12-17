@@ -7,5 +7,5 @@ export default defineConfig({
     alias: { '@shared': fileURLToPath(new URL('../../../../../web/src/main/frontend/src', import.meta.url)) },
     dedupe: ['react', 'react-dom', '@assistant-ui/react', '@assistant-ui/react-markdown', '@assistant-ui/react-syntax-highlighter'],
   },
-  test: { environment: 'happy-dom', include: ['src/**/*.test.{ts,tsx}'], maxWorkers: 1 },
+  test: { environment: 'happy-dom', include: ['src/**/*.test.{ts,tsx}'], maxWorkers: 4 },
 });

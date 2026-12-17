@@ -64,15 +64,31 @@ try {
     const count = diagramCount(content);
     await page.goto(pageUrl(path));
     await rendered(count);
+    const firstDiagram = page.locator('pre.mermaid').first();
+    await firstDiagram.evaluate(node => { node.querySelector('svg').setAttribute('data-test-original', ''); });
     await page.locator('#theme-toggle').click();
-    await page.evaluate(() => new Promise(done => { requestAnimationFrame(() => { requestAnimationFrame(done); }); }));
+    await firstDiagram.locator('svg[data-test-original]').waitFor({ state: 'detached' });
     await rendered(count);
-    await page.evaluate(() => {
-      document.documentElement.setAttribute('data-theme', 'light');
-      setTimeout(() => { document.documentElement.setAttribute('data-theme', 'dark'); }, 0);
-      setTimeout(() => { document.documentElement.setAttribute('data-theme', 'light'); }, 10);
+    await firstDiagram.evaluate(node => {
+      const root = document.documentElement;
+      const initialTheme = root.getAttribute('data-theme');
+      // Switch back when the alternate render starts, not after an estimated render delay.
+      let replacements = 0;
+      const observer = new MutationObserver(records => {
+        for (const record of records) {
+          if (![...record.removedNodes].some(removed => removed.localName === 'svg')) { continue; }
+          if (++replacements === 1) {
+            root.setAttribute('data-theme', initialTheme);
+          } else {
+            observer.disconnect();
+            node.setAttribute('data-test-return-render', '');
+          }
+        }
+      });
+      observer.observe(node, { childList: true });
+      root.setAttribute('data-theme', initialTheme === 'dark' ? 'light' : 'dark');
     });
-    await page.waitForTimeout(300);
+    await page.waitForFunction(() => document.querySelector('pre.mermaid[data-test-return-render]'));
     await rendered(count);
     assert.equal(await page.locator('[role="status"]').filter({ hasText: 'Diagram unavailable.' }).count(), 0);
     console.log(`Diagrams passed: ${relative(root, path)} (${count}, both themes and rapid toggles)`);

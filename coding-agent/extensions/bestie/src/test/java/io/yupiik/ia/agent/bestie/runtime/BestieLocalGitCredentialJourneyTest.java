@@ -16,6 +16,8 @@ import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.internal.framework.JsonModule;
+import io.yupiik.ia.agent.bestie.BestieModule;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
@@ -32,6 +34,7 @@ import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.worker.WorkerControl;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
+import io.yupiik.ia.agent.core.YcaCoreModule;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -58,6 +61,7 @@ import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.Usage;
+import io.yupiik.llm.client.openai.OpenAiModule;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -121,6 +125,9 @@ class BestieLocalGitCredentialJourneyTest {
         final var output = root.resolve("child-output");
         final var builder = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:TieredStopAtLevel=1",
+                "-XX:ActiveProcessorCount=2",
+                "-XX:+UseSerialGC",
                 "--enable-native-access=ALL-UNNAMED",
                 "-Djdk.httpclient.disableRetryConnect=true",
                 "-Djdk.httpclient.enableAllMethodRetry=false",
@@ -161,6 +168,8 @@ class BestieLocalGitCredentialJourneyTest {
         assertNull(System.getenv("GH_TOKEN"));
         assertNull(System.getenv("UNRELATED_TOKEN"));
         try (final var container = ConfiguringContainer.of()
+                        .disableAutoDiscovery(true)
+                        .register(new YcaCoreModule(), new BestieModule(), new OpenAiModule(), new JsonModule())
                         .register(new FusionModule() {
                             @Override
                             public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
@@ -514,9 +523,14 @@ class BestieLocalGitCredentialJourneyTest {
                     "No literal credential in task history");
             assertThrows(RuntimeException.class, () -> ledger.reserveRequest("extra", "run", "extra", 1, 1));
             assertThrows(RuntimeException.class, () -> ledger.reserveToolCall("extra-tool", "run"));
-            assertEquals("updated\n", Files.readString(workspace.resolve("clone/file")));
-            assertEquals("local-hook\n", Files.readString(workspace.resolve("hook-witness")));
-            assertTrue(Files.isDirectory(workspace.resolve("bare/objects")));
+            if (scenario == Scenario.OFFLINE) {
+                assertEquals("updated\n", Files.readString(workspace.resolve("clone/file")));
+                assertEquals("local-hook\n", Files.readString(workspace.resolve("hook-witness")));
+                assertTrue(Files.isDirectory(workspace.resolve("bare/objects")));
+            } else {
+                assertEquals("initial\n", Files.readString(workspace.resolve("file")));
+                assertTrue(Files.isRegularFile(workspace.resolve(".git/HEAD")));
+            }
             assertEquals("outside-config\n", Files.readString(sibling.resolve(".git/config")));
             assertEquals("controller-config\n", Files.readString(controller.resolve(".git/config")));
             assertFalse(Files.exists(workspace.resolve("escaped")));
@@ -555,8 +569,26 @@ class BestieLocalGitCredentialJourneyTest {
                         : "test -z \"${GH_TOKEN-}\"; ")
                 + "test -z \"${UNRELATED_TOKEN-}\"; test -z \"${AMBIENT_TOKEN-}\"; "
                 + "test ! -r '" + secret + "'; test ! -e '" + controller.resolve("helper") + "'; git init -q .; echo"
-                + " initial > file; git add"
-                + " file; mkdir .hooks;"
+                + " initial > file; git add file; "
+                + (credential
+                        ? "git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm initial; "
+                        : offlineGitMatrix(controller))
+                + "if git -C '" + sibling
+                + "' config --file .git/config changed.key unsafe 2>/dev/null; then exit 91; fi; "
+                + "if git config --file '" + controller.resolve(".git/config")
+                + "' changed.key unsafe 2>/dev/null; then exit 96; fi; "
+                + "if git init -q ../escape 2>/dev/null; then exit 92; fi; "
+                + "if (echo unsafe > '" + controller.resolve("unsafe") + "') 2>/dev/null; then exit 93; fi; "
+                + "if git -C .. init -q 2>/dev/null; then exit 94; fi; "
+                + "printf 'protocol=https\\nhost=fixture.invalid\\n\\n' | "
+                + "GIT_TERMINAL_PROMPT=0 git -c credential.helper='" + controller.resolve("helper")
+                + "' credential fill >/dev/null 2>&1 && exit 95; "
+                + "test ! -e escaped; echo local-git-ok";
+    }
+
+    // One workspace suffices to qualify native hook, push, clone and update behavior.
+    private static String offlineGitMatrix(final Path controller) {
+        return "mkdir .hooks;"
                 + " printf '#!/bin/sh\\n"
                 + "echo local-hook >"
                 + " hook-witness\\n"
@@ -585,18 +617,7 @@ class BestieLocalGitCredentialJourneyTest {
                 + "' -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm update; "
                 + "git -c protocol.file.allow=always push -q bare HEAD:refs/heads/main; "
                 + "git -C clone -c protocol.file.allow=always pull -q --ff-only; "
-                + "test \"$(cat clone/file)\" = updated; "
-                + "if git -C '" + sibling
-                + "' config --file .git/config changed.key unsafe 2>/dev/null; then exit 91; fi; "
-                + "if git config --file '" + controller.resolve(".git/config")
-                + "' changed.key unsafe 2>/dev/null; then exit 96; fi; "
-                + "if git init -q ../escape 2>/dev/null; then exit 92; fi; "
-                + "if (echo unsafe > '" + controller.resolve("unsafe") + "') 2>/dev/null; then exit 93; fi; "
-                + "if git -C .. init -q 2>/dev/null; then exit 94; fi; "
-                + "printf 'protocol=https\\nhost=fixture.invalid\\n\\n' | "
-                + "GIT_TERMINAL_PROMPT=0 git -c credential.helper='" + controller.resolve("helper")
-                + "' credential fill >/dev/null 2>&1 && exit 95; "
-                + "test ! -e escaped; echo local-git-ok";
+                + "test \"$(cat clone/file)\" = updated; ";
     }
 
     private static byte[] body(final JsonMapper mapper, final ChatCompletionRequest request) {

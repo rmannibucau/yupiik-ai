@@ -446,10 +446,12 @@ class CacheSnapshotTest {
         final var source = Files.createDirectory(temporary.resolve("shared-deadline-source"));
         Files.writeString(source.resolve("data"), "payload");
         final var objects = new Objects(temporary.resolve("shared-deadline-objects"));
-        final var snapshot = new CacheSnapshot(LIMITS, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150));
+        final var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150);
+        final var snapshot = new CacheSnapshot(LIMITS, deadline);
         final var manifest = temporary.resolve("shared-deadline-manifest");
         snapshot.capture(source, GENERIC, manifest, objects::install);
-        Thread.sleep(200);
+        // Expire the original deadline, not a second fixed delay after capture.
+        TimeUnit.NANOSECONDS.sleep(deadline - System.nanoTime());
         assertThrows(
                 CacheSnapshot.OperationTimeoutException.class,
                 () -> snapshot.restore(manifest, temporary.resolve("expired-restore"), GENERIC, objects::acquire));
@@ -469,6 +471,7 @@ class CacheSnapshotTest {
         assertThrows(
                 IOException.class,
                 () -> snapshot.capture(source, GENERIC, manifest, (digest, path, size) -> {
+                    // This callback must span the configured one-second real-time operation budget.
                     try {
                         Thread.sleep(1100);
                     } catch (final InterruptedException interrupted) {
@@ -509,7 +512,7 @@ class CacheSnapshotTest {
                 configuration.toString(),
                 junit.toString());
         final var log = temporary.resolve("child.log");
-        final var process = new ProcessBuilder(TestJava.javaCommand(
+        final var process = new ProcessBuilder(TestJava.cappedJavaCommand(
                         "-Xmx" + STREAMING_HEAP_MIB + "m",
                         "-cp",
                         classpath,

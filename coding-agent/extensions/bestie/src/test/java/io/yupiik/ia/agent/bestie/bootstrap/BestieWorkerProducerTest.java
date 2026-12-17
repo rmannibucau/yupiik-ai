@@ -25,6 +25,7 @@ import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorReceiptWorker;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.coordinator.ResultSanitizer;
 import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
@@ -42,12 +43,15 @@ import io.yupiik.ia.agent.bestie.runtime.WorkerRouteQualification;
 import io.yupiik.ia.agent.bestie.runtime.WorkerSessionPin;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.worker.WorkerCustomToolProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol.Completion;
+import io.yupiik.ia.agent.bestie.worker.WorkerProtocol.Operation;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol.Reply;
 import io.yupiik.ia.agent.bestie.worker.WorkerRuntime;
+import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
@@ -59,7 +63,6 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -68,6 +71,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -83,6 +87,8 @@ import java.util.function.BiFunction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -92,6 +98,7 @@ class BestieWorkerProducerTest {
     Path root;
 
     private final AtomicInteger secretLookups = new AtomicInteger();
+    private boolean rejectSecretLookups;
 
     @ParameterizedTest
     @ValueSource(strings = {"completed", "failed", "cancelled"})
@@ -135,7 +142,7 @@ class BestieWorkerProducerTest {
             Files.createDirectories(services);
             Files.writeString(services.resolve(FusionModule.class.getName()), NamespaceFixtureModule.class.getName());
             final var command = new ArrayList<>(BestieControllerProducer.workerCommand(profile.instance()));
-            command.add(1, "-XX:TieredStopAtLevel=1");
+            tuneFixtureJvm(command);
             command.set(
                     command.indexOf("io.yupiik.fusion.framework.api.main.CliLauncher"), FixtureEntry.class.getName());
             command.add(1, "-Dbestie.fixture.diagnostics=" + root.resolve("worker-failure"));
@@ -283,7 +290,7 @@ class BestieWorkerProducerTest {
             Files.createDirectories(services);
             Files.writeString(services.resolve(FusionModule.class.getName()), NamespaceFixtureModule.class.getName());
             final var command = new ArrayList<>(BestieControllerProducer.workerCommand(profile.instance()));
-            command.add(1, "-XX:TieredStopAtLevel=1");
+            tuneFixtureJvm(command);
             command.set(
                     command.indexOf("io.yupiik.fusion.framework.api.main.CliLauncher"), FixtureEntry.class.getName());
             command.add(1, "-Dbestie.fixture.diagnostics=" + root.resolve("worker-failure"));
@@ -297,6 +304,9 @@ class BestieWorkerProducerTest {
             final var tools = new AtomicInteger();
             final var invocations = new AtomicInteger();
             final var requests = new AtomicInteger();
+            // Keep both calls in the single bootstrap witness: the second result must leave
+            // unresolved effects on the same worker that successfully handled the first.
+            final var invocationIds = new HashSet<String>();
             try (final var launcher = WorkerLauncher.create(
                     profile.instance().home().resolve("control"),
                     mapper.instance(),
@@ -323,6 +333,8 @@ class BestieWorkerProducerTest {
                             assertEquals(descriptor.name(), request.custom().name());
                             assertEquals(descriptor.revision(), request.custom().revision());
                             assertNotNull(request.custom().id());
+                            assertTrue(
+                                    invocationIds.add(request.custom().id()), "Custom calls need distinct identities");
                             assertEquals(
                                     Map.of("case", index == 1 ? "json" : "error"),
                                     request.custom().arguments());
@@ -445,14 +457,14 @@ class BestieWorkerProducerTest {
     }
 
     private PhaseControl phaseControlChild(final int exitCode) throws IOException {
-        final var process = new ProcessBuilder(
-                        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                        "-cp",
-                        System.getProperty("java.class.path"),
-                        PhaseControlChild.class.getName(),
-                        Integer.toString(exitCode))
-                .start();
-        return new PhaseControl(process);
+        final var command = new ArrayList<>(List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp",
+                System.getProperty("java.class.path"),
+                PhaseControlChild.class.getName(),
+                Integer.toString(exitCode)));
+        tuneFixtureJvm(command);
+        return new PhaseControl(new ProcessBuilder(command).start());
     }
 
     /** Owns a direct, descendant-free control child and its sole pipe reader. */
@@ -982,13 +994,28 @@ class BestieWorkerProducerTest {
         privateSourceChild("");
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"cli", "system"})
-    void differentExplicitChildConfigurationRejectsTheControllerPin(final String override) throws Exception {
-        privateSourceChild(override);
+    @Test
+    void differentExplicitCliConfigurationRejectsTheControllerPin() throws Exception {
+        final var spec = writeAdmittedPrivateSourceSpec(false);
+        rejectSecretLookups = true;
+        try (final var container = container(
+                        new AtomicInteger(),
+                        false,
+                        true,
+                        Map.of(
+                                "yca.secrets.maven.settings",
+                                root.resolve("different-settings.xml").toString()));
+                final var authority = container.lookup(AdmissionAuthority.class)) {
+            assertChangedCredentialConfiguration(authority.instance(), spec);
+        }
     }
 
-    private void privateSourceChild(final String override) throws Exception {
+    @Test
+    void differentExplicitSystemConfigurationRejectsTheControllerPin() throws Exception {
+        privateSourceChild("system");
+    }
+
+    private CoordinatorModels.RunSpec writeAdmittedPrivateSourceSpec(final boolean verifyRevocations) throws Exception {
         configured(",\"credentials\":[\"publisher\"]");
         final var directory = Files.createDirectory(
                 root.resolve("secrets"),
@@ -1037,9 +1064,21 @@ class BestieWorkerProducerTest {
             assertFalse(encoded.contains("private-child-fixture-value"));
             assertEquals(0, secretLookups.get());
             Files.writeString(root.resolve("admitted-run.json"), encoded);
+            assertFalse(Files.readString(configuration).contains("private-child-fixture-value"));
+            if (verifyRevocations) {
+                // Exercise redaction and revocation with the same generated adapter and private file,
+                // then restore the admitted configuration for the isolated launch witness.
+                assertPrivateSourceResolution(container, authority.instance(), mapper.instance(), spec, true);
+            }
+            return spec;
         }
+    }
+
+    private void privateSourceChild(final String override) throws Exception {
+        writeAdmittedPrivateSourceSpec(override.isEmpty());
         final var command = new ArrayList<String>();
         command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        tuneFixtureJvm(command);
         if ("system".equals(override)) {
             command.add("-Dyca.secrets.maven.profilePropertyNames=changed-policy");
         }
@@ -1049,20 +1088,33 @@ class BestieWorkerProducerTest {
                 CredentialChild.class.getName(),
                 root.toString(),
                 override));
-        final var builder = new ProcessBuilder(command).redirectErrorStream(true);
+        final var log = root.resolve("credential-child.log");
+        final var builder =
+                new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         builder.environment().clear();
         assertFalse(builder.command().toString().contains("private-child-fixture-value"));
         final var child = builder.start();
         try {
-            assertTrue(child.waitFor(20, TimeUnit.SECONDS));
-            final var output = new String(child.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(child.waitFor(20, TimeUnit.SECONDS), "Credential child did not exit");
+            final var output = Files.readString(log);
             assertEquals(0, child.exitValue(), output);
             assertEquals(override.isEmpty() ? "private-source-resolved\n" : "changed-launch-rejected\n", output);
         } finally {
-            child.destroyForcibly();
-            child.waitFor();
+            if (child.isAlive()) {
+                child.destroyForcibly();
+                assertTrue(child.waitFor(10, TimeUnit.SECONDS), "Credential child did not terminate after kill");
+            }
         }
-        assertFalse(Files.readString(configuration).contains("private-child-fixture-value"));
+        assertFalse(Files.readString(root.resolve("configuration.json")).contains("private-child-fixture-value"));
+    }
+
+    private void assertChangedCredentialConfiguration(
+            final AdmissionAuthority authority, final CoordinatorModels.RunSpec spec) {
+        assertEquals(
+                AdmissionRejection.Reason.CONFIGURATION_CHANGED,
+                assertThrows(AdmissionRejection.class, () -> authority.revalidate(spec))
+                        .reason());
+        assertEquals(0, secretLookups.get());
     }
 
     /** Runs in an actual empty-environment JVM; no value crosses the launch arguments or stdin. */
@@ -1070,67 +1122,73 @@ class BestieWorkerProducerTest {
         public static void main(final String[] args) {
             final var fixture = new BestieWorkerProducerTest();
             fixture.root = Path.of(args[0]);
-            final var override = args.length > 1 ? args[1] : "";
-            final var settings = "cli".equals(override)
-                    ? Map.of(
-                            "yca.secrets.maven.settings",
-                            fixture.root.resolve("different-settings.xml").toString())
-                    : Map.<String, String>of();
-            try (final var container = fixture.container(new AtomicInteger(), false, true, settings);
+            final var override = args[1];
+            fixture.rejectSecretLookups = !override.isEmpty();
+            try (final var container = fixture.container(new AtomicInteger(), false);
                     final var authority = container.lookup(AdmissionAuthority.class);
-                    final var credentials = container.lookup(BestieWorkerCredentials.class);
-                    final var secrets = container.lookup(SecretRegistry.class);
                     final var mapper = container.lookup(JsonMapper.class)) {
                 final var spec = mapper.instance()
                         .fromString(
                                 CoordinatorModels.RunSpec.class,
                                 Files.readString(fixture.root.resolve("admitted-run.json")));
-                final var session = mapper.instance()
-                        .fromString(WorkerSessionPin.class, spec.pins().get(WorkerSessionPin.KEY));
                 if (!override.isEmpty()) {
-                    assertEquals(
-                            AdmissionRejection.Reason.CONFIGURATION_CHANGED,
-                            assertThrows(
-                                            AdmissionRejection.class,
-                                            () -> authority.instance().revalidate(spec))
-                                    .reason());
-                    assertEquals(0, fixture.secretLookups.get());
+                    fixture.assertChangedCredentialConfiguration(authority.instance(), spec);
                     System.out.println("changed-launch-rejected");
                     return;
                 }
-                authority.instance().revalidate(spec);
-                final var grants = session.credentials();
-                assertEquals(1, grants.size());
-                credentials.instance().check(spec.task().modelRef(), grants);
-                credentials.instance().checkPolicy(spec.task().executionPolicy(), grants);
-                final var launch = credentials
-                        .instance()
-                        .bind(spec.task().modelRef(), spec.task().executionPolicy(), grants);
-                assertEquals("private-child-fixture-value", launch.resolve(grants.getFirst()));
-                assertEquals(0, fixture.secretLookups.get());
-                assertFalse(new PersistentContentSecrets(secrets.instance()).safe("private-child-fixture-value"));
-                final var completion =
-                        new Completion(null, Map.of("checkpoint", "output private-child-fixture-value"), true, true);
-                final var sanitized =
-                        new ResultSanitizer(new PersistentContentSecrets(secrets.instance())).sanitize(completion);
-                final var persisted = fixture.root.resolve("sanitized-checkpoint.json");
-                Files.writeString(persisted, mapper.instance().toString(sanitized));
-                assertFalse(Files.readString(persisted).contains("private-child-fixture-value"));
-                assertTrue(Files.readString(persisted).contains("redacted"));
-                final var configuration = fixture.root.resolve("configuration.json");
-                final var original = Files.readString(configuration);
-                Files.writeString(configuration, original.replace("\"revision\":\"r1\"", "\"revision\":\"r2\""));
-                assertThrows(SecurityException.class, () -> launch.resolve(grants.getFirst()));
-                assertThrows(
-                        IllegalArgumentException.class,
-                        () -> authority.instance().revalidate(spec));
-                Files.writeString(
-                        configuration, original.replace("\"credentials\":[\"publisher\"]", "\"credentials\":[]"));
-                assertThrows(SecurityException.class, () -> launch.resolve(grants.getFirst()));
-                assertThrows(SecurityException.class, () -> authority.instance().revalidate(spec));
+                fixture.assertPrivateSourceResolution(container, authority.instance(), mapper.instance(), spec, false);
                 System.out.println("private-source-resolved");
             } catch (final IOException failure) {
                 throw new UncheckedIOException(failure);
+            }
+        }
+    }
+
+    private void assertPrivateSourceResolution(
+            final RuntimeContainer container,
+            final AdmissionAuthority authority,
+            final JsonMapper json,
+            final CoordinatorModels.RunSpec spec,
+            final boolean verifyRevocations)
+            throws IOException {
+        authority.revalidate(spec);
+        try (final var credentials = container.lookup(BestieWorkerCredentials.class);
+                final var secrets = container.lookup(SecretRegistry.class)) {
+            final var session =
+                    json.fromString(WorkerSessionPin.class, spec.pins().get(WorkerSessionPin.KEY));
+            final var grants = session.credentials();
+            assertEquals(1, grants.size());
+            credentials.instance().check(spec.task().modelRef(), grants);
+            credentials.instance().checkPolicy(spec.task().executionPolicy(), grants);
+            final var launch = credentials
+                    .instance()
+                    .bind(spec.task().modelRef(), spec.task().executionPolicy(), grants);
+            assertEquals("private-child-fixture-value", launch.resolve(grants.getFirst()));
+            assertEquals(0, secretLookups.get());
+            final var protection = new PersistentContentSecrets(secrets.instance());
+            assertFalse(protection.safe("private-child-fixture-value"));
+            if (!verifyRevocations) {
+                return;
+            }
+            final var completion =
+                    new Completion(null, Map.of("checkpoint", "output private-child-fixture-value"), true, true);
+            final var persisted = root.resolve("sanitized-checkpoint.json");
+            Files.writeString(persisted, json.toString(new ResultSanitizer(protection).sanitize(completion)));
+            final var text = Files.readString(persisted);
+            assertFalse(text.contains("private-child-fixture-value"));
+            assertTrue(text.contains("redacted"));
+            final var configuration = root.resolve("configuration.json");
+            final var original = Files.readString(configuration);
+            try {
+                Files.writeString(configuration, original.replace("\"revision\":\"r1\"", "\"revision\":\"r2\""));
+                assertThrows(SecurityException.class, () -> launch.resolve(grants.getFirst()));
+                assertThrows(IllegalArgumentException.class, () -> authority.revalidate(spec));
+                Files.writeString(
+                        configuration, original.replace("\"credentials\":[\"publisher\"]", "\"credentials\":[]"));
+                assertThrows(SecurityException.class, () -> launch.resolve(grants.getFirst()));
+                assertThrows(SecurityException.class, () -> authority.revalidate(spec));
+            } finally {
+                Files.writeString(configuration, original);
             }
         }
     }
@@ -1210,31 +1268,110 @@ class BestieWorkerProducerTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "pause",
-                "remove",
-                "unrelated",
-                "remove-task",
-                "manual-pause",
-                "prompt",
-                "tools",
-                "policy",
-                "data-policy",
-                "credential",
-                "knowledge",
-                "provider",
-                "runtime",
-                "agent-config",
-                "execution",
-                "malformed"
-            })
-    void waitingContinuationUsesProductionAuthorityAndRealCatalog(final String edit) throws Exception {
-        configured(",\"credentials\":[\"publisher\"]");
+    @Test
+    void continuationAuthorityRejectsEditsToPinnedDependencies() throws Exception {
         final var file = root.resolve("configuration.json");
-        // The subprocess is deliberately model-free. All admission, current configuration,
-        // canonical knowledge and factory qualification below use the generated production graph.
+        final var original = configureContinuation("");
+        try (final var container = container(new AtomicInteger(), false);
+                final var authority = container.lookup(AdmissionAuthority.class);
+                final var catalog = container.lookup(ConfigurationCatalog.class)) {
+            final var definitions = catalog.instance().get();
+            final var task = definitions.tasks().get("review");
+            final var admitted = authority.instance().authorize(definitions, "review", task.definition(), Map.of());
+            final var spec = new CoordinatorModels.RunSpec(
+                    "review",
+                    task.revision(),
+                    definitions.revision(),
+                    task.definition(),
+                    Map.of(),
+                    admitted.content(),
+                    admitted.claims(),
+                    Instant.now().toString(),
+                    null,
+                    "agent-task",
+                    null);
+            // Admit once. Before testing each individual edit, prove that restoring the file also
+            // restores the original revision and the eligibility of this exact pin.
+            for (final var edit :
+                    List.of("tools", "policy", "data-policy", "provider", "runtime", "agent-config", "execution")) {
+                Files.writeString(file, original);
+                assertEquals(
+                        spec.configurationRevision(), catalog.instance().get().revision(), edit);
+                authority.instance().revalidate(spec);
+                final var edited =
+                        switch (edit) {
+                            case "tools" ->
+                                original.replace(
+                                        "\"read-only\":{\"tools\":[\"bash\"]", "\"read-only\":{\"tools\":[\"read\"]");
+                            case "policy" ->
+                                original.replace(
+                                                "\"executionPolicies\":{\"read-only\":",
+                                                "\"executionPolicies\":{\"removed\":")
+                                        .replace(
+                                                "\"executionPolicy\":\"read-only\"", "\"executionPolicy\":\"removed\"");
+                            case "data-policy" ->
+                                original.replace(
+                                        "\"private\":{\"allowedModelRefs\":[\"$p/m\"]}",
+                                        "\"private\":{\"allowedModelRefs\":[\"$p/other\"]}");
+                            case "provider" ->
+                                original.replace("https://example.invalid/v1", "https://changed.invalid/v1");
+                            case "runtime" ->
+                                original.replace("\"parallelReadonly\":false", "\"parallelReadonly\":true");
+                            case "agent-config" ->
+                                original.replace(root + "/agent.txt", "Changed inline owner prompt.");
+                            case "execution" ->
+                                original.replace("\"execution\":{", "\"execution\":{\"foregroundTools\":[\"read\"],");
+                            default -> throw new AssertionError(edit);
+                        };
+                Files.writeString(file, edited);
+                assertNotEquals(
+                        spec.configurationRevision(), catalog.instance().get().revision(), edit);
+                final var failure = assertThrows(
+                        IllegalArgumentException.class,
+                        () -> authority.instance().revalidate(spec),
+                        edit);
+                switch (edit) {
+                    case "tools" ->
+                        assertEquals(
+                                AdmissionRejection.Reason.TOOL_NOT_ALLOWED,
+                                assertInstanceOf(AdmissionRejection.class, failure)
+                                        .reason());
+                    case "policy" ->
+                        assertEquals(
+                                AdmissionRejection.Reason.EXECUTION_POLICY_UNAVAILABLE,
+                                assertInstanceOf(AdmissionRejection.class, failure)
+                                        .reason());
+                    case "data-policy" ->
+                        assertEquals(
+                                AdmissionRejection.Reason.CONFIGURATION_CHANGED,
+                                assertInstanceOf(AdmissionRejection.class, failure)
+                                        .reason());
+                    default ->
+                        assertTrue(failure.getMessage().contains("Pinned owner runtime inputs changed or unavailable"));
+                }
+                assertEquals(0, secretLookups.get(), "Revalidation must not resolve credential values");
+            }
+        }
+    }
+
+    // Keep actual WAITING/exit and resumption (pause), and actual WAITING followed by denial (knowledge).
+    @ParameterizedTest
+    @ValueSource(strings = {"pause", "knowledge"})
+    void liveWaitingContinuationUsesProductionAuthorityAndRealCatalog(final String edit) throws Exception {
+        waitingContinuation(edit, true);
+    }
+
+    @Execution(ExecutionMode.CONCURRENT) // Each invocation owns its home, container and recording launcher.
+    @ParameterizedTest
+    @ValueSource(strings = {"remove", "unrelated", "remove-task", "manual-pause", "prompt", "credential", "malformed"})
+    void seededWaitingContinuationUsesProductionAuthorityAndRealCatalog(final String edit) throws Exception {
+        waitingContinuation(edit, false);
+    }
+
+    private void waitingContinuation(final String edit, final boolean live) throws Exception {
+        final var file = root.resolve("configuration.json");
+        // All admission, current configuration, canonical knowledge and factory qualification
+        // use the generated production graph, independent of the worker boundary under test.
         final var now = new AtomicReference<>(Instant.now());
         final var started = System.nanoTime();
         final var liveClock = new AtomicBoolean();
@@ -1258,23 +1395,7 @@ class BestieWorkerProducerTest {
         final var automation = "\"automations\":{\"hourly\":{\"enabled\":true,"
                 + "\"trigger\":{\"type\":\"interval\",\"anchor\":\"" + now.get() + "\",\"interval\":\"PT1H\"},"
                 + "\"action\":{\"type\":\"agent-task\",\"task\":\"review\"}}},";
-        final var original = Files.readString(file)
-                .replace("\"name\":\"reviewer\"", "\"name\":\"reviewer\",\"tools\":[\"bash\"]")
-                .replace("\"read\",\"glob\",\"grep\"", "\"bash\"")
-                .replace(
-                        "\"restrictions\":{\"tools\":[\"bash\"]}",
-                        "\"restrictions\":{\"tools\":[\"bash\"],\"credentials\":[\"publisher\"]}")
-                .replace("Inspect tests.", "PRIVATE-PINNED-PROMPT")
-                .replace(
-                        "\"limits\":{",
-                        "\"continuation\":{\"maxInvocations\":3,\"minDelay\":\"PT1M\",\"defaultDelay\":\"PT2M\"},\"limits\":{")
-                .replace("\"bestie\":{", "\"bestie\":{" + automation + """
-                    "credentialReferences":{"publisher":{"revision":"r1",
-                      "configurationKey":"bestie.workerSecrets.publisher","environment":"PUBLISH_TOKEN",
-                      "trustMode":"local-trust","enabled":true,"allowOutputDisclosure":true,
-                      "allowedModelRefs":["$p/m"]}},
-                    """);
-        Files.writeString(file, original);
+        final var original = configureContinuation(automation);
         try (final var container = container(new AtomicInteger(), false);
                 final var authority = container.lookup(AdmissionAuthority.class);
                 final var catalog = container.lookup(ConfigurationCatalog.class);
@@ -1315,20 +1436,9 @@ class BestieWorkerProducerTest {
                     "\"knowledge\":{\"references\":[{\"kind\":\"memory\",\"id\":\"" + requiredId
                             + "\",\"required\":true}]},\"limits\":{");
             Files.writeString(file, supported);
-            final var serviceFile = root.resolve("spi/META-INF/services/" + FusionModule.class.getName());
-            Files.createDirectories(serviceFile.getParent());
-            Files.writeString(serviceFile, ContinuationWorkerFixtureModule.class.getName());
-            final var launcher = WorkerLauncher.create(
-                    root.resolve("control"),
-                    json,
-                    List.of(
-                            Path.of(System.getProperty("java.home"), "bin", "java")
-                                    .toString(),
-                            "-XX:TieredStopAtLevel=1",
-                            "-cp",
-                            root.resolve("spi") + File.pathSeparator + System.getProperty("java.class.path"),
-                            "io.yupiik.fusion.framework.api.main.Launcher"),
-                    TestBestieEmitter.DISCARD);
+            final var launches = new AtomicInteger();
+            final var launcher =
+                    live ? liveContinuationLauncher(json, launches) : new RecordingContinuationLauncher(root, launches);
             try (final var coordinator = new BestieCoordinator(
                     journal.instance(),
                     json,
@@ -1341,21 +1451,26 @@ class BestieWorkerProducerTest {
                     64,
                     null,
                     TestBestieEmitter.DISCARD)) {
-                coordinator.tick();
-                liveClock.set(true);
-                assertEquals(1, coordinator.list().size());
-                final var id = coordinator.list().getFirst().id();
-                launcher.onExit().get(15, TimeUnit.SECONDS);
-                coordinator.tick();
-                final var waiting = coordinator.task(id);
+                final var admitted = coordinator.tick().runs();
+                liveClock.set(live);
+                assertEquals(1, admitted.size());
+                final var id = admitted.getFirst().id();
+                finishContinuationWorker(launcher);
+                final var waiting = coordinator.tick().runs().getFirst();
+                assertEquals(id, waiting.id());
                 assertEquals(RunStatus.WAITING, waiting.status(), waiting.toString());
                 assertTrue(waiting.claimsHeld());
+                assertEquals(1, waiting.generation());
+                assertEquals(1, launches.get());
                 final var records = new CoordinatorRecords(journal.instance(), json);
                 final var retained = records.read().state().runs().get(id);
+                assertEquals(Map.of("checkpoint", "PRIVATE-CHECKPOINT"), retained.checkpoints());
                 final var ledger = new RunBudgetLedger(journal.instance(), clock);
                 final var usage = ledger.state(id);
                 assertEquals(1, usage.invocations());
-                assertEquals(1, usage.requests().size());
+                assertEquals(
+                        List.of(new RunBudgetLedger.Reservation(10, 5, true)),
+                        List.copyOf(usage.requests().values()));
                 final var selected =
                         knowledge.instance().loadPin(retained.spec().pins().get("bestie.worker-knowledge.v1"));
                 assertFalse(selected.documents().isEmpty());
@@ -1368,31 +1483,10 @@ class BestieWorkerProducerTest {
                                 supported.replace(
                                         "\"automations\":{",
                                         "\"automations\":{\"unrelated\":{\"enabled\":false,\"trigger\":{\"type\":\"once\",\"instant\":\"2099-01-01T00:00:00Z\"},\"action\":{\"type\":\"reminder\",\"text\":\"Unrelated\"}},");
-                            case "tools" ->
-                                supported.replace(
-                                        "\"read-only\":{\"tools\":[\"bash\"]", "\"read-only\":{\"tools\":[\"read\"]");
-                            case "policy" ->
-                                supported
-                                        .replace(
-                                                "\"executionPolicies\":{\"read-only\":",
-                                                "\"executionPolicies\":{\"removed\":")
-                                        .replace(
-                                                "\"executionPolicy\":\"read-only\"", "\"executionPolicy\":\"removed\"");
-                            case "data-policy" ->
-                                supported.replace(
-                                        "\"private\":{\"allowedModelRefs\":[\"$p/m\"]}",
-                                        "\"private\":{\"allowedModelRefs\":[\"$p/other\"]}");
                             case "credential" -> supported.replace("\"revision\":\"r1\"", "\"revision\":\"r2\"");
-                            case "provider" ->
-                                supported.replace("https://example.invalid/v1", "https://changed.invalid/v1");
-                            case "runtime" ->
-                                supported.replace("\"parallelReadonly\":false", "\"parallelReadonly\":true");
-                            case "agent-config" ->
-                                supported.replace(root + "/agent.txt", "Changed inline owner prompt.");
-                            case "execution" ->
-                                supported.replace("\"execution\":{", "\"execution\":{\"foregroundTools\":[\"read\"],");
                             case "malformed" -> "{invalid";
-                            default -> supported;
+                            case "prompt", "knowledge" -> supported;
+                            default -> throw new AssertionError(edit);
                         };
                 Files.writeString(file, edited);
                 if (edit.equals("remove-task")) {
@@ -1422,13 +1516,6 @@ class BestieWorkerProducerTest {
                             catalog.instance().get().revision());
                 }
                 now.set(Instant.parse(waiting.nextEligible()));
-                if (List.of("provider", "runtime", "agent-config", "execution").contains(edit)) {
-                    assertTrue(assertThrows(
-                                    IllegalArgumentException.class,
-                                    () -> authority.instance().revalidate(retained.spec()))
-                            .getMessage()
-                            .contains("Pinned owner runtime inputs changed or unavailable"));
-                }
                 if (edit.equals("malformed")) {
                     assertThrows(RuntimeException.class, coordinator::tick);
                     assertThrows(
@@ -1436,6 +1523,7 @@ class BestieWorkerProducerTest {
                             () -> coordinator.resume("cli", "resume", id, waiting.generation()));
                     assertEquals(waiting, coordinator.task(id));
                     assertEquals(usage, ledger.state(id));
+                    assertEquals(1, launches.get(), "Malformed catalog must not relaunch the worker");
                     return;
                 }
                 if (edit.equals("manual-pause")) {
@@ -1443,33 +1531,43 @@ class BestieWorkerProducerTest {
                     assertEquals(RunStatus.QUEUED, resumed.status());
                     assertEquals(usage, ledger.state(id));
                     assertEquals(resumed, coordinator.resume("cli", "resume", id, waiting.generation()));
+                    assertEquals(usage, ledger.state(id));
+                    assertEquals(1, launches.get(), "Manual resume only queues until the next tick");
                 }
-                coordinator.tick();
+                final var continued = coordinator.tick().runs();
                 if (positive) {
-                    launcher.onExit().get(15, TimeUnit.SECONDS);
-                    coordinator.tick();
-                    assertEquals(
-                            RunStatus.SUCCEEDED,
-                            coordinator.task(id).status(),
-                            coordinator.task(id).toString());
-                    assertEquals(2, coordinator.task(id).generation());
-                    assertEquals(2, ledger.state(id).invocations());
-                    assertEquals(2, ledger.state(id).requests().size());
-                    assertFalse(coordinator.task(id).claimsHeld());
-                    if (!edit.equals("unrelated")) {
+                    finishContinuationWorker(launcher);
+                    final var settled = coordinator.tick().runs();
+                    final var completed = settled.getFirst();
+                    assertEquals(id, completed.id());
+                    assertEquals(RunStatus.SUCCEEDED, completed.status(), completed::toString);
+                    assertEquals(2, completed.generation());
+                    final var finalUsage = ledger.state(id);
+                    assertEquals(2, finalUsage.invocations());
+                    assertEquals(2, finalUsage.requests().size());
+                    assertTrue(finalUsage.requests().values().stream()
+                            .allMatch(new RunBudgetLedger.Reservation(10, 5, true)::equals));
+                    assertFalse(completed.claimsHeld());
+                    final var scheduleCheck = !edit.equals("unrelated");
+                    if (scheduleCheck) {
                         now.set(now.get().plusSeconds(3601));
-                        coordinator.tick();
                     }
-                    assertEquals(1, coordinator.list().size(), "No new occurrence from paused/removed schedule");
+                    final var afterScheduleCheck =
+                            scheduleCheck ? coordinator.tick().runs() : settled;
+                    assertEquals(1, afterScheduleCheck.size(), "No new occurrence from paused/removed schedule");
+                    assertEquals(2, launches.get());
                 } else {
-                    assertEquals(RunStatus.BLOCKED, coordinator.task(id).status());
-                    assertTrue(coordinator.task(id).claimsHeld());
-                    assertEquals(waiting.generation(), coordinator.task(id).generation());
+                    final var blocked = continued.getFirst();
+                    assertEquals(id, blocked.id());
+                    assertEquals(RunStatus.BLOCKED, blocked.status());
+                    assertTrue(blocked.claimsHeld());
+                    assertEquals(waiting.generation(), blocked.generation());
                     assertEquals(usage, ledger.state(id));
                     assertThrows(
                             RuntimeException.class,
                             () -> coordinator.resume("cli", "resume", id, waiting.generation()));
                     assertEquals(usage, ledger.state(id));
+                    assertEquals(1, launches.get(), "Denied continuation must not relaunch the worker");
                 }
                 assertEquals(
                         retained.spec(), records.read().state().runs().get(id).spec());
@@ -1483,6 +1581,132 @@ class BestieWorkerProducerTest {
                 assertEquals(0, secretLookups.get(), "Revalidation must not resolve credential values");
             }
         }
+    }
+
+    private WorkerLauncher liveContinuationLauncher(final JsonMapper json, final AtomicInteger launches)
+            throws IOException {
+        final var serviceFile = root.resolve("spi/META-INF/services/" + FusionModule.class.getName());
+        Files.createDirectories(serviceFile.getParent());
+        Files.writeString(serviceFile, ContinuationWorkerFixtureModule.class.getName());
+        final var command = new ArrayList<>(List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp",
+                root.resolve("spi") + File.pathSeparator + System.getProperty("java.class.path"),
+                "io.yupiik.fusion.framework.api.main.Launcher"));
+        tuneFixtureJvm(command);
+        return WorkerLauncher.create(
+                root.resolve("control"),
+                json,
+                () -> {
+                    launches.incrementAndGet();
+                    return command;
+                },
+                TestBestieEmitter.DISCARD);
+    }
+
+    private static void finishContinuationWorker(final WorkerLauncher launcher) throws Exception {
+        if (launcher instanceof RecordingContinuationLauncher recording) {
+            recording.finish();
+        } else {
+            launcher.onExit().get(15, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Replaces only the authenticated worker boundary; the coordinator writes every durable record. */
+    private static final class RecordingContinuationLauncher extends CoordinatorReceiptWorker {
+        private final AtomicInteger launches;
+        private Attempt pending;
+        private long launchRevision;
+
+        private RecordingContinuationLauncher(final Path home, final AtomicInteger launches) {
+            super(home);
+            this.launches = launches;
+        }
+
+        @Override
+        public Attempt launch(
+                final String runId,
+                final String attempt,
+                final long generation,
+                final long revision,
+                final ServiceAdmissionGate gate,
+                final WorkerControlConfiguration control,
+                final String definitionRevision) {
+            assertNull(pending, "Previous attempt must close before a fresh launch");
+            assertEquals((long) launches.incrementAndGet(), generation);
+            launchRevision = revision;
+            pending = super.launch(runId, attempt, generation, revision, gate, control, definitionRevision);
+            return pending;
+        }
+
+        private void finish() {
+            assertNotNull(pending, "Expected a worker launch");
+            final var register = pending.send(Operation.REGISTER, launchRevision, null, null);
+            assertTrue(register.allowed(), register.code());
+            assertEquals("PRIVATE-PINNED-PROMPT", register.spec().task().prompt());
+            final var first = launches.get() == 1;
+            assertEquals(first ? Map.of() : Map.of("checkpoint", "PRIVATE-CHECKPOINT"), register.checkpoints());
+            final var reserved = pending.account(Operation.REQUEST, register.revision(), false, "request", 100, 20);
+            assertTrue(reserved.allowed(), reserved.code());
+            final var settled = pending.account(Operation.SETTLE, reserved.revision(), false, "request", 10, 5);
+            assertTrue(settled.allowed(), settled.code());
+            final var completed = pending.send(
+                    Operation.COMPLETE,
+                    settled.revision(),
+                    new Completion(
+                            new TaskOutcome(
+                                    first ? TaskOutcome.Status.WAITING : TaskOutcome.Status.COMPLETED,
+                                    first ? "Waiting" : "Completed",
+                                    List.of(),
+                                    List.of(),
+                                    first ? "checkpoint" : null,
+                                    first ? "not-yet" : null,
+                                    first
+                                            ? Instant.parse(register.spec().admittedAt())
+                                                    .plusSeconds(120)
+                                                    .toString()
+                                            : null),
+                            first ? Map.of("checkpoint", "PRIVATE-CHECKPOINT") : Map.of(),
+                            true,
+                            true),
+                    null);
+            assertTrue(completed.allowed(), completed.code());
+            pending.qualifiedExit(0, true);
+            pending = null;
+        }
+
+        @Override
+        public void verifyOwnership() {
+            // Owns only the captured coordinator callback, not a socket or process.
+        }
+    }
+
+    private String configureContinuation(final String automation) throws Exception {
+        configured(",\"credentials\":[\"publisher\"]");
+        final var file = root.resolve("configuration.json");
+        final var configuration = Files.readString(file)
+                .replace("\"name\":\"reviewer\"", "\"name\":\"reviewer\",\"tools\":[\"bash\"]")
+                .replace("\"read\",\"glob\",\"grep\"", "\"bash\"")
+                .replace(
+                        "\"restrictions\":{\"tools\":[\"bash\"]}",
+                        "\"restrictions\":{\"tools\":[\"bash\"],\"credentials\":[\"publisher\"]}")
+                .replace("Inspect tests.", "PRIVATE-PINNED-PROMPT")
+                .replace(
+                        "\"limits\":{",
+                        "\"continuation\":{\"maxInvocations\":3,\"minDelay\":\"PT1M\",\"defaultDelay\":\"PT2M\"},\"limits\":{")
+                .replace("\"bestie\":{", "\"bestie\":{" + automation + """
+                    "credentialReferences":{"publisher":{"revision":"r1",
+                      "configurationKey":"bestie.workerSecrets.publisher","environment":"PUBLISH_TOKEN",
+                      "trustMode":"local-trust","enabled":true,"allowOutputDisclosure":true,
+                      "allowedModelRefs":["$p/m"]}},
+                    """);
+        Files.writeString(file, configuration);
+        return configuration;
+    }
+
+    private static void tuneFixtureJvm(final List<String> command) {
+        command.removeIf(option -> option.startsWith("-XX:ActiveProcessorCount="));
+        command.addAll(1, List.of("-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC"));
     }
 
     private void configured(final String extraPolicy) throws Exception {
@@ -1558,6 +1782,8 @@ class BestieWorkerProducerTest {
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, ConfigurationSource.class, () -> key -> {
                     if ("bestie.workerSecrets.publisher".equals(key)) {
                         secretLookups.incrementAndGet();
+                        assertFalse(
+                                rejectSecretLookups, "Configuration revalidation must not resolve credential values");
                         return "injected-fixture-value";
                     }
                     return null;

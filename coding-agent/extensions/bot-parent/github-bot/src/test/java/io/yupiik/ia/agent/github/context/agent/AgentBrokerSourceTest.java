@@ -32,10 +32,14 @@ import java.io.UncheckedIOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.nio.channels.FileChannel;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -47,6 +51,7 @@ import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -72,20 +77,23 @@ class AgentBrokerSourceTest {
         seedHead = buildFixture(seedTemporary);
     }
 
-    @Test
-    void deadlineAndInheritedPipesDoNotLeaveGitProcessesOrAnUnboundedExecutorClose() throws Exception {
-        for (final var mode : List.of("stall", "inherited-pipe")) {
-            final var workspace = Files.createDirectory(temporary.resolve(mode));
-            final var flags = fixtureFlags(workspace, mode);
-            final var result = launch(workspace, flags, List.of("init"), workspace.resolve("child.ready"));
-            assertNotEquals(0, result.exit());
-            assertTrue(result.error().contains("stage=git_init code=DEADLINE_EXCEEDED"), result.error());
-            assertTrue(
-                    result.supervisedElapsed().compareTo(Duration.ofSeconds(5)) < 0,
-                    mode + " supervised elapsed: " + result.supervisedElapsed());
-            assertDead(workspace.resolve("git.pid"));
-            assertDead(workspace.resolve("child.pid"));
-        }
+    @ParameterizedTest
+    @ValueSource(strings = {"stall", "inherited-pipe"})
+    void deadlineAndInheritedPipesDoNotLeaveGitProcessesOrAnUnboundedExecutorClose(final String mode) throws Exception {
+        final var workspace = Files.createDirectory(temporary.resolve(mode));
+        final var flags = fixtureFlags(workspace, mode);
+        final var result = launch(workspace, flags, List.of("init"), workspace.resolve("child.ready"));
+        assertNotEquals(0, result.exit());
+        assertTrue(
+                result.error().contains("stage=git_init code=DEADLINE_EXCEEDED"),
+                () -> mode + " supervised elapsed: " + result.supervisedElapsed() + "; git: "
+                        + describeFixtureProcess(workspace.resolve("git.pid")) + "; child: "
+                        + describeFixtureProcess(workspace.resolve("child.pid")) + "\n" + result.error());
+        assertTrue(
+                result.supervisedElapsed().compareTo(Duration.ofSeconds(5)) < 0,
+                mode + " supervised elapsed: " + result.supervisedElapsed());
+        assertDead(workspace.resolve("git.pid"));
+        assertDead(workspace.resolve("child.pid"));
     }
 
     @Test
@@ -127,11 +135,16 @@ class AgentBrokerSourceTest {
         flags.set(flags.indexOf("--timeout") + 1, "15");
         command.addAll(flags);
         command.add("init");
-        final var result = process(workspace, command, "", Map.of());
-        assertEquals(0, result.exit(), result.error());
-        assertEquals("CANCELLED interrupted=true\n", result.output());
-        assertDead(workspace.resolve("git.pid"));
-        assertDead(workspace.resolve("child.pid"));
+        try (final var gate = FileChannel.open(
+                        workspace.resolve("child-gate.lock"), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                final var held = gate.lock()) {
+            assertTrue(held.isValid());
+            final var result = process(workspace, command, "", Map.of());
+            assertEquals(0, result.exit(), result.error());
+            assertEquals("CANCELLED interrupted=true\n", result.output());
+            assertDead(workspace.resolve("git.pid"));
+            assertDead(workspace.resolve("child.pid"));
+        }
     }
 
     private List<String> fixtureFlags(final Path workspace, final String mode) throws Exception {
@@ -140,6 +153,8 @@ class AgentBrokerSourceTest {
             // These one/two-second deadlines test pipe supervision, not JVM startup.
             // Publish PIDs with shell builtins before blocking, without two nested JVMs
             // that can be killed between creating and writing their PID files on busy CI.
+            // In inherited-pipe mode, give the broker a chance to observe the child before
+            // the shell exits and the child is reparented. There is no snapshot-ready signal.
             Files.writeString(
                     executable,
                     "#!/bin/sh\nprintf %s $$ > "
@@ -170,11 +185,27 @@ class AgentBrokerSourceTest {
 
     private static void assertDead(final Path pidFile) throws Exception {
         final long pid = Long.parseLong(Files.readString(pidFile));
-        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        while (ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false) && System.nanoTime() < until) {
-            Thread.sleep(10);
+        final var handle = ProcessHandle.of(pid);
+        if (handle.isPresent() && handle.get().isAlive()) {
+            try {
+                handle.get().onExit().get(10, TimeUnit.SECONDS);
+            } catch (final TimeoutException deadline) {
+                fail("Process survived: " + pid, deadline);
+            }
         }
         assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false), "Process survived: " + pid);
+    }
+
+    private static String describeFixtureProcess(final Path pidFile) {
+        try {
+            final long pid = Long.parseLong(Files.readString(pidFile));
+            return ProcessHandle.of(pid)
+                    .map(process -> pid + " alive=" + process.isAlive() + " parent="
+                            + process.parent().map(ProcessHandle::pid).orElse(-1L))
+                    .orElse(pid + " no longer present");
+        } catch (final IOException | NumberFormatException unavailable) {
+            return "PID unavailable";
+        }
     }
 
     public static final class GitProcessFixture {
@@ -189,9 +220,13 @@ class AgentBrokerSourceTest {
                 Files.writeString(
                         workspace.resolve("child.pid"),
                         Long.toString(ProcessHandle.current().pid()));
-                Files.createFile(workspace.resolve("child.ready"));
-                Thread.sleep(30_000);
-                return;
+                try (final var channel =
+                        FileChannel.open(workspace.resolve("child-gate.lock"), StandardOpenOption.WRITE)) {
+                    Files.createFile(workspace.resolve("child.ready"));
+                    // The test holds the lock until it has verified that the broker killed this child.
+                    channel.lock().release();
+                    throw new IllegalStateException("Fixture gate released before the broker reaped the child");
+                }
             }
             Files.writeString(
                     workspace.resolve("git.pid"),
@@ -226,11 +261,6 @@ class AgentBrokerSourceTest {
                             workspace.toString()))
                     .inheritIO()
                     .start();
-            if (mode.equals("inherited-pipe")) {
-                // Parent lives long enough for the supervisor to record its pipe-holding child.
-                Thread.sleep(400);
-                return;
-            }
             child.waitFor();
         }
     }
@@ -395,22 +425,25 @@ class AgentBrokerSourceTest {
     @Test
     void originRequiresLiteralAttemptPrefixAndBoundedGitGrantSuffix() throws Exception {
         final var workspace = temporary.resolve("origin-scope");
-        final var head = fixture(workspace);
-        // Keep a real main invocation in addition to the batched validation cases.
-        final var smoke = cli(workspace, head, "expand", "src");
-        assertEquals(0, smoke.exit(), smoke.error());
-        matrix(workspace, head, "origin");
+        matrix(workspace, fixture(workspace), "origin");
     }
 
     private static void originMatrix(final Path workspace, final String head) throws Exception {
         final var repo = workspace.resolve("repository");
         final var base = ENDPOINT.substring(0, ENDPOINT.lastIndexOf('/') + 1);
+        final var config = repo.resolve(".git/config");
+        final var original = Files.readString(config);
+        final var fixtureOrigin = base + "git/grant-1.git";
+        assertTrue(original.contains(fixtureOrigin));
         for (final var origin : List.of(base, base + "git/a.git", base + "git/" + "A-9".repeat(26) + "ab.git")) {
-            git(repo, "remote", "set-url", "origin", origin);
-            assertDoesNotThrow(() -> runSource(flags(head), List.of("expand", "src")), origin);
+            Files.writeString(config, original.replace(fixtureOrigin, origin));
+            // The literal prefix and suffix check is inline in production config validation.
+            assertDoesNotThrow(() -> invokeSource(flags(head), List.of("expand", "src"), "validateConfig"), origin);
         }
         for (final var origin : List.of(
                 "https://brokerXexample:8443" + base.substring(base.indexOf("/context/")) + "git/grant-1.git",
+                base.replace("12345678-1234-1234-1234-123456789abc", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+                        + "git/grant-1.git",
                 base + "git/.git",
                 base + "git/" + "a".repeat(81) + ".git",
                 base + "git/grant_1.git",
@@ -419,32 +452,87 @@ class AgentBrokerSourceTest {
                 base + "git/grant-1.git?query",
                 base + "git/nested/grant-1.git",
                 "git/grant-1.git")) {
-            git(repo, "remote", "set-url", "origin", origin);
-            assertRejected(flags(head), List.of("expand", "docs"));
+            Files.writeString(config, original.replace(fixtureOrigin, origin));
+            final var rejected = assertThrows(
+                    InvocationTargetException.class,
+                    () -> invokeSource(flags(head), List.of("expand", "docs"), "validateConfig"),
+                    origin);
+            assertUnsafeOrigin(rejected);
             assertFalse(Files.exists(repo.resolve("docs/guide.txt")), origin);
         }
+        // A real operation must reject before preparation, native fetch, or mutation.
+        try (final var listener = ServerSocketChannel.open()) {
+            listener.bind(new InetSocketAddress("127.0.0.1", 0));
+            listener.configureBlocking(false);
+            final var endpoint = ENDPOINT.replace(
+                    "broker.example:8443", "127.0.0.1:" + ((InetSocketAddress) listener.getLocalAddress()).getPort());
+            final var args = new ArrayList<>(flags(head));
+            args.set(1, endpoint);
+            final var statePath = repo.resolve(".git/yca-broker.properties");
+            final var state = new Properties();
+            try (final var input = Files.newInputStream(statePath)) {
+                state.load(input);
+            }
+            state.setProperty("endpoint", endpoint);
+            try (final var output = Files.newOutputStream(statePath)) {
+                state.store(output, null);
+            }
+            Files.writeString(
+                    config,
+                    original.replace(
+                            fixtureOrigin,
+                            endpoint.substring(0, endpoint.lastIndexOf('/') + 1) + "git/grant-1.git?query"));
+            final var configBefore = Files.readAllBytes(config);
+            final var stateBefore = Files.readAllBytes(statePath);
+            final var index = repo.resolve(".git/index");
+            final var indexBefore = Files.readAllBytes(index);
+            final var credentials = Configuration.of(Map.of("YCA_CONTEXT_TOKEN", "q".repeat(43)));
+            assertUnsafeOrigin(assertThrows(
+                    InvocationTargetException.class,
+                    () -> invokeSource(args, List.of("deepen", "1"), "run", credentials)));
+            try (final var connection = listener.accept()) {
+                assertNull(connection, "Unsafe origin must not reach the network");
+            }
+            assertArrayEquals(configBefore, Files.readAllBytes(config));
+            assertArrayEquals(stateBefore, Files.readAllBytes(statePath));
+            assertArrayEquals(indexBefore, Files.readAllBytes(index));
+            assertEquals(head, git(repo, "rev-parse", "HEAD").strip());
+        }
+    }
+
+    private static void assertUnsafeOrigin(final InvocationTargetException rejected) {
+        assertEquals(
+                "Unsafe origin.",
+                assertInstanceOf(IOException.class, rejected.getCause()).getMessage());
     }
 
     @Test
     void expandsMonotonicallyWithRealIndependentGitAndPreservesPinnedHead() throws Exception {
         final var workspace = temporary.resolve("expand");
-        final var head = fixture(workspace);
+        matrix(workspace, fixture(workspace), "expand");
+    }
+
+    private static void expansionJourney(final Path workspace, final String head) throws Exception {
         final var repo = workspace.resolve("repository");
         assertFalse(Files.exists(repo.resolve("docs/guide.txt")));
         assertTrue(Files.isDirectory(repo.resolve(".git")));
         assertFalse(Files.exists(repo.resolve(".git/objects/info/alternates")));
-        final var expanded = cli(workspace, head, "expand", "docs");
-        assertEquals(0, expanded.exit(), expanded.error());
+        // Keep one actual CLI entry in the clean child process.
+        final var command = new ArrayList<>(flags(head));
+        command.addAll(List.of("expand", "docs"));
+        AgentBrokerSource.main(command.toArray(String[]::new));
         assertEquals("guide\n", Files.readString(repo.resolve("docs/guide.txt")));
         assertEquals("source\n", Files.readString(repo.resolve("src/code.txt")));
         assertEquals(head, git(repo, "rev-parse", "HEAD").strip());
         assertEquals("", git(repo, "status", "--porcelain"));
-        assertEquals(0, cli(workspace, head, "expand", "src").exit());
+        runSource(flags(head), List.of("expand", "src"));
         assertTrue(Files.exists(repo.resolve("docs/guide.txt")));
-        assertEquals(
-                0, cli(workspace, head, "expand", ".github", "docs with spaces").exit());
+        runSource(flags(head), List.of("expand", ".github", "docs with spaces"));
         assertEquals("workflow\n", Files.readString(repo.resolve(".github/workflow.txt")));
         assertEquals("space\n", Files.readString(repo.resolve("docs with spaces/guide.txt")));
+        assertEquals("guide\n", Files.readString(repo.resolve("docs/guide.txt")));
+        assertEquals(head, git(repo, "rev-parse", "HEAD").strip());
+        assertEquals("", git(repo, "status", "--porcelain"));
         assertEquals(
                 ENDPOINT.substring(0, ENDPOINT.lastIndexOf('/') + 1) + "git/grant-1.git",
                 git(repo, "remote", "get-url", "origin").strip());
@@ -543,7 +631,9 @@ class AgentBrokerSourceTest {
                 workspace,
                 TestJava.javaCommand("-cp", classpath(), MatrixLauncher.class.getName(), name, head),
                 "",
-                Map.of());
+                Map.of(),
+                null,
+                Duration.ofSeconds("expand".equals(name) ? 45 : 15));
         assertEquals(0, result.exit(), result.output() + result.error());
     }
 
@@ -552,6 +642,7 @@ class AgentBrokerSourceTest {
             final var workspace = Path.of("").toAbsolutePath();
             switch (args[0]) {
                 case "origin" -> originMatrix(workspace, args[1]);
+                case "expand" -> expansionJourney(workspace, args[1]);
                 case "unsafe" -> unsafeMatrix(workspace, args[1]);
                 default -> throw new IllegalArgumentException(args[0]);
             }
@@ -566,6 +657,17 @@ class AgentBrokerSourceTest {
     }
 
     private static void runSource(final List<String> flags, final List<String> args) throws Exception {
+        invokeSource(flags, args, "run");
+    }
+
+    private static void invokeSource(final List<String> flags, final List<String> args, final String method)
+            throws Exception {
+        invokeSource(flags, args, method, Configuration.of(Map.of()));
+    }
+
+    private static void invokeSource(
+            final List<String> flags, final List<String> args, final String method, final Configuration configuration)
+            throws Exception {
         final var type = Class.forName(AgentBrokerSource.class.getName() + "$Options");
         final var parse = type.getDeclaredMethod("parse", String[].class);
         parse.setAccessible(true);
@@ -575,11 +677,11 @@ class AgentBrokerSourceTest {
         final var constructor = AgentBrokerSource.class.getDeclaredConstructor(
                 type, JsonMapper.class, Configuration.class, Stdout.class);
         constructor.setAccessible(true);
-        final var run = AgentBrokerSource.class.getDeclaredMethod("run");
+        final var run = AgentBrokerSource.class.getDeclaredMethod(method);
         run.setAccessible(true);
         try (final var json = new JsonMapperImpl(List.of(), ignored -> Optional.empty());
                 final var output = new PrintStream(OutputStream.nullOutputStream())) {
-            run.invoke(constructor.newInstance(options, json, Configuration.of(Map.of()), new Stdout(output)));
+            run.invoke(constructor.newInstance(options, json, configuration, new Stdout(output)));
         }
     }
 
@@ -780,6 +882,17 @@ class AgentBrokerSourceTest {
             final Map<String, String> extra,
             final Path readiness)
             throws Exception {
+        return process(cwd, command, input, extra, readiness, Duration.ofSeconds(15));
+    }
+
+    private static Result process(
+            final Path cwd,
+            final List<String> command,
+            final String input,
+            final Map<String, String> extra,
+            final Path readiness,
+            final Duration timeout)
+            throws Exception {
         final var builder = new ProcessBuilder(command).directory(cwd.toFile());
         builder.environment().clear();
         builder.environment()
@@ -798,7 +911,7 @@ class AgentBrokerSourceTest {
                         "C"));
         builder.environment().putAll(extra);
         final var process = builder.start();
-        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        final var deadline = System.nanoTime() + timeout.toNanos();
         final var out = CompletableFuture.supplyAsync(() -> read(process.getInputStream()));
         final var err = CompletableFuture.supplyAsync(() -> read(process.getErrorStream()));
         try {

@@ -30,6 +30,7 @@ import io.yupiik.fusion.mcp.test.Loggers;
 import io.yupiik.fusion.mcp.test.StubRequest;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import java.time.Duration;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -94,20 +95,26 @@ class MCPSessionsTest {
 
     @Test
     void idleSessionsAreDropped(@Fusion final JsonMapper jsons) throws Exception {
-        // one second is the finest a configuration can express, so this test does sleep - it is the only one of the
-        // class which does, the eviction logging is asserted here too instead of sleeping twice
-        final var registry = sessions(jsons, 1);
+        final var timeoutSeconds = 1;
+        final var timeout = Duration.ofSeconds(timeoutSeconds);
+        final var registry = sessions(jsons, timeoutSeconds);
         final var expiring = registry.create();
         final var stale = registry.create();
         assertTrue(registry.find(expiring.id()).isPresent());
 
-        Thread.sleep(1_100);
+        // Idle age uses System.nanoTime(). Observe it without a registry lookup, which would touch or drop the session.
+        final var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (!expiring.isExpired(timeout) || !stale.isExpired(timeout)) {
+            assertTrue(System.nanoTime() < deadline, "sessions did not reach their idle timeout");
+            Thread.sleep(10);
+        }
 
         // a lookup drops the expired session it just found...
         assertTrue(registry.find(expiring.id()).isEmpty(), "an idle session is not returned");
         assertTrue(expiring.sse().isClosed(), "and its channel is released");
 
         // ...and creating a new one evicts the remaining ones, so no background thread is needed
+        assertTrue(registry.sessions().contains(stale), "the lookup must not evict other idle sessions");
         Loggers.atFinest(MCPSessions.class, registry::create);
         assertFalse(registry.sessions().contains(stale));
         assertTrue(stale.sse().isClosed());

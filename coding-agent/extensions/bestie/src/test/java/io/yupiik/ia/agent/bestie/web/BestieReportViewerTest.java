@@ -334,102 +334,70 @@ class BestieReportViewerTest {
         }
     }
 
-    @Test
-    void managementChatRequiresAnAccountAndChecksPolicyBeforeDispatch() throws Exception {
-        final var calls = new AtomicInteger();
-        final var route = new ChatSettings("exact", "tool-model", null, null);
-        final var policy = new AtomicReference<>(new BestieManagementChatEndpoints.Policy(true, true, route));
-        final var accounts = Files.createDirectory(
-                directory.resolve("chat-accounts"),
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-        try (final var support = new ArtifactTestSupport(directory);
-                final var vault = new Pkcs12Vault(
-                        accounts,
-                        (p, purpose) -> completedFuture("vault-password".toCharArray()),
-                        new VaultUnlock.Policy(false),
-                        () -> {});
-                final var client = client()) {
-            vault.unlock().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            vault.createReportUser("reader", "reader-password");
-            final var tools = new BestieManagementChat.Operations() {
-                public List<Tool> definitions(final boolean admin) {
-                    assertFalse(admin);
-                    return List.of();
-                }
-
-                public BestieManagementChat.ToolResult call(
-                        final String name, final Map<String, Object> input, final boolean admin) {
-                    throw new AssertionError("Unexpected tool call");
-                }
-            };
-            final var chat =
-                    new BestieManagementChat(support.mapper(), tools, (actual, messages, allowed, cancelled) -> {
-                        assertEquals(route, actual);
-                        calls.incrementAndGet();
-                        return Message.assistant("No reports found.", null);
-                    });
-            try (final var viewer = new BestieReportViewer(
-                    new ReportHttpService.Configuration(true, "127.0.0.1", 0, null, null, true, 16, 2),
-                    support.reports(directory.resolve("reports"), ArtifactTestSupport.budget()),
-                    support.mapper(),
-                    new BestieManagement.Owner("private-owner"),
-                    resources(),
-                    support.clock(),
-                    vault,
-                    true,
-                    (permits, revoke) -> List.of(),
-                    permits -> new BestieManagementChatEndpoints(support.mapper(), chat, permits, policy::get)
-                            .endpoint())) {
-                viewer.start();
-                final var origin =
-                        URI.create(viewer.location("probe").viewerUrl()).resolve("/");
-                final var path = "api/bestie/management-chat";
-                final var uri = origin.resolve(path);
-                assertEquals(401, browser(client, uri, null, null, null).statusCode());
-                final var basic = "Basic "
-                        + Base64.getEncoder().encodeToString("reader:reader-password".getBytes(StandardCharsets.UTF_8));
-                assertEquals(401, browser(client, uri, basic, null, null).statusCode());
-                final var login = client.send(
-                        HttpRequest.newBuilder(origin.resolve("api/bestie-session"))
-                                .header("Authorization", basic)
-                                .POST(HttpRequest.BodyPublishers.noBody())
-                                .build(),
-                        HttpResponse.BodyHandlers.ofString());
-                assertEquals(200, login.statusCode(), login.body());
-                final var token =
-                        (String) ((Map<?, ?>) support.mapper().fromString(Object.class, login.body())).get("token");
-                final var bearer = "Bearer " + token;
-                final var question = "{\"message\":\"Any reports?\"}";
-                assertEquals(
-                        "{\"available\":false}",
-                        browser(client, uri, bearer, null, null).body());
-                assertEquals(
-                        403, send(client, origin, path, question, token, null).statusCode());
-                policy.set(new BestieManagementChatEndpoints.Policy(true, false, route));
-                assertEquals(200, browser(client, uri, bearer, null, null).statusCode());
-                assertEquals(0, calls.get(), "Availability must not dispatch");
-                assertEquals(
-                        403,
-                        send(client, origin, path, question, token, "http://wrong.invalid")
-                                .statusCode());
-                assertEquals(
-                        400,
-                        send(client, origin, path, "{\"message\":\"Hi\",\"model\":\"override\"}", token, null)
-                                .statusCode());
-                final var sent = send(client, origin, path, question, token, null);
-                assertEquals(200, sent.statusCode(), sent.body());
-                assertTrue(sent.body().contains("No reports found."));
-                assertEquals(1, calls.get());
-                policy.set(new BestieManagementChatEndpoints.Policy(false, false, route));
-                assertEquals(
-                        403, send(client, origin, path, question, token, null).statusCode());
-                assertEquals(1, calls.get());
+    private BestieManagementChat managementChat(
+            final ArtifactTestSupport support, final ChatSettings route, final AtomicInteger calls) {
+        final var tools = new BestieManagementChat.Operations() {
+            @Override
+            public List<Tool> definitions(final boolean admin) {
+                assertFalse(admin);
+                return List.of();
             }
-        }
+
+            @Override
+            public BestieManagementChat.ToolResult call(
+                    final String name, final Map<String, Object> input, final boolean admin) {
+                throw new AssertionError("Unexpected tool call");
+            }
+        };
+        return new BestieManagementChat(support.mapper(), tools, (actual, messages, allowed, cancelled) -> {
+            assertEquals(route, actual);
+            calls.incrementAndGet();
+            return Message.assistant("No reports found.", null);
+        });
+    }
+
+    private void assertManagementChatPolicy(
+            final HttpClient client,
+            final URI origin,
+            final String basic,
+            final String token,
+            final AtomicReference<BestieManagementChatEndpoints.Policy> policy,
+            final ChatSettings route,
+            final AtomicInteger calls)
+            throws Exception {
+        final var path = "api/bestie/management-chat";
+        final var uri = origin.resolve(path);
+        assertEquals(401, browser(client, uri, null, null, null).statusCode());
+        assertEquals(401, browser(client, uri, basic, null, null).statusCode());
+        final var bearer = "Bearer " + token;
+        final var question = "{\"message\":\"Any reports?\"}";
+        assertEquals(
+                "{\"available\":false}",
+                browser(client, uri, bearer, null, null).body());
+        assertEquals(403, send(client, origin, path, question, token, null).statusCode());
+        policy.set(new BestieManagementChatEndpoints.Policy(true, false, route));
+        assertEquals(200, browser(client, uri, bearer, null, null).statusCode());
+        assertEquals(0, calls.get(), "Availability must not dispatch");
+        assertEquals(
+                403,
+                send(client, origin, path, question, token, "http://wrong.invalid")
+                        .statusCode());
+        assertEquals(
+                400,
+                send(client, origin, path, "{\"message\":\"Hi\",\"model\":\"override\"}", token, null)
+                        .statusCode());
+        assertEquals(0, calls.get(), "Rejected requests must not dispatch");
+        final var sent = send(client, origin, path, question, token, null);
+        assertEquals(200, sent.statusCode(), sent.body());
+        assertTrue(sent.body().contains("No reports found."));
+        assertEquals(1, calls.get());
+        policy.set(new BestieManagementChatEndpoints.Policy(false, false, route));
+        assertEquals(403, send(client, origin, path, question, token, null).statusCode());
+        assertEquals(1, calls.get());
     }
 
     @Test
-    void exactRunDetailRequiresAnAdminSessionAndEnabledManagement() throws Exception {
+    void accountSessionsGateExactRunDetailAndManagementChat() throws Exception {
         final var accountHome = Files.createDirectory(
                 directory.resolve("run-accounts"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
@@ -440,11 +408,15 @@ class BestieReportViewerTest {
                         new VaultUnlock.Policy(false),
                         () -> {});
                 final var client = client()) {
-            vault.unlock().toCompletableFuture().get(5, TimeUnit.SECONDS);
             vault.createReportUser("reader", "reader-password");
             vault.createReportUser("admin", "admin-password", Pkcs12Vault.ReportRole.ADMIN);
             final var owner = new BestieManagement.Owner("private-owner");
             final var calls = new AtomicInteger();
+            final var chatCalls = new AtomicInteger();
+            final var route = new ChatSettings("exact", "tool-model", null, null);
+            final var policy = new AtomicReference<>(new BestieManagementChatEndpoints.Policy(true, true, route));
+            final var chat = managementChat(support, route, chatCalls);
+            final var reports = support.reports(directory.resolve("reports"), ArtifactTestSupport.budget());
             final var runs = new BestieManagement.Port() {
                 @Override
                 public CompletionStage<BestieManagement.View> read(
@@ -477,7 +449,7 @@ class BestieReportViewerTest {
             for (final var enabled : List.of(true, false)) {
                 try (final var viewer = new BestieReportViewer(
                         new ReportHttpService.Configuration(true, "127.0.0.1", 0, null, null, true, 16, 2),
-                        support.reports(directory.resolve("reports"), ArtifactTestSupport.budget()),
+                        reports,
                         support.mapper(),
                         owner,
                         resources(),
@@ -491,7 +463,9 @@ class BestieReportViewerTest {
                                         null,
                                         permits,
                                         revoke)
-                                .endpoints())) {
+                                .endpoints(),
+                        permits -> new BestieManagementChatEndpoints(support.mapper(), chat, permits, policy::get)
+                                .endpoint())) {
                     viewer.start();
                     final var origin =
                             URI.create(viewer.location("probe").viewerUrl()).resolve("/");
@@ -511,12 +485,15 @@ class BestieReportViewerTest {
                                         .build(),
                                 HttpResponse.BodyHandlers.ofString());
                         assertEquals(200, session.statusCode(), session.body());
-                        final var token =
-                                ((Map<?, ?>) support.mapper().fromString(Object.class, session.body())).get("token");
+                        final var document = (Map<?, ?>) support.mapper().fromString(Object.class, session.body());
+                        final var token = (String) document.get("token");
                         final var response = browser(client, uri, "Bearer " + token, null, null);
                         final var allowed = enabled && login.equals("admin");
                         assertEquals(allowed ? 200 : enabled ? 401 : 404, response.statusCode());
                         assertEquals(allowed, response.body().contains("Synthetic private explanation"));
+                        if (enabled && login.equals("reader")) {
+                            assertManagementChatPolicy(client, origin, basic, token, policy, route, chatCalls);
+                        }
                     }
                 }
             }

@@ -31,7 +31,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Process lifecycle tests. They spawn only tiny/ignored processes (a shell that traps TERM, a
- * child that writes a pid file) so none of them waits on a real timeout: the reap grace
+ * stopped child) so none of them waits on a real timeout: the reap grace
  * configured in these tests is in the tens of milliseconds.
  */
 class ProcessServiceTest {
@@ -84,27 +84,51 @@ class ProcessServiceTest {
 
         final var pidFile1 = tmp.resolve("p1.pid");
         final var pidFile2 = tmp.resolve("p2.pid");
-        final var p1 = service.track(
-                new ProcessBuilder("sh", "-c", "trap '' TERM; sleep 5 & echo $! > " + pidFile1 + "; wait").start());
-        final var p2 = service.track(
-                new ProcessBuilder("sh", "-c", "trap '' TERM; sleep 5 & echo $! > " + pidFile2 + "; wait").start());
-        final var child1 = awaitPid(pidFile1);
-        final var child2 = awaitPid(pidFile2);
-        assertNotNull(child1);
-        assertNotNull(child2);
+        try {
+            startStoppedTree(service, pidFile1);
+            startStoppedTree(service, pidFile2);
+            final var child1 = awaitPid(pidFile1);
+            final var child2 = awaitPid(pidFile2);
+            assertNotNull(child1);
+            assertNotNull(child2);
+            final var handle1 = ProcessHandle.of(child1).orElseThrow();
+            final var handle2 = ProcessHandle.of(child2).orElseThrow();
+            try {
+                assertTrue(handle1.isAlive());
+                assertTrue(handle2.isAlive());
+                final var start = System.nanoTime();
+                final var remaining = service.disposeAll();
+                assertTrue(remaining.isEmpty(), "both must exit within the grace: " + remaining);
+                final var elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
-        final var start = System.nanoTime();
-        final var remaining = service.disposeAll();
-        assertTrue(remaining.isEmpty(), "both must exit within the grace: " + remaining);
-        final var elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(
+                        elapsedMs < 900,
+                        "disposeAll must wait for all in one bound, not sequentially: took " + elapsedMs + "ms");
+                awaitGone(child1, tmp.resolve("c1-gone"));
+                awaitGone(child2, tmp.resolve("c2-gone"));
+                assertEquals(0, service.trackedCount());
+            } finally {
+                if (handle1.isAlive()) {
+                    handle1.destroyForcibly();
+                }
+                if (handle2.isAlive()) {
+                    handle2.destroyForcibly();
+                }
+            }
+        } finally {
+            service.close();
+        }
+    }
 
-        // two trees killed + waited with a single shared bound: must stay well under 2x grace
-        assertTrue(
-                elapsedMs < 900,
-                "disposeAll must wait for all in one bound, not sequentially: took " + elapsedMs + "ms");
-        awaitGone(child1, tmp.resolve("c1-gone"));
-        awaitGone(child2, tmp.resolve("c2-gone"));
-        assertEquals(0, service.trackedCount());
+    private static void startStoppedTree(final ProcessService service, final Path pidFile) throws IOException {
+        // The child stops itself, so a missed tree kill cannot pass by waiting out a sleep.
+        service.track(new ProcessBuilder(
+                        "sh",
+                        "-c",
+                        "trap '' TERM; sh -c 'kill -STOP \"$$\"' & echo $! > \"$1\"; wait",
+                        "stopped-tree",
+                        pidFile.toString())
+                .start());
     }
 
     @Test

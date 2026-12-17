@@ -373,6 +373,7 @@ class ReportLocationProcessTest {
                             "-Xmx160m",
                             "-XX:ActiveProcessorCount=2",
                             "-XX:TieredStopAtLevel=1",
+                            "-XX:+UseSerialGC",
                             "--enable-native-access=ALL-UNNAMED",
                             "-cp",
                             System.getProperty("java.class.path"),

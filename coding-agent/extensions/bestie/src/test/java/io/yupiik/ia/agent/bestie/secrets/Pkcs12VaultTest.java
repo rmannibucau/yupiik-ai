@@ -407,12 +407,27 @@ class Pkcs12VaultTest {
                         .toURI())
                 .toString();
         final var classes = testClasses + File.pathSeparator + mainClasses;
+        // These writers create the vault with provider defaults; do not forward Surefire's fixture settings.
         final var first = new ProcessBuilder(
-                        java, "-cp", classes, WriterProcess.class.getName(), directory.toString(), "ONE")
+                        java,
+                        "-XX:TieredStopAtLevel=1",
+                        "-XX:ActiveProcessorCount=2",
+                        "-cp",
+                        classes,
+                        WriterProcess.class.getName(),
+                        directory.toString(),
+                        "ONE")
                 .redirectErrorStream(true)
                 .start();
         final var second = new ProcessBuilder(
-                        java, "-cp", classes, WriterProcess.class.getName(), directory.toString(), "TWO")
+                        java,
+                        "-XX:TieredStopAtLevel=1",
+                        "-XX:ActiveProcessorCount=2",
+                        "-cp",
+                        classes,
+                        WriterProcess.class.getName(),
+                        directory.toString(),
+                        "TWO")
                 .redirectErrorStream(true)
                 .start();
         try (final var firstOutput = first.inputReader();

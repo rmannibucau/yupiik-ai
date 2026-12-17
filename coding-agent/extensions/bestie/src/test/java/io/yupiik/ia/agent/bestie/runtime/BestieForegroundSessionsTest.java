@@ -1687,6 +1687,8 @@ class BestieForegroundSessionsTest {
                     List.of(
                             Path.of(System.getProperty("java.home"), "bin/java").toString(),
                             "-XX:TieredStopAtLevel=1",
+                            "-XX:ActiveProcessorCount=2",
+                            "-XX:+UseSerialGC",
                             "-cp",
                             temporary.resolve("worker-spi")
                                     + File.pathSeparator
@@ -1768,14 +1770,15 @@ class BestieForegroundSessionsTest {
                 "tasks-cancel",
                 "tasks-revoke",
                 "tasks-stale",
-                "tasks-answer-replay",
-                "tasks-discovery"
+                "tasks-answer-replay"
             })
     @Timeout(45)
     void explicitForegroundChildUsesRetainedClientPinEvidenceAndResourceProof(
             final String scenario, @TempDir final Path workspace, @TempDir final Path scratchRoot) throws Exception {
         remember("Pinned foreground child knowledge.");
         final var managed = scenario.startsWith("tasks-");
+        // Only confirmed owner management needs the joined child and grandchild journey.
+        final var delegate = !managed || "tasks-confirm".equals(scenario);
         final var commands = new ArrayList<BestieManagement.Command>();
         final var confirmations = new ArrayList<Map<?, ?>>();
         final var questionIds = new ArrayList<String>();
@@ -1896,7 +1899,7 @@ class BestieForegroundSessionsTest {
             final var rootRounds = new AtomicInteger();
             final var childRounds = new AtomicInteger();
             final var leafRounds = new AtomicInteger();
-            expectedCalls = managed ? 15 : "nested".equals(scenario) ? 7 : 4;
+            expectedCalls = managed ? (delegate ? 15 : 6) : "nested".equals(scenario) ? 7 : 4;
             scriptedProvider = request -> {
                 assertEquals(settings, request.settings());
                 assertEquals("m", request.model());
@@ -2174,7 +2177,7 @@ class BestieForegroundSessionsTest {
                                         .toString()
                                         .contains(
                                                 switch (scenario) {
-                                                    case "tasks-confirm", "tasks-discovery" -> "Durable admission only";
+                                                    case "tasks-confirm" -> "Durable admission only";
                                                     case "tasks-cancel", "tasks-answer-replay" ->
                                                         "No mutation dispatched";
                                                     default -> "Do not retry automatically";
@@ -2259,21 +2262,23 @@ class BestieForegroundSessionsTest {
                             "A returned control future cannot erase descendant resource debt");
                     return;
                 }
-                final var answer = turn.runtime()
-                        .loop()
-                        .run(
-                                "foreground-root-task",
-                                null,
-                                session.id(),
-                                List.of(),
-                                () -> false,
-                                null,
-                                null,
-                                turn.knowledge());
-                assertEquals("Foreground joined answer.", answer);
-                session.finishTurn(turn);
+                if (delegate) {
+                    final var answer = turn.runtime()
+                            .loop()
+                            .run(
+                                    "foreground-root-task",
+                                    null,
+                                    session.id(),
+                                    List.of(),
+                                    () -> false,
+                                    null,
+                                    null,
+                                    turn.knowledge());
+                    assertEquals("Foreground joined answer.", answer);
+                    session.finishTurn(turn);
+                }
                 if (managed) {
-                    final var write = session.beginTurn();
+                    final var write = delegate ? session.beginTurn() : turn;
                     assertSame(turn.runtime(), write.runtime());
                     assertEquals(
                             "Owner commands handled.",
@@ -2296,16 +2301,19 @@ class BestieForegroundSessionsTest {
                                     .toList());
                     assertNotEquals(questionIds.getFirst(), questionIds.getLast());
                     assertEquals(
-                            "tasks-confirm".equals(scenario)
-                                            || "tasks-stale".equals(scenario)
-                                            || "tasks-discovery".equals(scenario)
+                            "tasks-confirm".equals(scenario) || "tasks-stale".equals(scenario)
                                     ? List.of(BestieManagement.Action.SAVE, BestieManagement.Action.RUN)
                                     : List.of(BestieManagement.Action.SAVE),
                             commands.stream()
                                     .map(BestieManagement.Command::action)
                                     .toList());
                     assertEquals(2, reads.get());
-                    if ("tasks-confirm".equals(scenario) || "tasks-discovery".equals(scenario)) {
+                    if ("tasks-confirm".equals(scenario)) {
+                        assertAll(
+                                "Owner management must not be discoverable by descendants",
+                                () -> assertFalse(childDiscoveredManagement.get(), "Child was advertised bestie_tasks"),
+                                () -> assertFalse(
+                                        leafDiscoveredManagement.get(), "Grandchild was advertised bestie_tasks"));
                         assertEquals(1, durable.coordinator.list().size());
                         final var admitted = durable.coordinator.list().getFirst();
                         assertEquals(RunStatus.QUEUED, admitted.status(), "Consent/admission is not completion");
@@ -2326,15 +2334,13 @@ class BestieForegroundSessionsTest {
                         assertEquals(0, durable.authorizations.get());
                         assertFalse(Files.exists(durable.control));
                     }
-                    if ("tasks-discovery".equals(scenario)) {
-                        assertAll(
-                                "Owner management must not be discoverable by descendants",
-                                () -> assertFalse(childDiscoveredManagement.get(), "Child was advertised bestie_tasks"),
-                                () -> assertFalse(
-                                        leafDiscoveredManagement.get(), "Grandchild was advertised bestie_tasks"));
-                    }
                 }
                 assertTrue(scoped.allResourcesTerminated(session.id(), 1));
+                if (!delegate) {
+                    assertEquals(0, childRounds.get());
+                    assertEquals(0, leafRounds.get());
+                    return;
+                }
                 assertEquals(managed ? 4 : "nested".equals(scenario) ? 3 : 1, childRounds.get());
                 assertEquals(managed ? 2 : "nested".equals(scenario) ? 1 : 0, leafRounds.get());
                 final var child = sources.all().stream()

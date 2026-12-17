@@ -16,7 +16,9 @@ import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.internal.framework.JsonModule;
 import io.yupiik.fusion.json.serialization.JsonCodec;
+import io.yupiik.ia.agent.bestie.BestieModule;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
@@ -35,6 +37,7 @@ import io.yupiik.ia.agent.bestie.git.BestieGitReadOnlyReceipt;
 import io.yupiik.ia.agent.bestie.git.BestieGitResourceReceipt;
 import io.yupiik.ia.agent.bestie.git.BestieGitService;
 import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding;
+import io.yupiik.ia.agent.bestie.git.GitTestTls;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
@@ -49,6 +52,7 @@ import io.yupiik.ia.agent.bestie.worker.FixtureJsonMappers;
 import io.yupiik.ia.agent.bestie.worker.WorkerControl;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
+import io.yupiik.ia.agent.core.YcaCoreModule;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -81,6 +85,7 @@ import io.yupiik.ia.agent.gitproxy.GitPackNativeIndex;
 import io.yupiik.ia.agent.gitproxy.Gits;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.Usage;
+import io.yupiik.llm.client.openai.OpenAiModule;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -94,7 +99,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.KeyStore;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -117,9 +121,7 @@ import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
-import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -153,7 +155,7 @@ class BestieGitPublicationJourneyTest {
         Files.createDirectory(root.resolve("tasks"));
         final var token = "Bearer synthetic-" + UUID.randomUUID();
         final var nativeGit = Gits.resolve(System.getenv("PATH"));
-        final var tls = tls(home);
+        final var tls = GitTestTls.context(home);
         try (final var receiver = new Receiver(home, root.resolve("checkout"), token, tls, nativeGit);
                 final var container = jsonContainer();
                 final var handle = container.lookup(JsonMapper.class);
@@ -311,7 +313,12 @@ class BestieGitPublicationJourneyTest {
                 assertEquals(BestieGitPublicationLedger.State.CONFIRMED, published.state());
                 assertEquals(REF, published.intent().ref());
                 assertEquals(receiver.base, published.intent().expectedOld());
-                final var remoteHead = receiver.text(receiver.git(new byte[0], "rev-parse", REF));
+                final var remoteRefs = receiver.text(
+                                receiver.git(new byte[0], "rev-parse", REF, "refs/heads/private-other"))
+                        .lines()
+                        .toList();
+                assertEquals(2, remoteRefs.size());
+                final var remoteHead = remoteRefs.getFirst();
                 assertEquals(published.intent().candidate(), remoteHead);
                 assertEquals(
                         "qualified change", receiver.text(receiver.git(new byte[0], "show", REF + ":src/change.txt")));
@@ -319,9 +326,7 @@ class BestieGitPublicationJourneyTest {
                         "src/change.txt",
                         receiver.text(receiver.git(
                                 new byte[0], "diff-tree", "--no-commit-id", "--name-only", "-r", remoteHead)));
-                assertEquals(
-                        receiver.other,
-                        receiver.text(receiver.git(new byte[0], "rev-parse", "refs/heads/private-other")));
+                assertEquals(receiver.other, remoteRefs.getLast());
                 final var binding = new LearningSources(fixture.records, mapper)
                         .all().stream()
                                 .filter(it -> it.purpose() == LearningSources.Purpose.TASK)
@@ -350,9 +355,10 @@ class BestieGitPublicationJourneyTest {
                 assertEquals(
                         fixture.records.specFingerprint(current.spec()),
                         binding.owner().invocation());
+                final var workerSpec = read(root.resolve("worker-spec.json"));
                 assertEquals(
                         mapper.fromString(Object.class, mapper.toString(current.spec())),
-                        mapper.fromString(Object.class, read(root.resolve("worker-spec.json"))));
+                        mapper.fromString(Object.class, workerSpec));
                 final var receipt = fixture.records
                         .latest(
                                 BestieGitReadOnlyReceipt.KIND,
@@ -366,7 +372,7 @@ class BestieGitPublicationJourneyTest {
                 final var history = mapper.toString(fixture.store.load(binding.session()));
                 assertTrue(history.contains("publication-git-ok"), "Persisted real mandatory BashTool result");
                 assertFalse(history.contains(token));
-                assertFalse(read(root.resolve("worker-spec.json")).contains(token));
+                assertFalse(workerSpec.contains(token));
                 assertFalse(read(root.resolve("worker-diagnostics")).contains(token));
                 assertFalse(mapper.toString(coordinator.snapshot()).contains(token));
                 assertTrue(secrets.mandatoryValues().contains(token));
@@ -674,8 +680,11 @@ class BestieGitPublicationJourneyTest {
             final var tree = text(git(new byte[0], "mktree"));
             base = text(git("base\n".getBytes(StandardCharsets.US_ASCII), "commit-tree", tree));
             other = text(git("private\n".getBytes(StandardCharsets.US_ASCII), "commit-tree", tree, "-p", base));
-            git(new byte[0], "update-ref", REF, base);
-            git(new byte[0], "update-ref", "refs/heads/private-other", other);
+            git(
+                    ("create " + REF + ' ' + base + "\ncreate refs/heads/private-other " + other + '\n')
+                            .getBytes(StandardCharsets.US_ASCII),
+                    "update-ref",
+                    "--stdin");
             // Seed only fixture base objects locally; worker has no access to the host repository or vault.
             git(
                     new byte[0],
@@ -833,19 +842,20 @@ class BestieGitPublicationJourneyTest {
                 + "if env | grep -q 'Bearer '; then exit 90; fi; "
                 + "url=$(git config --get-regexp '^http\\..*\\.proxy$' | "
                 + "sed -n 's/^http\\.\\(http:.*\\.git\\)\\.proxy.*$/\\1/p'); test -n \"$url\"; "
-                + "git config user.name Fixture; git config user.email fixture@example.invalid; "
+                + "export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid "
+                + "GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid; "
                 + "base=$(git rev-parse HEAD); "
                 + "echo denied > outside.txt; git add outside.txt; git commit -qm outside; "
                 + "if git push \"$url\" HEAD:" + REF + " >path-output 2>&1; then exit 91; fi; "
                 + "grep -Eq '403|502' path-output; git reset --hard -q \"$base\"; "
                 + "mkdir -p src; echo 'qualified change' >src/change.txt; git add src/change.txt; "
-                + "git commit -qm candidate; candidate=$(git rev-parse HEAD); "
+                + "git commit -qm candidate; "
                 + "if git push \"$url\" HEAD:refs/heads/other >ref-output 2>&1; then exit 92; fi; "
                 + "grep -Eq '403|502' ref-output; "
                 + "orphan=$(echo orphan | git commit-tree HEAD^{tree}); "
                 + "if git push --force \"$url\" \"$orphan:" + REF + "\" >force-output 2>&1; then exit 93; fi; "
                 + "grep -Eq '403|502' force-output; "
-                + "GIT_TRACE_PACKET=1 git push \"$url\" HEAD:" + REF + "; "
+                + "git push \"$url\" HEAD:" + REF + "; "
                 + "echo second >>src/change.txt; git add src/change.txt; git commit -qm second; "
                 + "if git push \"$url\" HEAD:" + REF + " >budget-output 2>&1; then exit 94; fi; "
                 + "grep -Eq '403|502' budget-output; echo publication-git-ok";
@@ -898,6 +908,8 @@ class BestieGitPublicationJourneyTest {
                 ChatCompletionRequest.class,
                 io.yupiik.llm.client.openai.model.ChatCompletionRequest.class);
         return ConfiguringContainer.of()
+                .disableAutoDiscovery(true)
+                .register(new YcaCoreModule(), new BestieModule(), new OpenAiModule(), new JsonModule())
                 .register(new FusionModule() {
                     @Override
                     public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
@@ -947,57 +959,5 @@ class BestieGitPublicationJourneyTest {
         } catch (final IOException failure) {
             throw new UncheckedIOException(failure);
         }
-    }
-
-    private static SSLContext tls(final Path home) throws Exception {
-        final var file = home.resolve("upstream.p12");
-        final var command = new ArrayList<>(List.of(
-                Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
-                "-genkeypair",
-                "-alias",
-                "local",
-                "-keyalg",
-                "RSA",
-                "-keysize",
-                "2048",
-                "-validity",
-                "2",
-                "-dname",
-                "CN=localhost",
-                "-ext",
-                "SAN=IP:127.0.0.1,DNS:localhost",
-                "-storetype",
-                "PKCS12",
-                "-keystore",
-                file.toString(),
-                "-storepass",
-                "test-password",
-                "-keypass",
-                "test-password",
-                "-noprompt"));
-        final var process = new ProcessBuilder(command)
-                .redirectErrorStream(true)
-                .redirectOutput(home.resolve("keytool.log").toFile())
-                .start();
-        try {
-            assertTrue(process.waitFor(20, TimeUnit.SECONDS));
-            assertEquals(0, process.exitValue());
-        } finally {
-            if (process.isAlive()) {
-                process.destroyForcibly();
-                assertTrue(process.waitFor(5, TimeUnit.SECONDS));
-            }
-        }
-        final var store = KeyStore.getInstance("PKCS12");
-        try (final var input = Files.newInputStream(file)) {
-            store.load(input, "test-password".toCharArray());
-        }
-        final var keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keys.init(store, "test-password".toCharArray());
-        final var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(store);
-        final var tls = SSLContext.getInstance("TLS");
-        tls.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
-        return tls;
     }
 }

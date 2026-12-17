@@ -92,7 +92,8 @@ class GitCandidateValidatorTest {
 
     @Test
     void uploadInventoryMustBeInsideTheExactCandidateGraph() throws Exception {
-        final var candidate = commit(tree("src/allowed"), base);
+        final var content = blob();
+        final var candidate = commit(tree("src/allowed", content), base);
         final var reachable = git(new byte[0], "rev-list", "--objects", "--no-object-names", candidate)
                 .lines()
                 .collect(toSet());
@@ -100,7 +101,7 @@ class GitCandidateValidatorTest {
         assertEquals(expected, validator.validateUpload(repository, base, candidate, List.of("src/"), reachable));
         // Reusing a reachable base object is permitted; a sibling commit is not reachable.
         assertEquals(expected, validator.validateUpload(repository, base, candidate, List.of("src/"), Set.of(base)));
-        final var unrelated = commit(tree("src/unrelated"), base);
+        final var unrelated = commit(tree("src/unrelated", content), base);
         final var unusedBlob =
                 git("unreachable secret".getBytes(StandardCharsets.US_ASCII), "hash-object", "-w", "--stdin");
         assertThrows(
@@ -152,7 +153,7 @@ class GitCandidateValidatorTest {
 
     @Test
     void mandatoryDenialsCannotBeAllowedOrHiddenByDeletion() throws Exception {
-        for (final var path : List.of(
+        final var paths = List.of(
                 ".github/workflows/build.yml",
                 ".github/workflows",
                 ".github/WORKFLOWS/build.yml",
@@ -160,16 +161,51 @@ class GitCandidateValidatorTest {
                 "src/SECURITY.md",
                 ".github/SECURITY.md",
                 "src/security.txt",
-                "src/security/policy.md")) {
-            final var prefix = path.startsWith(".github/") ? ".github/" : "src/";
-            final var introduced = commit(tree(path), base);
+                "src/security/policy.md",
+                ".gitmodules");
+        final var trees = singlePathTrees(paths, blob());
+        for (int i = 0; i < paths.size() - 1; i++) {
+            final var prefix = paths.get(i).startsWith(".github/") ? ".github/" : "src/";
+            final var introduced = commit(trees[i], base);
+            final var removed = commit(emptyTree, introduced);
             assertDenied(base, introduced, List.of(prefix));
-            assertDenied(base, commit(emptyTree, introduced), List.of(prefix));
+            assertDenied(base, removed, List.of(prefix));
             // Deletion of pre-existing protected content is forbidden too.
-            assertDenied(introduced, commit(emptyTree, introduced), List.of(prefix));
+            assertDenied(introduced, removed, List.of(prefix));
         }
         // Root .gitmodules cannot be covered by any supported directory prefix in the first place.
-        assertDenied(base, commit(tree(".gitmodules"), base), List.of("src/"));
+        assertDenied(base, commit(trees[trees.length - 1], base), List.of("src/"));
+    }
+
+    private String[] singlePathTrees(final List<String> paths, final String content) throws Exception {
+        // Build independent single-path trees, batching by height rather than mixing paths.
+        final var components =
+                paths.stream().map(path -> PATH_SEPARATOR.split(path, -1)).toList();
+        final var trees = new String[paths.size()];
+        final var height =
+                components.stream().mapToInt(parts -> parts.length).max().orElseThrow();
+        for (int level = 0; level < height; level++) {
+            final var input = new StringBuilder();
+            final var indexes = new ArrayList<Integer>();
+            for (int i = 0; i < components.size(); i++) {
+                final var parts = components.get(i);
+                if (level < parts.length) {
+                    indexes.add(i);
+                    input.append(level == 0 ? "100644 blob " + content : "040000 tree " + trees[i])
+                            .append('\t')
+                            .append(parts[parts.length - level - 1])
+                            .append("\0\0");
+                }
+            }
+            final var ids = git(input.toString().getBytes(StandardCharsets.UTF_8), "mktree", "-z", "--batch")
+                    .lines()
+                    .toList();
+            assertEquals(indexes.size(), ids.size(), "Native mktree must yield one tree per input record");
+            for (int i = 0; i < ids.size(); i++) {
+                trees[indexes.get(i)] = ids.get(i);
+            }
+        }
+        return trees;
     }
 
     @Test
@@ -393,11 +429,12 @@ class GitCandidateValidatorTest {
                         "-z");
             }
             final var withEmptySubtree = commit(root, base);
+            final var removed = commit(emptyTree, withEmptySubtree);
             assertDenied(base, withEmptySubtree, List.of("src/", ".github/"));
             // A clean final tree cannot hide a transient empty-subtree addition in history.
-            assertDenied(base, commit(emptyTree, withEmptySubtree), List.of("src/", ".github/"));
+            assertDenied(base, removed, List.of("src/", ".github/"));
             // Recursive name-only diff emits nothing when the base-only empty entry is deleted.
-            assertDenied(withEmptySubtree, commit(emptyTree, withEmptySubtree), List.of("src/", ".github/"));
+            assertDenied(withEmptySubtree, removed, List.of("src/", ".github/"));
         }
     }
 
@@ -577,10 +614,14 @@ class GitCandidateValidatorTest {
     }
 
     private String tree(final String path) throws Exception {
+        return tree(path, blob());
+    }
+
+    private String tree(final String path, final String content) throws Exception {
         // Build component trees directly with native mktree, including deliberately unsupported names.
         // No checkout, index, project Git writes, network or handcrafted pack format is involved.
         final var parts = PATH_SEPARATOR.split(path, -1);
-        String oid = blob();
+        String oid = content;
         boolean directory = false;
         for (int i = parts.length - 1; i >= 0; i--) {
             final var entry = (directory ? "040000 tree " : "100644 blob ") + oid + "\t" + parts[i] + "\0";

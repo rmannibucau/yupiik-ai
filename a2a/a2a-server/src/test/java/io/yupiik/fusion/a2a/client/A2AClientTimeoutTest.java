@@ -67,6 +67,7 @@ class A2AClientTimeoutTest {
     @Test
     void headersAndStreamingBodiesHaveFiniteBudgets(@Fusion final JsonMapper jsons) throws Exception {
         final var release = new CountDownLatch(1);
+        final var streaming = new CountDownLatch(1);
         final var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try (final var executor = Executors.newVirtualThreadPerTaskExecutor();
                 final var http = HttpClient.newBuilder()
@@ -81,9 +82,10 @@ class A2AClientTimeoutTest {
                         exchange.sendResponseHeaders(200, 0);
                         exchange.getResponseBody().write(": ready\n\n".getBytes(StandardCharsets.UTF_8));
                         exchange.getResponseBody().flush();
+                        streaming.countDown();
                     }
                     try {
-                        release.await(5, TimeUnit.SECONDS);
+                        release.await(30, TimeUnit.SECONDS);
                     } catch (final InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -94,20 +96,26 @@ class A2AClientTimeoutTest {
                             URI.create("http://127.0.0.1:" + server.getAddress().getPort()), http, jsons)
                     .requestTimeout(Duration.ofMillis(300))
                     .streamTimeout(Duration.ofMillis(500));
-            final var headers = assertThrows(
-                    ExecutionException.class,
-                    () -> client.agentCard().toCompletableFuture().get(3, TimeUnit.SECONDS));
-            assertInstanceOf(HttpTimeoutException.class, headers.getCause());
-            final var stream = assertThrows(
-                    ExecutionException.class,
-                    () -> client.sendStreamingMessage(SendMessageRequest.of(Message.user("hi")), ignored -> {})
-                            .toCompletableFuture()
-                            .get(3, TimeUnit.SECONDS));
-            assertInstanceOf(TimeoutException.class, stream.getCause());
-            assertThrows(IllegalArgumentException.class, () -> client.requestTimeout(Duration.ZERO));
-            assertThrows(IllegalArgumentException.class, () -> client.streamTimeout(Duration.ofSeconds(-1)));
+            try {
+                final var headers = assertThrows(
+                        ExecutionException.class,
+                        () -> client.agentCard().toCompletableFuture().get(3, TimeUnit.SECONDS));
+                assertInstanceOf(HttpTimeoutException.class, headers.getCause());
+                final var pending = client.sendStreamingMessage(
+                                SendMessageRequest.of(Message.user("hi")), ignored -> {})
+                        .toCompletableFuture();
+                assertTrue(streaming.await(3, TimeUnit.SECONDS));
+                final var stream = assertThrows(ExecutionException.class, () -> pending.get(3, TimeUnit.SECONDS));
+                assertInstanceOf(TimeoutException.class, stream.getCause());
+                http.shutdown();
+                assertTrue(http.awaitTermination(Duration.ofSeconds(3)), "timeout must release the HTTP exchanges");
+                assertThrows(IllegalArgumentException.class, () -> client.requestTimeout(Duration.ZERO));
+                assertThrows(IllegalArgumentException.class, () -> client.streamTimeout(Duration.ofSeconds(-1)));
+            } finally {
+                // Release the handlers before closing their executor, even if an assertion fails.
+                release.countDown();
+            }
         } finally {
-            release.countDown();
             server.stop(0);
         }
     }

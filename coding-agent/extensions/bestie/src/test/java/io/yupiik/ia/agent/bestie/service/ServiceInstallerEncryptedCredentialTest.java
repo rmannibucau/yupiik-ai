@@ -176,6 +176,9 @@ class ServiceInstallerEncryptedCredentialTest {
         final var log = directory.resolve("configuration.log");
         final var builder = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:TieredStopAtLevel=1",
+                "-XX:ActiveProcessorCount=2",
+                "-XX:+UseSerialGC",
                 "-cp",
                 System.getProperty("java.class.path"),
                 ConfigurationProbe.class.getName());

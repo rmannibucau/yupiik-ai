@@ -22,21 +22,17 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.KeyStore;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -49,6 +45,9 @@ class BestieGitPublisherTest {
     private static final Path GIT = Gits.resolve(System.getenv("PATH"));
     private static final GitPackPreflight.Limits LIMITS =
             new GitPackPreflight.Limits(1024 * 1024, 64, 1024 * 1024, 1024 * 1024, Duration.ofSeconds(30));
+
+    @TempDir
+    static Path tlsDirectory;
 
     @TempDir
     Path home;
@@ -261,7 +260,7 @@ class BestieGitPublisherTest {
             upload = bytes.toByteArray();
             support = new ArtifactTestSupport(directory("account"));
             ledger = new BestieGitPublicationLedger(support.journal(), support.mapper(), support.clock());
-            tls = tls();
+            tls = GitTestTls.context(tlsDirectory);
             server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
             server.setHttpsConfigurator(new HttpsConfigurator(tls));
             server.setExecutor(executor);
@@ -429,51 +428,6 @@ class BestieGitPublisherTest {
             executor.close();
             support.close();
         }
-    }
-
-    private SSLContext tls() throws Exception {
-        final var file = home.resolve("tls-" + UUID.randomUUID() + ".p12");
-        final var process = new ProcessBuilder(
-                        Path.of(System.getProperty("java.home"), "bin", "keytool")
-                                .toString(),
-                        "-genkeypair",
-                        "-alias",
-                        "local",
-                        "-keyalg",
-                        "RSA",
-                        "-keysize",
-                        "2048",
-                        "-validity",
-                        "2",
-                        "-dname",
-                        "CN=localhost",
-                        "-ext",
-                        "SAN=DNS:localhost",
-                        "-storetype",
-                        "PKCS12",
-                        "-keystore",
-                        file.toString(),
-                        "-storepass",
-                        "test-password",
-                        "-keypass",
-                        "test-password",
-                        "-noprompt")
-                .redirectErrorStream(true)
-                .redirectOutput(home.resolve(file.getFileName() + ".log").toFile())
-                .start();
-        assertTrue(process.waitFor(20, TimeUnit.SECONDS));
-        assertEquals(0, process.exitValue());
-        final var store = KeyStore.getInstance("PKCS12");
-        try (final var input = Files.newInputStream(file)) {
-            store.load(input, "test-password".toCharArray());
-        }
-        final var keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keys.init(store, "test-password".toCharArray());
-        final var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(store);
-        final var result = SSLContext.getInstance("TLS");
-        result.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
-        return result;
     }
 
     private Path directory(final String prefix) throws IOException {

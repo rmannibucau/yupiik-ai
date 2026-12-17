@@ -25,6 +25,7 @@ import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieRuntimeConfiguration;
+import io.yupiik.ia.agent.bestie.secrets.BestieVaultConfiguration;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieSecretsPage;
@@ -292,6 +293,7 @@ public final class SecretsBrowserFixture implements AutoCloseable {
                     public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
                         return (runtime, bean) -> bean instanceof ProvidedInstanceBean<?>
                                 || bean.type() == BestieVaultService.class
+                                || bean.type() == BestieVaultConfiguration.class
                                 || bean.type() == BestieSecretsPage.class
                                 || bean.type() == BestieVaultPrompts.class
                                 || bean.type() == JsonMapper.class

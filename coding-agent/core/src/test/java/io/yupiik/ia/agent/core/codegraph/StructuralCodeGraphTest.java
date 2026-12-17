@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.codegraph;
 
+import static io.yupiik.ia.agent.core.testutil.FutureWait.awaitBlockedOnFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -52,7 +53,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -345,17 +346,19 @@ class StructuralCodeGraphTest {
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 500,
                     "readiness must not probe inline");
             assertTrue(entered.await(2, TimeUnit.SECONDS), "background availability check did not start");
-            final var query = Executors.newSingleThreadExecutor();
+            final var result = new FutureTask<>(() -> graph.graph(project));
+            // Readiness is deliberately blocked; the probe must not compete for a virtual-thread carrier.
+            final var query =
+                    Thread.ofPlatform().daemon().name("graph-readiness-query").start(result);
             try {
-                final Future<GraphStore> result = query.submit(() -> graph.graph(project));
-                Thread.sleep(100);
+                awaitBlockedOnFuture(query, "graph query");
                 assertFalse(result.isDone(), "graph query must wait for readiness");
                 release.countDown();
                 assertTrue(result.get(15, TimeUnit.SECONDS).symbols().stream()
                         .anyMatch(s -> s.fqn().equals("demo.Foo")));
             } finally {
                 release.countDown();
-                query.shutdownNow();
+                result.cancel(true);
             }
         }
 

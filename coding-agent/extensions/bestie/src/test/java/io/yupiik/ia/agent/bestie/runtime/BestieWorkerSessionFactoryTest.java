@@ -1025,6 +1025,7 @@ class BestieWorkerSessionFactoryTest {
     void taskTransportPreflightDoesNotDependOnJvmRetryProperties(final String variant) throws Exception {
         final var command = new ArrayList<String>();
         command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        command.addAll(List.of("-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC"));
         if (variant.startsWith("native")) {
             command.add("-Dorg.graalvm.nativeimage.imagecode=runtime");
         }
@@ -1170,13 +1171,27 @@ class BestieWorkerSessionFactoryTest {
             assertTrue(result.output().contains("Exit code: 0"), result.output());
             assertEquals("confined", Files.readString(workspace.resolve("result")));
             assertFalse(Files.exists(root.resolve("task/definition")));
-            final var command =
-                    sandbox.launch(new ProcessBuilder("/bin/bash", "-c", "(sleep 2; printf escaped > late) & wait")
+            // Wait for the background process to exist before revoking, then observe its exit
+            // directly. Sleeping after an immediate revoke could pass without ever forking it.
+            final var command = sandbox.launch(
+                    new ProcessBuilder("/bin/bash", "-c", "(sleep 30; printf escaped > late) & echo ready; wait")
                             .directory(workspace.toFile()));
+            final var process = command.process();
+            final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (process.isAlive() && process.getInputStream().available() == 0 && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertTrue(process.getInputStream().available() > 0, "Background child did not start");
+            // PIDs reported by the shell are local to the sandbox namespace.
+            final var descendants = process.descendants().toList();
+            assertFalse(descendants.isEmpty());
             sandbox.revoke();
-            assertFalse(command.process().isAlive());
+            assertFalse(process.isAlive());
             assertTrue(sandbox.resourcesDrained());
-            Thread.sleep(2200);
+            for (final var child : descendants) {
+                child.onExit().get(5, TimeUnit.SECONDS);
+                assertFalse(child.isAlive());
+            }
             assertFalse(Files.exists(workspace.resolve("late")), "Revoked background child must not survive");
             assertThrows(
                     SecurityException.class,

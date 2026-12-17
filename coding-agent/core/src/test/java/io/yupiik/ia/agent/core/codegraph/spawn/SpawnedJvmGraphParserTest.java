@@ -94,16 +94,30 @@ class SpawnedJvmGraphParserTest {
     @Test
     void failedAssemblyRemovesPartialJar() throws Exception {
         final var scratch = tempDir.resolve("failed-assembly");
+        final var partial = scratch.resolve("parser.jar.tmp");
+        final var assembling = new AtomicBoolean();
         final var parser = configured(
-                new JdkLocator(),
+                new JdkLocator() {
+                    @Override
+                    public Path locate() {
+                        return Path.of(System.getProperty("java.home"), "bin", "java");
+                    }
+                },
                 scratch,
-                ParserClassSet::resourceStream,
+                resource -> {
+                    if ("missing-parser-class.class".equals(resource)) {
+                        assembling.set(Files.isRegularFile(partial));
+                        return null;
+                    }
+                    return ParserClassSet.resourceStream(resource);
+                },
                 60,
                 List.of("missing-parser-class.class"),
                 false);
 
         assertFalse(parser.available());
-        assertFalse(Files.exists(scratch.resolve("parser.jar.tmp")));
+        assertTrue(assembling.get(), "Assembly must reach the missing resource with a partial JAR");
+        assertFalse(Files.exists(partial));
         assertFalse(Files.exists(scratch.resolve("parser.jar")));
     }
 

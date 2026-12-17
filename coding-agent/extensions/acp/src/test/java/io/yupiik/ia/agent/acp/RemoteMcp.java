@@ -86,13 +86,15 @@ final class RemoteMcp implements AutoCloseable {
 
     void assertHttpClosed(final int count) {
         assertNull(failure.get(), () -> "Remote MCP fixture failure: " + failure.get());
-        assertEquals(
-                count,
-                channels.values().stream()
-                        .flatMap(c -> c.methods.stream())
-                        .filter("DELETE"::equals)
-                        .count(),
-                "Closing/rolling back HTTP sessions must delete each negotiated remote session exactly once");
+        final var httpChannels =
+                channels.values().stream().filter(c -> c.events == null).toList();
+        assertEquals(count, httpChannels.size());
+        for (final var channel : httpChannels) {
+            assertEquals(
+                    1,
+                    channel.methods.stream().filter("DELETE"::equals).count(),
+                    "Closing/rolling back HTTP sessions must delete each negotiated remote session exactly once");
+        }
     }
 
     private void handle(final HttpExchange exchange) throws IOException {

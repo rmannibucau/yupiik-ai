@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.bootstrap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
@@ -46,6 +47,23 @@ class BestieControllerWorkerCommandTest {
                         "--interactive",
                         "false"),
                 BestieControllerProducer.workerCommand(profile));
+    }
+
+    @Test
+    void workerUsesTheSameExplicitReportPasswordPolicyAsTheController() {
+        final var profile = profile(root);
+        final var key = "yca.bestie.vault.reportPbkdf2Iterations";
+        final var expected = new ArrayList<>(BestieControllerProducer.workerCommand(profile));
+        assertEquals(expected, BestieControllerProducer.workerCommand(profile, ignored -> Optional.empty()));
+        expected.add(1, "-D" + key + "=1234");
+        assertEquals(
+                expected,
+                BestieControllerProducer.workerCommand(
+                        profile, name -> key.equals(name) ? Optional.of("1234") : Optional.empty()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> BestieControllerProducer.workerCommand(
+                        profile, name -> key.equals(name) ? Optional.of("0") : Optional.empty()));
     }
 
     @Test

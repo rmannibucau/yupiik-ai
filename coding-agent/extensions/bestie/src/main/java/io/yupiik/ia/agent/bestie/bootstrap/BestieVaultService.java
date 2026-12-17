@@ -6,9 +6,9 @@
  */
 package io.yupiik.ia.agent.bestie.bootstrap;
 
-import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
+import io.yupiik.ia.agent.bestie.secrets.BestieVaultConfiguration;
 import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.bestie.secrets.SystemdCredentialUnlock;
 import io.yupiik.ia.agent.bestie.secrets.VaultUnlock;
@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -28,6 +29,7 @@ import java.util.concurrent.locks.ReentrantLock;
 @ApplicationScoped
 public class BestieVaultService implements AutoCloseable {
     private final Path directory;
+    private final BestieVaultConfiguration configuration;
     private final VaultUnlock unlock;
     private final BestieInvocationPolicy policy;
     private final Runnable authority;
@@ -38,13 +40,14 @@ public class BestieVaultService implements AutoCloseable {
 
     public BestieVaultService(
             final BestieProductProfile profile,
-            final Configuration configuration,
+            final BestieVaultConfiguration configuration,
             final BestieInvocationPolicy policy,
             final BestieVaultPrompts prompts,
             final List<VaultUnlock> backends) {
         // Fusion's delegating subclass calls this constructor with null dependencies.
         // It must not resolve configuration or allocate owned resources for that proxy.
         this.directory = profile == null ? null : profile.home().resolve("secrets");
+        this.configuration = configuration;
         this.unlock = profile == null ? null : unlock(configuration, policy, prompts, backends);
         this.policy = policy;
         this.prompts = prompts;
@@ -75,6 +78,7 @@ public class BestieVaultService implements AutoCloseable {
             final Runnable authority,
             final BestieVaultPrompts prompts) {
         this.directory = Objects.requireNonNull(directory);
+        this.configuration = BestieVaultConfiguration.standalone();
         this.unlock = Objects.requireNonNull(unlock);
         this.policy = Objects.requireNonNull(policy);
         this.authority = Objects.requireNonNull(authority);
@@ -82,7 +86,7 @@ public class BestieVaultService implements AutoCloseable {
     }
 
     private static VaultUnlock unlock(
-            final Configuration configuration,
+            final BestieVaultConfiguration configuration,
             final BestieInvocationPolicy policy,
             final BestieVaultPrompts prompts,
             final List<VaultUnlock> backends) {
@@ -92,8 +96,7 @@ public class BestieVaultService implements AutoCloseable {
         if (!backends.isEmpty()) {
             return backends.getFirst();
         }
-        return configuration
-                .get("yca.bestie.vault.credentialFile")
+        return Optional.ofNullable(configuration.credentialFile())
                 .<VaultUnlock>map(value -> new SystemdCredentialUnlock(Path.of(value)))
                 .orElseGet(() -> policy.interactive()
                         ? VaultUnlock.interactive(prompts)
@@ -118,7 +121,8 @@ public class BestieVaultService implements AutoCloseable {
                     // An existing directory must pass the same ownership and no-alias checks.
                 }
                 ServiceAdmissionGate.privatePath(directory, true);
-                vault = new Pkcs12Vault(directory, unlock, new VaultUnlock.Policy(policy.interactive()), authority);
+                vault = new Pkcs12Vault(
+                        directory, unlock, new VaultUnlock.Policy(policy.interactive()), authority, configuration);
             }
             return vault;
         } catch (final IOException failure) {

@@ -24,6 +24,8 @@ import io.yupiik.ia.agent.bestie.worker.FixtureJsonMappers;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -72,7 +74,7 @@ class BestieSpecIdentityTest {
         }
         final var input = home.resolve("reordered.json");
         Files.writeString(input, REORDERED);
-        assertEquals(expected, childDigest(input));
+        assertEquals(expected, childDigests(input).getFirst());
     }
 
     @Test
@@ -81,12 +83,15 @@ class BestieSpecIdentityTest {
             final var mapper = support.mapper();
             final var records = new KnowledgeRecords(support.journal(), mapper);
             final var expected = records.specFingerprint(mapper.fromString(RunSpec.class, SPEC));
+            final var inputs = new ArrayList<Path>();
+            final var expectedDigests = new ArrayList<String>();
             for (final var changed : changedSpecs()) {
-                assertNotEquals(expected, records.specFingerprint(mapper.fromString(RunSpec.class, changed)));
-                final var input = home.resolve("changed.json");
-                Files.writeString(input, changed);
-                assertNotEquals(expected, childDigest(input));
+                final var digest = records.specFingerprint(mapper.fromString(RunSpec.class, changed));
+                assertNotEquals(expected, digest);
+                expectedDigests.add(digest);
+                inputs.add(Files.writeString(home.resolve("changed-" + inputs.size() + ".json"), changed));
             }
+            assertEquals(expectedDigests, childDigests(inputs.toArray(Path[]::new)));
         }
     }
 
@@ -104,7 +109,7 @@ class BestieSpecIdentityTest {
     void privacySelectionAndAmbiguityUseTheInstalledSpecIdentity() throws Exception {
         final var input = home.resolve("privacy-spec.json");
         Files.writeString(input, REORDERED);
-        final var identity = childDigest(input);
+        final var identity = childDigests(input).getFirst();
         for (final var copies : new int[] {1, 2}) {
             try (final var support = new ArtifactTestSupport(home.resolve("privacy-" + copies))) {
                 final var mapper = support.mapper();
@@ -162,20 +167,27 @@ class BestieSpecIdentityTest {
         }
     }
 
-    private String childDigest(final Path input) throws Exception {
-        final var process = new ProcessBuilder(
-                        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                        "-cp",
-                        System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                        BestieSpecIdentityTest.class.getName(),
-                        input.toString(),
-                        home.resolve("child").toString())
+    private List<String> childDigests(final Path... inputs) throws Exception {
+        final var command = new ArrayList<>(List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:TieredStopAtLevel=1",
+                "-XX:ActiveProcessorCount=2",
+                "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                BestieSpecIdentityTest.class.getName(),
+                home.resolve("child").toString()));
+        for (final var input : inputs) {
+            command.add(input.toString());
+        }
+        final var process = new ProcessBuilder(command)
                 .redirectError(ProcessBuilder.Redirect.INHERIT)
                 .start();
         try {
             assertTrue(process.waitFor(20, TimeUnit.SECONDS), "Spec identity child must exit");
             assertEquals(0, process.exitValue());
-            return new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+            return new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8)
+                    .lines()
+                    .toList();
         } finally {
             if (process.isAlive()) {
                 process.destroyForcibly();
@@ -187,9 +199,12 @@ class BestieSpecIdentityTest {
     public static void main(final String[] args) throws Exception {
         try (final var mapper =
                 FixtureJsonMappers.forRecords(RunSpec.class, BestieConfigurationFingerprint.Document.class)) {
-            System.out.println(
-                    new KnowledgeRecords(new BestieJournal(Path.of(args[1]).resolve("journal")), mapper)
-                            .specFingerprint(mapper.fromString(RunSpec.class, Files.readString(Path.of(args[0])))));
+            final var records =
+                    new KnowledgeRecords(new BestieJournal(Path.of(args[0]).resolve("journal")), mapper);
+            for (int i = 1; i < args.length; i++) {
+                System.out.println(
+                        records.specFingerprint(mapper.fromString(RunSpec.class, Files.readString(Path.of(args[i])))));
+            }
         }
     }
 }

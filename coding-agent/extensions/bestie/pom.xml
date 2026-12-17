@@ -194,6 +194,10 @@
           <argLine>@{argLine} ${yca.test.jvmArgs} -Duser.timezone=UTC -Duser.language=en -Duser.country=US -Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false</argLine>
           <systemPropertyVariables>
             <yca.bestie.execution.tempRoot>${project.build.directory}/bestie-work-dir-test</yca.bestie.execution.tempRoot>
+            <yca.bestie.vault.reportPbkdf2Iterations>100</yca.bestie.vault.reportPbkdf2Iterations>
+            <!-- JDK SUN provider settings for synthetic Surefire vaults, not Bestie configuration. Child fixtures retain provider defaults. -->
+            <keystore.pkcs12.keyPbeIterationCount>100</keystore.pkcs12.keyPbeIterationCount>
+            <keystore.pkcs12.macIterationCount>100</keystore.pkcs12.macIterationCount>
           </systemPropertyVariables>
         </configuration>
       </plugin>

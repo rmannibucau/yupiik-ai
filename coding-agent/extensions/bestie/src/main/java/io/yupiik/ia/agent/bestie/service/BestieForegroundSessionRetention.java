@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
@@ -76,14 +77,19 @@ public final class BestieForegroundSessionRetention {
     }
 
     public Result maintain(final RetentionRules rules, final int maximum) {
-        return sweep(rules, maximum, false);
+        return sweep(rules, maximum, false, ignored -> {});
     }
 
     void compressRetained(final RetentionRules rules) {
-        sweep(rules, 128, true);
+        compressRetained(rules, ignored -> {});
     }
 
-    private Result sweep(final RetentionRules rules, final int maximum, final boolean compress) {
+    Result compressRetained(final RetentionRules rules, final Consumer<Instant> wake) {
+        return sweep(rules, 128, true, wake);
+    }
+
+    private Result sweep(
+            final RetentionRules rules, final int maximum, final boolean compress, final Consumer<Instant> wake) {
         require(maximum > 0 && maximum <= 250, "Foreground retention batch must be at most 250");
         try (final var ignored = gate.exclusive()) {
             if (records.entries("learning-source").size() > 8192
@@ -163,6 +169,9 @@ public final class BestieForegroundSessionRetention {
                     final var now = clock.instant();
                     final var observed = records.latest("foreground-retention-expired", session, Map.class)
                             .isPresent();
+                    if (!observed && now.isBefore(deadline)) {
+                        wake.accept(deadline);
+                    }
                     if (compress == (observed || !now.isBefore(deadline))) {
                         continue;
                     }

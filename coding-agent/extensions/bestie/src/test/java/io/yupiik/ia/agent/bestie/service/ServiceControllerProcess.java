@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
 import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
@@ -30,6 +31,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -40,7 +42,12 @@ public final class ServiceControllerProcess {
     public static void main(final String[] args) throws Exception {
         final var home = Path.of(args[0]);
         final var journal = new BestieJournal(home.resolve("state/journal"));
-        try (final var mapper = FixtureJsonMappers.forRecords(CoordinatorRecords.SeparatedCommit.class);
+        try (final var mapper =
+                        switch (args[1]) {
+                            case "admission", "foreground", "busy", "try-gate" ->
+                                new JsonMapperImpl(List.of(), key -> Optional.empty());
+                            default -> FixtureJsonMappers.forRecords(CoordinatorRecords.SeparatedCommit.class);
+                        };
                 final var input = new BufferedReader(new InputStreamReader(System.in))) {
             final var gate = new ServiceAdmissionGate(home, journal, mapper);
             if ("admission".equals(args[1])) {
@@ -204,7 +211,11 @@ public final class ServiceControllerProcess {
                         }
                         return;
                     }
-                    controller.tick();
+                    // Wire and gate tests need a live serving owner, not a preliminary run/delivery scan.
+                    // The known-empty removal journey still exercises a completed controller iteration.
+                    if (!"empty".equals(args[1])) {
+                        controller.tick();
+                    }
                     System.out.println("learning-pending".equals(args[1]) ? "iteration-returned" : "ready");
                     input.readLine();
                 }

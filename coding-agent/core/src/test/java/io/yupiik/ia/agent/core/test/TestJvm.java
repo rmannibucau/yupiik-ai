@@ -40,6 +40,9 @@ public final class TestJvm {
         final var output = Files.createTempFile(temporaryDirectory, "test-jvm-", ".log");
         final var command = new ArrayList<String>();
         command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        // The parent JVM's processor cap, if any, is not inherited by a new JVM.
+        command.add(
+                "-XX:ActiveProcessorCount=" + Math.min(2, Runtime.getRuntime().availableProcessors()));
         properties.forEach((key, value) -> command.add("-D" + key + "=" + value));
         command.add("-cp");
         command.add(System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")));

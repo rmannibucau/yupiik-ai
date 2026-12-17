@@ -359,6 +359,8 @@ class BestieGitDrainShutdownTest {
         private Peer(final Path home, final boolean drain) throws Exception {
             process = new ProcessBuilder(
                             Path.of(System.getProperty("java.home"), "bin/java").toString(),
+                            "-XX:TieredStopAtLevel=1",
+                            "-XX:ActiveProcessorCount=2",
                             "-XX:-UsePerfData",
                             "-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir"),
                             "-cp",

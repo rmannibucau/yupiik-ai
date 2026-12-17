@@ -15,16 +15,24 @@ import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.main.Awaiter;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.worker.AgentWorkerRuntime;
+import io.yupiik.ia.agent.bestie.worker.FixtureJsonMappers;
 import io.yupiik.ia.agent.bestie.worker.WorkerCommand;
+import io.yupiik.ia.agent.bestie.worker.WorkerControl;
 import io.yupiik.ia.agent.bestie.worker.WorkerObservationBridge;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerRuntime;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
 import java.util.stream.Stream;
 
@@ -149,14 +157,7 @@ public final class WorkerReportFixtureModule implements FusionModule {
                                                             .failureCode()
                                                             .equals("report-too-large"),
                                                     "Unbounded report allowed");
-                                            try {
-                                                Thread.sleep(
-                                                        2200); // exercise renewal through the SAME sequenced control
-                                                // stream
-                                            } catch (final InterruptedException interrupted) {
-                                                Thread.currentThread().interrupt();
-                                                throw new IllegalStateException(interrupted);
-                                            }
+                                            awaitReportHeartbeat(control);
                                             control.reserveTool();
                                             check(
                                                     control.submitReport(submission)
@@ -184,6 +185,38 @@ public final class WorkerReportFixtureModule implements FusionModule {
                                     scope.terminationQualified(),
                                     scope.effectsResolved());
                         }));
+    }
+
+    private static void awaitReportHeartbeat(final WorkerControl control) {
+        final var signals = Path.of(System.getProperty("bestie.report.heartbeat-signals"));
+        final var workerId = BestieEvents.id(control.invocationIdentity().attempt());
+        final var renewed = signals.resolve(workerId + ".renewed");
+        try {
+            // Registration is already complete. The parent signals the next renewal for this attempt.
+            Files.createFile(signals.resolve(workerId + ".ready"));
+            final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (Files.notExists(renewed) && !control.cancelled() && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            check(Files.exists(renewed), "No worker heartbeat observed after report submissions");
+        } catch (final IOException failure) {
+            throw new UncheckedIOException(failure);
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interrupted);
+        }
+    }
+
+    /** The raw peer needs protocol codecs and its own PID, not the application container. */
+    public static void main(final String[] args) {
+        new WorkerReportFixtureModule(); // Install the same child failure reporter as the Fusion fixture.
+        try (final var mapper = FixtureJsonMappers.forRecords(
+                WorkerProtocol.Launch.class,
+                WorkerProtocol.Request.class,
+                WorkerProtocol.Reply.class,
+                WorkerReportProtocol.Submission.class)) {
+            adversary(mapper, args[0]);
+        }
     }
 
     private static void adversary(final JsonMapper mapper, final String mode) {
@@ -354,11 +387,6 @@ public final class WorkerReportFixtureModule implements FusionModule {
                             throw new IllegalStateException(interrupted);
                         }
                     }
-                }
-                final var adversary = System.getProperty("bestie.report.adversary");
-                if (adversary != null) {
-                    adversary(mapper.instance(), adversary);
-                    return;
                 }
                 new WorkerCommand(new WorkerCommand.Conf(), mapper.instance(), container).run();
             }

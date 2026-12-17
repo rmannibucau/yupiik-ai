@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.yupiik.ia.agent.core.io.StandardStreamsProducer;
+import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -34,20 +35,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.AutoClose;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.MethodSource;
 
 @Timeout(30)
 @ResourceLock("sandbox-bridge-loopback-3128")
 class HelperMainTest {
+    // Always emits output if started, even with an empty command environment.
+    private static final List<String> REJECTION_COMMAND = List.of("--", "/bin/sh", "-c", "printf 'command started\\n'");
+
     @AutoClose
     private final PrintStream output = new PrintStream(OutputStream.nullOutputStream());
 
@@ -196,69 +196,137 @@ class HelperMainTest {
         assertEquals(4096, Files.readAllLines(root.resolve("stdout")).size());
     }
 
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("invalidEnvironments")
-    void rejectsMalformedEnvironmentBeforeStartingCommand(final String name, final byte[] bytes) throws Exception {
-        final var file = root.resolve(name + ".bin");
-        Files.write(file, bytes);
-        assertEquals(
-                125,
-                execute(
-                        List.of(
-                                root.resolve("policy.sock").toString(),
-                                "--command-environment",
-                                file.toString(),
-                                "--",
-                                "/usr/bin/env"),
-                        false));
+    @Test
+    void rejectsMalformedEnvironmentBeforeStartingCommand() throws Exception {
+        final var file = root.resolve("negative-count.bin");
+        Files.write(file, environment(-1));
+        final var status = execute(environmentArguments(root, file), false);
+        final var stderr = Files.readString(root.resolve("stderr"));
+        assertEquals(125, status, stderr);
+        assertTrue(stderr.contains("Invalid command environment entry count"), stderr);
         assertEquals("", Files.readString(root.resolve("stdout")));
     }
 
-    private static Stream<Arguments> invalidEnvironments() throws Exception {
-        return Stream.of(
-                Arguments.of("negative-count", environment(-1)),
-                Arguments.of("excess-count", environment(4097)),
-                Arguments.of("duplicate", environment(2, "A", "one", "A", "two")),
-                Arguments.of("empty-key", environment(1, "", "value")),
-                Arguments.of("equals-key", environment(1, "A=B", "value")),
-                Arguments.of("nul-key", environment(1, "A\0B", "value")),
-                Arguments.of("invalid-key", environment(1, "1BAD", "value")),
-                Arguments.of("nul-value", environment(1, "A", "a\0b")),
-                Arguments.of("trailing", new byte[] {0, 0, 0, 0, 1}),
-                Arguments.of("truncated", environment(1, "A")),
-                Arguments.of("truncated-count", new byte[] {0, 0}),
-                Arguments.of("malformed-utf", new byte[] {0, 0, 0, 1, 0, 1, (byte) 0xff}),
-                Arguments.of("oversize", new byte[1024 * 1024 + 1]));
+    @Test
+    void rejectsInvalidEnvironmentAndOptionMatrices() throws Exception {
+        final var status = execute(List.of(root.toString()), HelperMainTest.class, true);
+        final var stderr = Files.readString(root.resolve("stderr"));
+        assertEquals(0, status, stderr);
+        assertEquals(List.of("REJECTIONS COMPLETE"), stderr.lines().toList());
+        assertEquals("", Files.readString(root.resolve("stdout")));
     }
 
-    @ParameterizedTest
-    @MethodSource("invalidOptions")
-    void rejectsInvalidOptions(final List<String> options) throws Exception {
-        final var arguments =
-                new ArrayList<>(List.of(root.resolve("policy.sock").toString()));
-        arguments.addAll(options);
-        arguments.addAll(List.of("--", "/usr/bin/env"));
-        assertEquals(125, execute(arguments, false));
-        final var bridgeArguments = new ArrayList<>(List.of(
-                "--bridge",
-                root.resolve("policy.sock").toString(),
-                Long.toString(ProcessHandle.current().pid())));
-        bridgeArguments.addAll(options);
-        assertEquals(125, execute(bridgeArguments, false));
+    private static List<String> environmentArguments(final Path root, final Path file) {
+        final var args = new ArrayList<>(
+                List.of(root.resolve("policy.sock").toString(), "--command-environment", file.toString()));
+        args.addAll(REJECTION_COMMAND);
+        return args;
     }
 
-    private static Stream<List<String>> invalidOptions() {
-        return Stream.of(
-                List.of("--socket-bridge", "1023", "/tmp/socket"),
-                List.of("--socket-bridge", "65536", "/tmp/socket"),
-                List.of("--socket-bridge", "3128", "/tmp/socket"),
-                List.of("--socket-bridge", "not-a-port", "/tmp/socket"),
-                List.of("--socket-bridge", "18371", "relative.sock"),
-                List.of("--socket-bridge", "18371", "/tmp/a", "--socket-bridge", "18371", "/tmp/b"),
-                List.of("--socket-bridge"),
-                List.of("--socket-bridge", "18371"),
-                List.of("--command-environment", "relative.bin"),
-                List.of("--command-environment", "/tmp/never-forward-this.bin"));
+    private static void rejectEnvironments(final Path root, final Stdout stdout) throws Exception {
+        final var invalidKey = "IllegalArgumentException: Invalid or duplicate command environment key";
+        final var eof = "EOFException";
+        for (final var rejected : List.of(
+                new RejectedEnvironment(
+                        "excess-count",
+                        environment(4097),
+                        "IllegalArgumentException: Invalid command environment entry count"),
+                new RejectedEnvironment("duplicate", environment(2, "A", "one", "A", "two"), invalidKey),
+                new RejectedEnvironment("empty-key", environment(1, "", "value"), invalidKey),
+                new RejectedEnvironment("equals-key", environment(1, "A=B", "value"), invalidKey),
+                new RejectedEnvironment("nul-key", environment(1, "A\0B", "value"), invalidKey),
+                new RejectedEnvironment("invalid-key", environment(1, "1BAD", "value"), invalidKey),
+                new RejectedEnvironment("nul-value", environment(1, "A", "a\0b"), invalidKey),
+                new RejectedEnvironment(
+                        "trailing",
+                        new byte[] {0, 0, 0, 0, 1},
+                        "IllegalArgumentException: Trailing command environment bytes"),
+                new RejectedEnvironment("truncated", environment(1, "A"), eof),
+                new RejectedEnvironment("truncated-count", new byte[] {0, 0}, eof),
+                new RejectedEnvironment(
+                        "malformed-utf", new byte[] {0, 0, 0, 1, 0, 1, (byte) 0xff}, "UTFDataFormatException"),
+                new RejectedEnvironment(
+                        "oversize",
+                        new byte[1024 * 1024 + 1],
+                        "IllegalArgumentException: Command environment exceeds 1 MiB"))) {
+            final var file = root.resolve(rejected.name() + ".bin");
+            Files.write(file, rejected.bytes());
+            expectRejection(environmentArguments(root, file), rejected.diagnostic(), stdout);
+        }
+    }
+
+    private static void rejectOptions(final Path root, final Stdout stdout) {
+        final var policy = root.resolve("policy.sock").toString();
+        final var socket = root.resolve("socket").toString();
+        final var invalidBridge = "IllegalArgumentException: Invalid or duplicate socket bridge";
+        final var invalidPort = "NumberFormatException";
+        final var missingBridge = "IllegalArgumentException: Missing socket bridge port or path";
+        final var invalidBridgeOption = "IllegalArgumentException: Invalid bridge option";
+        for (final var rejected : List.of(
+                new RejectedOptions(invalidBridge, invalidBridge, "--socket-bridge", "1023", socket),
+                new RejectedOptions(invalidBridge, invalidBridge, "--socket-bridge", "65536", socket),
+                new RejectedOptions(invalidBridge, invalidBridge, "--socket-bridge", "3128", socket),
+                new RejectedOptions(invalidPort, invalidPort, "--socket-bridge", "not-a-port", socket),
+                new RejectedOptions(invalidBridge, invalidBridge, "--socket-bridge", "18371", "relative.sock"),
+                new RejectedOptions(
+                        invalidBridge,
+                        invalidBridge,
+                        "--socket-bridge",
+                        "18371",
+                        socket,
+                        "--socket-bridge",
+                        "18371",
+                        root.resolve("second.sock").toString()),
+                // In helper mode the command delimiter and executable are still present as tokens.
+                new RejectedOptions(invalidPort, missingBridge, "--socket-bridge"),
+                new RejectedOptions(invalidBridge, missingBridge, "--socket-bridge", "18371"),
+                new RejectedOptions(
+                        "IllegalArgumentException: Command environment file must be absolute",
+                        invalidBridgeOption,
+                        "--command-environment",
+                        "relative.bin"),
+                new RejectedOptions(
+                        "NoSuchFileException",
+                        invalidBridgeOption,
+                        "--command-environment",
+                        root.resolve("never-forward-this.bin").toString()))) {
+            final var helper = new ArrayList<>(List.of(policy));
+            helper.addAll(List.of(rejected.options()));
+            helper.addAll(REJECTION_COMMAND);
+            expectRejection(helper, rejected.helperDiagnostic(), stdout);
+
+            final var bridge = new ArrayList<>(List.of(
+                    "--bridge", policy, Long.toString(ProcessHandle.current().pid())));
+            bridge.addAll(List.of(rejected.options()));
+            expectRejection(bridge, rejected.bridgeDiagnostic(), stdout);
+        }
+    }
+
+    private static void expectRejection(final List<String> args, final String diagnostic, final Stdout stdout) {
+        // Escape the failure handler just before System.exit(125), only in this disposable JVM.
+        try (final var stderr = new PrintStream(OutputStream.nullOutputStream()) {
+            @Override
+            public void println(final String message) {
+                throw new Rejection(message);
+            }
+        }) {
+            HelperMain.run(args.toArray(String[]::new), stdout, new Stderr(stderr));
+            throw new AssertionError("Helper returned instead of rejecting " + args);
+        } catch (final Rejection rejection) {
+            if (!rejection.getMessage().contains("." + diagnostic)) {
+                throw new AssertionError("Expected " + diagnostic + " for " + args, rejection);
+            }
+        }
+    }
+
+    private record RejectedEnvironment(String name, byte[] bytes, String diagnostic) {}
+
+    private record RejectedOptions(String helperDiagnostic, String bridgeDiagnostic, String... options) {}
+
+    private static final class Rejection extends RuntimeException {
+        private Rejection(final String message) {
+            super(message);
+        }
     }
 
     @Test
@@ -314,8 +382,17 @@ class HelperMainTest {
         }
     }
 
-    /** Separate JVM probe: keep the process alive after run fails to expose leaked listeners. */
+    /** Disposable JVM for rejection batches and the listener-cleanup probe. */
     public static void main(final String[] args) throws Exception {
+        if (args.length == 1) {
+            final var streams = new StandardStreamsProducer();
+            final var root = Path.of(args[0]);
+            rejectEnvironments(root, streams.stdout());
+            rejectOptions(root, streams.stdout());
+            // A successful exec replaces this JVM and cannot emit the completion line.
+            streams.stderr().stream().println("REJECTIONS COMPLETE");
+            return;
+        }
         final var bridges = new LinkedHashMap<Integer, String>();
         bridges.put(18371, "/tmp/first.sock");
         bridges.put(18372, "/tmp/second.sock");
@@ -333,7 +410,12 @@ class HelperMainTest {
     }
 
     private int execute(final List<String> arguments, final boolean waitForBridge) throws Exception {
-        final var process = process(arguments, HelperMain.class)
+        return execute(arguments, HelperMain.class, waitForBridge);
+    }
+
+    private int execute(final List<String> arguments, final Class<?> entryPoint, final boolean waitForBridge)
+            throws Exception {
+        final var process = process(arguments, entryPoint)
                 .redirectOutput(root.resolve("stdout").toFile())
                 .redirectError(root.resolve("stderr").toFile())
                 .start();
@@ -364,6 +446,9 @@ class HelperMainTest {
     private ProcessBuilder process(final List<String> arguments, final Class<?> entryPoint) throws Exception {
         final var command = new ArrayList<>(List.of(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:ActiveProcessorCount=2",
+                "-XX:TieredStopAtLevel=1",
+                "-XX:+UseSerialGC",
                 "--enable-native-access=ALL-UNNAMED",
                 "-cp",
                 Path.of(HelperMain.class

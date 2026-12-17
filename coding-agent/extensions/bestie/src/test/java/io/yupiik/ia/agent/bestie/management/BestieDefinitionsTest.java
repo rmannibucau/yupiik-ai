@@ -20,6 +20,10 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.core.io.Stdout;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -102,11 +106,12 @@ class BestieDefinitionsTest {
         final var tasks = cli("tasks", "list");
         assertEquals(Boolean.TRUE, tasks.get("definitionsOnly"));
         assertEquals(2, ((List<?>) tasks.get("tasks")).size());
-        final var preview = cli("automation", "preview", "--id", "nightly", "--after", "2026-11-26T12:00:00Z");
+        noWork();
+        final var preview = previewCli("--id", "nightly", "--after", "2026-11-26T12:00:00Z");
         assertEquals(Boolean.TRUE, preview.get("hypothetical"));
         assertEquals(5, ((List<?>) preview.get("occurrences")).size());
-        final var prefixed = cli(
-                "automation", "preview",
+        noWork();
+        final var prefixed = previewCli(
                 "--bestie-automation-preview-id", "nightly",
                 "--bestie-automation-preview-after", "2026-11-26T12:00:00Z",
                 "--bestie-automation-preview-count", "1");
@@ -118,12 +123,30 @@ class BestieDefinitionsTest {
     }
 
     private RuntimeContainer container(final String... arguments) {
+        return commandContainer(arguments).start();
+    }
+
+    private ConfiguringContainer commandContainer(final String... arguments) {
         final var args = arguments(arguments);
         return ConfiguringContainer.of()
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, Args.class, () -> new Args(args)))
                 .register(new ProvidedInstanceBean<>(
-                        DefaultScoped.class, ArgsConfigSource.class, () -> new ArgsConfigSource(args)))
-                .start();
+                        DefaultScoped.class, ArgsConfigSource.class, () -> new ArgsConfigSource(args)));
+    }
+
+    private Map<String, Object> previewCli(final String... options) {
+        final var arguments = new ArrayList<>(List.of("automation", "preview"));
+        arguments.addAll(List.of(options));
+        final var output = new ByteArrayOutputStream();
+        try (final var out = new PrintStream(output, true, StandardCharsets.UTF_8);
+                final var container = commandContainer(arguments.toArray(String[]::new))
+                        .register(new ProvidedInstanceBean<>(DefaultScoped.class, Stdout.class, () -> new Stdout(out)))
+                        .start();
+                final var awaiter = container.lookup(Awaiter.class);
+                final var mapper = container.lookup(JsonMapper.class)) {
+            awaiter.instance().await();
+            return BestieConfigurationDocument.parse(mapper.instance(), output.toString(StandardCharsets.UTF_8));
+        }
     }
 
     private List<String> arguments(final String... arguments) {
@@ -160,6 +183,8 @@ class BestieDefinitionsTest {
     private Map<String, Object> cli(final String... arguments) throws Exception {
         final var command = new ArrayList<>(List.of(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:TieredStopAtLevel=1",
+                "-XX:ActiveProcessorCount=2",
                 "-cp",
                 System.getProperty("java.class.path"),
                 "io.yupiik.fusion.framework.api.main.CliLauncher"));

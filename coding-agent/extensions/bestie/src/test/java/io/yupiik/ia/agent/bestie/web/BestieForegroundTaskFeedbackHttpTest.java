@@ -50,6 +50,7 @@ import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.net.ProxySelector;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -107,7 +108,10 @@ class BestieForegroundTaskFeedbackHttpTest {
                 final var executor = Executors.newVirtualThreadPerTaskExecutor();
                 final var evidence = new TaskToolEvidence();
                 final var credentials = new BestieAccessCapabilities(clock, Set.of("manage"));
-                final var http = HttpClient.newHttpClient()) {
+                final var http = HttpClient.newBuilder()
+                        .proxy(ProxySelector.of(null))
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .build()) {
             final var mapper = support.mapper();
             // Same isolated core/session construction as BestieForegroundSessionsTest; no user config or transport.
             final var configuration = mapper.fromString(CodingAgentConfiguration.class, """

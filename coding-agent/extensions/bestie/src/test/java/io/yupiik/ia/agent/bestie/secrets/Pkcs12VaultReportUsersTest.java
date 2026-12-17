@@ -27,8 +27,14 @@ import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 
+@Execution(ExecutionMode.CONCURRENT) // Each test owns a separate vault and lock directory.
 class Pkcs12VaultReportUsersTest {
+    private static final int TEST_ITERATIONS =
+            BestieVaultConfiguration.standalone().reportPbkdf2Iterations();
+
     @TempDir
     Path root;
 
@@ -43,35 +49,30 @@ class Pkcs12VaultReportUsersTest {
                             vault.management().list().revision());
             vault.createReportUser("Alice", "report-password");
             vault.createReportUser("alice", "report-password");
-            assertEquals(List.of("Alice", "alice"), vault.reportUsers());
-            assertThrows(
-                    UnsupportedOperationException.class,
-                    () -> vault.reportUsers().clear());
-            assertTrue(vault.verifyReportUser("Alice", "report-password"));
+            final var users = vault.reportUsers();
+            assertEquals(List.of("Alice", "alice"), users);
+            assertThrows(UnsupportedOperationException.class, users::clear);
             assertFalse(vault.verifyReportUser("ALICE", "report-password"));
             assertFalse(vault.verifyReportUser("Alice", "wrong-password"));
-            assertThrows(SecurityException.class, () -> vault.createReportUser("Alice", "replacement"));
             assertTrue(vault.verifyReportUser("Alice", "report-password"));
             assertEquals(
                     List.of("Alice"),
                     vault.management().list().entries().stream()
                             .map(Pkcs12Vault.Entry::name)
                             .toList());
-            assertEquals(
-                    List.of("Alice"),
-                    vault.revisions().entries().keySet().stream().toList());
-            final var revision = vault.revisions().entries().get("Alice");
+            final var revisions = vault.revisions();
+            assertEquals(List.of("Alice"), revisions.entries().keySet().stream().toList());
+            final var revision = revisions.entries().get("Alice");
             vault.authorizedUse((name, rev) -> {})
                     .use("Alice", revision, chars -> assertEquals("secret-value", new String(chars)));
             assertThrows(
                     SecurityException.class,
                     () -> vault.authorizedUse((name, rev) -> {})
                             .use("alice", revision, chars -> fail("Account exposed as a secret")));
-            vault.management()
-                    .put(
-                            "OTHER",
-                            "another-secret".toCharArray(),
-                            vault.management().list().revision());
+            vault.management().put("OTHER", "another-secret".toCharArray(), revisions.revision());
+            // A rejected mutation invalidates the unlocked state. Check that the original
+            // password still works on the fresh handle below rather than reloading twice.
+            assertThrows(SecurityException.class, () -> vault.createReportUser("Alice", "replacement"));
         }
         final var store = KeyStore.getInstance("PKCS12", "SUN");
         final var disk = Files.readAllBytes(directory.resolve("vault.p12"));
@@ -91,13 +92,13 @@ class Pkcs12VaultReportUsersTest {
             }
             assertEquals(2, input.readInt());
             assertEquals("Alice", input.readUTF());
-            assertEquals(600_000, input.readInt());
+            assertEquals(TEST_ITERATIONS, input.readInt());
             final var firstSalt = input.readNBytes(16);
             final var firstHash = input.readNBytes(32);
             assertEquals("VIEWER", input.readUTF());
             final var firstRevision = input.readUTF();
             assertEquals("alice", input.readUTF());
-            assertEquals(600_000, input.readInt());
+            assertEquals(TEST_ITERATIONS, input.readInt());
             assertFalse(Arrays.equals(firstSalt, input.readNBytes(16)));
             assertFalse(Arrays.equals(firstHash, input.readNBytes(32)));
             assertEquals("VIEWER", input.readUTF());
@@ -118,25 +119,30 @@ class Pkcs12VaultReportUsersTest {
     @Timeout(60)
     void otherJvmRevokesAndStaleRemovalPreservesLatestSecretsAndAccounts() throws Exception {
         final var directory = directory();
-        try (final var observer = vault(directory)) {
-            observer.createReportUser("reader", "old-password");
+        try (final var stale = vault(directory);
+                final var observer = vault(directory)) {
+            stale.createReportUser("reader", "old-password");
             final var oldIdentity = observer.authenticateReportUser("reader", "old-password");
             assertEquals(Pkcs12Vault.ReportRole.VIEWER, oldIdentity.role());
+
+            // Both handles have the old state. Refresh only the observer after the child writes.
             runWriter(directory);
             assertFalse(observer.currentReportIdentity(oldIdentity));
             assertFalse(observer.verifyReportUser("reader", "old-password"));
             assertTrue(observer.verifyReportUser("reader", "new-password"));
-            runWriter(directory);
-            // Deliberately do not refresh this instance before removal.
-            observer.removeReportUser("reader");
-            assertFalse(observer.verifyReportUser("reader", "new-password"));
-            assertEquals(List.of("other"), observer.reportUsers());
+            stale.removeReportUser("reader");
+            assertEquals(List.of("other"), stale.reportUsers());
             assertEquals(
-                    "LATEST", observer.management().list().entries().getFirst().name());
+                    List.of("LATEST"), List.copyOf(stale.revisions().entries().keySet()));
         }
         try (final var reopened = vault(directory)) {
             assertFalse(reopened.verifyReportUser("reader", "new-password"));
             assertTrue(reopened.verifyReportUser("other", "other-password"));
+            reopened.authorizedUse((name, rev) -> {})
+                    .use(
+                            "LATEST",
+                            reopened.revisions().entries().get("LATEST"),
+                            chars -> assertArrayEquals("latest-secret".toCharArray(), chars));
         }
     }
 
@@ -162,7 +168,6 @@ class Pkcs12VaultReportUsersTest {
 
             writer.createReportUser("reader", "new-password");
             assertFalse(observer.verifyReportUser("reader", "old-password"));
-            assertTrue(observer.verifyReportUser("reader", "new-password"));
             assertTrue(observer.verifyReportUser("reader", "new-password"));
         }
     }
@@ -198,7 +203,6 @@ class Pkcs12VaultReportUsersTest {
             Files.setPosixFilePermissions(fence, PosixFilePermissions.fromString("rw-r--r--"));
             assertThrows(SecurityException.class, () -> vault.verifyReportUser("reader", "password"));
             Files.setPosixFilePermissions(fence, PosixFilePermissions.fromString("rw-------"));
-            assertTrue(vault.verifyReportUser("reader", "password"));
             assertTrue(vault.verifyReportUser("reader", "password"));
 
             unlockAvailable.set(false);
@@ -292,12 +296,11 @@ class Pkcs12VaultReportUsersTest {
     @Test
     void accountLimitIsIndependentOfSecretsAndEnforcedOnCreate() throws Exception {
         final var directory = directory();
-        writePayload(directory, reportPayload(Pkcs12Vault.MAX_REPORT_USERS, 600_000, false, false));
+        writePayload(directory, reportPayload(Pkcs12Vault.MAX_REPORT_USERS, TEST_ITERATIONS, false, false));
         try (final var vault = vault(directory)) {
             assertEquals(Pkcs12Vault.MAX_REPORT_USERS, vault.reportUsers().size());
+            vault.management().put("TOKEN", "x".toCharArray(), vault.revisions().revision());
             assertThrows(SecurityException.class, () -> vault.createReportUser("overflow", "password"));
-            vault.management()
-                    .put("TOKEN", "x".toCharArray(), vault.management().list().revision());
             vault.removeReportUser("reader0");
             vault.createReportUser("replacement", "password");
             assertTrue(vault.verifyReportUser("replacement", "password"));
@@ -309,13 +312,14 @@ class Pkcs12VaultReportUsersTest {
     @Test
     void malformedAccountPayloadsFailClosed() throws Exception {
         final var directory = directory();
-        final var valid = reportPayload(1, 600_000, false, false);
+        final var valid = reportPayload(1, TEST_ITERATIONS, false, false);
         final var fixtures = List.of(
-                reportPayload(-1, 600_000, false, false),
-                reportPayload(Pkcs12Vault.MAX_REPORT_USERS + 1, 600_000, false, false),
+                reportPayload(-1, TEST_ITERATIONS, false, false),
+                reportPayload(Pkcs12Vault.MAX_REPORT_USERS + 1, TEST_ITERATIONS, false, false),
+                reportPayload(1, TEST_ITERATIONS - 1, false, false),
                 reportPayload(1, Integer.MAX_VALUE, false, false),
-                reportPayload(2, 600_000, true, false),
-                reportPayload(1, 600_000, false, true),
+                reportPayload(2, TEST_ITERATIONS, true, false),
+                reportPayload(1, TEST_ITERATIONS, false, true),
                 Arrays.copyOf(valid, valid.length - 1),
                 Arrays.copyOf(valid, valid.length + 1));
         for (final var fixture : fixtures) {
@@ -415,6 +419,9 @@ class Pkcs12VaultReportUsersTest {
         final var output = root.resolve("writer.log");
         final var process = new ProcessBuilder(
                         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "-XX:ActiveProcessorCount=2",
+                        "-XX:TieredStopAtLevel=1",
+                        "-D" + BestieVaultConfiguration.ITERATIONS_PROPERTY + "=" + TEST_ITERATIONS,
                         "-cp",
                         System.getProperty("java.class.path"),
                         Writer.class.getName(),
@@ -423,7 +430,7 @@ class Pkcs12VaultReportUsersTest {
                 .redirectOutput(output.toFile())
                 .start();
         try {
-            assertTrue(process.waitFor(25, TimeUnit.SECONDS));
+            assertTrue(process.waitFor(25, TimeUnit.SECONDS), "Independent vault writer timed out");
             assertEquals(0, process.exitValue(), () -> {
                 try {
                     return Files.readString(output);
@@ -433,7 +440,8 @@ class Pkcs12VaultReportUsersTest {
             });
         } finally {
             if (process.isAlive()) {
-                process.destroyForcibly().waitFor();
+                process.destroyForcibly();
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Independent vault writer did not terminate");
             }
         }
     }
@@ -443,13 +451,12 @@ class Pkcs12VaultReportUsersTest {
             try (final var vault = vault(Path.of(args[0]))) {
                 vault.removeReportUser("reader");
                 vault.createReportUser("reader", "new-password");
-                vault.removeReportUser("other");
                 vault.createReportUser("other", "other-password");
                 vault.management()
                         .put(
                                 "LATEST",
                                 "latest-secret".toCharArray(),
-                                vault.management().list().revision());
+                                vault.revisions().revision());
             }
         }
     }

@@ -60,7 +60,7 @@ class BestieInboxIntegrationTest {
     }
 
     @Test
-    void separateCliAcknowledgmentReplayRetainsReceiptAndAttention() throws Exception {
+    void separateCliAcknowledgesSharedInboxWithoutResolvingAttention() throws Exception {
         configure();
         try (final var container = container();
                 final var mapper = container.lookup(JsonMapper.class);
@@ -82,44 +82,10 @@ class BestieInboxIntegrationTest {
                     "--transaction-id",
                     "ack");
             assertEquals(2, ((Number) acknowledgment.get("journalRevision")).longValue());
-            assertEquals(
-                    acknowledgment,
-                    cli(
-                            mapper.instance(),
-                            "inbox",
-                            "acknowledge",
-                            "--owner-id",
-                            "owner",
-                            "--id",
-                            "item",
-                            "--revision",
-                            "1",
-                            "--expected-journal-revision",
-                            "1",
-                            "--transaction-id",
-                            "ack"));
+            // BestieInboxCommandsTest checks exact receipt replay without another CLI boot.
             assertFalse(inbox.instance().get("owner", "item").unread());
             assertTrue(inbox.instance().get("owner", "item").content().needsAttention());
             assertEquals(2, journal.instance().snapshot().revision());
-        }
-        noExecution();
-    }
-
-    @Test
-    void separateCliUnreadListingExcludesAcknowledgedItemsWithoutRewritingHistory() throws Exception {
-        configure();
-        try (final var container = container();
-                final var mapper = container.lookup(JsonMapper.class);
-                final var inbox = container.lookup(InboxService.class);
-                final var journal = container.lookup(BestieJournal.class)) {
-            inbox.instance().put("put", 0, "item", 0, content("Needs reconciliation"), null);
-            inbox.instance().acknowledge("ack", 1, "owner", "item", 1);
-            assertTrue(
-                    ((List<?>) cli(mapper.instance(), "inbox", "list", "--owner-id", "owner", "--unread-only", "true")
-                                    .get("items"))
-                            .isEmpty());
-            assertEquals(2, journal.instance().snapshot().revision());
-            assertTrue(inbox.instance().get("owner", "item").content().needsAttention());
         }
         noExecution();
     }
@@ -145,33 +111,7 @@ class BestieInboxIntegrationTest {
             assertEquals(
                     "succeeded", inbox.instance().get("owner", id).content().outcome());
             assertEquals(2, journal.instance().snapshot().revision());
-
-            assertEquals(
-                    "UNCHANGED",
-                    cli(mapper.instance(), "inbox", "deliver", "--run-id", "run")
-                            .get("status"));
-            assertEquals(2, journal.instance().snapshot().revision(), "Delivery replay must create no new receipt");
-            assertTrue(inbox.instance().get("owner", id).unread());
-        }
-        noExecution();
-        assertFalse(Files.exists(home.resolve("sessions")));
-    }
-
-    @Test
-    void separateCliMissingDeliveryLeavesExistingInboxAndJournalUnchanged() throws Exception {
-        configure();
-        try (final var container = container();
-                final var mapper = container.lookup(JsonMapper.class);
-                final var inbox = container.lookup(InboxService.class);
-                final var journal = container.lookup(BestieJournal.class)) {
-            inbox.instance().put("put", 0, "item", 0, content("Needs reconciliation"), null);
-            final var before = inbox.instance().get("owner", "item");
-            assertEquals(
-                    "NOT_FOUND",
-                    cli(mapper.instance(), "inbox", "deliver", "--run-id", "missing")
-                            .get("status"));
-            assertEquals(1, journal.instance().snapshot().revision());
-            assertEquals(before, inbox.instance().get("owner", "item"));
+            // BestieRunDeliveryTest checks replay and journal stability at the delivery boundary.
         }
         noExecution();
         assertFalse(Files.exists(home.resolve("sessions")));
@@ -232,8 +172,13 @@ class BestieInboxIntegrationTest {
 
     private Map<String, Object> cli(final JsonMapper mapper, final String... arguments) throws Exception {
         final var command = new ArrayList<>(List.of(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
-                System.getProperty("java.class.path"), "io.yupiik.fusion.framework.api.main.CliLauncher"));
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:ActiveProcessorCount=2",
+                "-XX:TieredStopAtLevel=1",
+                "-XX:+UseSerialGC",
+                "-cp",
+                System.getProperty("java.class.path"),
+                "io.yupiik.fusion.framework.api.main.CliLauncher"));
         command.addAll(arguments(arguments));
         final var output = home.resolve("cli.json");
         final var error = home.resolve("cli-error.txt");

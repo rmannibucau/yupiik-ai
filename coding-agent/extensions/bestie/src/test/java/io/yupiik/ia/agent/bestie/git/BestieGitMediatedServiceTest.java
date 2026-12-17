@@ -32,7 +32,6 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.KeyStore;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -52,9 +51,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -67,6 +64,7 @@ class BestieGitMediatedServiceTest {
     private static final String REF = "refs/heads/topic";
     private static final String AUTH = "Bearer synthetic-controller-only";
     private static final Path GIT = Gits.resolve(System.getenv("PATH"));
+    private static Seed seed;
 
     @TempDir
     Path home;
@@ -154,7 +152,12 @@ class BestieGitMediatedServiceTest {
                                     .statusCode());
                     assertNotEquals(
                             200,
-                            fixture.request(client, fresh, "POST", "/git-receive-pack", fixture.nextUpload)
+                            fixture.request(
+                                            client,
+                                            fresh,
+                                            "POST",
+                                            "/git-receive-pack",
+                                            fixture.upload(fixture.candidate, fixture.other))
                                     .statusCode());
                     assertEquals(1, fixture.posts.get());
                     assertEquals(
@@ -289,7 +292,6 @@ class BestieGitMediatedServiceTest {
         private final String candidate;
         private final String other;
         private final byte[] upload;
-        private final byte[] nextUpload;
         private final String upstream;
         private final RunSpec spec;
         private final Run run;
@@ -306,15 +308,17 @@ class BestieGitMediatedServiceTest {
             git(new byte[0], "init", "--bare", "--template=", repository.toString());
             git(new byte[0], "config", "pack.window", "0");
             git(new byte[0], "config", "pack.depth", "0");
-            final var tree = text(git(new byte[0], "mktree"));
-            base = text(git("base\n".getBytes(US_ASCII), "commit-tree", tree));
-            candidate = text(git("candidate\n".getBytes(US_ASCII), "commit-tree", tree, "-p", base));
-            other = text(git("private\n".getBytes(US_ASCII), "commit-tree", tree, "-p", candidate));
-            git(new byte[0], "update-ref", REF, base);
-            git(new byte[0], "update-ref", "refs/heads/private-other", other);
-            upload = upload(base, candidate);
-            nextUpload = upload(candidate, other);
-            tls = tls();
+            final var objects = seed(this);
+            base = objects.base();
+            candidate = objects.candidate();
+            other = objects.other();
+            git(
+                    ("create " + REF + ' ' + base + "\ncreate refs/heads/private-other " + other + '\n')
+                            .getBytes(US_ASCII),
+                    "update-ref",
+                    "--stdin");
+            upload = objects.upload().clone();
+            tls = GitTestTls.context(home);
             server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
             server.setHttpsConfigurator(new HttpsConfigurator(tls));
             server.setExecutor(executor);
@@ -563,54 +567,22 @@ class BestieGitMediatedServiceTest {
         }
     }
 
-    private SSLContext tls() throws Exception {
-        final var file = home.resolve("tls.p12");
-        final var process = new ProcessBuilder(
-                        Path.of(System.getProperty("java.home"), "bin", "keytool")
-                                .toString(),
-                        "-genkeypair",
-                        "-alias",
-                        "local",
-                        "-keyalg",
-                        "RSA",
-                        "-keysize",
-                        "2048",
-                        "-validity",
-                        "2",
-                        "-dname",
-                        "CN=localhost",
-                        "-ext",
-                        "SAN=DNS:localhost",
-                        "-storetype",
-                        "PKCS12",
-                        "-keystore",
-                        file.toString(),
-                        "-storepass",
-                        "test-password",
-                        "-keypass",
-                        "test-password",
-                        "-noprompt")
-                .redirectErrorStream(true)
-                .redirectOutput(home.resolve("keytool.log").toFile())
-                .start();
-        try {
-            assertTrue(process.waitFor(20, TimeUnit.SECONDS));
-            assertEquals(0, process.exitValue());
-        } finally {
-            process.destroyForcibly();
+    // Copy bytes into each fresh repository; no shared refs, config, alternates or mutable Git state.
+    private static synchronized Seed seed(final Fixture fixture) throws Exception {
+        if (seed != null) {
+            fixture.git(seed.pack(), "unpack-objects");
+            return seed;
         }
-        final var store = KeyStore.getInstance("PKCS12");
-        try (final var input = Files.newInputStream(file)) {
-            store.load(input, "test-password".toCharArray());
-        }
-        final var keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keys.init(store, "test-password".toCharArray());
-        final var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(store);
-        final var result = SSLContext.getInstance("TLS");
-        result.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
-        return result;
+        final var tree = text(fixture.git(new byte[0], "mktree"));
+        final var base = text(fixture.git("base\n".getBytes(US_ASCII), "commit-tree", tree));
+        final var candidate = text(fixture.git("candidate\n".getBytes(US_ASCII), "commit-tree", tree, "-p", base));
+        final var other = text(fixture.git("private\n".getBytes(US_ASCII), "commit-tree", tree, "-p", candidate));
+        final var pack = fixture.git((other + '\n').getBytes(US_ASCII), "pack-objects", "--stdout", "--revs");
+        seed = new Seed(base, candidate, other, pack, fixture.upload(base, candidate));
+        return seed;
     }
+
+    private record Seed(String base, String candidate, String other, byte[] pack, byte[] upload) {}
 
     private Path directory(final String prefix) throws IOException {
         return Files.createTempDirectory(

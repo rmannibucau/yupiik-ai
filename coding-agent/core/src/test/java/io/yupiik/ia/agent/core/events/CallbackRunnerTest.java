@@ -101,7 +101,8 @@ class CallbackRunnerTest {
 
     @Test
     void timeoutFailsTheCallback(final JsonMapper mapper) {
-        final var runner = runner(mapper, "slow", 1);
+        // The fixture never exits on its own; this exercises the real subprocess deadline.
+        final var runner = runner(mapper, "blocked", 1);
         final long start = System.nanoTime();
         assertTrue(
                 runner.run("ToolUsePreEvent", input().payload(), 1, testWorkdir).isEmpty()); // exceeds the 1s timeout

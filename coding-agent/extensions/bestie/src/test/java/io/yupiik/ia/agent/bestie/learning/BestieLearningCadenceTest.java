@@ -181,6 +181,8 @@ class BestieLearningCadenceTest {
                             Path.of(System.getProperty("java.home"), "bin", "java")
                                     .toString(),
                             "-XX:ActiveProcessorCount=2",
+                            "-XX:TieredStopAtLevel=1",
+                            "-XX:+UseSerialGC",
                             "-cp",
                             System.getProperty("java.class.path"),
                             BestieLearningCadenceTest.class.getName(),

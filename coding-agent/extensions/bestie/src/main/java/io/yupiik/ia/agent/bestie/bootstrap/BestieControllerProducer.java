@@ -33,6 +33,7 @@ import io.yupiik.ia.agent.bestie.report.ReportPrivacyService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.runtime.BestieCustomTools;
 import io.yupiik.ia.agent.bestie.runtime.BestieWorkerCredentials;
+import io.yupiik.ia.agent.bestie.secrets.BestieVaultConfiguration;
 import io.yupiik.ia.agent.bestie.service.BestieController;
 import io.yupiik.ia.agent.bestie.service.BestieForegroundSessionRetention;
 import io.yupiik.ia.agent.bestie.service.BestieIdleObservation;
@@ -68,9 +69,13 @@ import javax.net.ssl.SSLContext;
 /** Lazy composition only. Inspection never starts the control socket, scheduler or a worker. */
 @DefaultScoped
 public class BestieControllerProducer {
-    /** Forward only a trusted credential-file locator, never its contents or ambient environment. */
+    /** Forward only the vault policy and trusted credential-file locator, never its contents or ambient environment. */
     public static List<String> workerCommand(final BestieProductProfile profile, final Configuration configuration) {
         final var command = new ArrayList<>(workerCommand(profile));
+        configuration.get(BestieVaultConfiguration.ITERATIONS_PROPERTY).ifPresent(value -> {
+            final var iterations = BestieVaultConfiguration.validateIterations(Integer.parseInt(value));
+            command.add(1, "-D" + BestieVaultConfiguration.ITERATIONS_PROPERTY + "=" + iterations);
+        });
         configuration.get("yca.bestie.vault.credentialFile").ifPresent(value -> {
             final var path = Path.of(value);
             if (!path.isAbsolute()

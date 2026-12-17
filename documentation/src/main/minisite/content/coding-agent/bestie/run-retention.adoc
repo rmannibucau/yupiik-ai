@@ -2,7 +2,10 @@
 
 The controller owns a `BestieRunRetention` instance through `BestieControllerProducer`.
 Before coordinator dispatch, `BestieRoutineMaintenance` invokes bounded run-content maintenance alongside the existing report and backup sweeps.
-Successful maintenance is throttled to once per minute; a failed sweep is not acknowledged and prevents that controller iteration from dispatching new work.
+The controller runs a full sweep on its first maintenance pass and reconciles hourly when idle.
+Changes to the journal or retention ceiling, pending batches, and earlier expiry deadlines can trigger a sweep sooner.
+The one-minute daemon recovery check remains independent of this housekeeping schedule.
+A failed sweep is not acknowledged and prevents that controller iteration from dispatching new work.
 Construction and read-only inspection do not start maintenance, workers, or provider calls.
 
 == Authoritative age and holds

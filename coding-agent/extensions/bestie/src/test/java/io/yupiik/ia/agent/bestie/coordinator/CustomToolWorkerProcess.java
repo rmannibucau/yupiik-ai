@@ -24,6 +24,7 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /** Actual child process for controller transport tests; no model, executable or environment config. */
@@ -44,11 +45,13 @@ public final class CustomToolWorkerProcess {
         final var mode = args[1];
         // Bound startup, blocking transport and codec shutdown too. A timeout is a fixture
         // failure, never evidence of rejection; only a fully closed fixture writes observed.
-        final var watchdog = Thread.ofPlatform().daemon().start(() -> {
+        final var finished = new CountDownLatch(1);
+        Thread.ofPlatform().daemon().start(() -> {
             try {
-                Thread.sleep(15_000);
-                Runtime.getRuntime().halt(124);
-            } catch (final InterruptedException finished) {
+                if (!finished.await(30, TimeUnit.SECONDS)) {
+                    Runtime.getRuntime().halt(124);
+                }
+            } catch (final InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }
         });
@@ -331,6 +334,6 @@ public final class CustomToolWorkerProcess {
             }
         }
         Files.writeString(root.resolve("observed"), observed);
-        watchdog.interrupt();
+        finished.countDown();
     }
 }

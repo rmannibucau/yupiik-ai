@@ -29,6 +29,16 @@ import java.util.Map;
 public final class FakeMcp {
     private FakeMcp() {}
 
+    static List<String> command(final Path pid) {
+        return List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:TieredStopAtLevel=1",
+                "-cp",
+                System.getProperty("java.class.path"),
+                FakeMcp.class.getName(),
+                pid.toString());
+    }
+
     public static void main(final String[] args) throws Exception {
         try (final var mapper = CodecsTest.mapper();
                 final var reader =

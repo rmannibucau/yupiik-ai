@@ -7948,8 +7948,10 @@ class TuiCommandRenderTest {
             // a WARNING attributed to tab 1 (the background tab) while tab 2 is active
             final var logger = Logger.getLogger("io.yupiik.ia.agent.core.llm.ChatClient");
             logger.log(SessionAwareLogRecord.of(logger, "tab-1", Level.WARNING, "background stream failed for tab-1"));
-            // it must NOT appear on the active tab (tab 2)
-            Thread.sleep(300); // give the runLater + render a chance to paint the wrong way
+            // A later record through the same handler marks a rendered frame after the warning was routed.
+            logger.log(SessionAwareLogRecord.of(logger, "tab-2", Level.INFO, "tab-2 log marker"));
+            awaitText("tab-2 log marker");
+            // The warning must NOT appear on the active tab (tab 2).
             assertFalse(
                     backend.text().contains("background stream failed for tab-1"),
                     "a background tab's log must not render on the active tab:\n" + backend.text());

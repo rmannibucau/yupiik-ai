@@ -217,6 +217,8 @@ class SessionTitleGeneratorTest {
     void timeoutInterruptsAndDiscardsLateResult() throws Exception {
         final var store = new InMemorySessionStore(Clock.systemUTC());
         final var id = store.create();
+        final var events = new ArrayList<AgentEvent>();
+        final var cancellation = new AtomicReference<Boolean>();
         final var entered = new CountDownLatch(1);
         final var interrupted = new CountDownLatch(1);
         final var client = new ChatClient() {
@@ -227,17 +229,20 @@ class SessionTitleGeneratorTest {
                     new CountDownLatch(1).await();
                 } catch (final InterruptedException e) {
                     // Even a transport returning a response after cancellation must not publish it.
+                    cancellation.set(cancelled.getAsBoolean());
                     interrupted.countDown();
                 }
                 return new ChatResult(Message.assistant("Late generated title", null), null);
             }
         };
         try (final var executor = Executors.newSingleThreadExecutor();
-                final var generator = new SessionTitleGenerator(client, provider(true), store, executor, e -> fail())) {
+                final var generator = new SessionTitleGenerator(client, provider(true), store, executor, events::add)) {
             generator.generate(id, "task", ChatSettings.EMPTY, ROOT);
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             assertTrue(interrupted.await(25, TimeUnit.SECONDS));
             executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertEquals(Boolean.TRUE, cancellation.get());
+            assertTrue(events.isEmpty());
             assertEquals("", store.title(id));
         }
     }

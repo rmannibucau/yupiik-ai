@@ -148,6 +148,8 @@ public class Pkcs12VaultRevisionsTest {
             final var process = new ProcessBuilder(
                             Path.of(System.getProperty("java.home"), "bin", "java")
                                     .toString(),
+                            "-XX:TieredStopAtLevel=1",
+                            "-XX:ActiveProcessorCount=2",
                             "-cp",
                             System.getProperty("java.class.path"),
                             Rotation.class.getName(),

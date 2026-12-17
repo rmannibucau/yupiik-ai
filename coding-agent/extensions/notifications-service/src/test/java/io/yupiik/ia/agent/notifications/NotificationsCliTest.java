@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
+import io.yupiik.fusion.framework.api.main.CliLauncher;
 import io.yupiik.fusion.json.JsonMapper;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -61,16 +62,16 @@ class NotificationsCliTest {
             final var unread = new UnreadNotifications();
             final var endpoint = new NotificationEndpoint(mapper.instance());
             try (final var listener = endpoint.listen(new ServiceConfiguration(0, TOKEN, true, null), unread)) {
+                final var argument = runCli(
+                        directory,
+                        Map.of("NOTIFICATION_SERVICE_TOKEN", TOKEN),
+                        BackendArguments.class,
+                        Integer.toString(listener.port()));
+                assertEquals(0, argument.exitCode(), argument.output());
+                assertEquals(
+                        List.of("auto", "glib", "gtk3"),
+                        unread.read().stream().map(Notice::session).sorted().toList());
                 for (final var backend : List.of("auto", "glib", "gtk3")) {
-                    final var argument = run(
-                            directory,
-                            Map.of("NOTIFICATION_SERVICE_TOKEN", TOKEN, "YCA_NOTIFICATION_SESSION", backend),
-                            "publish",
-                            "--notification-service-port",
-                            Integer.toString(listener.port()),
-                            "--notification-service-linux-backend",
-                            backend);
-                    assertEquals(0, argument.exitCode(), argument.output());
                     final var environment = run(
                             directory,
                             Map.of(
@@ -272,7 +273,29 @@ class NotificationsCliTest {
         }
     }
 
+    // Arguments can share one native-access-denied JVM, but environment overrides need separate processes.
+    public static final class BackendArguments {
+        public static void main(final String... args) {
+            for (final var backend : List.of("auto", "glib", "gtk3")) {
+                CliLauncher.main(
+                        "publish",
+                        "--notification-service-port",
+                        args[0],
+                        "--yca-notification-session",
+                        backend,
+                        "--notification-service-linux-backend",
+                        backend);
+            }
+        }
+    }
+
     private Result run(final Path directory, final Map<String, String> environment, final String... command)
+            throws Exception {
+        return runCli(directory, environment, CliLauncher.class, command);
+    }
+
+    private Result runCli(
+            final Path directory, final Map<String, String> environment, final Class<?> main, final String... command)
             throws Exception {
         final var java = Path.of(
                         System.getProperty("java.home"),
@@ -281,10 +304,13 @@ class NotificationsCliTest {
                 .toString();
         final var args = new ArrayList<>(List.of(
                 java,
+                "-XX:ActiveProcessorCount=2",
+                "-XX:TieredStopAtLevel=1",
+                "-XX:+UseSerialGC",
                 "--illegal-native-access=deny",
                 "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                "io.yupiik.fusion.framework.api.main.CliLauncher"));
+                main.getName()));
         args.addAll(List.of(command));
         final var outputFile = Files.createTempFile(directory, "cli-", ".log");
         final var builder = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(outputFile.toFile());

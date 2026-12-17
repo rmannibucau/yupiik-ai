@@ -37,11 +37,6 @@ public final class WorkerFixtureBootstrap {
 
     public static void main(final String[] args) {
         final var fixture = System.getProperty("bestie.worker.fixture", "");
-        if (fixture.equals("startup-crash")) {
-            // Fail before mapper construction or any DI startup, as an early child startup failure.
-            Runtime.getRuntime().halt(7);
-            return;
-        }
         try (final var mapper = FixtureJsonMappers.forRecords(
                 WorkerProtocol.Launch.class, WorkerProtocol.Request.class, WorkerProtocol.Reply.class)) {
             switch (fixture) {

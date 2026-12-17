@@ -8,12 +8,14 @@ package io.yupiik.ia.agent.bestie.bootstrap;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
-import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -25,12 +27,18 @@ class BestieServiceIntegrationTest {
         final var home = Files.createDirectory(directory.resolve("home"));
         Files.writeString(home.resolve("configuration.json"), "{}");
         final var base = Files.writeString(directory.resolve("base.json"), "{}");
-        final var launcher = Files.writeString(directory.resolve("launcher"), "not an executable application");
+        final var launcher = Files.writeString(directory.resolve("launcher"), """
+                #!/bin/sh
+                printf 'launched\\n' > "$0.ran"
+                """);
         Files.setPosixFilePermissions(launcher, PosixFilePermissions.fromString("rwx------"));
         final var output = directory.resolve("preview.json");
         final var error = directory.resolve("error.txt");
         final var process = new ProcessBuilder(
                         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "-XX:TieredStopAtLevel=1",
+                        "-XX:ActiveProcessorCount="
+                                + Math.min(2, Runtime.getRuntime().availableProcessors()),
                         "-Dyca.configuration.json=" + base,
                         "-Dyca.bestie.home=" + home,
                         "-cp",
@@ -46,14 +54,15 @@ class BestieServiceIntegrationTest {
                 .redirectOutput(output.toFile())
                 .redirectError(error.toFile())
                 .start();
-        try (final var support = new ArtifactTestSupport(directory.resolve("mapper"))) {
+        try (final var mapper = new JsonMapperImpl(List.of(), key -> Optional.empty())) {
             assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Model-free unit generation did not terminate");
             assertEquals(0, process.exitValue(), Files.readString(error));
-            final var document = BestieConfigurationDocument.parse(support.mapper(), Files.readString(output));
+            final var document = BestieConfigurationDocument.parse(mapper, Files.readString(output));
             final var files = BestieConfigurationDocument.object(document.get("files"));
             assertEquals(Map.of("bestie.service", "").keySet(), files.keySet());
             assertTrue(((String) files.get("bestie.service")).contains("\"bestie\" \"serve\""));
             assertNotNull(document.get("warnings"));
+            assertFalse(Files.exists(directory.resolve("launcher.ran")), "Preview must not execute the launcher");
             assertFalse(Files.exists(home.resolve("bestie.service")));
             assertFalse(Files.exists(home.resolve("sessions")));
             assertFalse(Files.exists(home.resolve("state")));

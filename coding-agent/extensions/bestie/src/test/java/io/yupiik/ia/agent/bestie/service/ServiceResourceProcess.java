@@ -6,10 +6,10 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundOwnership;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.core.tools.TurnToolResources;
-import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -18,6 +18,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -45,7 +46,7 @@ public final class ServiceResourceProcess {
                 return;
             }
             // Ownership uses scalar maps only: retain the mapper's built-ins, not application codecs.
-            try (final var mapper = TestJsonMappers.forModels(key -> Optional.empty(), Object.class)) {
+            try (final var mapper = new JsonMapperImpl(List.of(), key -> Optional.empty())) {
                 final var journal = new BestieJournal(home.resolve("state/journal"));
                 final var ownership = new BestieForegroundOwnership(home, journal, mapper);
                 try (final var owner = ownership.attach("resource-session");
@@ -88,6 +89,7 @@ public final class ServiceResourceProcess {
             process = new ProcessBuilder(
                             Path.of(System.getProperty("java.home"), "bin/java").toString(),
                             "-XX:TieredStopAtLevel=1",
+                            "-XX:ActiveProcessorCount=2",
                             "-cp",
                             System.getProperty("java.class.path"),
                             ServiceResourceProcess.class.getName(),

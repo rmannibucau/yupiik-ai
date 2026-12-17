@@ -9,8 +9,10 @@ package io.yupiik.ia.agent.bestie.coordinator;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.container.FusionModule;
+import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieWorkerReportProducer;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
+import io.yupiik.ia.agent.bestie.observability.BestieObservation.WorkerOwnerObserved;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
@@ -21,8 +23,12 @@ import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
+import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
+import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -41,12 +47,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class CoordinatorWorkerReportTest {
+    private static final WorkerReportProtocol.Submission REPORT = new WorkerReportProtocol.Submission(
+            "result", "<p>Private result<script>unsafe()</script></p>", "Result", "Summary", 60000L);
+
     @TempDir
     private Path directory;
 
     @Test
     void realWorkerCommandPublishesRetriesAndCompletesWithoutPaidDispatch() throws Exception {
-        try (final var h = new Harness(directory, "publish")) {
+        try (final var h = new Harness(directory, "publish", true)) {
             final var run = h.execute("one");
             assertEquals(RunStatus.SUCCEEDED, run.status());
             assertFalse(run.claimsHeld());
@@ -153,40 +162,40 @@ class CoordinatorWorkerReportTest {
             assertTrue(missing.coordinator.list().isEmpty());
             assertTrue(missing.reports.list().isEmpty());
         }
-        try (final var unsubmitted =
-                new Harness(Files.createDirectory(directory.resolve("unsubmitted")), "no-report", true)) {
-            final var run = unsubmitted.execute("required", RunStatus.FAILED);
-            assertEquals(
-                    "required-report-unavailable",
-                    unsubmitted.coordinator.outcome(run.id()).reason());
-            assertTrue(unsubmitted.reports.list().isEmpty());
-            assertFalse(run.claimsHeld());
-        }
-        try (final var published =
-                new Harness(Files.createDirectory(directory.resolve("published")), "publish", true)) {
-            published.execute("required");
-        }
-        try (final var pending = new Harness(Files.createDirectory(directory.resolve("pending")), "projection", true)) {
-            final var obstruction = pending.root.resolve("home/state/reports.json");
-            Files.createDirectories(obstruction);
-            Files.setPosixFilePermissions(pending.root.resolve("home"), PosixFilePermissions.fromString("rwx------"));
-            Files.setPosixFilePermissions(obstruction.getParent(), PosixFilePermissions.fromString("rwx------"));
-            final var run = pending.execute("required");
-            assertEquals(1, pending.budget.references(run.id()).size());
+        for (final var foreignReport : List.of(false, true)) {
+            final var root = Files.createDirectory(directory.resolve(foreignReport ? "foreign" : "unsubmitted"));
+            try (final var h = new Harness(root, "receipt", true)) {
+                if (foreignReport) {
+                    final var foreign = h.executeReceipt("foreign", true);
+                    assertEquals(1, h.budget.references(foreign.id()).size());
+                }
+                final var run = h.executeReceipt("required", false);
+                assertEquals(RunStatus.FAILED, run.status());
+                assertEquals(
+                        "required-report-unavailable",
+                        h.coordinator.outcome(run.id()).reason());
+                assertEquals(foreignReport ? 1 : 0, h.reports.list().size());
+                assertTrue(h.budget.references(run.id()).isEmpty());
+                assertFalse(run.claimsHeld());
+            }
         }
     }
 
     @Test
-    void committedProjectionFailureDoesNotReplayExecutionOrLoseReceipt() throws Exception {
-        try (final var h = new Harness(directory, "projection")) {
+    void durableRequiredReportSurvivesProjectionFailureWithoutReplayingExecution() throws Exception {
+        try (final var h = new Harness(directory, "receipt", true)) {
             final var obstruction = directory.resolve("home/state/reports.json");
             Files.createDirectories(obstruction);
             Files.setPosixFilePermissions(directory.resolve("home"), PosixFilePermissions.fromString("rwx------"));
             Files.setPosixFilePermissions(obstruction.getParent(), PosixFilePermissions.fromString("rwx------"));
-            final var run = h.execute("one");
+            final var worker = h.startReceipt("one");
+            final var publication = h.publish(worker);
+            assertFalse(publication.projectionReady());
+            assertEquals(publication.report(), h.publish(worker).report());
+            final var run = h.completeReceipt(worker);
             assertEquals(RunStatus.SUCCEEDED, run.status());
             final var references = h.budget.references(run.id());
-            assertEquals(1, references.size());
+            assertEquals(List.of(publication.report().reportId()), references);
             Files.delete(obstruction);
             h.reports.recover();
             assertTrue(new String(h.reports.content(references.getFirst()), StandardCharsets.UTF_8)
@@ -202,9 +211,11 @@ class CoordinatorWorkerReportTest {
 
     @Test
     void sourcePurgeRemovesOnlyItsReportAndRetainsIndependentReferencesAndCharges() throws Exception {
-        try (final var h = new Harness(directory, "publish")) {
-            final var first = h.execute("one");
-            final var second = h.execute("two");
+        try (final var h = new Harness(directory, "receipt")) {
+            final var first = h.executeReceipt("one", true);
+            final var second = h.executeReceipt("two", true);
+            assertEquals(RunStatus.SUCCEEDED, first.status());
+            assertEquals(RunStatus.SUCCEEDED, second.status());
             final var firstId = h.budget.references(first.id()).getFirst();
             final var secondId = h.budget.references(second.id()).getFirst();
             final var snapshot = h.support.journal().snapshot();
@@ -230,16 +241,20 @@ class CoordinatorWorkerReportTest {
     void cancellationRevocationPurgeAndControllerCloseClearStagingBeforeFurtherAuthority() throws Exception {
         for (final var fence : List.of("cancel", "revoke", "purge", "close")) {
             final var root = Files.createDirectory(directory.resolve(fence));
-            try (final var h = new Harness(root, "hold")) {
-                final var run = h.coordinator.runNow("owner", "one", "audit", "v1", Map.of());
-                h.coordinator.tick();
-                final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
-                while (h.reports.list().isEmpty() && System.nanoTime() < deadline) {
-                    Thread.sleep(20);
-                }
+            try (final var h = new Harness(root, "receipt")) {
+                final var worker = h.startReceipt("one");
+                assertTrue(h.publish(worker).projectionReady());
                 assertEquals(1, h.reports.list().size());
+                try (final var files = Files.walk(root.resolve("staging"))) {
+                    final var staged =
+                            files.filter(p -> p.toString().endsWith(".html")).toList();
+                    assertEquals(1, staged.size());
+                    assertTrue(Files.readString(staged.getFirst()).contains("Private result"));
+                }
+                assertTrue(h.send(worker, WorkerProtocol.Operation.HEARTBEAT, null, null)
+                        .allowed());
                 switch (fence) {
-                    case "cancel" -> h.coordinator.cancel("owner", "cancel", run.id(), 1);
+                    case "cancel" -> h.coordinator.cancel("owner", "cancel", worker.runId(), 1);
                     case "close" -> h.coordinator.close();
                     case "revoke" -> h.denied.set(true);
                     case "purge" -> {
@@ -252,10 +267,13 @@ class CoordinatorWorkerReportTest {
                     }
                     default -> throw new AssertionError(fence);
                 }
-                h.workers.onExit().get(15, TimeUnit.SECONDS);
+                assertFalse(
+                        h.send(worker, WorkerProtocol.Operation.HEARTBEAT, null, null)
+                                .allowed(),
+                        fence);
                 assertStageEmpty(root);
                 assertTrue(new RunBudgetLedger(h.support.journal(), h.clock)
-                        .state(run.id())
+                        .state(worker.runId())
                         .requests()
                         .isEmpty());
                 assertEquals(
@@ -353,7 +371,11 @@ class CoordinatorWorkerReportTest {
         }
 
         private Harness(final Path root, final String mode, final boolean required) throws Exception {
-            this(root, mode, required, Clock.systemUTC());
+            this(
+                    root,
+                    mode,
+                    required,
+                    mode.equals("receipt") ? Clock.fixed(Instant.now(), ZoneOffset.UTC) : Clock.systemUTC());
         }
 
         private Harness(final Path root, final String mode, final boolean required, final Clock clock)
@@ -423,26 +445,37 @@ class CoordinatorWorkerReportTest {
             budget = new ReportRunBudget(journal, mapper, clock, authority, () -> true, policy);
             reports =
                     new ReportService(journal, mapper, clock, support.scanner(), policy, budget, root.resolve("home"));
-            final var service = root.resolve("spi/META-INF/services/" + FusionModule.class.getName());
-            Files.createDirectories(service.getParent());
-            Files.writeString(service, WorkerReportFixtureModule.class.getName());
-            workers = WorkerLauncher.create(
-                    root.resolve("control"),
-                    mapper,
-                    List.of(
-                            Path.of(System.getProperty("java.home"), "bin", "java")
-                                    .toString(),
-                            "-XX:TieredStopAtLevel=1",
-                            mode.startsWith("raw-")
-                                    ? "-Dbestie.report.adversary=" + mode.substring(4)
-                                    : "-Dbestie.report.fixture=true",
-                            "-Dbestie.report.fixture.diagnostic=" + root.resolve("child-failure"),
-                            "-Dbestie.report.registration-gate="
-                                    + (mode.equals("registration-gate") ? root.resolve("allow-registration") : ""),
-                            "-cp",
-                            root.resolve("spi") + java.io.File.pathSeparator + System.getProperty("java.class.path"),
-                            "io.yupiik.fusion.framework.api.main.Launcher"),
-                    TestBestieEmitter.DISCARD);
+            final var rawPeer = mode.startsWith("raw-");
+            final var receiptOnly = mode.equals("receipt") || (required && mode.equals("missing"));
+            final var heartbeatSignals = root.resolve("heartbeat-signals");
+            if (!rawPeer && !receiptOnly) {
+                Files.createDirectory(heartbeatSignals);
+                final var service = root.resolve("spi/META-INF/services/" + FusionModule.class.getName());
+                Files.createDirectories(service.getParent());
+                Files.writeString(service, WorkerReportFixtureModule.class.getName());
+            }
+            final var classpath = System.getProperty("java.class.path");
+            final var command = new java.util.ArrayList<>(List.of(
+                    Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-XX:TieredStopAtLevel=1",
+                    "-XX:ActiveProcessorCount=2",
+                    "-XX:+UseSerialGC",
+                    "-Dbestie.report.fixture.diagnostic=" + root.resolve("child-failure")));
+            if (rawPeer) {
+                command.addAll(List.of("-cp", classpath, WorkerReportFixtureModule.class.getName(), mode.substring(4)));
+            } else {
+                command.addAll(List.of(
+                        "-Dbestie.report.fixture=true",
+                        "-Dbestie.report.heartbeat-signals=" + heartbeatSignals,
+                        "-Dbestie.report.registration-gate="
+                                + (mode.equals("registration-gate") ? root.resolve("allow-registration") : ""),
+                        "-cp",
+                        root.resolve("spi") + java.io.File.pathSeparator + classpath,
+                        "io.yupiik.fusion.framework.api.main.Launcher"));
+            }
+            workers = receiptOnly
+                    ? new CoordinatorReceiptWorker(root)
+                    : WorkerLauncher.create(root.resolve("control"), mapper, command, TestBestieEmitter.DISCARD);
             coordinator = new BestieCoordinator(
                     journal,
                     mapper,
@@ -459,11 +492,76 @@ class CoordinatorWorkerReportTest {
                             : new BestieWorkerReportProducer()
                                     .factory(journal, budget, reports, policy, clock, root.resolve("staging")),
                     null,
-                    TestBestieEmitter.DISCARD);
+                    rawPeer || receiptOnly ? TestBestieEmitter.DISCARD : heartbeatEmitter(heartbeatSignals));
+        }
+
+        private static Emitter heartbeatEmitter(final Path signals) {
+            return new Emitter() {
+                @Override
+                public <T> void emit(final T event) {
+                    if (event instanceof WorkerOwnerObserved worker && worker.heartbeatAt() != null) {
+                        final var ready = signals.resolve(worker.workerId() + ".ready");
+                        final var renewed = signals.resolve(worker.workerId() + ".renewed");
+                        if (Files.exists(ready) && Files.notExists(renewed)) {
+                            try {
+                                Files.createFile(renewed);
+                            } catch (final IOException failure) {
+                                throw new UncheckedIOException(failure);
+                            }
+                        }
+                    }
+                }
+            };
         }
 
         private CoordinatorModels.RunView execute(final String id) throws Exception {
             return execute(id, RunStatus.SUCCEEDED);
+        }
+
+        private CoordinatorReceiptWorker.Attempt startReceipt(final String id) {
+            final var run = coordinator.runNow("owner", id, "audit", "v1", Map.of());
+            coordinator.tick();
+            final var attempt = ((CoordinatorReceiptWorker) workers).attempts().getLast();
+            assertEquals(run.id(), attempt.runId());
+            assertTrue(
+                    send(attempt, WorkerProtocol.Operation.REGISTER, null, null).allowed());
+            return attempt;
+        }
+
+        private WorkerProtocol.Reply send(
+                final CoordinatorReceiptWorker.Attempt attempt,
+                final WorkerProtocol.Operation operation,
+                final WorkerProtocol.Completion completion,
+                final WorkerReportProtocol.Submission submission) {
+            return attempt.send(operation, support.journal().snapshot().revision(), completion, submission);
+        }
+
+        private WorkerProtocol.ReportResult publish(final CoordinatorReceiptWorker.Attempt attempt) {
+            final var reply = send(attempt, WorkerReportProtocol.OPERATION, null, REPORT);
+            assertTrue(reply.allowed(), reply::code);
+            assertEquals(WorkerReportProtocol.Status.COMMITTED, reply.report().status());
+            return reply.report();
+        }
+
+        private CoordinatorModels.RunView completeReceipt(final CoordinatorReceiptWorker.Attempt attempt) {
+            final var completion = new WorkerProtocol.Completion(
+                    new TaskOutcome(TaskOutcome.Status.COMPLETED, "Done", List.of(), List.of(), null, null, null),
+                    Map.of(),
+                    true,
+                    true);
+            assertTrue(send(attempt, WorkerProtocol.Operation.COMPLETE, completion, null)
+                    .allowed());
+            attempt.qualifiedExit(0, true);
+            coordinator.tick();
+            return coordinator.task(attempt.runId());
+        }
+
+        private CoordinatorModels.RunView executeReceipt(final String id, final boolean publish) {
+            final var attempt = startReceipt(id);
+            if (publish) {
+                assertTrue(publish(attempt).projectionReady());
+            }
+            return completeReceipt(attempt);
         }
 
         private CoordinatorModels.RunView execute(final String id, final RunStatus expected) throws Exception {

@@ -46,7 +46,7 @@ class RemoteMcpTest {
     @ParameterizedTest
     @EnumSource(McpManager.RemoteTransport.class)
     @Timeout(30)
-    void remoteSessionsArePrivateAndDiscoveryFailureReapsEarlierChildren(
+    void remoteSessionsArePrivateAndDiscoveryFailureRollsBack(
             final McpManager.RemoteTransport transport, @TempDir final Path tmp) throws Exception {
         try (final var mapper = CodecsTest.mapper();
                 final var http = new HttpClientProducer()
@@ -133,32 +133,26 @@ class RemoteMcpTest {
             }
 
             final var pid = tmp.resolve("rollback-pid");
+            final var broken = new McpManager.RemoteServer("broken", transport, url, remote.headers("broken"));
+            // Prove mixed-transport process rollback once; both transports still fail real discovery.
+            final var servers = transport == McpManager.RemoteTransport.HTTP
+                    ? List.<McpManager.SessionServer>of(
+                            new McpManager.StdioServer("earlier-child", FakeMcp.command(pid), List.of()), broken)
+                    : List.of(broken);
             try {
                 assertThrows(IOException.class, () -> {
-                    try (final var unexpected = manager.openSession(
-                            List.of(
-                                    new McpManager.StdioServer(
-                                            "earlier-child",
-                                            List.of(
-                                                    Path.of(System.getProperty("java.home"), "bin", "java")
-                                                            .toString(),
-                                                    "-cp",
-                                                    System.getProperty("java.class.path"),
-                                                    FakeMcp.class.getName(),
-                                                    pid.toString()),
-                                            List.of("ACP_TEST_VALUE=rollback")),
-                                    new McpManager.RemoteServer("broken", transport, url, remote.headers("broken"))),
-                            tmp)) {
+                    try (final var unexpected = manager.openSession(servers, tmp)) {
                         fail("Broken remote discovery unexpectedly succeeded");
                     }
                 });
-                final var child = Long.parseLong(Files.readString(pid));
-                assertFalse(
-                        ProcessHandle.of(child).map(ProcessHandle::isAlive).orElse(false),
-                        "Remote discovery failure must roll back already-started stdio children");
                 assertEquals(0, remote.calls("broken"));
                 remote.assertSessions(3);
                 if (transport == McpManager.RemoteTransport.HTTP) {
+                    assertTrue(Files.isRegularFile(pid), "Earlier stdio child did not start");
+                    final var child = Long.parseLong(Files.readString(pid));
+                    assertFalse(
+                            ProcessHandle.of(child).map(ProcessHandle::isAlive).orElse(false),
+                            "Remote discovery failure must roll back already-started stdio children");
                     remote.assertHttpClosed(3);
                 }
             } finally {

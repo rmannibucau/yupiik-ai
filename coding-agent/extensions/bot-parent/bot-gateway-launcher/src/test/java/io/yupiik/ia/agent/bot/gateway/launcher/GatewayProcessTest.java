@@ -11,13 +11,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.ia.agent.bot.gateway.ProviderServicesGateway;
+import io.yupiik.ia.agent.bot.gateway.transport.GatewayTransport;
 import io.yupiik.ia.agent.core.configuration.ProviderBudgetConfiguration;
 import io.yupiik.ia.agent.github.execution.RestrictedServicesGateway;
 import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
-import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -47,6 +47,8 @@ class GatewayProcessTest {
         final var process = new ProcessBuilder(
                         Path.of(System.getProperty("java.home"), "bin", "keytool")
                                 .toString(),
+                        "-J-XX:TieredStopAtLevel=1",
+                        "-J-XX:ActiveProcessorCount=2",
                         "-genkeypair",
                         "-alias",
                         "gateway",
@@ -105,29 +107,30 @@ class GatewayProcessTest {
                         Map.of("TLS_PASSWORD", PASSWORD, ProviderServicesGateway.YCA_SERVICES_PROVIDER_TOKEN, TOKEN)),
                 new ProviderBudgetConfiguration(null, null, null))) {
             port = gateway.port();
-            // The check process must not instantiate either managed serving gateway (no tokens supplied).
-            for (final var mode : List.of("provider", "restricted")) {
-                final var config = settings(mode, gateway.port(), 30);
-                assertEquals(0, launch(mode, "--check", config, Map.of("TLS_PASSWORD", PASSWORD), null));
-                assertEquals(1, launch(mode, "--check", config, Map.of("TLS_PASSWORD", "wrong-password"), null));
-                assertEquals(
-                        0,
-                        launch(
-                                mode,
-                                "--check",
-                                config,
-                                Map.of("TLS_PASSWORD", "wrong-environment-password"),
-                                PASSWORD));
-            }
+            // Both settings decoders reach the same password lookup. Cover each password source
+            // once through the packaged launcher, without supplying any serving credentials.
+            final var config = settings("provider", port, 30);
+            assertEquals(0, launch("provider", "--check", config, Map.of("TLS_PASSWORD", PASSWORD), null));
+            assertEquals(
+                    0,
+                    launch(
+                            "restricted",
+                            "--check",
+                            settings("restricted", port, 30),
+                            Map.of("TLS_PASSWORD", "wrong-environment-password"),
+                            PASSWORD));
+            // Both modes use the same TLS probe after loading their settings. Exercise its
+            // bad-password path once, with a live listener so it cannot pass on refusal alone.
+            assertEquals(1, launch("provider", "--check", config, Map.of("TLS_PASSWORD", "wrong-password"), null));
         }
-        for (final var mode : List.of("provider", "restricted")) {
-            final var config = settings(mode, port, 30);
-            assertEquals(1, launch(mode, "--check", config, Map.of("TLS_PASSWORD", PASSWORD), null));
-        }
+        final var config = settings("restricted", port, 30);
+        assertEquals(1, launch("restricted", "--check", config, Map.of("TLS_PASSWORD", PASSWORD), null));
     }
 
     @Test
     void terminationStopsTheManagedListener() throws Exception {
+        // Verify TLS readiness in this JVM; the separate check test covers the --check process.
+        final var tls = GatewayTransport.tls(keyStore.toString(), "localhost", PASSWORD);
         for (final var mode : List.of("provider", "restricted")) {
             final int port;
             try (final var available = new ServerSocket(0)) {
@@ -146,16 +149,15 @@ class GatewayProcessTest {
                 final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
                 boolean listening = false;
                 while (process.isAlive() && System.nanoTime() < deadline) {
-                    try (final var socket = new Socket()) {
-                        socket.connect(new InetSocketAddress("localhost", port), 100);
+                    try {
+                        GatewayTransport.check(tls, "localhost", port);
                         listening = true;
                         break;
                     } catch (final IOException notReady) {
                         Thread.sleep(25);
                     }
                 }
-                assertTrue(listening, "Gateway did not listen: " + Files.readString(log));
-                assertEquals(0, launch(mode, "--check", config, Map.of("TLS_PASSWORD", PASSWORD), null));
+                assertTrue(listening, "Gateway did not accept TLS: " + Files.readString(log));
                 process.destroy();
                 assertTrue(process.waitFor(20, TimeUnit.SECONDS), "SIGTERM did not terminate the gateway");
                 try (final var released = new ServerSocket()) {
@@ -237,6 +239,7 @@ class GatewayProcessTest {
                     Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     // Exercise discovery without jdk.compiler, as in the services JRE image.
                     "--limit-modules=java.se,jdk.httpserver,jdk.crypto.ec",
+                    "-XX:TieredStopAtLevel=1",
                     "-XX:ActiveProcessorCount=2",
                     "-XX:+UseSerialGC",
                     "-Xmx64m",

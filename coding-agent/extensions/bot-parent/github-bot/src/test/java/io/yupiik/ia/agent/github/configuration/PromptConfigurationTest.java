@@ -27,6 +27,7 @@ import io.yupiik.ia.agent.github.support.GithubConfigurationTestModule;
 import io.yupiik.ia.agent.github.support.TaskFixtures;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -105,6 +106,8 @@ class PromptConfigurationTest {
             assertEquals(prompts.sources().keySet(), paragraphs.keySet());
             try (final var json = BotJsonMapper.create(key -> Optional.empty())) {
                 final var defaults = new AttemptPreparation(json, prompts, executorRoot.shared());
+                record Scenario(String kind, SourceMode mode, boolean commenting) {}
+                final var baseline = new HashMap<Scenario, String>();
                 for (final var entry : paragraphs.entrySet()) {
                     final var marker = "REPLACEMENT-" + entry.getKey();
                     final var configured = new AttemptPreparation(
@@ -119,7 +122,9 @@ class PromptConfigurationTest {
                                             () -> configured.prompt(task, "fork", commenting, mode));
                                     continue;
                                 }
-                                final var before = defaults.prompt(task, "fork", commenting, mode);
+                                final var before = baseline.computeIfAbsent(
+                                        new Scenario(kind, mode, commenting),
+                                        ignored -> defaults.prompt(task, "fork", commenting, mode));
                                 final var after = configured.prompt(task, "fork", commenting, mode);
                                 if (!selected(entry.getKey(), kind, mode, commenting)) {
                                     assertEquals(before, after, entry.getKey());

@@ -423,7 +423,9 @@ class PrivateStateTest {
                 privateFile(state.directory().resolve("attach.log"), "log");
                 System.out.println(state.directory());
                 System.out.flush();
-                Thread.sleep(Duration.ofMinutes(2));
+                // The parent keeps stdin open while checking the live lock, then kills this process.
+                // EOF also releases the fixture if the parent dies before sending the kill.
+                System.in.read();
             }
         }
     }

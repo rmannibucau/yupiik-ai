@@ -16,6 +16,7 @@ import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -85,14 +86,18 @@ class WorkerLauncherTest {
     @Test
     void repeatedDirectStartFailuresReleaseCapacityAndHandoffsBeforeRecovery() throws Exception {
         final var recover = new AtomicBoolean();
-        try (final var support = new ArtifactTestSupport(directory);
+        try (final var mapper = FixtureJsonMappers.forRecords(
+                        WorkerProtocol.Launch.class, WorkerProtocol.Request.class, WorkerProtocol.Reply.class);
                 final var workers = WorkerLauncher.create(
                         directory.resolve("control"),
-                        support.mapper(),
+                        mapper,
                         () -> recover.get()
                                 ? List.of(
                                         Path.of(System.getProperty("java.home"), "bin", "java")
                                                 .toString(),
+                                        "-XX:TieredStopAtLevel=1",
+                                        "-XX:ActiveProcessorCount=2",
+                                        "-XX:+UseSerialGC",
                                         "-cp",
                                         System.getProperty(
                                                 "surefire.test.class.path", System.getProperty("java.class.path")),
@@ -100,7 +105,8 @@ class WorkerLauncherTest {
                                         directory.toString())
                                 : List.of(directory.resolve("missing-worker").toString()),
                         TestBestieEmitter.DISCARD)) {
-            final var gate = new ServiceAdmissionGate(directory, support.journal(), support.mapper());
+            final var journal = new BestieJournal(directory.resolve("journal"));
+            final var gate = new ServiceAdmissionGate(directory, journal, mapper);
             workers.start(request -> new WorkerProtocol.Reply(
                     1,
                     true,
@@ -286,6 +292,9 @@ class WorkerLauncherTest {
                         List.of(
                                 Path.of(System.getProperty("java.home"), "bin", "java")
                                         .toString(),
+                                "-XX:TieredStopAtLevel=1",
+                                "-XX:ActiveProcessorCount=2",
+                                "-XX:+UseSerialGC",
                                 "-cp",
                                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                                 WorkerObservationProcess.class.getName(),

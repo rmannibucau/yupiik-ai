@@ -159,22 +159,28 @@ class A2ATasksTest {
 
     @Test
     void expiredTasksAreEvictedWhenANewOneIsCreated() throws Exception {
-        // a hundred milliseconds of retention: what is asserted is the eviction, not how long a real deployment keeps a
-        // task. Dropping and expiring are also logged at FINE, so the level is raised to build those messages here
-        // rather than in a second test which would have to wait all over again.
+        // Dropping and expiring are logged at FINE, so exercise both messages here.
+        final var retention = Duration.ofMillis(100);
         final var logger = Logger.getLogger(A2ATasks.class.getName());
         final var level = logger.getLevel();
         logger.setLevel(Level.FINEST);
         try {
-            final var tasks =
-                    tasks(Configurations.configuration().taskRetention("PT0.1S").build());
+            final var tasks = tasks(Configurations.configuration()
+                    .taskRetention(retention.toString())
+                    .build());
             final var dropped = tasks.create("c-1", null);
             assertTrue(tasks.drop(dropped.id()));
 
             final var stale = tasks.create("c-2", null);
             final var settled = stale.turn().settled();
 
-            Thread.sleep(300); // twice the retention over, so a loaded machine cannot make this flake
+            // The injected clock timestamps status changes; idle age uses System.nanoTime().
+            final var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (!stale.isExpired(retention)) {
+                assertTrue(System.nanoTime() < deadline, "task did not reach its retention age");
+                Thread.sleep(5);
+            }
+            assertSame(stale, tasks.find(stale.id()).orElseThrow(), "expiry alone does not evict the task");
             final var fresh = tasks.create("c-3", null);
 
             assertTrue(tasks.find(stale.id()).isEmpty(), "the stale task should have been evicted");

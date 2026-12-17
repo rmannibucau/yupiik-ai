@@ -17,9 +17,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+@Execution(ExecutionMode.CONCURRENT) // JUL's first use is process-global; keep independent homes and JVMs.
 class BestieLoggingStartupTest {
     @ParameterizedTest
     @ValueSource(strings = {"serve", "worker"})
@@ -27,6 +30,9 @@ class BestieLoggingStartupTest {
         final var output = root.resolve("startup.log");
         final var process = new ProcessBuilder(
                         Path.of(System.getProperty("java.home"), "bin/java").toString(),
+                        "-XX:ActiveProcessorCount=2",
+                        "-XX:TieredStopAtLevel=1",
+                        "-XX:+UseSerialGC",
                         "-Dyca.bestie.home=" + root.resolve("bestie"),
                         "-Dyca.bestie.execution.tempRoot=" + root.resolve("scratch"),
                         "-Duser.home=" + root,
@@ -54,7 +60,10 @@ class BestieLoggingStartupTest {
                     logs.lines().anyMatch(line -> line.contains("WARNING") && line.contains("bestie logging probe")),
                     logs);
         } finally {
-            process.destroyForcibly();
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS));
+            }
         }
     }
 

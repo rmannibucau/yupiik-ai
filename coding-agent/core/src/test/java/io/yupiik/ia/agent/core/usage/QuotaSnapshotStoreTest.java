@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.core.usage;
 
+import static io.yupiik.ia.agent.core.testutil.FutureWait.awaitBlockedOnFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -63,7 +64,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -305,21 +305,26 @@ class QuotaSnapshotStoreTest {
                 final var store = asyncStore(mapper, executor);
                 releaseFirstCall = new CountDownLatch(1);
                 holdFirstCall = true;
-                store.attach("s1", ChatSettings.EMPTY.withProviderId("codex")); // fires fetch #1 (blocked in handler)
-                awaitFetches(1);
-                // a stale non-forced read while #1 is in flight must coalesce, not start a second fetch
-                store.snapshot("s1", false);
-                // a forced refresh while #1 is in flight must also coalesce onto it
-                final var forced = new AtomicReference<QuotaSnapshotStore.QuotaView>();
-                final var forcedThread = new Thread(() -> forced.set(store.refresh("s1")));
-                forcedThread.start();
-                Thread.sleep(200); // give the forced read time to call scheduleAsync (it should coalesce)
-                assertEquals(1, fetches.get(), "refreshes must coalesce onto the single in-flight call");
-                releaseFirstCall.countDown(); // let fetch #1 complete
-                forcedThread.join(TimeUnit.SECONDS.toMillis(10));
-                awaitFetchesAtLeast(1);
-                assertNotNull(forced.get(), "forced /usage must complete after the coalesced fetch lands");
-                assertEquals(1, fetches.get(), "no extra backend call for a forced refresh that coalesced");
+                final var forced = new FutureTask<>(() -> store.refresh("s1"));
+                try {
+                    store.attach("s1", ChatSettings.EMPTY.withProviderId("codex"));
+                    awaitFetches(1); // fetch #1 is still held by releaseFirstCall
+                    store.snapshot("s1", false); // a stale read must also coalesce
+                    final var forcedThread =
+                            Thread.ofVirtual().name("forced-quota-refresh").start(forced);
+                    awaitBlockedOnFuture(forcedThread, "forced /usage");
+                    releaseFirstCall.countDown();
+                    final var view = forced.get(10, TimeUnit.SECONDS);
+                    assertNotNull(view.primaryWindow(), "forced /usage must return the coalesced snapshot");
+                    assertEquals(10.0, view.primaryWindow().usedPercent(), 0.001);
+                    // A redundant fetch would be queued behind the held fetch on the single worker.
+                    executor.shutdown();
+                    assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "quota refreshes must finish");
+                    assertEquals(1, fetches.get(), "refreshes must coalesce onto the single in-flight call");
+                } finally {
+                    releaseFirstCall.countDown();
+                    forced.cancel(true);
+                }
             }
         }
     }

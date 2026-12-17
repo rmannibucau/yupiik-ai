@@ -28,7 +28,7 @@ class TestJavaTest {
     void defaultsAreTestOnlyAndDoNotCopyParentRuntimeOptions() throws Exception {
         assertEquals(
                 expected("java", "-XX:TieredStopAtLevel=1|-XX:ActiveProcessorCount=3|Main|argument with spaces")
-                        + expected("keytool", "-J-XX:TieredStopAtLevel=1|-list"),
+                        + expected("keytool", "-J-XX:TieredStopAtLevel=1|-J-XX:ActiveProcessorCount=2|-list"),
                 probe(null));
     }
 

@@ -8,9 +8,10 @@ package io.yupiik.ia.agent.bestie.service;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundOwnership;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -22,6 +23,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -30,22 +32,25 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class ServiceControlIntegrationTest {
-    private ArtifactTestSupport jsonSupport;
+    private static JsonMapper mapper;
 
-    @BeforeEach
-    void openMapper() {
-        jsonSupport = new ArtifactTestSupport(root.resolve("mapper"));
+    @BeforeAll
+    static void openMapper() {
+        // Control and foreground records here use built-in scalar/map codecs only.
+        mapper = TestJsonMappers.forModels(key -> Optional.empty(), Object.class);
     }
 
-    @AfterEach
-    void closeMapper() {
-        jsonSupport.close();
+    @AfterAll
+    static void closeMapper() {
+        if (mapper != null) {
+            mapper.close();
+        }
     }
 
     @TempDir
@@ -108,11 +113,11 @@ class ServiceControlIntegrationTest {
     @Test
     void remoteCallbackReturnDoesNotClearLivingResourceAndReconciliationNeedsPositiveEvidence() throws Exception {
         final var home = root.resolve("remote-pending");
+        final var gate = gate(home);
         try (final var foreground = new Child(home, "resource:pending");
-                final var controller = new Child(home, "empty")) {
-            final var gate = gate(home);
+                final var controller = emptyController(gate)) {
+            controller.start("controller");
             final var client = new ServiceControlClient(gate);
-            assertTrue(controller.process.isAlive());
             assertThrows(IOException.class, () -> client.stopAdmissionsAndDrain(home));
             assertTrue(resourceLocked(home));
             assertTrue(gate.state().fenced());
@@ -154,8 +159,10 @@ class ServiceControlIntegrationTest {
     @Test
     void forgedRemoteOwnerKeyCannotCancelActualResource() throws Exception {
         final var home = root.resolve("remote-forged");
+        final var gate = gate(home);
         try (final var foreground = new Child(home, "resource:verified");
-                final var controller = new Child(home, "empty")) {
+                final var controller = emptyController(gate)) {
+            controller.start("controller");
             final Path credential;
             try (final var names = Files.list(home.resolve("state/service"))) {
                 credential = names.filter(path -> path.getFileName().toString().endsWith(".k"))
@@ -164,10 +171,8 @@ class ServiceControlIntegrationTest {
             }
             final var original = Files.readAllBytes(credential);
             Files.write(credential, new byte[32]);
-            final var gate = gate(home);
             final var client = new ServiceControlClient(gate);
             assertTrue(foreground.process.isAlive());
-            assertTrue(controller.process.isAlive());
             assertThrows(IOException.class, () -> client.stopAdmissionsAndDrain(home));
             assertTrue(resourceLocked(home));
             assertFalse(gate.foregroundClosed());
@@ -189,9 +194,10 @@ class ServiceControlIntegrationTest {
     @Test
     void staleGenerationRevisionAndReplayCannotRetireRemoteOwner() throws Exception {
         final var home = root.resolve("remote-stale");
+        final var gate = gate(home);
         try (final var foreground = new Child(home, "resource:verified");
-                final var controller = new Child(home, "empty")) {
-            final var gate = gate(home);
+                final var controller = emptyController(gate)) {
+            controller.start("controller");
             final ServiceAdmissionGate.State fence;
             try (final var exclusion = gate.exclusive()) {
                 exclusion.verify();
@@ -222,7 +228,6 @@ class ServiceControlIntegrationTest {
                 assertFalse(gate.foregroundClosed());
             }
             assertTrue(foreground.process.isAlive());
-            assertTrue(controller.process.isAlive());
             try (final var lease = new ServiceControlClient(gate).stopAdmissionsAndDrain(home)) {
                 assertTrue(lease.currentEvidence().ownershipResolved());
             }
@@ -234,7 +239,7 @@ class ServiceControlIntegrationTest {
         final var home = root.resolve("late-registration");
         final var gate = gate(home);
         try (final var owner = new BestieForegroundOwnership(
-                        home, new BestieJournal(home.resolve("state/journal")), jsonSupport.mapper())
+                        home, new BestieJournal(home.resolve("state/journal")), mapper)
                 .attach("late")) {
             try (final var exclusion = gate.exclusive()) {
                 exclusion.verify();
@@ -374,7 +379,7 @@ class ServiceControlIntegrationTest {
     @Test
     void actualControllerKnownEmptyDrainSurvivesDirectExitAndRemovalPreservesData() throws Exception {
         final var home = root.resolve("home");
-        try (final var process = new Child(home, "empty")) {
+        try (final var process = new Child(home, "empty-tick")) {
             final var gate = gate(home);
             final var client = new ServiceControlClient(gate);
             assertTrue(client.observe().ready());
@@ -413,54 +418,47 @@ class ServiceControlIntegrationTest {
     }
 
     @Test
-    void positiveSyntheticGenerationClosureIsSupportedButUnconfirmedAndWorkerDebtAreNot() throws Exception {
-        for (final var mode : List.of("verified", "unconfirmed", "worker-debt")) {
-            final var home = root.resolve(mode);
-            try (final var process = new Child(home, mode)) {
-                final var gate = gate(home);
-                final var client = new ServiceControlClient(gate);
-                if (mode.equals("verified")) {
-                    try (final var lease = client.stopAdmissionsAndDrain(home)) {
-                        assertTrue(lease.currentEvidence().foregroundResourcesDrained());
-                    }
-                } else {
-                    final var failure = assertThrows(IOException.class, () -> client.stopAdmissionsAndDrain(home));
-                    assertTrue(failure.getMessage().contains("Unconfirmed"));
-                    assertFalse(gate.state().closed());
-                }
-                assertTrue(gate.state().fenced());
-                assertThrows(RuntimeException.class, () -> gate.admitted(() -> null));
-                process.stop();
-                assertTrue(gate(home).state().fenced(), "Uncertainty/fence survives independent reader and restart");
-                try (final var restarted = new Child(home, "empty")) {
-                    assertFalse(client.observe().ready(), "Serving restart never resumes admission");
-                    if (mode.equals("verified")) {
-                        try (final var lease = client.stopAdmissionsAndDrain(home)) {
-                            assertTrue(lease.currentEvidence().ownershipResolved());
-                        }
-                    } else {
-                        assertThrows(IOException.class, () -> client.stopAdmissionsAndDrain(home));
-                    }
-                    restarted.stop();
-                }
-            }
+    void realControllerRestartDoesNotClearUnconfirmedForegroundClosure() throws Exception {
+        // ServiceControlClosedFenceTest covers the persisted state/debt matrix directly.
+        final var home = root.resolve("unconfirmed");
+        final var gate = gate(home);
+        final var client = new ServiceControlClient(gate);
+        try (final var controller = new Child(home, "unconfirmed")) {
+            assertTrue(controller.process.isAlive());
+            final var failure = assertThrows(IOException.class, () -> client.stopAdmissionsAndDrain(home));
+            assertTrue(failure.getMessage().contains("Unconfirmed"));
+            assertTrue(gate.state().fenced());
+            assertFalse(gate.state().closed());
+        }
+        final var reader = gate(home);
+        final var before = reader.state();
+        assertTrue(before.fenced(), "An independent reader still sees the fence after process exit");
+        try (final var restarted = new Child(home, "empty-tick")) {
+            assertTrue(restarted.process.isAlive());
+            assertNotEquals(before.generation(), reader.state().generation());
+            final var restartedClient = new ServiceControlClient(reader);
+            assertFalse(restartedClient.observe().ready(), "Serving restart never resumes admission");
+            final var failure = assertThrows(IOException.class, () -> restartedClient.stopAdmissionsAndDrain(home));
+            assertTrue(failure.getMessage().contains("Unconfirmed"));
+            assertTrue(reader.state().fenced());
+            assertFalse(reader.state().closed());
+            assertThrows(RuntimeException.class, () -> reader.admitted(() -> null));
         }
     }
 
     @Test
     void separateIdleForegroundOwnerIsNotDrainedAndNewTurnsAttachmentsAndHandoffsAreFenced() throws Exception {
         final var home = root.resolve("idle");
+        final var gate = gate(home);
         try (final var foreground = new Child(home, "foreground");
-                final var controller = new Child(home, "empty")) {
-            assertTrue(controller.process.isAlive());
-            final var gate = gate(home);
+                final var controller = emptyController(gate)) {
+            controller.start("controller");
             final var client = new ServiceControlClient(gate);
             assertThrows(IOException.class, () -> client.stopAdmissionsAndDrain(home));
             assertFalse(gate.foregroundClosed());
             assertThrows(
                     RuntimeException.class,
-                    () -> new BestieForegroundOwnership(
-                                    home, new BestieJournal(home.resolve("state/journal")), jsonSupport.mapper())
+                    () -> new BestieForegroundOwnership(home, new BestieJournal(home.resolve("state/journal")), mapper)
                             .attach("new-session"));
             assertThrows(RuntimeException.class, () -> gate.workerHandoff("forbidden", 2));
             foreground.stop(); // existing owner verifies and releases, not inferred from its direct exit
@@ -475,9 +473,9 @@ class ServiceControlIntegrationTest {
     @Test
     void currentLeaseRejectsRevisionRevocationAndGateInodeReplacement() throws Exception {
         final var home = root.resolve("revoked");
-        try (final var controller = new Child(home, "empty")) {
-            assertTrue(controller.process.isAlive());
-            final var gate = gate(home);
+        final var gate = gate(home);
+        try (final var controller = emptyController(gate)) {
+            controller.start("controller");
             final var client = new ServiceControlClient(gate);
             try (final var lease = client.stopAdmissionsAndDrain(home)) {
                 final var state = gate.state();
@@ -748,7 +746,11 @@ class ServiceControlIntegrationTest {
     }
 
     private ServiceAdmissionGate gate(final Path home) {
-        return new ServiceAdmissionGate(home, new BestieJournal(home.resolve("state/journal")), jsonSupport.mapper());
+        return new ServiceAdmissionGate(home, new BestieJournal(home.resolve("state/journal")), mapper);
+    }
+
+    private ServiceControlServer emptyController(final ServiceAdmissionGate gate) {
+        return new ServiceControlServer(gate, () -> {}, () -> true);
     }
 
     private static final class Child implements AutoCloseable {
@@ -759,6 +761,8 @@ class ServiceControlIntegrationTest {
             process = new ProcessBuilder(
                             Path.of(System.getProperty("java.home"), "bin/java").toString(),
                             "-XX:TieredStopAtLevel=1",
+                            "-XX:ActiveProcessorCount=2",
+                            "-XX:+UseSerialGC",
                             "-cp",
                             System.getProperty("java.class.path"),
                             mode.startsWith("resource:")

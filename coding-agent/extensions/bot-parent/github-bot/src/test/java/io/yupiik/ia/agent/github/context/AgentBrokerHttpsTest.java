@@ -20,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
+import io.yupiik.fusion.framework.api.configuration.Configuration;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.github.configuration.WorkerOptions;
 import io.yupiik.ia.agent.github.context.agent.AgentBrokerSource;
 import io.yupiik.ia.agent.github.store.MutableTask;
@@ -27,7 +29,12 @@ import io.yupiik.ia.agent.github.support.OwnedTestProcess;
 import io.yupiik.ia.agent.github.support.TaskFixtures;
 import io.yupiik.ia.agent.github.support.TestJava;
 import io.yupiik.ia.agent.gitproxy.TrustedGitStore;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -36,10 +43,12 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -105,13 +114,17 @@ class AgentBrokerHttpsTest {
     private int diagnosticHelper;
     private long diagnosticMethodStart;
 
-    // Aggregate integration budget: 13 sequential helpers * 30 seconds + 60 seconds for fixture/cleanup.
+    // Aggregate integration budget for the sequential helpers plus fixture/cleanup.
     // Not a production latency claim; each helper retains --timeout 20 and its 30-second parent wait.
     @Test
     @Timeout(value = 8, unit = TimeUnit.MINUTES)
     void independentHelperPreservesAgentWorkAcrossVerifiedHttpsSourceOperations() throws Exception {
         diagnosticMethodStart = System.nanoTime();
         System.out.println("HTTPS_METHOD_BEGIN wall=" + Instant.now() + " nano=" + diagnosticMethodStart);
+        final var profile = "1".equals(System.getenv("PROFILE_BROKER_HTTPS"));
+        final var timings = temporary.resolve("git-timing.log");
+        final var clientGit = profile ? timedGit("client", Path.of(GIT), timings) : null;
+        final var brokerGit = profile ? timedGit("broker", repository.executable(), timings) : repository.executable();
         final var store = material.store();
         final var certificate = material.certificate();
         final var keys = KeyStore.getInstance("PKCS12");
@@ -133,7 +146,7 @@ class AgentBrokerHttpsTest {
             final var head = repository.head();
             final var tag =
                     git(repository.directory(), "rev-parse", "refs/tags/v1").strip();
-            final var service = boundFix(fixture, head);
+            final var service = boundFix(fixture, head, brokerGit);
             try (final var server = new ContextHttpServer(fixture.configuration(""), service, fixture.json)) {
                 proxy.setExecutor(executor);
                 proxy.createContext("/", exchange -> {
@@ -159,11 +172,19 @@ class AgentBrokerHttpsTest {
                                 HttpRequest.BodyPublishers.ofByteArray(
                                         exchange.getRequestBody().readAllBytes()));
                         final HttpResponse<byte[]> response;
+                        final var started = System.nanoTime();
                         try {
                             response = forward.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
                         } catch (final InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             throw new IOException(interrupted);
+                        }
+                        if (profile) {
+                            final var kind = exchange.getRequestURI().getPath().equals(server.route() + "/rpc")
+                                    ? "rpc"
+                                    : "git-http";
+                            System.out.println("HTTPS_PROFILE kind=" + kind + " end=" + Instant.now() + " elapsedNanos="
+                                    + (System.nanoTime() - started));
                         }
                         response.headers().map().forEach((name, values) -> {
                             if (!List.of("content-length", "connection", "transfer-encoding")
@@ -185,7 +206,7 @@ class AgentBrokerHttpsTest {
                         server.credentials().get(ContextHttpServer.GIT_TOKEN_ENV),
                         "GH_TOKEN",
                         "must-not-leak-upstream-token");
-                final var flags = List.of(
+                final var flags = new ArrayList<>(List.of(
                         "--endpoint",
                         endpoint,
                         "--repository",
@@ -197,10 +218,12 @@ class AgentBrokerHttpsTest {
                         "--max-bytes",
                         "8388608",
                         "--timeout",
-                        "20",
-                        "--ca-file",
-                        certificate.toString());
-                final var withoutNativeCa = flags.subList(0, flags.size() - 2);
+                        "20"));
+                if (clientGit != null) {
+                    flags.addAll(List.of("--git", clientGit.toString()));
+                }
+                final var withoutNativeCa = List.copyOf(flags);
+                flags.addAll(List.of("--ca-file", certificate.toString()));
                 final var untrusted = run(
                         Files.createDirectory(temporary.resolve("untrusted")),
                         helper(store, withoutNativeCa, "init", "src"),
@@ -227,16 +250,17 @@ class AgentBrokerHttpsTest {
                 assertTrue(requests.stream().anyMatch(path -> path.contains("/git/")));
 
                 final var repo = workspace.resolve("repository");
-                assertEquals(head, git(repo, "rev-parse", "HEAD").strip());
-                assertEquals("1", git(repo, "rev-list", "--count", "HEAD").strip());
                 assertEquals(
-                        "true",
-                        git(repo, "rev-parse", "--is-shallow-repository").strip());
+                        List.of(head, "true"),
+                        git(repo, "rev-parse", "HEAD", "--is-shallow-repository")
+                                .lines()
+                                .toList());
+                assertEquals("1", git(repo, "rev-list", "--count", "HEAD").strip());
                 assertEquals("source\n", Files.readString(repo.resolve("src/code.txt")));
                 assertFalse(Files.exists(repo.resolve("docs/guide.txt")));
                 assertFalse(Files.exists(repo.resolve(".git/objects/info/alternates")));
                 assertEquals("", git(repo, "tag", "--list"));
-                // Committed and uncommitted agent work must survive every network operation.
+                // The shared history journey: committed and dirty work survive each operation.
                 Files.writeString(repo.resolve("src/code.txt"), "committed agent work\n");
                 git(repo, "add", "src/code.txt");
                 git(
@@ -251,20 +275,16 @@ class AgentBrokerHttpsTest {
                 final var localHead = git(repo, "rev-parse", "HEAD").strip();
                 Files.writeString(repo.resolve("src/code.txt"), "uncommitted agent work\n");
                 Files.writeString(repo.resolve("untracked.txt"), "untracked agent work\n");
-                for (final var operation : List.of(List.of("deepen", "1"), List.of("tags"), List.of("base"))) {
-                    final var result =
-                            run(workspace, helper(store, flags, operation.toArray(String[]::new)), environment, "");
-                    assertEquals(0, result.exit(), () -> operation.getFirst() + ": " + result.output());
-                    assertEquals(localHead, git(repo, "rev-parse", "HEAD").strip());
-                    assertEquals("uncommitted agent work\n", Files.readString(repo.resolve("src/code.txt")));
-                    assertEquals("untracked agent work\n", Files.readString(repo.resolve("untracked.txt")));
-                }
+                final var history = run(workspace, helper(History.class, store, flags, localHead), environment, "");
+                assertEquals(0, history.exit(), history.output());
+                assertTrue(history.output().contains("history complete"), history.output());
                 assertEquals("3", git(repo, "rev-list", "--count", "HEAD").strip());
-                assertEquals(tag, git(repo, "rev-parse", "refs/tags/v1").strip());
-                assertEquals(repository.old(), git(repo, "rev-parse", "v1^{}").strip());
-                assertTrue(git(repo, "describe", "HEAD").strip().startsWith("v1-2-g"));
                 assertEquals(
-                        head, git(repo, "rev-parse", "refs/remotes/broker/BASE").strip());
+                        List.of(tag, repository.old(), head),
+                        git(repo, "rev-parse", "refs/tags/v1", "v1^{}", "refs/remotes/broker/BASE")
+                                .lines()
+                                .toList());
+                assertTrue(git(repo, "describe", "HEAD").strip().startsWith("v1-2-g"));
                 final var deniedExpansion = run(workspace, helper(store, flags, "expand", "docs"), environment, "");
                 assertNotEquals(0, deniedExpansion.exit());
                 assertFalse(Files.exists(repo.resolve("docs/guide.txt")));
@@ -298,6 +318,9 @@ class AgentBrokerHttpsTest {
                         body(service.call(Map.of("operation", "resolve_upstream", "branch", "release/2.x")));
                 final var snapshotId = snapshot.get("snapshotId").toString();
                 git(repo, "checkout", "--detach", repository.old());
+                final var headFile = repo.resolve(".git/HEAD");
+                final var detachedHead = Files.readString(headFile);
+                assertEquals(repository.old(), detachedHead.strip());
                 Files.writeString(repo.resolve("local.txt"), "staged work\n");
                 git(repo, "add", "local.txt");
                 Files.writeString(repo.resolve("local.txt"), "unstaged work\n");
@@ -308,9 +331,11 @@ class AgentBrokerHttpsTest {
                 assertEquals(0, fetched.exit(), fetched.output());
                 final var localRef = "refs/remotes/broker/upstream/" + snapshotId;
                 assertTrue(fetched.output().contains(localRef));
-                assertEquals(repository.old(), git(repo, "rev-parse", localRef).strip());
-                assertEquals(repository.old(), git(repo, "rev-parse", "HEAD").strip());
+                assertEquals(
+                        List.of(repository.old(), repository.old()),
+                        git(repo, "rev-parse", localRef, "HEAD").lines().toList());
                 assertArrayEquals(index, Files.readAllBytes(repo.resolve(".git/index")));
+                assertEquals(detachedHead, Files.readString(headFile));
                 assertEquals("unstaged work\n", Files.readString(repo.resolve("local.txt")));
                 final var credentialCommand = helper(store, flags, "credential", "get");
                 assertOriginAuthenticates(repo, origin, certificate, credentialCommand, environment);
@@ -321,6 +346,10 @@ class AgentBrokerHttpsTest {
                         workspace, helper(store, withoutNativeCa, "fetch-upstream", snapshotId, "2"), environment, "");
                 assertNotEquals(0, failed.exit());
                 assertTrue(FETCH_FAILURE.matcher(failed.output()).matches(), failed.output());
+                assertArrayEquals(index, Files.readAllBytes(repo.resolve(".git/index")));
+                assertEquals(detachedHead, Files.readString(headFile));
+                assertEquals("unstaged work\n", Files.readString(repo.resolve("local.txt")));
+                assertEquals(repository.old(), git(repo, "rev-parse", localRef).strip());
                 assertOriginAuthenticates(repo, origin, certificate, credentialCommand, environment);
 
                 final var state = new Properties();
@@ -331,19 +360,14 @@ class AgentBrokerHttpsTest {
                 assertEquals(URI.create(origin).getRawPath().substring(1), gitPath);
                 final var credential =
                         "protocol=https\nhost=localhost:" + proxy.getAddress().getPort() + "\npath=" + gitPath + "\n\n";
-                final var accepted = run(repo, credentialCommand, environment, credential);
-                assertEquals(0, accepted.exit());
-                assertEquals(
-                        "username=context\npassword=" + environment.get(ContextHttpServer.GIT_TOKEN_ENV) + "\n\n",
-                        accepted.output());
-                for (final var invalid : List.of(
-                        credential.replace("protocol=https", "protocol=http"),
-                        credential.replace("host=localhost:", "host=attacker.invalid:"),
-                        credential.replace(gitPath, gitPath + "/other"))) {
-                    final var denied = run(repo, credentialCommand, environment, invalid);
-                    assertNotEquals(0, denied.exit());
-                    assertTrue(VALIDATION_FAILURE.matcher(denied.output()).matches(), denied.output());
-                }
+                final var scopeCommand = helper(CredentialScope.class, store, flags, "credential", "get", gitPath);
+                final var scope = run(repo, scopeCommand, environment, credential);
+                assertEquals(0, scope.exit(), scope.output());
+                assertEquals("", scope.output());
+                final var denied = run(
+                        repo, credentialCommand, environment, credential.replace("protocol=https", "protocol=http"));
+                assertNotEquals(0, denied.exit());
+                assertTrue(VALIDATION_FAILURE.matcher(denied.output()).matches(), denied.output());
                 for (final var file :
                         List.of(repo.resolve(".git/config"), repo.resolve(".git/yca-broker.properties"))) {
                     final var contents = Files.readString(file);
@@ -353,12 +377,16 @@ class AgentBrokerHttpsTest {
                             environment.get("GH_TOKEN"))) {
                         assertFalse(contents.contains(secret), file.toString());
                         assertFalse(initialized.output().contains(secret));
+                        assertFalse(history.output().contains(secret));
                         assertFalse(expanded.output().contains(secret));
                     }
                 }
             } finally {
                 // Stop accepting exchanges before closing the forwarding client and handler executor.
                 proxy.stop(0);
+                if (profile && Files.exists(timings)) {
+                    System.out.print(Files.readString(timings));
+                }
             }
         } finally {
             proxy.stop(0);
@@ -367,7 +395,95 @@ class AgentBrokerHttpsTest {
         }
     }
 
-    private ContextService boundFix(final ContextTestSupport fixture, final String head) {
+    // Keep an isolated working directory and real CLI parsing/container teardown per command.
+    // A CLI failure exits this process, so later operations cannot mask an earlier failure.
+    public static final class History {
+        public static void main(final String... args) throws Exception {
+            final var repo = Path.of("repository");
+            final var localHead = args[args.length - 1];
+            final var flags = List.of(args).subList(0, args.length - 1);
+            for (final var operation : List.of(List.of("deepen", "1"), List.of("tags"), List.of("base"))) {
+                final var command = new ArrayList<>(flags);
+                command.addAll(operation);
+                System.out.println("history: " + operation.getFirst());
+                AgentBrokerSource.main(command.toArray(String[]::new));
+                assertEquals(localHead, git(repo, "rev-parse", "HEAD").strip());
+                assertEquals("uncommitted agent work\n", Files.readString(repo.resolve("src/code.txt")));
+                assertEquals("untracked agent work\n", Files.readString(repo.resolve("untracked.txt")));
+            }
+            System.out.println("history complete");
+        }
+    }
+
+    public static final class CredentialScope {
+        public static void main(final String... args) throws Exception {
+            final var gitPath = args[args.length - 1];
+            final var credential = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
+            final var type = Class.forName(AgentBrokerSource.class.getName() + "$Options");
+            final var parse = type.getDeclaredMethod("parse", String[].class);
+            parse.setAccessible(true);
+            final var operation = List.of(args).subList(0, args.length - 1).toArray(String[]::new);
+            final var options = parse.invoke(null, (Object) operation);
+            final var handler = AgentBrokerSource.class.getDeclaredMethod(
+                    "credential", InputStream.class, type, Configuration.class, Stdout.class);
+            handler.setAccessible(true);
+            final var configuration = Configuration.of(System.getenv());
+            final var response = new ByteArrayOutputStream();
+            try (final var output = new PrintStream(response, true, StandardCharsets.UTF_8)) {
+                final var stdout = new Stdout(output);
+                handler.invoke(
+                        null,
+                        new ByteArrayInputStream(credential.getBytes(StandardCharsets.UTF_8)),
+                        options,
+                        configuration,
+                        stdout);
+                final var expected =
+                        "username=context\npassword=" + System.getenv(ContextHttpServer.GIT_TOKEN_ENV) + "\n\n";
+                assertTrue(
+                        expected.equals(response.toString(StandardCharsets.UTF_8)), "Unexpected credential response");
+                response.reset();
+                for (final var invalid : List.of(
+                        credential.replace("protocol=https", "protocol=http"),
+                        credential.replace("host=localhost:", "host=attacker.invalid:"),
+                        credential.replace(gitPath, gitPath + "/other"))) {
+                    final var rejected = assertThrows(
+                            InvocationTargetException.class,
+                            () -> handler.invoke(
+                                    null,
+                                    new ByteArrayInputStream(invalid.getBytes(StandardCharsets.UTF_8)),
+                                    options,
+                                    configuration,
+                                    stdout));
+                    assertEquals(
+                            "Credential scope denied.",
+                            assertInstanceOf(IOException.class, rejected.getCause())
+                                    .getMessage());
+                    assertTrue(response.size() == 0, "Rejected request wrote credential output");
+                }
+            }
+        }
+    }
+
+    private Path timedGit(final String side, final Path delegate, final Path timings) throws IOException {
+        final var script = temporary.resolve("timed-git-" + side);
+        // Emit timings only. Git arguments and environment can contain credentials.
+        Files.writeString(script, """
+                #!/bin/bash
+                started=$EPOCHREALTIME
+                %s "$@"
+                status=$?
+                printf 'HTTPS_GIT side=%%s start=%%s end=%%s exit=%%s\\n' %s "$started" "$EPOCHREALTIME" "$status" >> %s
+                exit "$status"
+                """.formatted(shellQuote(delegate), side, shellQuote(timings)));
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwx------"));
+        return script;
+    }
+
+    private static String shellQuote(final Path path) {
+        return "'" + path.toString().replace("'", "'\"'\"'") + "'";
+    }
+
+    private ContextService boundFix(final ContextTestSupport fixture, final String head, final Path git) {
         final var identity = Map.of("id", 101, "node_id", "R", "full_name", "acme/primary", "default_branch", "main");
         final var target = Map.of(
                 "version",
@@ -451,7 +567,7 @@ class AgentBrokerHttpsTest {
                 new WorkerOptions.Source(WorkerOptions.SourceMode.git, "", 8, 8 * 1024 * 1024, 20),
                 new TrustedGitStore(
                         fixture.root.resolve("private-fix"),
-                        repository.executable().toString(),
+                        git.toString(),
                         Duration.ofSeconds(30),
                         8 * 1024 * 1024,
                         configuration.maxHttpBufferBytes(),
@@ -530,13 +646,18 @@ class AgentBrokerHttpsTest {
     }
 
     private static List<String> helper(final Path store, final List<String> flags, final String... operation) {
-        final var command = TestJava.javaCommand(
+        return helper(AgentBrokerSource.class, store, flags, operation);
+    }
+
+    private static List<String> helper(
+            final Class<?> entryPoint, final Path store, final List<String> flags, final String... operation) {
+        final var command = TestJava.cappedJavaCommand(
                 "-Djavax.net.ssl.trustStore=" + store,
                 "-Djavax.net.ssl.trustStorePassword=" + STORE_PASSWORD,
                 "-Djavax.net.ssl.trustStoreType=PKCS12",
                 "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                AgentBrokerSource.class.getName());
+                entryPoint.getName());
         command.addAll(flags);
         command.addAll(List.of(operation));
         return command;
@@ -566,25 +687,35 @@ class AgentBrokerHttpsTest {
                         "GIT_TERMINAL_PROMPT",
                         "0"));
         builder.environment().putAll(environment);
-        final var helper = command.contains(AgentBrokerSource.class.getName());
+        final var helper =
+                command.contains(AgentBrokerSource.class.getName()) || command.contains(History.class.getName());
         final var label = helper
                 ? List.of(
                                 "untrusted-init",
                                 "trusted-init",
-                                "deepen",
-                                "tags",
-                                "base",
+                                "history",
                                 "policy-denied-expand",
                                 "collision-denied-expand",
                                 "accepted-expand",
                                 "fetch-upstream",
                                 "failed-fetch-upstream",
-                                "accepted-credential",
-                                "denied-protocol",
-                                "denied-host",
-                                "denied-path")
+                                "denied-protocol")
                         .get(diagnosticHelper++)
                 : "local-fixture";
+        final var recordingDirectory = System.getenv("BROKER_HELPER_RECORDINGS");
+        if (helper
+                && recordingDirectory != null
+                && List.of("history", "fetch-upstream", "failed-fetch-upstream").contains(label)) {
+            final var recording = Path.of(recordingDirectory);
+            final var instrumented = new ArrayList<>(command);
+            instrumented.addAll(
+                    1,
+                    List.of(
+                            "-Xlog:jfr*=off",
+                            "-XX:StartFlightRecording=settings=" + recording.resolve("phases.jfc") + ",filename="
+                                    + recording.resolve(label + ".jfr") + ",dumponexit=true"));
+            builder.command(instrumented);
+        }
         final var started = System.nanoTime();
         final var process = builder.start();
         if (helper) {

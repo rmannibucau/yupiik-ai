@@ -23,6 +23,8 @@ class WebApplicationTest {
         final var errors = home.resolve("stderr.log");
         final var process = new ProcessBuilder(
                         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "-XX:TieredStopAtLevel=1",
+                        "-XX:+UseSerialGC",
                         "-Dyca.home=" + home,
                         "-Dyca.storageHome=" + home.resolve("state"),
                         "-Dyca.configuration.json=" + home.resolve("configuration.json"),

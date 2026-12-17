@@ -108,7 +108,7 @@ class ProjectWorkflowTest {
                 assertNotEquals(sessions.get("A"), sessions.get("B"));
                 for (final var turn : turns) {
                     client.prompt(turn.id(), sessions.get(turn.project()));
-                    assertEquals(turn.steps().size() + 1, calls.get(turn.id()).get(), turn.id());
+                    assertEquals(turn.rounds().size() + 1, calls.get(turn.id()).get(), turn.id());
                     assertEquals(
                             "WRITTEN_" + turn.id(), Files.readString(turn.root().resolve("output.txt")));
                     final var memory = Files.readString(turn.root().resolve(".yca/memory/MEMORY.md"));
@@ -171,45 +171,52 @@ class ProjectWorkflowTest {
         assertFalse(body.contains("skill-DECOY"), body);
         assertFalse(body.contains("SEED_" + turn.other()), body);
         assertFalse(body.contains("DURABLE_" + turn.other()), body);
-        final var steps = turn.steps();
+        final var rounds = turn.rounds();
         final var index = calls.get(turn.id()).getAndIncrement();
-        assertTrue(index <= steps.size(), "Unexpected extra provider request for " + turn.id());
+        assertTrue(index <= rounds.size(), "Unexpected extra provider request for " + turn.id());
         if (index > 0) {
-            final var previous = steps.get(index - 1);
-            final var last = messages.getLast();
-            assertEquals("tool", last.get("role"), body);
-            assertEquals(turn.id() + "-" + (index - 1), last.get("tool_call_id"), body);
-            final var content = mapper.toString(last.get("content"));
-            assertTrue(content.contains(previous.expected()), previous.name() + ": " + content);
-            assertFalse(content.contains("SKILL_BODY_" + turn.other()), content);
+            final var previous = rounds.get(index - 1);
+            final var results = messages.subList(messages.size() - previous.size(), messages.size());
+            for (int step = 0; step < previous.size(); step++) {
+                final var result = results.get(step);
+                assertEquals("tool", result.get("role"), body);
+                assertEquals(turn.callId(index - 1, step), result.get("tool_call_id"), body);
+                final var expected = previous.get(step);
+                final var content = mapper.toString(result.get("content"));
+                assertTrue(content.contains(expected.expected()), expected.name() + ": " + content);
+                assertFalse(content.contains("SKILL_BODY_" + turn.other()), content);
+            }
         } else if ("A2".equals(turn.id())) {
             assertTrue(body.contains("DURABLE_A1"), "A must retain its own first-turn history");
             assertFalse(body.contains("PROJECT_WORKFLOW:B1"), body);
         }
         final String delta;
         final String finish;
-        if (index == steps.size()) {
+        if (index == rounds.size()) {
             delta = mapper.toString(Map.of("content", "COMPLETE_" + turn.id()));
             finish = "stop";
         } else {
-            final var step = steps.get(index);
             final var declarations = (List<Map<String, Object>>) request.get("tools");
-            assertTrue(
-                    declarations.stream()
-                            .map(d -> (Map<?, ?>) d.get("function"))
-                            .anyMatch(f -> step.name().equals(f.get("name"))),
-                    "Missing tool " + step.name());
-            delta = mapper.toString(Map.of(
-                    "tool_calls",
-                    List.of(Map.of(
-                            "index",
-                            0,
-                            "id",
-                            turn.id() + "-" + index,
-                            "type",
-                            "function",
-                            "function",
-                            Map.of("name", step.name(), "arguments", mapper.toString(step.args()))))));
+            final var round = rounds.get(index);
+            final var toolCalls = new ArrayList<Map<String, Object>>(round.size());
+            for (int i = 0; i < round.size(); i++) {
+                final var step = round.get(i);
+                assertTrue(
+                        declarations.stream()
+                                .map(d -> (Map<?, ?>) d.get("function"))
+                                .anyMatch(f -> step.name().equals(f.get("name"))),
+                        "Missing tool " + step.name());
+                toolCalls.add(Map.of(
+                        "index",
+                        i,
+                        "id",
+                        turn.callId(index, i),
+                        "type",
+                        "function",
+                        "function",
+                        Map.of("name", step.name(), "arguments", mapper.toString(step.args()))));
+            }
+            delta = mapper.toString(Map.of("tool_calls", toolCalls));
             finish = "tool_calls";
         }
         return "data: {\"id\":\"project\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":"
@@ -318,22 +325,33 @@ class ProjectWorkflowTest {
     private record Step(String name, Map<String, Object> args, String expected) {}
 
     private record Turn(String id, String project, Path root, String other) {
-        private List<Step> steps() {
+        private String callId(final int round, final int step) {
+            return id + "-" + round + "-" + step;
+        }
+
+        private List<List<Step>> rounds() {
+            // Read back only after the approved write. Batch the independent probes so each
+            // still runs against the real project without needing its own model round trip.
+            final var write = new Step("write_file", Map.of("path", "output.txt", "content", "WRITTEN_" + id), "Wrote");
             return List.of(
-                    new Step("write_file", Map.of("path", "output.txt", "content", "WRITTEN_" + id), "Wrote"),
-                    new Step("read", Map.of("path", "output.txt"), "WRITTEN_" + id),
-                    new Step("read", Map.of("path", "seed.txt"), "SEED_" + project),
-                    new Step("bash", Map.of("command", "pwd", "workdir", ".", "timeout_seconds", 5), root.toString()),
-                    new Step(
-                            "bash",
-                            Map.of("command", "pwd", "workdir", "nested", "timeout_seconds", 5),
-                            root.resolve("nested").toString()),
-                    new Step("skill", Map.of("name", "skill-" + project), "SKILL_BODY_" + project),
-                    new Step("skill", Map.of("name", "skill-" + other), "Skill not found: skill-" + other),
-                    new Step(
-                            "memory_write",
-                            Map.of("fact", "DURABLE_" + id, "scope", "project"),
-                            "Remembered (project)"));
+                    List.of(write),
+                    List.of(
+                            new Step("read", Map.of("path", "output.txt"), "WRITTEN_" + id),
+                            new Step("read", Map.of("path", "seed.txt"), "SEED_" + project),
+                            new Step(
+                                    "bash",
+                                    Map.of("command", "pwd", "workdir", ".", "timeout_seconds", 5),
+                                    root.toString()),
+                            new Step(
+                                    "bash",
+                                    Map.of("command", "pwd", "workdir", "nested", "timeout_seconds", 5),
+                                    root.resolve("nested").toString()),
+                            new Step("skill", Map.of("name", "skill-" + project), "SKILL_BODY_" + project),
+                            new Step("skill", Map.of("name", "skill-" + other), "Skill not found: skill-" + other),
+                            new Step(
+                                    "memory_write",
+                                    Map.of("fact", "DURABLE_" + id, "scope", "project"),
+                                    "Remembered (project)")));
         }
     }
 

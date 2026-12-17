@@ -576,7 +576,16 @@ class WorkerControlTest {
             });
             try (final var control = new WorkerControl(
                     support.mapper(),
-                    new WorkerProtocol.Launch(1, socket.toString(), "credential", "boot", "run", "attempt", 1, 0),
+                    new WorkerProtocol.Launch(
+                            1,
+                            socket.toString(),
+                            "credential",
+                            "boot",
+                            "run",
+                            "attempt",
+                            1,
+                            0,
+                            new WorkerControlConfiguration(null, null, 500L, null, null, null, null)),
                     Clock.fixed(Instant.parse("2026-11-27T00:00:00Z"), ZoneOffset.UTC))) {
                 final var register = executor.submit(control::register);
                 final var failure = assertThrows(ExecutionException.class, () -> register.get(15, TimeUnit.SECONDS));

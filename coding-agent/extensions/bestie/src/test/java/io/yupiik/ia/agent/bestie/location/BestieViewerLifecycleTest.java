@@ -13,6 +13,7 @@ import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieVaultService;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
+import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieUiResources;
@@ -33,10 +34,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.time.Duration;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -131,8 +132,7 @@ class BestieViewerLifecycleTest {
             final var browser = h.viewer.origin();
             assertEquals("localhost", browser.getHost());
             assertTrue(browser.getPort() > 0);
-            final var discovery = h.viewer.location("probe");
-            assertEquals("ready", discovery.servingStatus());
+            final var discovery = awaitVerifiedLocation(h.viewer);
             assertEquals(browser.resolve("reports/probe").toString(), discovery.viewerUrl());
             assertTrue(Files.readString(h.home.resolve("viewer-control/location"))
                     .endsWith("http://127.0.0.1:" + browser.getPort() + "\n"));
@@ -141,12 +141,14 @@ class BestieViewerLifecycleTest {
             final var challenge = exchange(literal, browser.getRawAuthority(), null, null);
             assertTrue(challenge.startsWith("HTTP/1.1 401"), challenge);
             assertFalse(challenge.toLowerCase(Locale.ROOT).contains("www-authenticate: basic"), challenge);
-            assertTrue(exchange(
-                            literal,
-                            browser.getRawAuthority(),
-                            browser.toString().replaceAll("/$", ""),
-                            "Reader:private-password")
-                    .startsWith("HTTP/1.1 200"));
+            // The real vault KDF runs before response headers. This bound is for the test client only.
+            final var authenticated = exchange(
+                    literal,
+                    browser.getRawAuthority(),
+                    "http://" + browser.getRawAuthority(),
+                    "Reader:private-password",
+                    15_000);
+            assertTrue(authenticated.startsWith("HTTP/1.1 200"), authenticated);
             assertTrue(
                     exchange(literal, literal.getRawAuthority(), null, "Reader:private-password")
                             .startsWith("HTTP/1.1 403"),
@@ -166,8 +168,9 @@ class BestieViewerLifecycleTest {
                             "Reader:private-password")
                     .startsWith("HTTP/1.1 403"));
             h.vaults.vault().removeReportUser("Reader");
+            // Vault authentication still runs the password KDF for a removed user.
             assertTrue(
-                    exchange(literal, browser.getRawAuthority(), null, "Reader:private-password")
+                    exchange(literal, browser.getRawAuthority(), null, "Reader:private-password", 15_000)
                             .startsWith("HTTP/1.1 401"),
                     "A removed user cannot reuse browser Basic credentials");
             assertEquals(before, h.support.journal().snapshot());
@@ -187,17 +190,18 @@ class BestieViewerLifecycleTest {
             Files.writeString(directory.resolve("overlay.json"), """
                     {"bestie":{"reports":{"http":{"maxFailedAuthChecksPerMinute":1,"maxConcurrentAuthChecks":2}}}}
                     """);
-            h.vaults.vault().createReportUser("Reader", "private-password");
+            // Exercise the configured limit without repeating the vault password KDF from the lifecycle test.
+            final var invalid = "Reader:";
             h.viewer.startDaemon();
             final var browser = h.viewer.origin();
             final var literal = URI.create("http://127.0.0.1:" + browser.getPort() + "/");
-            assertTrue(exchange(literal, browser.getRawAuthority(), null, "Reader:invalid")
-                    .startsWith("HTTP/1.1 401"));
-            assertTrue(exchange(literal, browser.getRawAuthority(), null, "Reader:private-password")
-                    .startsWith("HTTP/1.1 429"));
+            assertTrue(
+                    exchange(literal, browser.getRawAuthority(), null, invalid).startsWith("HTTP/1.1 401"));
+            assertTrue(
+                    exchange(literal, browser.getRawAuthority(), null, invalid).startsWith("HTTP/1.1 429"));
             h.support.clock().set(60001);
-            assertTrue(exchange(literal, browser.getRawAuthority(), null, "Reader:private-password")
-                    .startsWith("HTTP/1.1 200"));
+            assertTrue(
+                    exchange(literal, browser.getRawAuthority(), null, invalid).startsWith("HTTP/1.1 401"));
         }
     }
 
@@ -216,8 +220,11 @@ class BestieViewerLifecycleTest {
     void standaloneDoesNotRequireAVaultAndKeepsPairing() throws Exception {
         try (final var h = new Harness("{\"enabled\":true,\"port\":0}", false)) {
             h.viewer.startStandalone("http://127.0.0.1:1");
-            assertEquals("127.0.0.1", h.viewer.origin().getHost());
-            assertEquals("ready", h.viewer.location("probe").servingStatus());
+            final var origin = h.viewer.origin();
+            assertEquals("127.0.0.1", origin.getHost());
+            assertEquals(
+                    origin.resolve("reports/probe").toString(),
+                    awaitVerifiedLocation(h.viewer).viewerUrl());
             assertNotNull(h.viewer.createPairing());
             assertEquals(0, h.acquisitions.get());
             assertFalse(Files.exists(h.home.resolve("secrets")));
@@ -248,13 +255,32 @@ class BestieViewerLifecycleTest {
         }
     }
 
+    private static ReportHttpService.Location awaitVerifiedLocation(final BestieViewerLifecycle viewer)
+            throws Exception {
+        // A single proof attempt has its own short production deadline. Assert eventual publication
+        // and a verified reply, not that a cold HTTP thread is scheduled on the first attempt.
+        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        var location = viewer.location("probe");
+        while (!"ready".equals(location.servingStatus()) && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+            location = viewer.location("probe");
+        }
+        assertEquals("ready", location.servingStatus());
+        return location;
+    }
+
+    private static String exchange(final URI literal, final String host, final String origin, final String credentials)
+            throws Exception {
+        return exchange(literal, host, origin, credentials, 3000);
+    }
+
     // Connect only to a literal address, while independently testing the exact browser Host/Origin.
-    private String exchange(final URI literal, final String host, final String origin, final String credentials)
+    private static String exchange(
+            final URI literal, final String host, final String origin, final String credentials, final int readTimeout)
             throws Exception {
         try (final var socket = new Socket(Proxy.NO_PROXY)) {
             socket.connect(new InetSocketAddress(literal.getHost(), literal.getPort()), 1000);
-            // Vault authentication still runs the password KDF for a removed user.
-            socket.setSoTimeout(Math.toIntExact(Duration.ofSeconds(15).toMillis()));
+            socket.setSoTimeout(readTimeout);
             final var request = "GET /api/reports HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n"
                     + (origin == null ? "" : "Origin: " + origin + "\r\n")
                     + (credentials == null

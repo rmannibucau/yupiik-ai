@@ -337,6 +337,13 @@ class BestieJournalTest {
         for (int i = 0; i < 256; i++) {
             hashes.add("%064x".formatted(i));
         }
+        final var encodedHashes = new ByteArrayOutputStream();
+        try (final var output = new DataOutputStream(encodedHashes)) {
+            for (final var hash : hashes) {
+                output.writeUTF(hash);
+            }
+        }
+        final var purgeDigests = encodedHashes.toByteArray();
         // A valid large legacy generation, assembled without thousands of fsyncs. Every PUT is
         // excluded by a completed purge; no missing live blob is concealed by the checkpoint.
         long revision = 0;
@@ -350,7 +357,8 @@ class BestieJournalTest {
                                 BestieJournal.Operation.PUT,
                                 "memory",
                                 "m" + i,
-                                List.of(hashes.get(i))));
+                                List.of(hashes.get(i))),
+                        null);
             }
             for (int i = 0; i < 3500; i++) {
                 writeFrame(
@@ -361,7 +369,8 @@ class BestieJournalTest {
                                 BestieJournal.Operation.PURGE_INTENT,
                                 "purge",
                                 "content",
-                                hashes));
+                                hashes),
+                        purgeDigests);
                 writeFrame(
                         output,
                         new BestieJournal.Entry(
@@ -370,7 +379,8 @@ class BestieJournalTest {
                                 BestieJournal.Operation.PURGE_COMPLETE,
                                 "purge",
                                 "content",
-                                List.of()));
+                                List.of()),
+                        null);
             }
             output.force(true);
         }
@@ -622,7 +632,8 @@ class BestieJournalTest {
         }
     }
 
-    private void writeFrame(final FileChannel channel, final BestieJournal.Entry entry) throws IOException {
+    private void writeFrame(final FileChannel channel, final BestieJournal.Entry entry, final byte[] encodedDigests)
+            throws IOException {
         final var bytes = new ByteArrayOutputStream();
         try (final var output = new DataOutputStream(bytes)) {
             output.writeLong(entry.sequence());
@@ -632,8 +643,12 @@ class BestieJournalTest {
             output.writeUTF(entry.kind());
             output.writeUTF(entry.entityId());
             output.writeInt(entry.digests().size());
-            for (final var hash : entry.digests()) {
-                output.writeUTF(hash);
+            if (encodedDigests != null) {
+                output.write(encodedDigests);
+            } else {
+                for (final var hash : entry.digests()) {
+                    output.writeUTF(hash);
+                }
             }
         }
         final var encoded = bytes.toByteArray();

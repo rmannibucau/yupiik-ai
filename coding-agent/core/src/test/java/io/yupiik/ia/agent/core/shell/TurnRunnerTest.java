@@ -567,13 +567,30 @@ class TurnRunnerTest {
                                     new DisabledSandbox(testWorkdir))),
                     null);
             final var runner = new TurnRunner(noIndexing(), executor, agentSessionService());
-            runner.submit(new TurnRunner.TurnRequest(
-                            new RecordingLoop(), env, "done", null, "go", List::of, cancelled::get))
+            final var watching = new CountDownLatch(1);
+            final var watcher = new AtomicReference<Thread>();
+            final var worker = new AtomicReference<Thread>();
+            final var loop = new RecordingLoop();
+            loop.onRun = () -> {
+                worker.set(Thread.currentThread());
+                try {
+                    assertTrue(watching.await(5, TimeUnit.SECONDS), "cancellation watcher did not start polling");
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("turn interrupted before cancellation", e);
+                }
+            };
+            runner.submit(new TurnRunner.TurnRequest(loop, env, "done", null, "go", List::of, () -> {
+                        watcher.compareAndSet(null, Thread.currentThread());
+                        watching.countDown();
+                        return cancelled.get();
+                    }))
                     .toCompletableFuture()
                     .get(5, TimeUnit.SECONDS);
+            assertFalse(watcher.get().isAlive(), "the watcher must stop before the completed turn releases its worker");
             cancelled.set(true);
             assertFalse(executor.submit(() -> {
-                        Thread.sleep(200);
+                        assertSame(worker.get(), Thread.currentThread(), "the check must run on the reused worker");
                         return Thread.currentThread().isInterrupted();
                     })
                     .get(5, TimeUnit.SECONDS));

@@ -597,6 +597,9 @@ class AcpOwnedWorkIntegrationTest {
         final var stderr = root.resolve("stderr");
         final var command = List.of(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:ActiveProcessorCount=2",
+                "-XX:TieredStopAtLevel=1",
+                "-XX:+UseSerialGC",
                 "-Duser.home=" + root,
                 "-cp",
                 System.getProperty("java.class.path"),

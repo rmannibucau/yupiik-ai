@@ -10,6 +10,10 @@
   <artifactId>yupiik-ai-bom</artifactId>
   <packaging>pom</packaging>
   <name>Yupiik AI :: BOM</name>
+  <properties>
+    <!-- The BOM depends on the selected reactor; cache replay can also restore Maven 4's temporary consumer POM outside target. -->
+    <maven.build.cache.enabled>false</maven.build.cache.enabled>
+  </properties>
   <!-- Invoke from the root reactor (optionally with -pl bom), not with -f bom/pom.xml. -->
   <build>
     <plugins>

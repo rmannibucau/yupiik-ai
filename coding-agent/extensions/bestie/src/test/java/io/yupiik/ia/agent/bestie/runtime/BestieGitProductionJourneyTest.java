@@ -36,6 +36,7 @@ import io.yupiik.ia.agent.bestie.git.BestieGitReadOnlyReceipt;
 import io.yupiik.ia.agent.bestie.git.BestieGitResourceReceipt;
 import io.yupiik.ia.agent.bestie.git.BestieGitService;
 import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding;
+import io.yupiik.ia.agent.bestie.git.GitTestTls;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
@@ -97,7 +98,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.KeyStore;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -118,9 +118,6 @@ import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -223,7 +220,7 @@ class BestieGitProductionJourneyTest {
         Files.createDirectory(root.resolve("checkout"));
         Files.createDirectory(root.resolve("tasks"));
         final var token = "Bearer synthetic-" + UUID.randomUUID();
-        final var tls = tls(home);
+        final var tls = GitTestTls.context(home);
         final var calls = new AtomicInteger();
         final var upstreamFailure = new AtomicReference<Throwable>();
         final var upstream = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -367,17 +364,17 @@ class BestieGitProductionJourneyTest {
                             git,
                             DISCARD)) {
                 final var run = coordinator.runNow("owner", "git-journey", "git", "task-v1", Map.of());
+                final var records = new CoordinatorRecords(fixture.journal, mapper);
+                final var budget = new RunBudgetLedger(fixture.journal, clock);
                 coordinator.tick();
                 awaitWorkerExit(launcher, 1);
                 System.out.println("CONTROLLER_BEFORE_RECONCILE");
                 System.out.println("WORKER_DIAGNOSTICS=" + redact(read(root.resolve("worker-diagnostics"))));
                 coordinator.tick();
+                final CoordinatorModels.Run current;
+                final String resumedSession;
                 if (continuation) {
-                    final var waiting = new CoordinatorRecords(fixture.journal, mapper)
-                            .read()
-                            .state()
-                            .runs()
-                            .get(run.id());
+                    final var waiting = records.read().state().runs().get(run.id());
                     assertEquals(RunStatus.WAITING, waiting.status());
                     assertTrue(waiting.claimsHeld());
                     assertEquals(1, waiting.invocation());
@@ -396,7 +393,7 @@ class BestieGitProductionJourneyTest {
                             .filter(it -> it.startsWith("Basic "))
                             .findFirst()
                             .orElseThrow();
-                    final var firstBudget = new RunBudgetLedger(fixture.journal, clock).state(run.id());
+                    final var firstBudget = budget.state(run.id());
                     assertEquals(1, firstBudget.invocations());
                     assertEquals(2, firstBudget.requests().size());
                     assertEquals(1, firstBudget.toolCalls());
@@ -412,7 +409,7 @@ class BestieGitProductionJourneyTest {
                                     .code());
                     coordinator.tick();
                     assertEquals(RunStatus.WAITING, coordinator.task(run.id()).status());
-                    assertEquals(firstBudget, new RunBudgetLedger(fixture.journal, clock).state(run.id()));
+                    assertEquals(firstBudget, budget.state(run.id()));
                     assertEquals(diagnostics, read(root.resolve("worker-diagnostics")), "No model calls while WAITING");
                     assertEquals(1, calls.get());
                     clock.set(Instant.parse(waiting.nextEligible()));
@@ -420,11 +417,12 @@ class BestieGitProductionJourneyTest {
                     assertEquals(RunStatus.QUEUED, queued.status());
                     assertTrue(queued.claimsHeld());
                     assertEquals(run.expiresAt(), queued.expiresAt());
-                    assertEquals(firstBudget, new RunBudgetLedger(fixture.journal, clock).state(run.id()));
+                    assertEquals(firstBudget, budget.state(run.id()));
                     coordinator.tick();
                     awaitWorkerExit(launcher, 2);
                     coordinator.tick();
                     final var second = taskBinding(fixture, run.id(), 2);
+                    resumedSession = second.session();
                     final var secondRepository = URI.create(read(root.resolve("worker-repository-2")));
                     assertEquals(
                             firstRepository.getPort(),
@@ -454,28 +452,22 @@ class BestieGitProductionJourneyTest {
                                     .map(it -> BestieConfigurationFingerprint.digest(mapper, it))
                                     .distinct()
                                     .count());
-                    final var finished = new CoordinatorRecords(fixture.journal, mapper)
-                            .read()
-                            .state()
-                            .runs()
-                            .get(run.id());
-                    assertEquals(waiting.spec(), finished.spec(), "Continuation retains root budget and claims");
+                    current = records.read().state().runs().get(run.id());
+                    assertEquals(waiting.spec(), current.spec(), "Continuation retains root budget and claims");
                     assertEquals(run.expiresAt(), coordinator.task(run.id()).expiresAt());
-                    assertEquals(2, finished.invocation());
-                    final var total = new RunBudgetLedger(fixture.journal, clock).state(run.id());
+                    assertEquals(2, current.invocation());
+                    final var total = budget.state(run.id());
                     assertEquals(2, total.invocations());
                     assertTrue(total.requests()
                             .keySet()
                             .containsAll(firstBudget.requests().keySet()));
                     assertFalse(
                             mapper.toString(fixture.store.load(first.session())).contains(oldBasic));
+                } else {
+                    current = records.read().state().runs().get(run.id());
+                    resumedSession = null;
                 }
                 System.out.println("CONTROLLER_AFTER_RECONCILE");
-                final var current = new CoordinatorRecords(fixture.journal, mapper)
-                        .read()
-                        .state()
-                        .runs()
-                        .get(run.id());
                 System.out.println("CONTROLLER_CURRENT status=" + current.status());
                 System.out.println("CONTROLLER_LEDGER");
                 System.out.println("UPSTREAM_CALLS=" + calls.get());
@@ -484,10 +476,7 @@ class BestieGitProductionJourneyTest {
                 final var source = new LearningSources(fixture.records, mapper)
                         .all().stream()
                                 .filter(it -> it.purpose() == LearningSources.Purpose.TASK)
-                                .filter(it -> !continuation
-                                        || taskBinding(fixture, run.id(), 2)
-                                                .session()
-                                                .equals(it.session()))
+                                .filter(it -> !continuation || resumedSession.equals(it.session()))
                                 .findFirst()
                                 .orElseThrow();
                 final var binding = fixture.records
@@ -506,12 +495,7 @@ class BestieGitProductionJourneyTest {
                         .latest("task-transcript-owner", source.session(), BestieTaskTranscriptPurge.Ownership.class)
                         .orElseThrow();
                 assertEquals(owner, binding.owner(), "Worker and controller must agree on root ownership");
-                final var retained = new CoordinatorRecords(fixture.journal, mapper)
-                        .read()
-                        .state()
-                        .runs()
-                        .get(run.id());
-                final var controllerSpec = mapper.toString(retained.spec());
+                final var controllerSpec = mapper.toString(current.spec());
                 final var workerSpec = Files.readString(root.resolve("worker-spec.json"));
                 System.out.println("CONTROLLER_SPEC_OBSERVED");
                 System.out.println("WORKER_SPEC_OBSERVED");
@@ -520,7 +504,7 @@ class BestieGitProductionJourneyTest {
                         mapper.fromString(Object.class, workerSpec),
                         "Decoded worker/controller spec trees must match before comparing identities");
                 assertEquals(
-                        fixture.records.specFingerprint(retained.spec()),
+                        fixture.records.specFingerprint(current.spec()),
                         owner.invocation(),
                         "Worker and controller must agree on the pinned invocation fingerprint");
                 final var diagnostic = root.resolve("child-failure");
@@ -544,7 +528,7 @@ class BestieGitProductionJourneyTest {
                 assertFalse(history.contains(token));
                 assertFalse(mapper.toString(coordinator.snapshot()).contains(token));
                 assertTrue(secrets.mandatoryValues().contains(token), "Host registers the upstream header");
-                final var ledger = new RunBudgetLedger(fixture.journal, fixture.clock).state(run.id());
+                final var ledger = budget.state(run.id());
                 assertEquals(continuation ? 4 : 2, ledger.requests().size());
                 assertTrue(ledger.requests().values().stream().allMatch(RunBudgetLedger.Reservation::settled));
                 assertEquals(continuation ? 2 : 1, ledger.toolCalls());
@@ -796,8 +780,11 @@ class BestieGitProductionJourneyTest {
                                                 "function",
                                                 new ToolCall.FunctionCall(
                                                         "bash",
-                                                        mapper.toString(
-                                                                Map.of("command", script(home), "timeout_seconds", 8))),
+                                                        mapper.toString(Map.of(
+                                                                "command",
+                                                                script(home, invocation == 2),
+                                                                "timeout_seconds",
+                                                                8))),
                                                 null)));
                                 diagnose(root, "TOOL_CALL_RETURN");
                                 return toolMessage;
@@ -815,8 +802,7 @@ class BestieGitProductionJourneyTest {
                                                     && message.content()
                                                             .toString()
                                                             .contains("private-git-ok")),
-                                    "Mandatory sandbox Bash must complete read and write-denial assertions: "
-                                            + diagnostics);
+                                    "Mandatory sandbox Bash must complete the native Git witness: " + diagnostics);
                             if (continuation) {
                                 final var result = request.messages().stream()
                                         .filter(it -> "tool".equals(it.role()))
@@ -1025,7 +1011,7 @@ class BestieGitProductionJourneyTest {
         return List.copyOf(result);
     }
 
-    private static String script(final Path home) {
+    private static String script(final Path home, final boolean resumed) {
         // Discover only the disposable origin URL from production Git config, never print its auth
         // header.
         return "set -eu; test -z \"${GH_TOKEN-}\"; test -z \"${UPSTREAM-}\"; "
@@ -1037,12 +1023,16 @@ class BestieGitProductionJourneyTest {
                 + "echo PRIVATE_GIT_READ_BEGIN >&2; "
                 + "git ls-remote \"$url\" > refs; grep -q '^" + HEAD + "' refs; "
                 + "echo PRIVATE_GIT_READ_END >&2; "
-                + "git init -q .; echo fixture >> file; git add file; "
-                + "echo PRIVATE_GIT_COMMIT_BEGIN >&2; "
-                + "git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture; "
-                + "echo PRIVATE_GIT_COMMIT_END >&2; echo PRIVATE_GIT_DENIAL_BEGIN >&2; "
-                + "if git push \"$url\" HEAD:refs/heads/main >push-output 2>&1; then exit 91; fi; "
-                + "grep -q '403' push-output; echo PRIVATE_GIT_DENIAL_END >&2; echo private-git-ok";
+                // The initial invocation already proved native push denial. The fresh scope only needs a read.
+                + (resumed
+                        ? ""
+                        : "git init -q .; echo PRIVATE_GIT_COMMIT_BEGIN >&2; "
+                                + "git -c user.name=Fixture -c user.email=fixture@example.invalid "
+                                + "commit --allow-empty -qm fixture; "
+                                + "echo PRIVATE_GIT_COMMIT_END >&2; echo PRIVATE_GIT_DENIAL_BEGIN >&2; "
+                                + "if git push \"$url\" HEAD:refs/heads/main >push-output 2>&1; then exit 91; fi; "
+                                + "grep -q '403' push-output; echo PRIVATE_GIT_DENIAL_END >&2; ")
+                + "echo private-git-ok";
     }
 
     private static byte[] body(final JsonMapper mapper, final ChatCompletionRequest request) {
@@ -1138,11 +1128,8 @@ class BestieGitProductionJourneyTest {
         try {
             Files.writeString(
                     root.resolve("worker-diagnostics"),
-                    Instant.now() + " nano=" + System.nanoTime() + " pid="
-                            + ProcessHandle.current().pid()
-                            + " start="
-                            + ProcessHandle.current().info().startInstant().orElse(null)
-                            + " " + redact(message) + "\n",
+                    Instant.now() + " nano=" + System.nanoTime() + WorkerIdentity.DIAGNOSTIC_PREFIX + " "
+                            + redact(message) + "\n",
                     StandardOpenOption.CREATE,
                     StandardOpenOption.APPEND);
         } catch (final IOException failure) {
@@ -1150,55 +1137,9 @@ class BestieGitProductionJourneyTest {
         }
     }
 
-    private static SSLContext tls(final Path home) throws Exception {
-        final var file = home.resolve("upstream.p12");
-        final var command = new ArrayList<>(List.of(
-                Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
-                "-genkeypair",
-                "-alias",
-                "local",
-                "-keyalg",
-                "RSA",
-                "-keysize",
-                "2048",
-                "-validity",
-                "2",
-                "-dname",
-                "CN=localhost",
-                "-ext",
-                "SAN=IP:127.0.0.1,DNS:localhost",
-                "-storetype",
-                "PKCS12",
-                "-keystore",
-                file.toString(),
-                "-storepass",
-                "test-password",
-                "-keypass",
-                "test-password",
-                "-noprompt"));
-        final var process = new ProcessBuilder(command)
-                .redirectErrorStream(true)
-                .redirectOutput(home.resolve("keytool.log").toFile())
-                .start();
-        try {
-            assertTrue(process.waitFor(20, TimeUnit.SECONDS));
-            assertEquals(0, process.exitValue());
-        } finally {
-            if (process.isAlive()) {
-                process.destroyForcibly();
-                assertTrue(process.waitFor(5, TimeUnit.SECONDS));
-            }
-        }
-        final var store = KeyStore.getInstance("PKCS12");
-        try (final var input = Files.newInputStream(file)) {
-            store.load(input, "test-password".toCharArray());
-        }
-        final var keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        keys.init(store, "test-password".toCharArray());
-        final var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(store);
-        final var tls = SSLContext.getInstance("TLS");
-        tls.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
-        return tls;
+    private static final class WorkerIdentity {
+        private static final ProcessHandle PROCESS = ProcessHandle.current();
+        private static final String DIAGNOSTIC_PREFIX = " pid=" + PROCESS.pid() + " start="
+                + PROCESS.info().startInstant().orElse(null);
     }
 }

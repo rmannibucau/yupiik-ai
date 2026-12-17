@@ -108,13 +108,8 @@ class BestieEnvironmentSecretTest {
     private Path root;
 
     @Test
-    void admissionFactoryLaunchAndSameValueRotationDeleteFenceOldPins() throws Exception {
-        runChild(false);
-    }
-
-    @Test
-    void taskEnvironmentThroughMandatorySandboxAndDurableRedaction() throws Exception {
-        runChild(true);
+    void taskEnvironmentThroughMandatorySandboxRedactsTranscriptAndFencesRotatedPins() throws Exception {
+        runChild();
     }
 
     @Test
@@ -333,17 +328,18 @@ class BestieEnvironmentSecretTest {
         }
     }
 
-    private void runChild(final boolean verifyTranscript) throws Exception {
+    private void runChild() throws Exception {
         final var output = root.resolve("child-output");
         final var builder = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-native-access=ALL-UNNAMED",
-                "-XX:ActiveProcessorCount=14",
+                "-XX:TieredStopAtLevel=1",
+                "-XX:ActiveProcessorCount=" + Math.min(2, Runtime.getRuntime().availableProcessors()),
+                "-XX:+UseSerialGC",
                 "-cp",
                 System.getProperty("java.class.path"),
                 BestieEnvironmentSecretTest.class.getName(),
-                root.toString(),
-                Boolean.toString(verifyTranscript));
+                root.toString());
         builder.environment().clear();
         builder.redirectErrorStream(true).redirectOutput(output.toFile());
         final var child = builder.start();
@@ -393,13 +389,12 @@ class BestieEnvironmentSecretTest {
                         .start();
                 final var handle = container.lookup(JsonMapper.class);
                 final var bus = new SubagentDeliveryBus()) {
-            journey(home, handle.instance(), bus, Boolean.parseBoolean(args[1]));
+            journey(home, handle.instance(), bus);
         }
         Files.writeString(home.resolve("verified"), "verified\n");
     }
 
-    private static void journey(
-            final Path home, final JsonMapper mapper, final SubagentDeliveryBus bus, final boolean verifyTranscript)
+    private static void journey(final Path home, final JsonMapper mapper, final SubagentDeliveryBus bus)
             throws Exception {
         final var workspace = Files.createDirectory(home.resolve("checkout"));
         final var controller = Files.createDirectory(home.resolve("controller"));
@@ -418,8 +413,9 @@ class BestieEnvironmentSecretTest {
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         try (final var vault = new Pkcs12Vault(
                 vaultHome, new SystemdCredentialUnlock(delivery), new VaultUnlock.Policy(false), () -> {})) {
+            vault.unlock().toCompletableFuture().join();
             vault.management()
-                    .put("TOKEN", value.toCharArray(), vault.management().list().revision());
+                    .put("TOKEN", value.toCharArray(), vault.revisions().revision());
             final var configuration = mapper.fromString(
                     CodingAgentConfiguration.class, """
                         {"mode":"BUILD","permissions":{"allow":["bash:*"]},
@@ -718,10 +714,10 @@ class BestieEnvironmentSecretTest {
                 assertEquals(2, rounds.get());
                 assertEquals(1, closes.get());
                 assertEquals(1, resolutions.get());
-                assertEquals(2, ledger.state("run").requests().size());
-                assertTrue(ledger.state("run").requests().values().stream()
-                        .allMatch(RunBudgetLedger.Reservation::settled));
-                assertEquals(1, ledger.state("run").toolCalls());
+                final var budgetState = ledger.state("run");
+                assertEquals(2, budgetState.requests().size());
+                assertTrue(budgetState.requests().values().stream().allMatch(RunBudgetLedger.Reservation::settled));
+                assertEquals(1, budgetState.toolCalls());
                 final var session = sources.all().stream()
                         .filter(source -> source.purpose() == LearningSources.Purpose.TASK)
                         .findFirst()
@@ -753,10 +749,7 @@ class BestieEnvironmentSecretTest {
                 final var previous = retained.credentials();
                 final var resolver = credentials.bind("$p/m", "environment", previous);
                 vault.management()
-                        .put(
-                                "TOKEN",
-                                value.toCharArray(),
-                                vault.management().list().revision());
+                        .put("TOKEN", value.toCharArray(), vault.revisions().revision());
                 assertThrows(RuntimeException.class, () -> authority.revalidate(spec));
                 assertThrows(SecurityException.class, () -> resolver.resolve(previous.getFirst()));
                 final var fresh = authority.authorize(catalog, "environment", task, Map.of());
@@ -780,30 +773,24 @@ class BestieEnvironmentSecretTest {
                         "agent-task",
                         null);
                 authority.revalidate(rotatedSpec);
-                vault.management().remove("TOKEN", vault.management().list().revision());
+                vault.management().remove("TOKEN", vault.revisions().revision());
                 assertThrows(RuntimeException.class, () -> authority.revalidate(rotatedSpec));
                 assertThrows(
                         SecurityException.class,
                         () -> nextResolver.resolve(rotated.credentials().getFirst()));
                 // Delete/recreate with exactly the same bytes must not resurrect either old pin.
                 vault.management()
-                        .put(
-                                "TOKEN",
-                                value.toCharArray(),
-                                vault.management().list().revision());
+                        .put("TOKEN", value.toCharArray(), vault.revisions().revision());
                 assertThrows(RuntimeException.class, () -> authority.revalidate(rotatedSpec));
                 assertThrows(
                         SecurityException.class,
                         () -> nextResolver.resolve(rotated.credentials().getFirst()));
                 assertThrows(SecurityException.class, () -> resolver.resolve(previous.getFirst()));
                 assertFalse(mapper.toString(fresh.content()).contains(value));
-                if (verifyTranscript) {
-                    final var transcript = Files.readString(store.path(session));
-                    assertFalse(transcript.contains(value), "No literal credential in durable TASK transcript");
-                    assertTrue(transcript.contains("environment-ok"), "Non-secret command output survives");
-                    assertFalse(
-                            mapper.toString(store.load(session)).contains(value), "Reload cannot restore a credential");
-                }
+                final var transcript = Files.readString(store.path(session));
+                assertFalse(transcript.contains(value), "No literal credential in durable TASK transcript");
+                assertTrue(transcript.contains("environment-ok"), "Non-secret command output survives");
+                assertFalse(mapper.toString(store.load(session)).contains(value), "Reload cannot restore a credential");
             }
         }
     }

@@ -22,6 +22,7 @@ import io.yupiik.ia.agent.core.session.FileSessionStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -118,7 +119,7 @@ class BestieRoutineMaintenanceTest {
     }
 
     @Test
-    void emptySessionSweepReobservesCandidatesFromAnotherWriterAtTheNextDeadline(@TempDir final Path directory) {
+    void emptySessionSweepReobservesCandidatesFromAnotherWriterAfterTheThrottle(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var holds = new AtomicInteger();
             final var journal = support.journal();
@@ -147,17 +148,65 @@ class BestieRoutineMaintenanceTest {
                             "task-transcript-time",
                             "session",
                             support.mapper().toBytes(timing));
-            support.clock().set(61000);
+            support.clock().set(30_000);
+            maintenance.run();
+            assertEquals(0, holds.get());
+            assertEquals(Instant.ofEpochMilli(61_000), maintenance.nextDeadline());
+            support.clock().set(61_000);
             maintenance.run();
             // Both the expiry pass and the retained-compression pass recheck task holds.
             assertEquals(2, holds.get());
+            assertEquals(Instant.ofEpochMilli(3_661_000), maintenance.nextDeadline());
+
+            support.clock().set(121_000);
+            maintenance.run();
+            assertEquals(2, holds.get(), "Unchanged minute ticks must not sweep owners");
+            assertEquals(Instant.ofEpochMilli(3_661_000), maintenance.nextDeadline());
+
+            support.clock().set(3_661_000);
+            maintenance.run();
+            assertEquals(4, holds.get(), "An unchanged journal still gets hourly reconciliation");
+        }
+    }
+
+    @Test
+    void reportExpiryWakesMaintenanceBeforeTheMinuteThrottle(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var reports = support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget());
+            final var report = reports.publish(
+                    "report",
+                    journal.snapshot().revision(),
+                    new ReportService.Context("task", "run", "invocation", "attempt", "v1"),
+                    "Report",
+                    "Summary",
+                    Duration.ofMillis(100),
+                    "<html><body><p>Private report</p></body></html>".getBytes(UTF_8));
+            final var projection =
+                    directory.resolve("bestie/reports/tasks/task/runs/run/" + report.reportId() + "/index.html");
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    reports,
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+            maintenance.run();
+            assertTrue(Files.exists(projection));
+            assertEquals(Instant.ofEpochMilli(report.expiresAt()), maintenance.nextDeadline());
+
+            support.clock().set(report.expiresAt());
+            maintenance.run();
+            assertFalse(Files.exists(projection));
+            assertThrows(BestieJournal.JournalException.class, () -> reports.content(report.reportId()));
         }
     }
 
     @Test
     void failedMaintenanceIsNotAcknowledgedOrDelayedByTheThrottle(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory)) {
-            final var fail = new AtomicBoolean(true);
+            final var fail = new AtomicBoolean();
             final var maintenance = new BestieRoutineMaintenance(
                     support.journal(),
                     support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
@@ -171,11 +220,16 @@ class BestieRoutineMaintenanceTest {
                         }
                         return RetentionRules.defaults();
                     });
+            maintenance.run();
+            support.clock().set(61_000);
+            fail.set(true);
             final var before = support.journal().snapshot();
             assertThrows(IllegalStateException.class, maintenance::run);
+            assertEquals(Instant.MIN, maintenance.nextDeadline());
             assertEquals(before, support.journal().snapshot());
             fail.set(false);
             assertDoesNotThrow(maintenance::run);
+            assertNotEquals(Instant.MIN, maintenance.nextDeadline());
         }
     }
 

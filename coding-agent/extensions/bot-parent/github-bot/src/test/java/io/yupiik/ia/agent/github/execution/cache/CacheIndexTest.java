@@ -251,10 +251,15 @@ public class CacheIndexTest {
             } else {
                 expected.put(key, value);
             }
-            for (final var candidate : keys) {
-                assertEquals(expected.get(candidate), index.get(root, candidate));
-            }
-            if (i % 50 == 0) {
+            // Check the changed path and a rotating untouched path on every mutation.
+            assertEquals(value, index.get(root, key));
+            final var other = keys.get(i % keys.size()).equals(key) ? i + 1 : i;
+            final var untouched = keys.get(other % keys.size());
+            assertEquals(expected.get(untouched), index.get(root, untouched));
+            if (i % 50 == 0 || i == 399) {
+                for (final var candidate : keys) {
+                    assertEquals(expected.get(candidate), index.get(root, candidate));
+                }
                 snapshots.put(root, new HashMap<>(expected));
             }
         }

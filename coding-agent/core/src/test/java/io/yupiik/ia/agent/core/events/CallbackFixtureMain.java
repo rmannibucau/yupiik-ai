@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 
 /**
  * Dependency-free callback fixture used by {@link CallbackRunnerTest} as the hook "external program". It reads the
@@ -34,7 +35,7 @@ import java.util.Locale;
  *   <li>{@code empty} — prints nothing, exit 0 (noop)</li>
  *   <li>{@code invalid} — prints non-JSON garbage, exit 0</li>
  *   <li>{@code exit} — prints nothing, exits 3</li>
- *   <li>{@code slow} — sleeps longer than the callback timeout so the runner times it out</li>
+ *   <li>{@code blocked} — consumes stdin, then waits for the runner to terminate the process</li>
  * </ul>
  *
  * <p>Deliberately dependency-free (no JUnit, no fusion) so it can be launched as plain {@code java -cp ... } with
@@ -67,10 +68,7 @@ public class CallbackFixtureMain {
                 System.exit(0);
             }
             case "exit" -> System.exit(3);
-            case "slow" -> {
-                Thread.sleep(60_000);
-                System.exit(0);
-            }
+            case "blocked" -> new CountDownLatch(1).await();
             default -> System.exit(2);
         }
     }

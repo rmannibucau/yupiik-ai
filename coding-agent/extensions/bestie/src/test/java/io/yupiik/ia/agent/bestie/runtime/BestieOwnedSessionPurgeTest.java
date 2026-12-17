@@ -30,6 +30,7 @@ import io.yupiik.ia.agent.core.session.FileSessionStore;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import io.yupiik.ia.agent.core.session.SubagentInvocationHistory;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
+import io.yupiik.ia.agent.testing.TestJsonMappers;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,6 +39,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -855,6 +857,9 @@ class BestieOwnedSessionPurgeTest {
             final var child = new ProcessBuilder(
                             Path.of(System.getProperty("java.home"), "bin", "java")
                                     .toString(),
+                            "-XX:TieredStopAtLevel=1",
+                            "-XX:ActiveProcessorCount=2",
+                            "-XX:+UseSerialGC",
                             "-cp",
                             System.getProperty("java.class.path"),
                             getClass().getName(),
@@ -893,9 +898,8 @@ class BestieOwnedSessionPurgeTest {
 
     public static void main(final String[] args) throws Exception {
         final var home = Path.of(args[0]);
-        try (final var support = new ArtifactTestSupport(home);
-                final var lease = new ServiceAdmissionGate(
-                                home, new BestieJournal(home.resolve("journal")), support.mapper())
+        try (final var mapper = TestJsonMappers.forModels(key -> Optional.empty(), Object.class);
+                final var lease = new ServiceAdmissionGate(home, new BestieJournal(home.resolve("journal")), mapper)
                         .exclusive()) {
             lease.verify();
             Files.writeString(Path.of(args[1]), "ready");

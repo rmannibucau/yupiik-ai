@@ -153,6 +153,8 @@ public final class WorkerClosureProcess {
         return List.of(
                 Path.of(System.getProperty("java.home"), "bin/java").toString(),
                 "-XX:TieredStopAtLevel=1",
+                "-XX:ActiveProcessorCount=2",
+                "-XX:+UseSerialGC",
                 "-cp",
                 System.getProperty("java.class.path"),
                 WorkerClosureProcess.class.getName(),

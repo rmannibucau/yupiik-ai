@@ -16,6 +16,7 @@ import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import io.yupiik.ia.agent.bestie.secrets.BestieVaultConfiguration;
 import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.bestie.ui.BestieSecretsPage;
 import io.yupiik.ia.agent.bestie.ui.BestieVaultPrompts;
@@ -68,7 +69,28 @@ class BestieSecretsDiscoveryTest {
         assertThrows(IllegalStateException.class, service::vault);
     }
 
+    @Test
+    void reportPasswordPolicyUsesTheSecureDefaultUnlessConfigured() {
+        try (final var container = container(new AtomicInteger());
+                final var configuration = container.lookup(BestieVaultConfiguration.class)) {
+            assertEquals(600_000, configuration.instance().reportPbkdf2Iterations());
+        }
+        try (final var container = container(
+                        new AtomicInteger(),
+                        key -> "yca.bestie.vault.reportPbkdf2Iterations".equals(key)
+                                ? Optional.of("1234")
+                                : Optional.empty());
+                final var configuration = container.lookup(BestieVaultConfiguration.class)) {
+            assertEquals(1234, configuration.instance().reportPbkdf2Iterations());
+        }
+        assertThrows(IllegalArgumentException.class, () -> new BestieVaultConfiguration(null, 0));
+    }
+
     private RuntimeContainer container(final AtomicInteger resolutions) {
+        return container(resolutions, key -> Optional.empty());
+    }
+
+    private RuntimeContainer container(final AtomicInteger resolutions, final Configuration configuration) {
         return ConfiguringContainer.of()
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, BestieProductProfile.class, () -> {
                     resolutions.incrementAndGet();
@@ -80,7 +102,7 @@ class BestieSecretsDiscoveryTest {
                 }))
                 .register(new ProvidedInstanceBean<>(DefaultScoped.class, Configuration.class, () -> {
                     resolutions.incrementAndGet();
-                    return key -> Optional.empty();
+                    return configuration;
                 }))
                 .register(new ProvidedInstanceBean<>(
                         DefaultScoped.class, BestieInvocationPolicy.class, () -> new BestieInvocationPolicy(false)))
@@ -88,6 +110,7 @@ class BestieSecretsDiscoveryTest {
                     @Override
                     public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
                         return (runtime, bean) -> bean.type() == BestieVaultService.class
+                                || bean.type() == BestieVaultConfiguration.class
                                 || bean.type() == BestieVaultPrompts.class
                                 || bean.type() == BestieSecretsPage.class
                                 || bean instanceof ProvidedInstanceBean<?>;
