@@ -57,7 +57,7 @@ public final class ContextBudget {
     public static int outputReserve(
             final ModelsResponse.TokenCount window, final ModelsResponse.TokenCount declaredOutputTokens) {
         final int w = window == null ? 0 : window.value();
-        if (w <= 0) {
+        if (w <= 0 || window.sourceType() == ModelsResponse.SourceType.DETECTED_INPUT_LIMIT) {
             return 0;
         }
         final int declared = declaredOutputTokens == null ? 0 : declaredOutputTokens.value();

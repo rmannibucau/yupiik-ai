@@ -21,6 +21,7 @@ import io.yupiik.llm.client.ContextWindowExceededException;
 import io.yupiik.llm.client.DialectNotSupportedException;
 import io.yupiik.llm.client.LlmProtocolException;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
+import io.yupiik.llm.client.google.GoogleInteractionDialect;
 import io.yupiik.llm.client.model.LlmMessage;
 import io.yupiik.llm.client.model.LlmModels;
 import io.yupiik.llm.client.model.LlmRequest;
@@ -29,6 +30,7 @@ import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.LlmStreamEvent.End;
 import io.yupiik.llm.client.model.LlmStreamEvent.ReasoningDelta;
 import io.yupiik.llm.client.model.LlmStreamEvent.ReasoningItem;
+import io.yupiik.llm.client.model.LlmStreamEvent.Replay;
 import io.yupiik.llm.client.model.LlmStreamEvent.TextDelta;
 import io.yupiik.llm.client.model.LlmStreamEvent.ToolCallDelta;
 import io.yupiik.llm.client.model.LlmTool;
@@ -87,7 +89,15 @@ public final class LlmWire {
 
     static LlmRequest toLlmRequest(
             final ChatCompletionRequest request, final List<String> enabledKeys, final boolean replayReasoning) {
-        final var wire = toLlmRequest(request, replayReasoning);
+        return toLlmRequest(request, enabledKeys, replayReasoning, null);
+    }
+
+    static LlmRequest toLlmRequest(
+            final ChatCompletionRequest request,
+            final List<String> enabledKeys,
+            final boolean replayReasoning,
+            final String googleProvider) {
+        final var wire = toLlmRequest(request, replayReasoning, googleProvider);
         if (enabledKeys == null
                 || !enabledKeys.contains("prompt_cache_key")
                 || request.sessionId() == null
@@ -105,17 +115,18 @@ public final class LlmWire {
     }
 
     static LlmRequest toLlmRequest(final ChatCompletionRequest request) {
-        return toLlmRequest(request, false);
+        return toLlmRequest(request, false, null);
     }
 
-    private static LlmRequest toLlmRequest(final ChatCompletionRequest request, final boolean replayReasoning) {
+    private static LlmRequest toLlmRequest(
+            final ChatCompletionRequest request, final boolean replayReasoning, final String googleProvider) {
         final Map<String, Object> extensions = request.others() == null ? Map.of() : stripRetryMode(request.others());
         return new LlmRequest(
                 request.model(),
                 request.messages() == null
                         ? null
                         : request.messages().stream()
-                                .map(message -> toLlmMessage(message, replayReasoning))
+                                .map(message -> toLlmMessage(message, replayReasoning, googleProvider))
                                 .toList(),
                 request.temperature(),
                 request.topP(),
@@ -148,11 +159,21 @@ public final class LlmWire {
      * agent loop can reuse the single-source {@link LlmMessage#unmatchedToolCallIds} contiguity matcher
      * while repairing persisted history. */
     public static LlmMessage toLlmMessage(final Message message) {
-        return toLlmMessage(message, false);
+        return toLlmMessage(message, false, null);
     }
 
-    private static LlmMessage toLlmMessage(final Message message, final boolean replayReasoning) {
+    private static LlmMessage toLlmMessage(
+            final Message message, final boolean replayReasoning, final String googleProvider) {
         final var extensions = new LinkedHashMap<>(stripIdentity(message.others()));
+        if (extensions.containsKey(GoogleInteractionDialect.STEPS_KEY)) {
+            final var identity = Message.identityOf(message);
+            if (googleProvider == null
+                    || identity == null
+                    || !googleProvider.equals(identity.provider())
+                    || !"assistant".equals(message.role())) {
+                extensions.remove(GoogleInteractionDialect.STEPS_KEY);
+            }
+        }
         // Raw response aliases must not bypass the destination provider's opt-in.
         extensions.remove("reasoning_content");
         extensions.remove("reasoning");
@@ -302,6 +323,7 @@ public final class LlmWire {
         final var done = new CompletableFuture<Message>();
         final var text = new StringBuilder();
         final var toolCalls = new ArrayList<ToolCall>();
+        final var replay = new LinkedHashMap<String, Object>();
         // Streaming dialects emit one delta per fragment. The stable identity of a logical tool call
         // is not uniform across dialects: OpenAI Responses carries the same id (item_id) on every
         // fragment but varies the index, while Anthropic/Completions keep the index stable and only
@@ -358,6 +380,8 @@ public final class LlmWire {
                         // it produces no visible text (the summary deltas do) so it does not mark the stream
                         // as delivering content, but it must still reach the loop to be persisted
                         onDelta.accept(event);
+                    } else if (event instanceof Replay(final var key, final var value)) {
+                        replay.put(key, value);
                     } else if (event instanceof ToolCallDelta(int index, String id, String name, String args)) {
                         delivered[0] = true;
                         final var partial = resolvePartial(byId, byIndex, index, id, creationOrder);
@@ -426,7 +450,13 @@ public final class LlmWire {
                     toolCalls.addAll(creationOrder.stream()
                             .map(PartialToolCall::toToolCall)
                             .toList());
-                    done.complete(new Message("assistant", visibleText(text), null, toNull(toolCalls), null, null));
+                    done.complete(new Message(
+                            "assistant",
+                            visibleText(text),
+                            null,
+                            toNull(toolCalls),
+                            null,
+                            replay.isEmpty() ? null : Map.copyOf(replay)));
                 }
             }
         });

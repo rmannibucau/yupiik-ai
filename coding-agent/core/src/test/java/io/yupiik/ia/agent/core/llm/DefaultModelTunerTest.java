@@ -26,6 +26,26 @@ import org.junit.jupiter.api.Test;
 class DefaultModelTunerTest {
 
     @Test
+    void nativeGoogleVariantsFollowTheModelThinkingLevels() {
+        assertEquals(List.of("low", "medium", "high"), googleLevels("models/gemini-4-hydrogen"));
+        assertEquals(List.of("minimal", "low", "medium", "high"), googleLevels("gemini-3.5-flash-lite"));
+        assertEquals(List.of("low", "high"), googleLevels("gemini-3-pro-preview"));
+        assertEquals(List.of(), googleLevels("gemini-unknown"));
+    }
+
+    private List<String> googleLevels(final String model) {
+        final var variants = DefaultModelTuner.variants(
+                new DefaultModelTuner.ModelContext(model, "google", ApiFlavor.GOOGLE_INTERACTION, null, null));
+        final var names = variants.stream().map(ModelVariantConfiguration::name).toList();
+        assertEquals(
+                names,
+                variants.stream()
+                        .map(ModelVariantConfiguration::reasoningEffort)
+                        .toList());
+        return names;
+    }
+
+    @Test
     void temperatureFollowsTheModelFamily() {
         assertEquals(1.0, DefaultModelTuner.temperature("north-mini-code", null));
         assertEquals(1.0, DefaultModelTuner.temperature("gemini-2.5-pro", null));

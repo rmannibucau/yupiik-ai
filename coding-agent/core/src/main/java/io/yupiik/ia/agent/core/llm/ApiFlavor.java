@@ -25,7 +25,8 @@ public enum ApiFlavor {
     RESPONSES,
     ANTHROPIC,
     CODEX,
-    OPENCODE_FREE;
+    OPENCODE_FREE,
+    GOOGLE_INTERACTION;
 
     /** The {@code io.yupiik.llm.client.spi.Dialect#name()} routing identifier; null for {@link #AUTO}. */
     public String dialectName() {
@@ -35,6 +36,7 @@ public enum ApiFlavor {
             case ANTHROPIC -> "anthropic-messages";
             case CODEX -> "codex";
             case OPENCODE_FREE -> "opencode-free";
+            case GOOGLE_INTERACTION -> "google-interactions";
             case AUTO -> null;
         };
     }

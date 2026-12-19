@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.context;
 
 import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
+import io.yupiik.ia.agent.core.llm.ApiFlavor;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.LlmWire;
@@ -377,7 +378,7 @@ public class UsageTracker {
             return rememberExplicit(cached.get());
         }
         if (!failedAutoDetectionRecently(providerId, model)) {
-            final var detected = detectTokenCount(providerId, model);
+            final var detected = detectTokenCount(providerId, model, settings);
             if (detected.isPresent()) {
                 return rememberExplicit(detected.get());
             }
@@ -438,6 +439,10 @@ public class UsageTracker {
     private ResolvedRef resolveModelRef(final String modelReference) {
         if (providerManager == null || modelReference == null || modelReference.isBlank()) {
             return null;
+        }
+        if (!modelReference.startsWith("$")) {
+            final var provider = currentProvider();
+            return provider == null ? null : new ResolvedRef(provider, modelReference);
         }
         final var resolved = providerManager.resolve(modelReference);
         if (resolved.provider() == null) {
@@ -506,7 +511,7 @@ public class UsageTracker {
             return cached.get();
         }
         if (!failedAutoDetectionRecently(providerId, model)) {
-            final var detected = detectTokenCount(providerId, model);
+            final var detected = detectTokenCount(providerId, model, new ChatSettings(providerId, model, null, null));
             if (detected.isPresent()) {
                 return detected.get();
             }
@@ -665,18 +670,20 @@ public class UsageTracker {
         return window != null && window.sourceType() == ModelsResponse.SourceType.OVERFLOW_ADJUSTED;
     }
 
-    private Optional<ModelsResponse.TokenCount> detectTokenCount(final String providerId, final String model) {
+    private Optional<ModelsResponse.TokenCount> detectTokenCount(
+            final String providerId, final String model, final ChatSettings catalogSettings) {
         try {
             // session-aware: resolve against the session's provider (per-tab selection), not the
             // process-current one - a null settings made the /models call target the wrong provider
             // (whose catalog does not contain the session model), arming a bogus detection backoff
             // keyed to this (providerId, model) and pinning the conservative auto baseline
-            final var response = chatClient.models(settings);
+            final var response = chatClient.models(catalogSettings);
             if (response == null || response.data() == null) {
                 return Optional.empty();
             }
+            final var google = chatClient.flavor(catalogSettings) == ApiFlavor.GOOGLE_INTERACTION;
             for (final var entry : response.data()) {
-                if (model.equals(entry.id())) {
+                if (model.equals(entry.id()) || (google && ModelsResponse.sameGoogleModel(model, entry.id()))) {
                     final var window = entry.contextWindow();
                     final var maxTokens = entry.maxTokens();
                     if (window != null && window.value() > 0) {

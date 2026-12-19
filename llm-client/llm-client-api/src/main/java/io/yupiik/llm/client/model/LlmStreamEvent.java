@@ -28,6 +28,7 @@ public sealed interface LlmStreamEvent
                 LlmStreamEvent.ReasoningDelta,
                 LlmStreamEvent.ReasoningItem,
                 LlmStreamEvent.ToolCallDelta,
+                LlmStreamEvent.Replay,
                 LlmStreamEvent.End {
 
     /**
@@ -77,6 +78,9 @@ public sealed interface LlmStreamEvent
      * @param arguments a partial fragment of the JSON arguments.
      */
     record ToolCallDelta(int index, String id, String name, String arguments) implements LlmStreamEvent {}
+
+    /** Opaque assistant-message metadata for replay to the originating provider, not for display. */
+    record Replay(String key, Object value) implements LlmStreamEvent {}
 
     /**
      * Terminal event carrying the finish reason and aggregated usage.

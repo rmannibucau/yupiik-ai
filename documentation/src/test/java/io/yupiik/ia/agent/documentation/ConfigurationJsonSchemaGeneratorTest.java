@@ -209,7 +209,14 @@ class ConfigurationJsonSchemaGeneratorTest {
             assertEquals(List.of("BUILD", "PLAN"), map(properties.get("mode")).get("examples"));
             final var provider = resolve(map(schema.get("$defs")), map(properties.get("provider")));
             assertEquals(
-                    List.of("AUTO", "COMPLETIONS", "RESPONSES", "ANTHROPIC", "CODEX", "OPENCODE_FREE"),
+                    List.of(
+                            "AUTO",
+                            "COMPLETIONS",
+                            "RESPONSES",
+                            "ANTHROPIC",
+                            "CODEX",
+                            "OPENCODE_FREE",
+                            "GOOGLE_INTERACTION"),
                     map(map(provider.get("properties")).get("api")).get("examples"));
             assertEquals("PLAN", map(properties.get("mode")).get("default"));
             assertEquals(false, schema.get("additionalProperties"));

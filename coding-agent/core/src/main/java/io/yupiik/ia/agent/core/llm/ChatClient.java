@@ -49,6 +49,9 @@ import io.yupiik.llm.client.RoutingLlmClient;
 import io.yupiik.llm.client.anthropic.AnthropicDialect;
 import io.yupiik.llm.client.codex.CodexDialect;
 import io.yupiik.llm.client.codex.CodexNotAuthenticatedException;
+import io.yupiik.llm.client.google.GoogleCompletionsDialect;
+import io.yupiik.llm.client.google.GoogleInteractionDialect;
+import io.yupiik.llm.client.model.LlmRequest;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.openai.OpenAICompletionsDialect;
 import io.yupiik.llm.client.openai.OpenAIResponsesDialect;
@@ -380,7 +383,7 @@ public class ChatClient implements AutoCloseable {
     }
 
     /** Cache key: a resilient dialect client is built per (flavor, provider) pair. */
-    private record ClientKey(ApiFlavor flavor, ProviderConfiguration provider) {}
+    private record ClientKey(ApiFlavor flavor, ProviderConfiguration provider, boolean strictGoogle) {}
 
     public ApiFlavor flavor() {
         // report the flavor actually used for routing (AUTO resolves to a concrete route for bare /v1)
@@ -450,10 +453,18 @@ public class ChatClient implements AutoCloseable {
 
     /** The resilient dialect client for a (flavor, provider) pair, built on first use and cached. */
     private DialectLlmClient dialectClient(final ApiFlavor flavor, final ProviderConfiguration provider) {
+        return dialectClient(flavor, provider, false);
+    }
+
+    private DialectLlmClient dialectClient(
+            final ApiFlavor flavor, final ProviderConfiguration provider, final boolean singleAttempt) {
         if (flavor == null || flavor == ApiFlavor.AUTO || provider == null) {
             throw new IllegalStateException("resolved flavor and provider must be concrete");
         }
-        return dialectClients.computeIfAbsent(new ClientKey(flavor, provider), key -> {
+        final var strictGoogle = singleAttempt
+                && flavor == ApiFlavor.COMPLETIONS
+                && ChatRoutes.isGoogleOpenAICompletions(provider.baseUrl());
+        return dialectClients.computeIfAbsent(new ClientKey(flavor, provider, strictGoogle), key -> {
             final var headers = headersCustomizer(provider, flavor);
             Consumer<HttpRequest.Builder> selectTransport = ignored -> {};
             HttpClient dedicatedTransport = null;
@@ -485,8 +496,14 @@ public class ChatClient implements AutoCloseable {
                     ? provider.maxConcurrent()
                     : configuration.llm().maxConcurrent();
             return new DialectLlmClient(
-                    dialect(flavor, spec, provider, providerTransport(provider, flavor, dedicatedTransport), true),
-                    resiliences.computeIfAbsent(key, _ -> resilience(provider, bounds)));
+                    dialect(
+                            flavor,
+                            spec,
+                            provider,
+                            providerTransport(provider, flavor, dedicatedTransport),
+                            !strictGoogle),
+                    resiliences.computeIfAbsent(
+                            new ClientKey(flavor, provider, false), _ -> resilience(provider, bounds)));
         });
     }
 
@@ -577,6 +594,8 @@ public class ChatClient implements AutoCloseable {
                 final var value = vaultHelper.resolveReference(apiKey);
                 if (flavor == ApiFlavor.ANTHROPIC) {
                     builder.setHeader("x-api-key", value);
+                } else if (flavor == ApiFlavor.GOOGLE_INTERACTION) {
+                    builder.setHeader("x-goog-api-key", value);
                 } else {
                     builder.setHeader("authorization", "Bearer " + value);
                 }
@@ -626,7 +645,9 @@ public class ChatClient implements AutoCloseable {
         return switch (flavor) {
             case OPENCODE_FREE -> new OpenCodeFreeDialect(mapper, transport, spec);
             case COMPLETIONS -> {
-                final var d = new OpenAICompletionsDialect(mapper, transport, spec);
+                final var d = recovery && ChatRoutes.isGoogleOpenAICompletions(spec.baseUrl())
+                        ? new GoogleCompletionsDialect(mapper, transport, spec)
+                        : new OpenAICompletionsDialect(mapper, transport, spec);
                 if (debugLogger != null) {
                     d.setOnRawLine(debugLogger::fine);
                 }
@@ -671,6 +692,13 @@ public class ChatClient implements AutoCloseable {
             }
             case ANTHROPIC -> {
                 final var d = new AnthropicDialect(mapper, transport, spec);
+                if (debugLogger != null) {
+                    d.setOnRawLine(debugLogger::fine);
+                }
+                yield d;
+            }
+            case GOOGLE_INTERACTION -> {
+                final var d = new GoogleInteractionDialect(mapper, transport, spec);
                 if (debugLogger != null) {
                     d.setOnRawLine(debugLogger::fine);
                 }
@@ -1169,17 +1197,25 @@ public class ChatClient implements AutoCloseable {
         return contextPayloadEffective(effective, provider, flavor);
     }
 
+    private LlmRequest toWireRequest(
+            final ChatCompletionRequest request, final ProviderConfiguration provider, final ApiFlavor flavor) {
+        return LlmWire.toLlmRequest(
+                request,
+                flavor == ApiFlavor.GOOGLE_INTERACTION ? List.of() : openaiSessionIdEnabledKeys(provider, flavor),
+                flavor == ApiFlavor.COMPLETIONS && provider.openaiCapabilities().replayReasoning(),
+                flavor == ApiFlavor.GOOGLE_INTERACTION ? providerIdOf(provider) : null);
+    }
+
     private ContextMeasurement.Payload contextPayloadEffective(
             final ChatCompletionRequest effective, final ProviderConfiguration provider, final ApiFlavor flavor) {
-        final var wire = LlmWire.toLlmRequest(
-                effective,
-                openaiSessionIdEnabledKeys(provider, flavor),
-                flavor == ApiFlavor.COMPLETIONS && provider.openaiCapabilities().replayReasoning());
+        final var wire = toWireRequest(effective, provider, flavor);
         final var bytes = dialectClient(flavor, provider).requestPayload(wire);
         final var body = mapper.fromString(Map.class, new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
-        final var input = body.containsKey("input") ? body.get("input") : body.get("messages");
+        final var input = body.containsKey("input")
+                ? body.get("input")
+                : body.get(flavor == ApiFlavor.GOOGLE_INTERACTION ? "steps" : "messages");
         final var messages = new ArrayList<String>();
-        for (final var key : List.of("system", "instructions")) {
+        for (final var key : List.of("system", "instructions", "system_instruction")) {
             if (body.get(key) != null) {
                 messages.add(mapper.toString(Map.of(key, body.get(key))));
             }
@@ -1267,7 +1303,11 @@ public class ChatClient implements AutoCloseable {
                 true,
                 others,
                 variant == null ? null : variant::topK,
-                DefaultModelTuner::topK,
+                (name, id) -> provider != null
+                                && (flavorForRouting(request_.settings()) == ApiFlavor.GOOGLE_INTERACTION
+                                        || ChatRoutes.isGoogleOpenAICompletions(provider.baseUrl()))
+                        ? null
+                        : DefaultModelTuner.topK(name, id),
                 model,
                 providerId,
                 request);
@@ -1840,7 +1880,17 @@ public class ChatClient implements AutoCloseable {
         final var model = request.model();
         final var perModel = providerManager.outputTokensOverride(provider, model);
         final var perProvider = provider.outputTokens();
-        final var hasRequestBudget = request.maxTokens() != null && request.maxTokens() > 0;
+        final var google = flavor == ApiFlavor.GOOGLE_INTERACTION;
+        final var explicitBudget = request.maxTokens() != null && request.maxTokens() > 0
+                ? request.maxTokens()
+                : google
+                                && request.others() != null
+                                && request.others().get("generation_config") instanceof Map<?, ?> generation
+                                && generation.get("max_output_tokens") instanceof Number n
+                                && n.intValue() > 0
+                        ? Integer.valueOf(n.intValue())
+                        : request.maxTokens();
+        final var hasRequestBudget = explicitBudget != null && explicitBudget > 0;
         if (flavor != ApiFlavor.ANTHROPIC && perModel <= 0 && perProvider <= 0 && !hasRequestBudget) {
             return request;
         }
@@ -1853,19 +1903,22 @@ public class ChatClient implements AutoCloseable {
                 ? contextWindowCache.getMaxTokens(providerId, model).orElse(null)
                 : null;
         final var decision = OutputBudgetResolver.resolveTracked(
-                request.maxTokens(),
+                explicitBudget,
                 perModel,
                 perProvider,
                 detectedMaxTokens == null ? null : detectedMaxTokens.value(),
-                contextWindow);
+                google && provider.contextWindow() <= 0 ? null : contextWindow);
         // the Anthropic API caps max_tokens per model family; only auto-resolved budgets (fallback or
         // detected /v1/models value) are clamped, an explicit request/configured value always wins
-        final var budget = flavor == ApiFlavor.ANTHROPIC ? anthropicCeiling(model, decision) : decision.budget();
+        final var budget = google
+                ? googleOutputCeiling(provider, model, decision.budget())
+                : flavor == ApiFlavor.ANTHROPIC ? anthropicCeiling(model, decision) : decision.budget();
         logBudgetOnce(flavor, providerId, model, decision, request.sessionId());
         final var maxTokens = request.maxTokens();
         if (maxTokens != null && budget == maxTokens) {
             return request;
         }
+
         return new ChatCompletionRequest(
                 model,
                 request.messages(),
@@ -1895,6 +1948,12 @@ public class ChatClient implements AutoCloseable {
         }
         final var ceiling = claudeOutputCeiling(model);
         return ceiling > 0 ? Math.min(decision.budget(), ceiling) : decision.budget();
+    }
+
+    private int googleOutputCeiling(final ProviderConfiguration provider, final String model, final int budget) {
+        final var entry = catalogModel(provider, model, ApiFlavor.GOOGLE_INTERACTION);
+        final var limit = entry == null ? null : entry.maxTokens();
+        return limit == null ? budget : Math.min(budget, limit.value());
     }
 
     /** Documented {@code max_tokens} ceilings for claude ids, 0 when unknown (no clamping). */
@@ -3532,7 +3591,7 @@ public class ChatClient implements AutoCloseable {
         observation.resolved(providerIdOf(provider), effective.model());
         final Consumer<io.yupiik.llm.client.PauseEvent> libraryListener =
                 observation.listener(pauseListener == null ? null : event -> onLibraryPause(event, pauseListener));
-        final var dialect = dialectClient(flavorForRouting(settings), provider);
+        final var dialect = dialectClient(flavor, provider, singleAttempt);
         try {
             if (effective.context() != null && effective.context().capture() != null) {
                 effective.context().capture().accept(contextPayloadEffective(effective, provider, flavor));
@@ -3542,10 +3601,7 @@ public class ChatClient implements AutoCloseable {
                         && Boolean.FALSE.equals(provider.openaiCapabilities().streamingEnabled())) {
                     final var response = LlmWire.join(
                             dialect.chat(
-                                    LlmWire.toLlmRequest(
-                                            effective,
-                                            openaiSessionIdEnabledKeys(provider, flavor),
-                                            provider.openaiCapabilities().replayReasoning()),
+                                    toWireRequest(effective, provider, flavor),
                                     cancelled,
                                     libraryListener,
                                     cooperative),
@@ -3583,31 +3639,28 @@ public class ChatClient implements AutoCloseable {
                     return (A) message;
                 }
                 final var publisher = LlmWire.join(
-                        dialect.stream(
-                                LlmWire.toLlmRequest(
-                                        effective,
-                                        openaiSessionIdEnabledKeys(provider, flavor),
-                                        flavor == ApiFlavor.COMPLETIONS
-                                                && provider.openaiCapabilities().replayReasoning()),
-                                cancelled,
-                                libraryListener),
+                        dialect.stream(toWireRequest(effective, provider, flavor), cancelled, libraryListener),
                         cancelled,
                         LlmWire::discard);
-                return (A) repairToolCalls(
+                final var message = repairToolCalls(
                         LlmWire.pump(publisher, onDeltaSafe, cancelled, effective.sessionId()), effective, provider);
+                return (A)
+                        (flavor == ApiFlavor.GOOGLE_INTERACTION
+                                ? Message.withIdentity(message, providerIdOf(provider), effective.model(), null)
+                                : message);
             }
-            return (A) repairToolCalls(
+            final var result = repairToolCalls(
                     LlmWire.toChatResult(LlmWire.join(dialect.chat(
-                            LlmWire.toLlmRequest(
-                                    effective,
-                                    openaiSessionIdEnabledKeys(provider, flavor),
-                                    flavor == ApiFlavor.COMPLETIONS
-                                            && provider.openaiCapabilities().replayReasoning()),
-                            cancelled,
-                            libraryListener,
-                            cooperative))),
+                            toWireRequest(effective, provider, flavor), cancelled, libraryListener, cooperative))),
                     effective,
                     provider);
+            return (A)
+                    (flavor == ApiFlavor.GOOGLE_INTERACTION
+                            ? new ChatResult(
+                                    Message.withIdentity(
+                                            result.message(), providerIdOf(provider), effective.model(), null),
+                                    result.usage())
+                            : result);
         } catch (final DialectNotSupportedException e) {
             if (singleAttempt) {
                 throw e;
@@ -3829,6 +3882,11 @@ public class ChatClient implements AutoCloseable {
         if (flavor != ApiFlavor.CODEX && flavor != ApiFlavor.RESPONSES && flavor != ApiFlavor.COMPLETIONS) {
             return null;
         }
+        return catalogModel(provider, model, flavor);
+    }
+
+    private ModelsResponse.Model catalogModel(
+            final ProviderConfiguration provider, final String model, final ApiFlavor flavor) {
         final var providerId = providerIdOf(provider);
         var cached = cachedModelsByProvider.get(providerId);
         if (cached == null) {
@@ -3853,6 +3911,14 @@ public class ChatClient implements AutoCloseable {
                 }
                 return null;
             }
+        }
+        if (flavor == ApiFlavor.GOOGLE_INTERACTION) {
+            return cached.data() == null
+                    ? null
+                    : cached.data().stream()
+                            .filter(entry -> entry != null && ModelsResponse.sameGoogleModel(model, entry.id()))
+                            .findFirst()
+                            .orElse(null);
         }
         return findCatalogModel(cached, model);
     }

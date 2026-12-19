@@ -209,6 +209,9 @@ public final class DefaultModelTuner {
             return List.of();
         }
         final var dialect = ctx.dialect() == null ? ApiFlavor.COMPLETIONS : ctx.dialect();
+        if (dialect == ApiFlavor.GOOGLE_INTERACTION) {
+            return googleInteractionVariants(m);
+        }
         final boolean anthropic = dialect == ApiFlavor.ANTHROPIC;
         // CODEX speaks the OpenAI Responses wire (reasoning effort / summaries), so it shares the
         // openai-compatible variant scheme (minus the provider-slug branches that never apply).
@@ -605,6 +608,31 @@ public final class DefaultModelTuner {
             vars.add(variant(effort, effort, payload.apply(effort)));
         }
         return vars;
+    }
+
+    private static List<ModelVariantConfiguration> googleInteractionVariants(final String model) {
+        final var id = model.startsWith("models/") ? model.substring("models/".length()) : model;
+        final var levels =
+                switch (id) {
+                    case "gemini-4-hydrogen",
+                            "gemini-4-argon",
+                            "gemini-3.8-flash",
+                            "gemini-3.1-pro-preview",
+                            "gemini-2.5-pro",
+                            "gemini-2.5-flash",
+                            "gemini-2.5-flash-lite" -> WIDELY_SUPPORTED_EFFORTS;
+                    case "gemini-3.6-flash",
+                            "gemini-3.5-flash",
+                            "gemini-3.5-flash-lite",
+                            "gemini-3.1-flash-lite",
+                            "gemini-3.1-flash-lite-preview",
+                            "gemini-3-flash-preview",
+                            "gemini-robotics-er-2-preview" -> List.of("minimal", "low", "medium", "high");
+                    case "gemini-3-pro-preview" -> List.of("low", "high");
+                    case "gemini-3.1-flash-lite-image" -> List.of("minimal", "high");
+                    default -> List.<String>of();
+                };
+        return efforts(levels, DefaultModelTuner::reasoningEffortOnly);
     }
 
     private static String reasoningEffortOnly(final String effort) {

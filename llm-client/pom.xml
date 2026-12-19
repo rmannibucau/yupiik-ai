@@ -15,6 +15,7 @@
     <module>llm-client-api</module>
     <module>llm-client-openai</module>
     <module>llm-client-anthropic</module>
+    <module>llm-client-google</module>
     <module>llm-client-codex</module>
     <module>llm-client-opencode</module>
   </modules>

@@ -49,6 +49,15 @@ public record ModelsResponse(List<Model> data) {
                         .toList();
     }
 
+    /** Matches Gemini's bare model ID and its equivalent Models API resource name. */
+    public static boolean sameGoogleModel(final String left, final String right) {
+        return left != null && right != null && googleModelId(left).equals(googleModelId(right));
+    }
+
+    private static String googleModelId(final String id) {
+        return id.startsWith("models/") ? id.substring("models/".length()) : id;
+    }
+
     /**
      * Categorizes the provenance of a token count for budget decisions.
      */
@@ -58,6 +67,8 @@ public record ModelsResponse(List<Model> data) {
         CONFIGURED,
         /** Hard limit from vendor extensions (context_window, max_input_tokens, max_tokens, max_completion_tokens, top_provider/*, max_output_tokens) */
         DETECTED_ABSOLUTE,
+        /** Documented input limit, already expressed as a prompt budget. */
+        DETECTED_INPUT_LIMIT,
         /** Runtime/training metadata that may not reflect active limits (meta.n_ctx_train, max_output_length, output_token_limit) */
         DETECTED_RELATIVE,
         /** Conservative fallback when nothing is known */
@@ -96,6 +107,10 @@ public record ModelsResponse(List<Model> data) {
          * overstate the real runtime window.
          */
         public TokenCount contextWindow() {
+            final var input = firstPositive("/inputTokenLimit");
+            if (input != null) {
+                return new TokenCount(input.value(), true, SourceType.DETECTED_INPUT_LIMIT, input.pointer());
+            }
             // Tier 1: documented hard limits (absolute)
             final var tier1 = firstPositive(
                     "/context_window",
@@ -140,7 +155,8 @@ public record ModelsResponse(List<Model> data) {
                     "/max_tokens",
                     "/max_completion_tokens",
                     "/top_provider/max_completion_tokens",
-                    "/max_output_tokens");
+                    "/max_output_tokens",
+                    "/outputTokenLimit");
             if (tier1 != null) {
                 return new TokenCount(tier1.value(), true, SourceType.DETECTED_ABSOLUTE, tier1.pointer());
             }

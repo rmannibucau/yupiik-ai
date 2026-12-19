@@ -292,7 +292,8 @@ class BestieLearningCompositionTest {
                     case CODEX -> "/backend-api/codex";
                     case ANTHROPIC -> "/v1/messages";
                     case RESPONSES -> "/v1/responses";
-                    default -> "/v1/chat/completions";
+                    case GOOGLE_INTERACTION -> "/v1/interactions";
+                    case AUTO, COMPLETIONS, OPENCODE_FREE -> "/v1/chat/completions";
                 };
         final var explicitPolicy = """
             ,"requestPolicy":{%s,"providerId":"synthetic","model":"literal",

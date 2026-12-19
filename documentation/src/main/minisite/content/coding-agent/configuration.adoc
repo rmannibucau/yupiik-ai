@@ -251,6 +251,16 @@ An explicitly configured reasoning shape fully overrides the implicit or variant
 
 TIP: See xref:features/provider-tuning.adoc[Provider tuning] for request shaping, reasoning effort, output budgets, variants and the opencode parity reference.
 
+=== Google Gemini endpoints
+
+With `api` unset or set to `AUTO`, YCA selects Google Interactions only for the exact hostname `generativelanguage.googleapis.com`.
+The bare URL `https://generativelanguage.googleapis.com` resolves to `/v1/interactions`; a versioned base such as `/v1beta` resolves to `/v1beta/interactions`.
+You can also configure the complete Interactions endpoint.
+To select Google Interactions explicitly, set `api` to `GOOGLE_INTERACTION` (`google-interaction` is also accepted).
+
+A complete Google OpenAI compatibility endpoint such as `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` still selects `COMPLETIONS` in `AUTO` mode.
+If you configure just the compatibility base `https://generativelanguage.googleapis.com/v1beta/openai`, set `api` to `COMPLETIONS` to use that API instead of Interactions.
+
 === Background models
 
 Each provider can declare `backgroundModelOverrides` with the same `compact`, `prune` and `memory` fields as `yca.model`.

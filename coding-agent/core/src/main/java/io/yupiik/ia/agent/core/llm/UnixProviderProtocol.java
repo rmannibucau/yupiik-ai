@@ -60,7 +60,8 @@ public final class UnixProviderProtocol {
         return switch (api) {
             case COMPLETIONS -> ENDPOINT;
             case RESPONSES -> RESPONSES_ENDPOINT;
-            default -> throw new IllegalArgumentException("Unsupported pinned provider API");
+            case AUTO, ANTHROPIC, CODEX, OPENCODE_FREE, GOOGLE_INTERACTION ->
+                throw new IllegalArgumentException("Unsupported pinned provider API");
         };
     }
 

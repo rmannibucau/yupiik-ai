@@ -55,8 +55,10 @@ public record ProviderConfiguration(
         @Property(
                 defaultValue = "io.yupiik.ia.agent.core.llm.ApiFlavor.AUTO",
                 documentation =
-                        "API to use: auto (default), completions, responses, anthropic, codex or experimental opencode-free. With"
-                                + " auto, YCA checks the endpoint URL and uses Chat Completions when it cannot identify the API.")
+                        "API to use: auto (default), completions, responses, anthropic, codex, google-interaction or experimental"
+                                + " opencode-free. With auto, YCA checks the endpoint URL. The exact host"
+                                + " generativelanguage.googleapis.com selects Google Interactions unless the path ends in"
+                                + " /openai/chat/completions. YCA uses Chat Completions when it cannot identify the API.")
         ApiFlavor api,
 
         @Property(
