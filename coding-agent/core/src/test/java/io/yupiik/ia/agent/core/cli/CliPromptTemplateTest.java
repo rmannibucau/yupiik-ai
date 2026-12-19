@@ -127,7 +127,14 @@ class CliPromptTemplateTest {
 
         @Test
         void defaultTemplateColorizesWithPalette() {
-            final var rendered = template(configuration).render(data("plan", "yolo", "reviewer"));
+            final var cli = template(configuration);
+            final var data = data("plan", "yolo", "reviewer");
+            final var rendered = cli.render(data);
+            data.put("providerName", "alpha");
+            final var colors = new LinkedHashMap<>(COLORS);
+            colors.put("provider", "[provider]");
+            data.put("colors", colors);
+            assertEquals(rendered, cli.render(data), "provider fields are opt-in");
             assertTrue(rendered.contains("[accent]plan[reset]@"), "expected accent-wrapped mode: " + rendered);
             assertTrue(rendered.contains("[status]yolo[reset])"), "expected status-wrapped permission: " + rendered);
             assertTrue(rendered.contains("[model]gpt-x[reset]]"), "expected model-wrapped name: " + rendered);
@@ -198,6 +205,31 @@ class CliPromptTemplateTest {
         @Test
         void modeAndModelNamePlaceholders(@Fusion final CodingAgentConfiguration configuration) {
             assertEquals("plan|gpt-x|gpt-x", template(configuration).render(data("plan", null, "")));
+        }
+    }
+
+    @Nested
+    @FusionSupport(modules = ProviderLabelModule.class)
+    class ProviderLabel {
+        @Test
+        void customTemplateRendersOptionalProviderLabel(@Fusion final CodingAgentConfiguration configuration) {
+            final var cli = template(configuration);
+            final var colored =
+                    data("plan", null, "", 42, Map.of("provider", "\u001b[38;2;0;255;0m", "reset", "\u001b[0m"));
+            assertEquals("gpt-x", cli.render(colored));
+            colored.put("providerName", "alpha");
+            assertEquals("\u001b[38;2;0;255;0malpha\u001b[0m/gpt-x", cli.render(colored));
+            colored.put("colors", Map.of());
+            assertEquals("alpha/gpt-x", cli.render(colored));
+        }
+    }
+
+    public static class ProviderLabelModule extends ConfigurationTestModule {
+        public ProviderLabelModule() {
+            super(
+                    Map.of(
+                            "yca.prompt.template",
+                            "{{#if providerName}}{{lookup colors \"provider\"}}{{{providerName}}}{{lookup colors \"reset\"}}/{{/if}}{{{modelName}}}"));
         }
     }
 

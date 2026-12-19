@@ -34,7 +34,9 @@ public record PromptTemplateConfiguration(
                 documentation =
                         "Handlebars template for the interactive CLI input prompt. Available fields include `mode`, `modelName`, "
                                 + "`model` (`name`, `contextPercentage`, `contextTokens`, `contextWindow`), `permission`, `agent`, `prune`, "
-                                + "`compact`, `color`, `colors`, and `configuration`. Use double quotes in helper arguments, `{{#if agent}}` to "
+                                + "`compact`, `color`, `colors`, `configuration`, and `providerName` (the active provider ID, when available). "
+                                + "To add an optional provider label, use `{{#if providerName}}{{lookup colors \"provider\"}}{{{providerName}}}"
+                                + "{{lookup colors \"reset\"}}{{/if}}`. Use double quotes in helper arguments, `{{#if agent}}` to "
                                 + "omit an empty segment, `{{systemProperty \"user.name\" \"You\"}}` for JVM properties, and `{{formatDate}}` for "
                                 + "local time (or pass a Java time pattern). Use `{{lookup colors \"reset\"}}` after a colored segment so typed "
                                 + "input is unstyled. The built-in template ends with a space.")
@@ -45,5 +47,7 @@ public record PromptTemplateConfiguration(
                         "java.util.Map.of(\"accent\", \"\\u001b[38;5;141m\", \"success\", \"\\u001b[38;5;114m\", \"error\", \"\\u001b[38;5;203m\", \"warning\", \"\\u001b[38;5;215m\", \"status\", \"\\u001b[38;5;244m\", \"info\", \"\\u001b[38;5;253m\", \"dim\", \"\\u001b[2m\", \"bold\", \"\\u001b[1m\", \"reset\", \"\\u001b[0m\")",
                 documentation =
                         "Named ANSI color codes available as `colors` in the input prompt template. The selected model can supply the "
-                                + "`model` color at runtime. `reset` ends a colored segment. Use an empty map for a prompt without colors.")
+                                + "`model` color at runtime. `colors.provider` is the active provider label's ANSI foreground color when "
+                                + "color is enabled and a provider ID is available. `reset` ends a colored segment. "
+                                + "Use an empty map for a prompt without palette colors.")
         Map<String, String> colors) {}

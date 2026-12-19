@@ -102,8 +102,8 @@ public record ProviderListConfiguration(
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Hex color for models on the implicit default provider, used only when no providers are listed. If blank,"
-                                + " YCA derives the color from the provider ID.")
+                        "Hex color for the implicit default provider's label and base hue for its models, used only when no"
+                                + " providers are listed. If blank, YCA derives the hue from the provider ID.")
         String color) {
 
     public String resolvedDefaultProvider() {

@@ -28,7 +28,7 @@ import java.util.Locale;
 
 /**
  * Resolves the display color and weight (bold) for a model name shown in the CLI
- * prompt / banner and in the TUI sidebar / status bar.
+ * prompt / banner and in the TUI sidebar / status bar, as well as provider label colors.
  *
  * <p>Explicit configuration wins, then the provider tone, then an implicit
  * value-based palette so distinct (provider, model) pairs are visually
@@ -49,6 +49,7 @@ import java.util.Locale;
 @ApplicationScoped
 public class ModelStyleService {
     static final double CONTRAST_TARGET = 4.5;
+    private static final double PROVIDER_SATURATION = 0.72;
 
     private final CodingAgentConfiguration configuration;
     private final ChatClient chatClient;
@@ -109,7 +110,7 @@ public class ModelStyleService {
      */
     public ModelStyle resolve(final ProviderConfiguration provider, final String model, final boolean dark) {
         if (provider == null) {
-            return new ModelStyle(dark ? "#d9d9d9" : "#404040", true);
+            return new ModelStyle(neutralColor(dark), true);
         }
         final var entry = match(provider.models(), model);
         final var index = listedIndex(provider.models(), model);
@@ -135,7 +136,7 @@ public class ModelStyleService {
             lightness = modelLightness(model);
         } else {
             hue = providerHue(provider);
-            chroma = 0.72;
+            chroma = PROVIDER_SATURATION;
             lightness = modelLightness(model);
         }
 
@@ -144,7 +145,34 @@ public class ModelStyleService {
         return new ModelStyle(adjusted, bold);
     }
 
-    private String adjustContrast(String hex, final boolean dark) {
+    /** Resolve the provider label color against the persisted terminal theme. */
+    public String resolveProviderColor(final ProviderConfiguration provider) {
+        return resolveProviderColor(provider, effectiveBackground());
+    }
+
+    /**
+     * Resolve the provider label color against an explicit background ({@code true} = dark).
+     * Uses the configured tone as-is when it already contrasts, otherwise adjusts it as for model colors.
+     * Without a configured tone, the provider ID supplies the hue; without an ID, the fallback is neutral.
+     */
+    public String resolveProviderColor(final ProviderConfiguration provider, final boolean dark) {
+        if (provider == null) {
+            return neutralColor(dark);
+        }
+        if (provider.color() != null && !provider.color().isBlank()) {
+            return adjustContrast(toHex(parseHex(provider.color())), dark);
+        }
+        if (provider.id() == null || provider.id().isBlank()) {
+            return neutralColor(dark);
+        }
+        return adjustContrast(toHex(hslToRgb(providerHue(provider), PROVIDER_SATURATION, 0.66)), dark);
+    }
+
+    private static String neutralColor(final boolean dark) {
+        return dark ? "#d9d9d9" : "#404040";
+    }
+
+    private String adjustContrast(final String hex, final boolean dark) {
         final var rgb = parseHex(hex);
         final double r = rgb[0] / 255.0;
         final double g = rgb[1] / 255.0;

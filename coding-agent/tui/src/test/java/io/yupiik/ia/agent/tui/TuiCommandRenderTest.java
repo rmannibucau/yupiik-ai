@@ -8556,6 +8556,12 @@ class TuiCommandRenderTest {
             awaitTui();
             awaitText("yca coding agent");
 
+            final var providerRow = rowOf("provider prov0");
+            final var providerColumn = columnOfLineContaining("provider prov0") + "provider ".length();
+            assertEquals(
+                    Color.hex("#88cc55").toRgb(),
+                    backend.fg(providerColumn, providerRow).orElseThrow().toRgb());
+
             // tab 1 (active, tab-1) runs on prov0 (the default): /model completes with prov0's models
             // (m01..)
             for (final var c : "/model m".toCharArray()) {
@@ -8576,9 +8582,12 @@ class TuiCommandRenderTest {
                 tuiRef.get().dispatch(KeyEvent.ofChar(c));
             }
             awaitTextWithin("> b01", 2_000);
+            assertEquals(
+                    Color.hex("#ee7755").toRgb(),
+                    backend.fg(providerColumn, providerRow).orElseThrow().toRgb());
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
 
-            // Return to tab one. Model candidates must follow the active session's original provider.
+            // Return to tab one. Model candidates and provider color must follow the active session's provider.
             tuiRef.get().dispatch(KeyEvent.ofChar('1', KeyModifiers.ALT));
             awaitTextWithin("session tab-1", 2_000);
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
@@ -8587,6 +8596,9 @@ class TuiCommandRenderTest {
                 tuiRef.get().dispatch(KeyEvent.ofChar(c));
             }
             awaitTextWithin("> m01", 2_000);
+            assertEquals(
+                    Color.hex("#88cc55").toRgb(),
+                    backend.fg(providerColumn, providerRow).orElseThrow().toRgb());
             awaitNoText("> b01");
             tuiRef.get().dispatch(KeyEvent.ofChar('u', KeyModifiers.CTRL));
             tuiRef.get().dispatch(KeyEvent.ofChar('2', KeyModifiers.ALT));
@@ -8697,7 +8709,9 @@ class TuiCommandRenderTest {
                     "yca.provider.providers.0.baseUrl", TwoProviders.primary.baseUrl(),
                     "yca.provider.providers.length", "2",
                     "yca.provider.providers.0.id", "prov0",
+                    "yca.provider.providers.0.color", "#88cc55",
                     "yca.provider.providers.1.id", "prov1",
+                    "yca.provider.providers.1.color", "#ee7755",
                     "yca.provider.providers.1.baseUrl", TwoProviders.secondary.baseUrl(),
                     "yca.provider.providers.1.apiKey", "test-key",
                     "yca.provider.providers.1.model", "test-model");

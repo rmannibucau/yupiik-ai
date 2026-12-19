@@ -38,6 +38,7 @@ import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.context.UsageTracker;
 import io.yupiik.ia.agent.core.events.PermissionsChangedEvent;
 import io.yupiik.ia.agent.core.io.Stderr;
@@ -139,6 +140,25 @@ class CliSessionSwitchTest {
                     "yca.memory.enabled", "true",
                     "yca.memory.maxChars", "8000"));
         }
+    }
+
+    @Test
+    void customPromptDataExposesActiveProviderEvenWithoutColor(final JsonMapper mapper) throws Exception {
+        final var f = new Fixture(home, mapper, configuration);
+        f.promptProvider = configuration.provider().asSingleProvider();
+        f.input.add(() -> {
+            assertEquals(f.promptProvider.id(), f.lastPromptData.get("providerName"));
+            assertEquals(Map.of(), f.lastPromptData.get("colors"));
+            f.promptProvider = null;
+            return " ";
+        });
+        f.input.add(() -> {
+            assertFalse(f.lastPromptData.containsKey("providerName"));
+            return "exit";
+        });
+        f.run();
+        assertFalse(f.lastPromptData.containsKey("providerName"));
+        assertTrue(f.input.isEmpty());
     }
 
     @ParameterizedTest
@@ -647,6 +667,8 @@ class CliSessionSwitchTest {
         private boolean mcpClosed;
         private int rootsResolved;
         private CompletableFuture<Boolean> deferred;
+        private ProviderConfiguration promptProvider;
+        private Map<String, Object> lastPromptData;
 
         private Fixture(final Path home, final JsonMapper mapper, final CodingAgentConfiguration configuration)
                 throws Exception {
@@ -768,6 +790,11 @@ class CliSessionSwitchTest {
                 @Override
                 public String providerId(final ChatSettings settings) {
                     return "test";
+                }
+
+                @Override
+                public ProviderConfiguration currentProvider(final ChatSettings settings) {
+                    return promptProvider;
                 }
 
                 @Override
@@ -1061,6 +1088,7 @@ class CliSessionSwitchTest {
                                 new CliPromptTemplate() {
                                     @Override
                                     public String render(final Map<String, Object> data) {
+                                        lastPromptData = data;
                                         return "prompt> ";
                                     }
                                 },

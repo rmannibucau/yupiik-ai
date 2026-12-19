@@ -619,7 +619,11 @@ public class CliCommand implements Runnable {
         final var mode = session.runtime().permissions().mode().name().toLowerCase(Locale.ROOT);
         final var info = agentSessionService.permissionsInfo(session.runtime());
         final var usage = frontend.stats().lastUsage();
-        final var model = chatClient.model(session.chatSettings());
+        final var settings = session.chatSettings();
+        final var model = chatClient.model(settings);
+        final var provider = chatClient.currentProvider(settings);
+        final var providerName = provider == null ? null : provider.id();
+        final var hasProviderName = providerName != null && !providerName.isBlank();
         final var modelData = new LinkedHashMap<String, Object>();
         modelData.put("name", model);
         modelData.put("contextPercentage", usage == null ? 0 : (int) Math.round(usage.contextPercent()));
@@ -629,27 +633,28 @@ public class CliCommand implements Runnable {
         final var data = new LinkedHashMap<String, Object>();
         data.put("mode", mode);
         data.put("modelName", model);
+        if (hasProviderName) {
+            data.put("providerName", providerName);
+        }
         data.put("permission", permissionLabel(info.permissionMode()));
         data.put("agent", activeAgent);
         data.put("model", modelData);
         data.put("prune", configuration.pruning().thresholdPercent());
         data.put("compact", configuration.compaction().thresholdPercent());
-        data.put("color", colorizer.isEnabled());
-        data.put("colors", promptColors(model));
-        return promptTemplate.render(data);
-    }
-
-    private Map<String, String> promptColors(final String model) {
-        if (!colorizer.isEnabled()) {
-            return Map.of();
+        final var color = colorizer.isEnabled();
+        data.put("color", color);
+        if (color) {
+            final var colors = new LinkedHashMap<>(configuration.prompt().colors());
+            colors.put("model", modelStyleService.resolve(provider, model).ansiPrefix());
+            if (hasProviderName) {
+                final var hex = modelStyleService.resolveProviderColor(provider);
+                colors.put("provider", new ModelStyleService.ModelStyle(hex, false).ansiPrefix());
+            }
+            data.put("colors", colors);
+        } else {
+            data.put("colors", Map.of());
         }
-        final var colors = new LinkedHashMap<>(configuration.prompt().colors());
-        colors.put(
-                "model",
-                modelStyleService
-                        .resolve(chatClient.currentProvider(session.chatSettings()), model)
-                        .ansiPrefix());
-        return colors;
+        return promptTemplate.render(data);
     }
 
     private String styledModel(final String model) {

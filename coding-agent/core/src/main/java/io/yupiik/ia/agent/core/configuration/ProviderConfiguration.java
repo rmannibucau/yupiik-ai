@@ -141,8 +141,8 @@ public record ProviderConfiguration(
         @Property(
                 defaultValue = "\"\"",
                 documentation =
-                        "Hex color for this provider's models, such as #e0a458. Leave it blank to derive the color from the"
-                                + " provider ID. Individual model styles can override it.")
+                        "Hex color for this provider's label and base hue for its models, such as #e0a458. Leave it blank to"
+                                + " derive the hue from the provider ID. Individual model styles do not affect the provider label.")
         String color,
 
         @Property(documentation = "Customize the to-do and planning guidance in the system prompt for this provider.")

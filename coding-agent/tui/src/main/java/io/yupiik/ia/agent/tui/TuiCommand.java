@@ -5152,17 +5152,18 @@ public class TuiCommand implements Runnable {
                 Span.styled("yca", Style.EMPTY.fg(Color.hex(palette.accent())).bold()),
                 Span.styled(" coding agent", label)));
         text.add(Line.empty());
-        final var model = chatClient.model(state.session.chatSettings());
+        final var settings = state.session.chatSettings();
+        final var model = chatClient.model(settings);
         text.add(Line.from(
                 Span.styled("model ", label),
-                Span.styled(ellipsize(model, width - 6), modelNameStyle(state.session.chatSettings(), model))));
+                Span.styled(ellipsize(model, width - 6), modelNameStyle(settings, model))));
+        final var providerColor = modelStyleService.resolveProviderColor(
+                chatClient.currentProvider(settings), !"light".equalsIgnoreCase(theme));
         text.add(Line.from(
                 Span.styled("provider ", label),
                 Span.styled(
-                        ellipsize(
-                                chatClient.providerId(state.session == null ? null : state.session.chatSettings()),
-                                width - 9),
-                        value)));
+                        ellipsize(chatClient.providerId(settings), width - 9),
+                        Style.EMPTY.fg(Color.hex(providerColor)))));
         text.add(Line.from(
                 Span.styled("agent ", label),
                 Span.styled(ellipsize(state.activeAgent.isBlank() ? "-" : state.activeAgent, width - 7), value)));

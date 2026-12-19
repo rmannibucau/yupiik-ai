@@ -32,6 +32,8 @@ import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.wiring.HttpClientProducer;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -126,6 +128,21 @@ class ModelStyleServiceTest {
             assertTrue(isGreen(service.resolve(provider, "claude-opus-4", true).hex()));
             assertTrue(isMagenta(
                     service.resolve(provider, "claude-haiku-4-5", true).hex()));
+        }
+
+        @Test
+        void providerLabelUsesExactToneAndPersistedTheme(@Fusion final CodingAgentConfiguration configuration)
+                throws IOException {
+            init(configuration);
+            final var provider = providerManager.providers().getFirst();
+            assertEquals("#00ff00", service.resolveProviderColor(provider, true));
+            assertEquals("#00ff00", service.resolveProviderColor(provider));
+
+            final var light = service.resolveProviderColor(provider, false);
+            assertNotEquals("#00ff00", light);
+            Files.writeString(storageHome.resolve("theme"), "light");
+            service.invalidateTheme();
+            assertEquals(light, service.resolveProviderColor(provider));
         }
     }
 
@@ -252,6 +269,28 @@ class ModelStyleServiceTest {
                     service.resolve(beta, "model-a", true).hex(),
                     "two providers sharing a model name should not collide on the family hue");
         }
+
+        @Test
+        void providerLabelFallbackDependsOnIdNotModel(@Fusion final CodingAgentConfiguration configuration) {
+            initValueBased(configuration);
+            final var alpha = providerManager.providers().getFirst();
+            final var beta = providerManager.providers().get(1);
+            final var reconfiguredAlpha =
+                    mapper.fromString(ProviderConfiguration.class, "{\"id\":\"alpha\",\"model\":\"another-model\"}");
+            final var alphaColor = service.resolveProviderColor(alpha, true);
+            assertEquals(alphaColor, service.resolveProviderColor(reconfiguredAlpha, true));
+            assertNotEquals(alphaColor, service.resolveProviderColor(beta, true));
+        }
+    }
+
+    @Test
+    void missingProviderIdentityUsesNeutralLabelColor() {
+        final var resolver = new ModelStyleService(null, null);
+        final var bare = mapper.fromString(ProviderConfiguration.class, "{\"id\":\" \"}");
+        assertEquals("#d9d9d9", resolver.resolveProviderColor(null, true));
+        assertEquals("#404040", resolver.resolveProviderColor(null, false));
+        assertEquals("#d9d9d9", resolver.resolveProviderColor(bare, true));
+        assertEquals("#404040", resolver.resolveProviderColor(bare, false));
     }
 
     @Nested
