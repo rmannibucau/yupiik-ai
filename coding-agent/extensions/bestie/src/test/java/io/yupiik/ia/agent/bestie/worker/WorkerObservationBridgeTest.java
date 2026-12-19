@@ -46,8 +46,10 @@ import java.util.logging.Logger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 
 @Timeout(15)
+@Isolated("WorkerObservationBridge attaches a process-wide JUL handler")
 class WorkerObservationBridgeTest {
     @TempDir
     private Path directory;
