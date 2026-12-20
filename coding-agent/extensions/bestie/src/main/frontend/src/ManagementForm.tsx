@@ -18,6 +18,8 @@ type FieldSpec = {
 const taskFields: FieldSpec[] = specs.tasks.fields;
 const automationFields: FieldSpec[] = specs.automations.fields;
 const settingsFields: FieldSpec[] = specs.settings.fields;
+const allowNextRun = 'allow-next-run';
+const requireReconciliation = 'require-reconciliation';
 
 type ObjectValue = Record<string, unknown>;
 export function objectInput(text: string): ObjectValue {
@@ -121,6 +123,8 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
   const taskReferenceFields = ['name', 'agent', 'project', 'executionPolicy'];
   const visibleTaskFields = protectedTask ? taskFields.filter(({ id }) => ['name', 'prompt'].includes(id)
     || (['agent', 'project', 'executionPolicy', 'mode'].includes(id) && readField(protectedTask, id) !== '<redacted>')) : taskFields;
+  const protectedRecovery = protectedTask?.recovery;
+  const recoveryWithheld = protectedRecovery === '<redacted>' || objectFields(protectedRecovery).onUnconfirmedEffects === '<redacted>';
   return <>
     {page === 'knowledge' && parsed && <KnowledgeForm action={action} value={parsed} choices={choices} change={value => setText(JSON.stringify(value, null, 2))} />}
     {referenceStatus && <p role="status">{referenceStatus === 'unavailable'
@@ -132,6 +136,7 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
       <fieldset className="bestie-task-fields"><legend>Execution</legend>
         <div className="bestie-form-fields">{visibleTaskFields.filter(field => !taskReferenceFields.includes(field.id) && field.type !== FieldType.MULTILINE).map(taskField)}</div>
       </fieldset>
+      {!recoveryWithheld && <TaskRecoveryField value={definition.recovery} change={value => update('recovery', value)} />}
       {showBackgroundRoutes && <BackgroundRoutes modelRef={modelRef} routes={backgroundRoutes} loading={backgroundLoading}
         explicitCompaction={typeof compaction === 'string' && !!compaction.trim()} />}
       {visibleTaskFields.filter(field => field.type === FieldType.MULTILINE).map(taskField)}
@@ -199,6 +204,24 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
 }
 
 const objectFields = (value: unknown) => isObject(value) ? value : {};
+
+function TaskRecoveryField({ value, change }: { value: unknown; change: (item: ObjectValue) => void }) {
+  if (value !== undefined && !isObject(value)) {
+    return <p role="status">Recovery must be an object. Fix it in the task JSON to use the recovery selector.</p>;
+  }
+  const recovery = objectFields(value);
+  const policy = recovery.onUnconfirmedEffects;
+  const supported = policy === undefined || policy === allowNextRun || policy === requireReconciliation;
+  return <fieldset className="bestie-task-fields"><legend>Recovery</legend>
+    <label>Unconfirmed external effects<select aria-label="Unconfirmed external effects"
+      value={supported ? policy ?? allowNextRun : ''} onChange={event => change({ ...recovery, onUnconfirmedEffects: event.target.value })}>
+      {!supported && <option value="" disabled>Unsupported value in task JSON</option>}
+      <option value={allowNextRun}>Allow next run (default)</option>
+      <option value={requireReconciliation}>Require reconciliation</option>
+    </select></label>
+    <p>After verified local cleanup, allowing the next run despite unconfirmed command effects can duplicate external effects, such as sending a message twice. Require reconciliation to retain the run's claims while those effects remain unconfirmed.</p>
+  </fieldset>;
+}
 
 type BackgroundPreview = { values: string[]; warnings: string[]; suggestedCompactionModelRef?: string };
 const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];

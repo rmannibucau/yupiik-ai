@@ -389,5 +389,10 @@ public class BestieRunDelivery {
 
     /** contentRevision is the delivered/observed revision, never an automatic acknowledgment. */
     @JsonModel
-    public record Result(Status status, String inboxId, long contentRevision, String failureCode) {}
+    public record Result(Status status, String inboxId, long contentRevision, String failureCode) {
+        // The daemon retries from committed state, including after a possibly lost commit response.
+        boolean retryable() {
+            return status == Status.FAILED || status == Status.CONFLICT;
+        }
+    }
 }

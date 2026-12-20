@@ -95,7 +95,7 @@ export function ChatPage({
 }) {
   const { id } = useParams<{ id: string }>();
   const sessionId = id ?? activeSession;
-  const { events, activityAgents, connected, bootstrapped, reconnecting, status, moreReplayExists, loadEarlier: loadServerEarlier } =
+  const { events, getInlineEvents, activityAgents, connected, bootstrapped, reconnecting, status, moreReplayExists, loadEarlier: loadServerEarlier } =
     useSessionStream(sessionId);
   // true while a session page has mounted but its persisted history (the SSE snapshot) has not been
   // delivered yet: the pane is still empty and chat must stay locked so the user never races the
@@ -190,9 +190,14 @@ export function ChatPage({
   // global tool visibility: 'shown' | 'collapsed' | 'hidden' (mirrors TUI /tool-output states)
   const [toolVisibility, setToolVisibility] = useState<Visibility>('collapsed');
   const [diffMode, setDiffMode] = useState<DiffMode>('auto');
-  const [subagentMode, setSubagentMode] = useState<'rolling' | 'separate'>('rolling');
+  const [subagentMode, setSubagentMode] = useState<'rolling' | 'separate' | 'inline'>('rolling');
   const [visibleAgents, setVisibleAgents] = useState(4);
-  const transcriptEvents = useMemo(() => subagentMode === 'rolling' ? rollingTranscript(events) : events, [events, subagentMode]);
+  const transcriptEvents = useMemo(() => {
+    if (subagentMode === 'inline') {
+      return getInlineEvents?.() ?? events;
+    }
+    return subagentMode === 'rolling' ? rollingTranscript(events) : events;
+  }, [events, getInlineEvents, subagentMode]);
   // Disclosure is display-only; /thinking still owns backend show/hide and never drops the log.
   const [thoughtVisibility, setThoughtVisibility] = useState<Visibility>('collapsed');
   const [metrics, setMetrics] = useState({ perTurn: true, session: true, full: false });
@@ -219,7 +224,7 @@ export function ChatPage({
         if (typeof data.subagentActivityVisibleAgents === 'number' && Number.isSafeInteger(data.subagentActivityVisibleAgents) && data.subagentActivityVisibleAgents >= 0) {
           setVisibleAgents(data.subagentActivityVisibleAgents);
         }
-        if (data.subagentOutputMode === 'rolling' || data.subagentOutputMode === 'separate') {
+        if (data.subagentOutputMode === 'rolling' || data.subagentOutputMode === 'separate' || data.subagentOutputMode === 'inline') {
           setSubagentMode(data.subagentOutputMode);
         }
         if (typeof data.showThinking === 'boolean') {
@@ -913,7 +918,7 @@ export function ChatPage({
 
   return (
     <LocalFilePreviewProvider sessionId={sessionId} suspended={!!pending}>
-    <YcaRuntime events={transcriptEvents} busy={busy} initializing={initializing} sending={sending} onNew={sendText} onCancel={cancel}>
+    <YcaRuntime events={transcriptEvents} inlineSubagents={subagentMode === 'inline'} busy={busy} initializing={initializing} sending={sending} onNew={sendText} onCancel={cancel}>
     <ThreadPrimitive.Root className="flex h-full flex-col">
       {diffFallback !== null && <div role="status" className="border-b px-3 py-2 text-sm">
         The diff tab could not be opened. Allow popups or click{' '}
@@ -1009,7 +1014,7 @@ export function ChatPage({
         <select aria-label="Subagent output" value={subagentMode} onChange={event => {
           void call('session.slash', { id: sessionId, text: `/subagent-output ${event.target.value}` }).catch(() => undefined);
         }}>
-          <option value="rolling">Rolling activity</option><option value="separate">Separate transcript</option>
+          <option value="rolling">Rolling activity</option><option value="separate">Separate transcript</option><option value="inline">Inline transcripts</option>
         </select>
       </label>
       {subagentMode === 'rolling' && <SubagentRecentOutput events={events} activityAgents={activityAgents} visibleAgents={visibleAgents} showThinking={thoughtVisibility !== 'hidden'} />}
@@ -1719,6 +1724,7 @@ const GlobalThoughtCollapse = createContext(true);
 const DisclosureOverrides = createContext<Map<string, unknown> | null>(null);
 const MESSAGE_COMPONENTS = { Message: RuntimeMessage };
 const PART_COMPONENTS = { Text: RuntimeBlockPart, Reasoning: RuntimeBlockPart, tools: { Fallback: RuntimeBlockPart } };
+const HiddenBlockKinds = createContext({ thought: false, tool: false });
 
 export const EventLog = memo(
   forwardRef<
@@ -1745,13 +1751,14 @@ export const EventLog = memo(
       const rootRef = useRef<HTMLDivElement>(null);
       const disclosureOverrides = useRef(new Map<string, unknown>());
       useEffect(() => {
-        const present = new Set(messages.map((message) => message.id));
+        const present = new Set(blocks.flatMap(block => block.kind === 'subagent'
+          ? [block.id, ...(block.transcript ?? []).map(child => child.id)] : [block.id]));
         for (const key of disclosureOverrides.current.keys()) {
           if (!present.has(key)) {
             disclosureOverrides.current.delete(key);
           }
         }
-      }, [messages]);
+      }, [blocks]);
       const anchorRef = useRef<{ viewport: HTMLElement; node: HTMLElement | null; offset: number; height: number; top: number; pending: boolean } | null>(null);
       const anchorTimer = useRef(0);
       const restoreAnchor = useCallback(() => {
@@ -1844,6 +1851,7 @@ export const EventLog = memo(
       // thinking blocks are filtered at render time (never dropped from the log) so toggling back
       // restores them instantly - mirrors the TUI /thinking toggle. The log-driven pagination/keys
       // stay unchanged so tool-card atomicity and the "load earlier" window are untouched.
+      const hidden = useMemo(() => ({ thought: thoughtVisibility === 'hidden', tool: toolVisibility === 'hidden' }), [thoughtVisibility, toolVisibility]);
       const visibleMessages = messages.slice(start).filter((message) => {
         const block = message.metadata.custom.ycaBlock as Block;
         return (thoughtVisibility !== 'hidden' || block.kind !== 'thought') && (toolVisibility !== 'hidden' || block.kind !== 'tool');
@@ -1853,6 +1861,7 @@ export const EventLog = memo(
         <GlobalToolCollapse.Provider value={toolVisibility === 'collapsed'}>
         <GlobalDiffMode.Provider value={diffMode}>
         <GlobalThoughtCollapse.Provider value={thoughtVisibility === 'collapsed'}>
+        <HiddenBlockKinds.Provider value={hidden}>
         <div ref={rootRef} className="space-y-2">
           {(extended || hasServerHistory) && (
             <button onClick={loadEarlier} className="rounded border px-2 py-1 text-sm hover:bg-white/5" style={{ borderColor: 'var(--yca-border)', color: 'var(--yca-muted)' }}>
@@ -1867,6 +1876,7 @@ export const EventLog = memo(
         <p className="text-sm" style={{ color: 'var(--yca-muted)' }}>No messages yet.</p>
       )}
     </div>
+    </HiddenBlockKinds.Provider>
     </GlobalThoughtCollapse.Provider>
     </GlobalDiffMode.Provider>
     </GlobalToolCollapse.Provider>
@@ -1929,6 +1939,7 @@ const BlockView = memo(function BlockView({ block, globalCollapsed }: { block: B
           + (block.invocation === undefined ? '' : ` (invocation ${block.invocation}, ${block.resumable ? 'resumable' : 'not resumable'})`),
         description: block.state === 'running' || block.state === 'continuing' ? block.task : undefined,
       }]} />
+      {!!block.transcript?.length && <InlineChildContent name={block.name} blocks={block.transcript} globalCollapsed={globalCollapsed} />}
       {block.summary && <Markdown content={block.summary} writing={false} />}
     </div>;
   }
@@ -1983,6 +1994,16 @@ const BlockView = memo(function BlockView({ block, globalCollapsed }: { block: B
     </div>
   );
 });
+
+function InlineChildContent({ name, blocks, globalCollapsed }: { name: string; blocks: Block[]; globalCollapsed: boolean }) {
+  const hidden = useContext(HiddenBlockKinds);
+  const visible = blocks.filter(block => (block.kind !== 'thought' || !hidden.thought) && (block.kind !== 'tool' || !hidden.tool));
+  return visible.length > 0 ? (
+    <section aria-label={`${name} transcript`} className="my-2 space-y-2 border-l-2 pl-3" style={{ borderColor: 'var(--yca-border)' }}>
+      {visible.map(block => <BlockView key={block.id} block={block} globalCollapsed={globalCollapsed} />)}
+    </section>
+  ) : null;
+}
 
 /**
  * How long (ms) a live block may lag the stream while an inline-code span stays open before we

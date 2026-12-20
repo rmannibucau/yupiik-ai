@@ -5,8 +5,11 @@ You do not need Bestie to use the coding agent on its own.
 
 == Where to start
 
-* xref:onboarding.adoc[Getting started]: set up and check your configuration without calling a model.
-* xref:custom-tasks.adoc[Custom tasks]: create, run and follow reusable tasks.
+. xref:onboarding.adoc#try[Try]: check your private configuration without calling a model, then explicitly send one conversation prompt with no tools.
+. xref:onboarding.adoc#read-project[Read project]: opt in to a small read-only tool set for one project, without enabling learning or automation.
+. xref:custom-tasks.adoc#automate[Automate]: save and manually run a bounded task before considering a schedule.
+
+* xref:coordinator.adoc#run-states[Run states and recovery]: find a queue blocker, understand credential mediation and safely close a held attempt.
 * xref:tui.adoc[Terminal interface]: start a conversation and find the management views.
 * xref:service-lifecycle.adoc[Service deployment]: install or replace the systemd service without losing data.
 
@@ -29,7 +32,7 @@ The xref:qualification-closure-plan.adoc[2026-11-30 closure plan] proposes contr
 It also specifies a Bestie-global encrypted secret catalog with write-only owner management, masked previews and `${secrets.NAME}` task-environment completion; Bestie's proxy runs inside the controller with task-lifetime scopes, not as a separate service.
 Encrypted secret management, task-environment references with name completion and the embedded Git proxy are implemented.
 
-Use xref:custom-tasks.adoc[the custom-task workflow], xref:onboarding.adoc[model-free onboarding and troubleshooting] and the xref:pr-maintenance.adoc[owner-reviewable PR maintenance procedure] without treating them as activation or qualification.
+Use xref:custom-tasks.adoc[the custom-task workflow], xref:onboarding.adoc[onboarding and troubleshooting] and the xref:pr-maintenance.adoc[owner-reviewable PR maintenance procedure] without treating setup as activation or qualification.
 For deployment, follow xref:service-lifecycle.adoc[systemd installation and data-preserving replacement].
 The xref:configuration-fingerprints.adoc[cross-process configuration fingerprint boundary] explains stable identities and fail-closed handling of older pins and reviewed grants.
 The xref:free-provider-policy.adoc[explicit free-provider worker policy] explains reusable owner-wide route trust without disabling execution safeguards or claiming hard token accounting.

@@ -182,9 +182,13 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
             // Durable disclosure: ledger token fields are unused, not observed zero usage.
             content.put(WorkerRequestPolicy.TOKEN_USAGE_PIN, "UNQUALIFIED");
         }
+        final var credentialClaim =
+                resolved.command() != null && resolved.command().operation() != null
+                        ? "credential-" + resolved.command().operation() + ":"
+                        : "credential-local-trust-output-disclosure:";
         (resolved.command() == null ? session.credentials() : resolved.command().grants())
-                .forEach(grant -> claims.add("credential-local-trust-output-disclosure:" + grant.reference() + ":"
-                        + grant.revision() + ":" + grant.fingerprint() + ":" + grant.environment()));
+                .forEach(grant -> claims.add(credentialClaim + grant.reference() + ":" + grant.revision() + ":"
+                        + grant.fingerprint() + ":" + grant.environment()));
         checked(
                 Reason.WORKER_NOT_QUALIFIED,
                 () -> workers.qualify(new CoordinatorModels.RunSpec(
@@ -270,7 +274,12 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         require(restrictions != null && restrictions.tools() != null, Reason.TOOL_CEILING_REQUIRED);
         final var grants = credentials.select(
                 restrictions.credentials(), restrictions.environment(), policy.credentials(), task.modelRef());
-        final var controllerCommand = !grants.isEmpty() && !restrictions.tools().contains("bash");
+        final var custom = customTools == null ? null : customTools.select(task);
+        final var controllerCommand = (custom != null && customTools.hasHttpsRead(custom))
+                || (!grants.isEmpty() && !restrictions.tools().contains("bash"));
+        require(
+                controllerCommand || credentials.readUrl(task.modelRef(), grants) == null,
+                Reason.COMMAND_CAPABILITY_REQUIRED);
         require(!controllerCommand || customTools != null, Reason.COMMAND_CAPABILITY_REQUIRED);
         require(
                 policy.sandbox().environment() != null
@@ -337,7 +346,6 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         require(task.workspace() == null || workspace.startsWith(projectDirectory), Reason.WORKSPACE_NOT_ALLOWED);
         require(Files.isDirectory(workspace), Reason.WORKSPACE_UNAVAILABLE);
         require(!taskDirectory.startsWith(workspace), Reason.WORKSPACE_NOT_ALLOWED);
-        final var custom = customTools == null ? null : customTools.select(task);
         // An exact credential and a selected custom executable must not share a Bash-capable task.
         require(
                 custom == null
@@ -369,7 +377,12 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                                 || !policy.requestPolicy().countOnly()),
                 task.enrichment(),
                 compactionModel(
-                        settings, task, provider.id(), digest(provider), policy.requestPolicy(), grants.isEmpty()),
+                        settings,
+                        task,
+                        provider.id(),
+                        digest(provider),
+                        policy.requestPolicy(),
+                        !controllerCommand && grants.isEmpty()),
                 policy.sandboxFilesystem());
         return new ResolvedSession(
                 worker, custom, controllerCommand ? customTools.selectCommand(task, worker, custom, grants) : null);

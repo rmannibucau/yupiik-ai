@@ -14,6 +14,7 @@ import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.task.ControllerBudgetDenial;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
@@ -22,6 +23,7 @@ import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -91,6 +93,8 @@ class BestieCompletionRecoveryTest {
                 "completed",
                 "waiting",
                 "nonzero",
+                "expired-completed",
+                "expired-missing-cleanup",
                 "missing-cleanup",
                 "uncertain-effects",
                 "independent-completed",
@@ -102,6 +106,7 @@ class BestieCompletionRecoveryTest {
         try (final var support = new ArtifactTestSupport(home)) {
             final var mapper = support.mapper();
             final var independent = mode.startsWith("independent-");
+            final var expired = mode.startsWith("expired-");
             final var catalog = catalog(mapper, independent);
             final var dispatches = new AtomicInteger();
             final var clock = Clock.systemUTC();
@@ -153,6 +158,8 @@ class BestieCompletionRecoveryTest {
                 // launcher resources; coordinator.close() is orderly shutdown, not a crash boundary.
             }
             final var restartedJournal = new BestieJournal(home.resolve("journal"));
+            final var recoveryClock =
+                    expired ? Clock.fixed(Instant.parse(accepted.spec().budget().expiresAt()), clock.getZone()) : clock;
             try (final var workers = WorkerLauncher.create(
                             home.resolve("control"),
                             mapper,
@@ -161,7 +168,7 @@ class BestieCompletionRecoveryTest {
                                 throw new AssertionError("Accepted work must not dispatch a child/model after restart");
                             },
                             TestBestieEmitter.DISCARD);
-                    final var recovered = coordinator(restartedJournal, mapper, clock, catalog, workers)) {
+                    final var recovered = coordinator(restartedJournal, mapper, recoveryClock, catalog, workers)) {
                 recovered.tick();
                 recovered.tick();
                 final var observed = new CoordinatorRecords(restartedJournal, mapper)
@@ -173,7 +180,7 @@ class BestieCompletionRecoveryTest {
                         switch (mode) {
                             case "completed", "independent-completed" -> RunStatus.SUCCEEDED;
                             case "waiting" -> RunStatus.WAITING;
-                            case "nonzero", "independent-nonzero" -> RunStatus.FAILED;
+                            case "nonzero", "independent-nonzero", "expired-completed" -> RunStatus.FAILED;
                             default -> RunStatus.FINISHING;
                         },
                         observed.status());
@@ -186,6 +193,13 @@ class BestieCompletionRecoveryTest {
                 if (independent) {
                     assertEquals("effects-unconfirmed", observed.reason());
                     assertFalse(recovered.serviceGate().workerEffectsResolved(observed.attempt(), 1));
+                } else if (expired) {
+                    // Expiry changes the disposition only after a qualified cleanup/exit join.
+                    assertEquals(
+                            mode.endsWith("missing-cleanup")
+                                    ? accepted.reason()
+                                    : ControllerBudgetDenial.LIFETIME_EXPIRED.code(),
+                            observed.reason());
                 }
                 assertPreserved(accepted, observed);
                 assertEquals(charged, new RunBudgetLedger(restartedJournal, clock).state(accepted.id()));

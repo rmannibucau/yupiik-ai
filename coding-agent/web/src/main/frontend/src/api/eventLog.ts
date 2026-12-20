@@ -58,9 +58,25 @@ export type Block = { id?: string; startedAt?: number; speakerLabel?: string } &
       // the final report summary
       summary?: string;
       model?: string;
+      transcript?: Block[];
     });
 
 const EMPTY_TOOL_STACK: number[] = [];
+
+export function subagentInvocation(event: WebEvent): { state: SubagentInvocationState; invocation: number } | undefined {
+  const { state, invocation } = event.data ?? {};
+  if (state && ['running', 'continuing', 'budget_exhausted', 'succeeded', 'failed', 'cancelled', 'taken_over'].includes(state)
+      && typeof invocation === 'number' && Number.isSafeInteger(invocation) && invocation >= 1) {
+    return { state, invocation };
+  }
+  return undefined;
+}
+
+export function advancesInvocation(next: { state: string; invocation: number }, previous?: { state: string; invocation: number }): boolean {
+  const phase = (value: string) => value === 'running' ? 0 : value === 'continuing' ? 1 : value === 'budget_exhausted' ? 2 : 3;
+  return !previous || next.invocation > previous.invocation
+    || (next.invocation === previous.invocation && phase(next.state) > phase(previous.state));
+}
 
 /**
  * Display identity only. Captured timestamps and server-rendered labels are presentation metadata,
@@ -219,7 +235,7 @@ function collapseReplayDuplicate(blocks: Block[], runningTools: Map<string, numb
  * The optional idFor supplies display-only identities in stateful projectors;
  * without it, IDs remain a deterministic function of this snapshot alone.
  */
-export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kind: Block['kind']) => string): Block[] {
+export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kind: Block['kind']) => string, childTranscript = false): Block[] {
   // /clear clears the visible conversation, not the persisted session or its usage counters.
   const cleared = events.findLastIndex((event) => event.type === 'web-command' && event.data?.command === 'clear');
   if (cleared >= 0) {
@@ -231,9 +247,12 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
   const pendingUsers = new Map<string, Block[]>();
   const userKey = (event: WebEvent) => JSON.stringify([event.sessionId, event.subagentId ?? '', event.message ?? '']);
   let feedback: { startedAt?: number; speakerLabel?: string } | undefined;
+  let childTurnStart = 0;
   const feedbackOf = (event: WebEvent) => ({
     ...(typeof event.data?.startedAt === 'number' ? { startedAt: event.data.startedAt } : {}),
-    ...(typeof event.data?.speakerLabel === 'string' ? { speakerLabel: event.data.speakerLabel } : {}),
+    // The inline card already owns the child speaker. Raw WebShellFrontend feedback can carry
+    // the parent shell's label, so do not repeat it inside that card.
+    ...(!childTranscript && typeof event.data?.speakerLabel === 'string' ? { speakerLabel: event.data.speakerLabel } : {}),
   });
   // Any event that is not a streaming delta marks the end of the current stream burst, so the trailing
   // text/thought block(s) are no longer "writing" and renderers may debounce-flush them.
@@ -262,7 +281,7 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
     runningTools.clear();
   };
   for (const ev of events) {
-    const last = blocks[blocks.length - 1];
+    const last = blocks.length > childTurnStart ? blocks[blocks.length - 1] : undefined;
     if (ev.type === 'feedback-started') {
       settle();
       feedback = feedbackOf(ev);
@@ -283,7 +302,7 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
         // same-turn text block, with the replayed tool card(s) re-created between them. Collapse instead of
         // duplicating: heal the earlier streamed block with the complete text and drop the replayed cards.
         const msg = ev.message ?? '';
-        const collapsed = !fresh && collapseReplayDuplicate(blocks, runningTools, msg);
+        const collapsed = !childTranscript && !fresh && collapseReplayDuplicate(blocks, runningTools, msg);
         if (!collapsed) {
           blocks.push({ id: idFor(ev, 'text'), kind: 'text', content: msg, writing: true, ...timing });
         }
@@ -329,7 +348,7 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       // the DTO maps message=name and data.fragment (the live stdout fragment). Bind by the per-call
       // ordinal when the runner stamped one (repeated same-name tools then never mis-route a late
       // stream), falling back to the most recent running card for legacy events without an ordinal.
-      const toolBlock = ordinalBlock(blocks, runningTools, ev);
+      const toolBlock = ordinalBlock(blocks, runningTools, ev, childTranscript);
       if (toolBlock && toolBlock.kind === 'tool') {
         toolBlock.content += (ev.data?.fragment as string) ?? '';
         toolBlock.content += '\n';
@@ -363,7 +382,7 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
           : -1;
         if (idx >= 0) {
           toolBlock = blocks[stack.splice(idx, 1)[0]];
-        } else {
+        } else if (!childTranscript || !(typeof ord === 'number' && ord > 0)) {
           toolBlock = blocks[stack.pop()!];
         }
         if (stack.length === 0) runningTools.delete(ev.message ?? '');
@@ -375,18 +394,15 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
         toolBlock.pending = ev.data?.pending === true;
       }
     } else if (ev.type === 'subagent-invocation-changed') {
-      const state = ev.data?.state;
-      const invocation = ev.data?.invocation;
-      if (!state || !['running', 'continuing', 'budget_exhausted', 'succeeded', 'failed', 'cancelled', 'taken_over'].includes(state)
-          || typeof invocation !== 'number' || !Number.isSafeInteger(invocation) || invocation < 1) {
+      const marker = subagentInvocation(ev);
+      if (!marker) {
         continue;
       }
+      const { state, invocation } = marker;
       const id = ev.subagentId ?? '';
       const existing = blocks.findLast((b) => b.kind === 'subagent' && b.subagentId === id);
       const card = existing?.kind === 'subagent' ? existing : undefined;
-      const phase = (value: string) => value === 'running' ? 0 : value === 'continuing' ? 1 : value === 'budget_exhausted' ? 2 : 3;
-      if (card?.invocation !== undefined && (invocation < card.invocation
-          || (invocation === card.invocation && phase(state) <= phase(card.state)))) {
+      if (card?.invocation !== undefined && !advancesInvocation(marker, { state: card.state, invocation: card.invocation })) {
         continue;
       }
       settle();
@@ -511,6 +527,9 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       // /btw answers live in the status bar pill + modal (folded from the same log by foldStatus),
       // never in the transcript stream - the side conversation must not pollute the main thread.
       // Deliberately no-op: the event carries no transcript block.
+    } else if (childTranscript && ev.type === 'notice') {
+      settle();
+      blocks.push({ id: idFor(ev, 'notice'), kind: 'notice', content: ev.message ?? '' });
     } else if (ev.type === 'error') {
       settle();
       settleInterrupted();
@@ -544,11 +563,14 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
     } else if (ev.type === 'text-reset') {
       // a stream retry discards ONLY the partial assistant rendering, never the whole history:
       // drop the trailing in-progress text/thought so prior turns stay visible.
-      while (blocks.length > 0) {
+      while (blocks.length > childTurnStart) {
         const b = blocks[blocks.length - 1];
         if (b.kind === 'text' || b.kind === 'thought') blocks.pop();
         else break;
       }
+    }
+    if (childTranscript && (ev.type === 'turn-done' || ev.type === 'turn-cancelled' || ev.type === 'error')) {
+      childTurnStart = blocks.length;
     }
     if (ev.type === 'text-delta' || ev.type === 'thinking-delta' || ev.type === 'text-reset'
       || ev.type === 'turn-done' || ev.type === 'turn-cancelled' || ev.type === 'user') {
@@ -564,7 +586,7 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
  * card of that tool name (the name-deque topology). This makes repeated same-name tools land on their
  * own card even when a sibling is still streaming.
  */
-function ordinalBlock(blocks: Block[], runningTools: Map<string, number[]>, ev: WebEvent): Block | undefined {
+function ordinalBlock(blocks: Block[], runningTools: Map<string, number[]>, ev: WebEvent, strictOrdinal: boolean): Block | undefined {
   const stack = runningTools.get(ev.message ?? '');
   if (!stack || stack.length === 0) return undefined;
   const ord = ev.data?.ordinal;
@@ -572,6 +594,9 @@ function ordinalBlock(blocks: Block[], runningTools: Map<string, number[]>, ev: 
     for (let i = stack.length - 1; i >= 0; i--) {
       const card = blocks[stack[i]];
       if (card?.kind === 'tool' && card.toolOrdinal === ord) return card;
+    }
+    if (strictOrdinal) {
+      return undefined;
     }
   }
   return blocks[stack[stack.length - 1]];
@@ -592,6 +617,9 @@ function ordinalBlock(blocks: Block[], runningTools: Map<string, number[]>, ev: 
 export function latestDrainBoundary(events: WebEvent[]): string | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
+    if (ev.subagentId) {
+      continue;
+    }
     if (ev.type !== 'turn-done' && ev.type !== 'turn-cancelled' && ev.type !== 'prompt-integrated') continue;
     return ev.type === 'prompt-integrated'
       ? `${ev.type}:${ev.sessionId}:${ev.message ?? ''}`

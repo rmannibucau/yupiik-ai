@@ -132,6 +132,10 @@ public final class BestieRunRetention {
 
     /** Controller-owned bounded maintenance. Legacy unknown transition times are never backfilled. */
     public Result maintain(final RetentionRules rules, final int maxRuns) {
+        return maintain(rules, maxRuns, new BestieRetentionPass());
+    }
+
+    Result maintain(final RetentionRules rules, final int maxRuns, final BestieRetentionPass pass) {
         Objects.requireNonNull(rules);
         require(maxRuns > 0 && maxRuns <= 128, "invalid-definition", "Invalid retention batch bound");
         final var initial = observe(MAINTENANCE_KINDS, -1);
@@ -161,7 +165,7 @@ public final class BestieRunRetention {
         // A metadata import changes the revision; do not rebase onto an intervening writer.
         final var current =
                 changed ? observe(MAINTENANCE_KINDS, write(initial.snapshot().revision(), metadata)) : initial;
-        return retain(rules, holds(current).runs()::contains, maxRuns, true, current);
+        return retain(rules, holds(current).runs()::contains, maxRuns, true, current, pass);
     }
 
     /** No status-only safety: claims, unsettled accounting, references and delivery debt remain held. */
@@ -262,7 +266,13 @@ public final class BestieRunRetention {
         final var revisionBound = holdsRevision >= 0;
         final var observation = observe(revisionBound ? MAINTENANCE_KINDS : RETENTION_KINDS, holdsRevision);
         final var current = revisionBound ? holds(observation).runs() : Set.<String>of();
-        return retain(rules, id -> held.test(id) || current.contains(id), maxRuns, revisionBound, observation);
+        return retain(
+                rules,
+                id -> held.test(id) || current.contains(id),
+                maxRuns,
+                revisionBound,
+                observation,
+                new BestieRetentionPass());
     }
 
     private Result retain(
@@ -270,7 +280,8 @@ public final class BestieRunRetention {
             final Predicate<String> held,
             final int maxRuns,
             final boolean revisionBound,
-            final Observation observation) {
+            final Observation observation,
+            final BestieRetentionPass pass) {
         final var snapshot = observation.snapshot();
         final var loaded = observation.loaded();
         final var metadata = retention(snapshot, observation::read);
@@ -280,13 +291,19 @@ public final class BestieRunRetention {
         boolean changed = false;
         for (final var entry : Map.copyOf(metadata).entrySet()) {
             final var value = entry.getValue();
+            final var admitted = Instant.parse(value.expiresAt());
             if (value.redacted()) {
+                if (now.isBefore(admitted)) {
+                    pass.wakeBy(admitted);
+                }
                 continue;
             }
             final var terminalAt = Instant.parse(value.terminalAt());
             final var lowered = Instant.parse(expiry(rules, terminalAt, null));
-            final var admitted = Instant.parse(value.expiresAt());
             final var expiry = lowered.isBefore(admitted) ? lowered : admitted;
+            if (now.isBefore(expiry)) {
+                pass.wakeBy(expiry);
+            }
             if (lowered.isBefore(admitted)) {
                 metadata.put(
                         entry.getKey(),
@@ -314,7 +331,8 @@ public final class BestieRunRetention {
         int scanned = 0;
         final var reclaimable = new HashSet<String>();
         final var qualified = new HashSet<String>();
-        while (scanned < candidates.size() && selected < maxRuns) {
+        final var limit = pass.limit(candidates.size());
+        while (scanned < limit && selected < maxRuns) {
             final var entry = candidates.get((offset + scanned++) % candidates.size());
             final var value = entry.getValue();
             if (now.isBefore(Instant.parse(value.expiresAt()))) {
@@ -354,6 +372,7 @@ public final class BestieRunRetention {
                     id -> currentTime.isBefore(Instant.parse(metadata.get(id).expiresAt())));
         }
         selectionOffset.set(offset + scanned - fenced);
+        pass.visited(scanned, candidates.size());
         final var content = new ArrayList<BestieJournal.Entry>();
         final var targets = new ArrayList<BestieJournal.RetentionTarget>();
         for (final var entry : snapshot.entries()) {

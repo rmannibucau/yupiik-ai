@@ -59,16 +59,17 @@ public class WebSlashCommands {
             final JsonMapper mapper) {
         this.configuration = configuration;
         final var commands = new ArrayList<SlashCommand>();
+        final var subagentOutputModes = List.of("rolling", "separate", "inline");
         commands.add(SlashCommand.of(
                 new SlashCommandSpec(
                         "/subagent-output",
-                        "rolling|separate",
-                        "change this web session's subagent output",
+                        "rolling|separate|inline",
+                        "show subagent output as rolling activity, separate entries, or named inline transcripts",
                         SlashGroup.CONFIG),
-                List.of("rolling", "separate"),
+                subagentOutputModes,
                 SlashAction.sync((arg, env) -> {
-                    if (!List.of("rolling", "separate").contains(arg)) {
-                        return ShellOutcome.error("usage: /subagent-output rolling|separate");
+                    if (!subagentOutputModes.contains(arg)) {
+                        return ShellOutcome.error("usage: /subagent-output rolling|separate|inline");
                     }
                     frontend(env).subagentOutputMode(arg);
                     return ShellOutcome.none();

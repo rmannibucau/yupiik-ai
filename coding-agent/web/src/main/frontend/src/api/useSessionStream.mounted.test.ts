@@ -81,16 +81,21 @@ describe('mounted session history pagination', () => {
     render('s1');
     snapshot([{ type: 'subagent-started', sessionId: 's1', subagentId: 'child', message: 'task' }], 1);
     act(() => {
-      Stream.instances[0].emit('agent', { type: 'text-delta', sessionId: 's1', subagentId: 'child', message: 'actual recent output' });
+      for (let i = 0; i < 2; i++) {
+        Stream.instances[0].emit('agent', { type: 'text-delta', sessionId: 's1', subagentId: 'child', message: 'same token ' });
+      }
       for (const event of page(0, TAIL_LIMIT * 3)) { Stream.instances[0].emit('agent', event); }
     });
     flushFrames();
     expect(current.events.some(event => event.type === 'subagent-started')).toBe(false);
-    expect(current.activityAgents).toEqual([expect.objectContaining({ id: 'child', output: 'actual recent output' })]);
+    expect(current.activityAgents).toEqual([expect.objectContaining({ id: 'child', output: 'same token same token ' })]);
+    expect(current.getInlineEvents().filter(event => event.subagentId).map(event => event.message))
+      .toEqual(['task', 'same token ', 'same token ']);
     act(() => Stream.instances[0].emit('agent', { type: 'subagent-completed', sessionId: 's1', subagentId: 'child', message: 'report' }));
     flushFrames(); expect(current.activityAgents).toEqual([]);
     expect(current.events.at(-1)?.message).toBe('report');
     render('s2'); expect(current.activityAgents).toEqual([]);
+    expect(current.getInlineEvents()).toEqual([]);
   });
   it('preserves server order across multiple pages and deduplicates snapshot/live overlap', async () => {
     render('s1');

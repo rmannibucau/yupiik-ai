@@ -233,16 +233,11 @@ public final class WorkerObservationServer implements AutoCloseable {
 
     private void deliver() {
         try {
-            while (!closing) {
-                final var item = queue.poll();
-                if (item == null) {
-                    Thread.sleep(10);
-                } else {
-                    deliver(item);
-                }
+            WorkerObservations.Received item;
+            while (!closing && (item = queue.take()) != null) {
+                deliver(item);
             }
             final var until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
-            WorkerObservations.Received item;
             while (System.nanoTime() < until && (item = queue.poll()) != null) {
                 deliver(item);
             }
@@ -265,6 +260,7 @@ public final class WorkerObservationServer implements AutoCloseable {
     @Override
     public void close() {
         closing = true;
+        queue.stopTaking();
         try {
             server.close();
         } catch (final IOException ignored) {

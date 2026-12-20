@@ -31,7 +31,9 @@ import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.location.BestieViewerLifecycle;
+import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.observability.BestieObservation;
+import io.yupiik.ia.agent.bestie.observability.BestieObservation.DeliveryObserved;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.report.ReportService;
@@ -770,6 +772,7 @@ class BestieCoordinatorTest {
                     owner,
                     viewer,
                     new BestieProductProfile(root, root.resolve("base.json"), h.root, h.root.resolve("overlay.json")),
+                    h.journal,
                     h.clock);
             try {
                 final var started = new CountDownLatch(1);
@@ -1002,6 +1005,60 @@ class BestieCoordinatorTest {
                 assertTrue(
                         controller.daemonTick(h.clock.instant(), false, false).isAfter(h.clock.instant()),
                         "Settled sweep can sleep again");
+            }
+        }
+    }
+
+    @Test
+    void daemonRotatesFailedDeliveryRetriesWithoutRecheckingSettledRuns() throws Exception {
+        try (final var h = new Harness(Files.createTempDirectory(root, "harness-"), "complete")) {
+            final var accept = new AtomicBoolean(true);
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> accept.get()), Duration.ofDays(7));
+            final var events = new TestBestieEmitter();
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, events);
+            final var pending = new ArrayList<String>();
+            for (int i = 0; i < 6; i++) {
+                final var run = h.coordinator.runNow("cli", "retry-page-" + i, "audit", "task-v1", Map.of());
+                h.coordinator.cancel("cli", "cancel-retry-page-" + i, run.id(), 0);
+                if (i < 4) {
+                    assertEquals(
+                            BestieRunDelivery.Status.DELIVERED,
+                            delivery.deliver(run.id()).status());
+                } else {
+                    pending.add(run.id());
+                }
+            }
+            pending.sort(String::compareTo);
+            accept.set(false);
+            try (final var controller = new BestieController(h.coordinator, delivery, 1)) {
+                assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), true, false));
+                assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), false, false));
+                final var revision = h.journal.snapshot().revision();
+                for (int i = 0; i < 4; i++) {
+                    final var before = events.events().size();
+                    assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), false, false));
+                    assertEquals(
+                            List.of(new DeliveryObserved(
+                                    BestieEvents.id(pending.get(i % pending.size())), BestieRunDelivery.Status.FAILED)),
+                            events.events().subList(before, events.events().size()));
+                }
+                assertEquals(revision, h.journal.snapshot().revision());
+
+                accept.set(true);
+                assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), false, false));
+                assertEquals(5, inbox.list("owner", false, false).size());
+                assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), false, false));
+                assertEquals(Instant.MIN, controller.daemonTick(h.clock.instant(), false, false));
+                final var receipts = inbox.list("owner", false, false);
+                assertEquals(6, receipts.size());
+                assertEquals(
+                        Instant.ofEpochMilli(receipts.stream()
+                                .mapToLong(InboxService.View::expiresAt)
+                                .min()
+                                .orElseThrow()),
+                        controller.daemonTick(h.clock.instant(), false, false));
+                pending.forEach(id -> assertNull(h.ledger.state(id)));
             }
         }
     }
@@ -1266,16 +1323,20 @@ class BestieCoordinatorTest {
                             Map.of("checkpoint", fixture.equals("oversized-checkpoint") ? "x".repeat(65537) : ""),
                             true,
                             true);
-                    assertFalse(
-                            attempt.send(
-                                            WorkerProtocol.Operation.COMPLETE,
-                                            h.journal.snapshot().revision(),
-                                            completion,
-                                            null)
-                                    .allowed(),
-                            fixture);
-                    assertEquals(
-                            "invalid-completion", h.coordinator.task(run.id()).reason(), fixture);
+                    final var rejected = attempt.send(
+                            WorkerProtocol.Operation.COMPLETE,
+                            h.journal.snapshot().revision(),
+                            completion,
+                            null);
+                    assertFalse(rejected.allowed(), fixture);
+                    assertNull(rejected.leaseUntil(), fixture);
+                    final var held = h.coordinator.task(run.id());
+                    assertEquals(RunStatus.RECONCILIATION_REQUIRED, held.status(), fixture);
+                    assertEquals("invalid-completion", held.reason(), fixture);
+                    assertTrue(held.claimsHeld(), fixture);
+                    assertNull(h.coordinator.outcome(run.id()), fixture);
+                    h.coordinator.tick();
+                    assertEquals(held, h.coordinator.task(run.id()), fixture);
                     attempt.qualifiedExit(1, true);
                 }
                 h.coordinator.tick();

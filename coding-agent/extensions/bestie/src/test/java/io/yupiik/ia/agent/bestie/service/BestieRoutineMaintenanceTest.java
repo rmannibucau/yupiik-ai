@@ -26,6 +26,7 @@ import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -119,6 +120,32 @@ class BestieRoutineMaintenanceTest {
     }
 
     @Test
+    void staleRetentionPassDoesNotStopTheControllerAndIsRetried(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var calls = new AtomicInteger();
+            final var journal = support.journal();
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    () -> {
+                        if (calls.getAndIncrement() == 0) {
+                            throw new BestieJournal.JournalException("stale-revision", "Retention inputs changed");
+                        }
+                        return RetentionRules.defaults();
+                    });
+            maintenance.run();
+            assertEquals(Instant.MIN, maintenance.nextDeadline());
+            maintenance.run();
+            assertEquals(2, calls.get());
+            assertTrue(maintenance.nextDeadline().isAfter(support.clock().instant()));
+        }
+    }
+
+    @Test
     void emptySessionSweepReobservesCandidatesFromAnotherWriterAfterTheThrottle(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var holds = new AtomicInteger();
@@ -165,7 +192,67 @@ class BestieRoutineMaintenanceTest {
 
             support.clock().set(3_661_000);
             maintenance.run();
-            assertEquals(4, holds.get(), "An unchanged journal still gets hourly reconciliation");
+            assertEquals(2, holds.get(), "Hourly storage reconciliation must not run unchanged owners");
+            assertEquals(Instant.ofEpochMilli(7_261_000), maintenance.nextDeadline());
+        }
+    }
+
+    @Test
+    void storageDeadlinesSkipUnchangedOwnersButReactToPolicyChanges(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var holds = new AtomicInteger();
+            final var rules = new AtomicReference<>(RetentionRules.defaults());
+            final var receipt = journal.commit("effect", 0, "effect-receipt", "run", "safety".getBytes(UTF_8));
+            final var backup = journal.createBackup(
+                    "backup",
+                    receipt.sequence(),
+                    "copy",
+                    Set.of(receipt.digests().getFirst()),
+                    support.clock().instant(),
+                    rules.get(),
+                    Duration.ofHours(2));
+            final var timing = new BestieTaskSessionTiming(
+                    new BestieTaskTranscriptPurge.Ownership("root", "source", "directory", "run", "file"),
+                    null,
+                    null,
+                    null,
+                    null);
+            journal.commit(
+                    "timing",
+                    backup.sequence(),
+                    "task-transcript-time",
+                    "session",
+                    support.mapper().toBytes(timing));
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory, holds::incrementAndGet),
+                    foreground(support, directory),
+                    support.clock(),
+                    rules::get);
+            maintenance.run();
+            assertEquals(2, holds.get());
+            assertEquals(Instant.ofEpochMilli(3_601_000), maintenance.nextDeadline());
+
+            support.clock().set(3_601_000);
+            maintenance.run();
+            assertEquals(2, holds.get(), "The preparation deadline should only run storage");
+            assertFalse(
+                    journal.snapshot().exclusions().contains(backup.digests().getFirst()));
+
+            rules.set(new RetentionRules(Duration.ofSeconds(3_690)));
+            support.clock().set(3_661_000);
+            maintenance.run();
+            assertEquals(4, holds.get(), "Policy changes invalidate the owner observations");
+            assertEquals(Instant.ofEpochMilli(3_691_000), maintenance.nextDeadline());
+            support.clock().set(3_691_000);
+            maintenance.run();
+            assertEquals(4, holds.get(), "An exact backup expiry must not sweep unchanged owners");
+            assertTrue(journal.snapshot().exclusions().contains(backup.digests().getFirst()));
+            assertArrayEquals(
+                    "safety".getBytes(UTF_8), journal.readBlob(receipt.digests().getFirst()));
         }
     }
 

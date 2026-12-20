@@ -6,6 +6,7 @@ package io.yupiik.ia.agent.bestie.connection;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import io.yupiik.ia.agent.core.wiring.HttpClientProducer.RestrictedHttps;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
@@ -14,32 +15,25 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import javax.net.ssl.TrustManager;
 
 /** Controller-local admission and single-dispatch handle. Not a worker API or a durable invocation receipt. */
 public final class ManagedHttpsInvocation implements AutoCloseable {
     public static final String CONTRACT = "bestie.managed-https.status.v1";
-    private static final String TRUST_POLICY = "jdk-default-trust/hostname-verification/direct/no-credentials";
+    private static final String DEFAULT_TRUST_POLICY = "jdk-default-trust/hostname-verification/direct/no-credentials";
     private static final int MAX_OPERATIONS = 32;
 
     private final Scope scope;
     private final Binding binding;
-    private final TrustManager[] testTrust;
     private boolean used;
     private boolean closed;
     private NamedHttpsReads active;
 
     public ManagedHttpsInvocation(final Scope scope, final Binding binding) {
-        this(scope, binding, null);
-    }
-
-    ManagedHttpsInvocation(final Scope scope, final Binding binding, final TrustManager[] testTrust) {
         if (scope == null || binding == null || !scope.runId.equals(binding.runId())) {
             throw denied();
         }
         this.scope = scope;
         this.binding = binding;
-        this.testTrust = testTrust == null ? null : testTrust.clone();
     }
 
     /** A task selection is a restriction, not a grant. Omission grants nothing; invalid explicit requests reject admission. */
@@ -59,7 +53,7 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
             if (operation == null) {
                 throw denied();
             }
-            pins.put(name, grant(name, owner.revision(), operation));
+            pins.put(name, grant(name, owner, operation));
         }
         return new Scope(runId, pins);
     }
@@ -75,7 +69,7 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
             final Route currentRoute,
             final String connection,
             final String operation) {
-        return dispatch(authenticated, currentOwner, currentRoute, connection, operation, null, null);
+        return dispatch(authenticated, currentOwner, currentRoute, connection, operation, null, null, null);
     }
 
     /**
@@ -96,16 +90,18 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
                 connection,
                 operation,
                 Objects.requireNonNull(evidence),
+                null,
                 null);
     }
 
-    /** Controller path: release its dispatch fence once the exchange is submitted, not while awaiting the peer. */
+    /** Controller path: revalidate before sending and release the dispatch fence without awaiting the peer. */
     public Optional<NamedHttpsReads.Outcome> dispatchFenced(
             final Binding authenticated,
             final OwnerPolicy currentOwner,
             final String connection,
             final String operation,
             final ManagedHttpsEvidence evidence,
+            final Runnable beforeSend,
             final Runnable submitted) {
         return dispatch(
                 authenticated,
@@ -114,6 +110,7 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
                 connection,
                 operation,
                 Objects.requireNonNull(evidence),
+                Objects.requireNonNull(beforeSend),
                 Objects.requireNonNull(submitted));
     }
 
@@ -124,6 +121,7 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
             final String connection,
             final String operation,
             final ManagedHttpsEvidence evidence,
+            final Runnable beforeSend,
             final Runnable submitted) {
         final NamedHttpsReads adapter;
         final ManagedHttpsEvidence.Pending pending;
@@ -141,7 +139,7 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
             final var name = new Name(connection, operation);
             final var pin = scope.grants.get(name);
             final var target = currentOwner.operations().get(name);
-            if (pin == null || target == null || !pin.equals(grant(name, currentOwner.revision(), target))) {
+            if (pin == null || target == null || !pin.equals(grant(name, currentOwner, target))) {
                 return Optional.empty();
             }
             used = true;
@@ -152,7 +150,7 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
                 return Optional.empty();
             }
             try {
-                adapter = new NamedHttpsReads(Map.of(operation, target), testTrust);
+                adapter = new NamedHttpsReads(Map.of(operation, target), currentOwner.transport());
             } catch (final IllegalStateException e) {
                 return observe(evidence, pending, NamedHttpsReads.Outcome.FAILED);
             }
@@ -161,7 +159,8 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
 
         final NamedHttpsReads.Outcome outcome;
         try {
-            final var observed = submitted == null ? adapter.read(operation) : adapter.read(operation, submitted);
+            final var observed =
+                    submitted == null ? adapter.read(operation) : adapter.read(operation, beforeSend, submitted);
             synchronized (this) {
                 outcome = closed ? NamedHttpsReads.Outcome.CANCELLED : observed;
             }
@@ -203,12 +202,17 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
         }
     }
 
-    private static Grant grant(final Name name, final String revision, final NamedHttpsReads.Operation operation) {
+    private static Grant grant(final Name name, final OwnerPolicy owner, final NamedHttpsReads.Operation operation) {
+        final var trustId = owner.transport() == null ? "" : owner.transport().trustId();
+        // Keep existing pins valid for JVM-default trust only.
+        final var trustPolicy = trustId.isEmpty()
+                ? DEFAULT_TRUST_POLICY
+                : "custom-trust/hostname-verification/direct/no-credentials:" + trustId;
         // A fixed field order, newline separators and a format version. None of the variable fields permits a newline.
         final var metadata = String.join(
                 "\n",
                 CONTRACT,
-                TRUST_POLICY,
+                trustPolicy,
                 name.connection(),
                 name.operation(),
                 operation.target().toASCIIString(),
@@ -216,7 +220,7 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
                 Integer.toString(operation.maxBodyBytes()));
         try {
             final var digest = MessageDigest.getInstance("SHA-256").digest(metadata.getBytes(UTF_8));
-            return new Grant(CONTRACT, name, revision, HexFormat.of().formatHex(digest));
+            return new Grant(CONTRACT, name, owner.revision(), HexFormat.of().formatHex(digest));
         } catch (final NoSuchAlgorithmException e) {
             throw new IllegalStateException("Cannot fingerprint managed HTTPS operation");
         }
@@ -258,7 +262,12 @@ public final class ManagedHttpsInvocation implements AutoCloseable {
     }
 
     /** Supply an empty map for a disabled policy, or omit disabled operations from the immutable snapshot. */
-    public record OwnerPolicy(String revision, Map<Name, NamedHttpsReads.Operation> operations) {
+    public record OwnerPolicy(
+            String revision, Map<Name, NamedHttpsReads.Operation> operations, RestrictedHttps transport) {
+        public OwnerPolicy(final String revision, final Map<Name, NamedHttpsReads.Operation> operations) {
+            this(revision, operations, null);
+        }
+
         public OwnerPolicy {
             if (!validBindingId(revision) || operations == null || operations.size() > MAX_OPERATIONS) {
                 throw denied();

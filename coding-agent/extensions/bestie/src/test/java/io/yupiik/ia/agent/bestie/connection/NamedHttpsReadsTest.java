@@ -8,6 +8,7 @@ import static io.yupiik.ia.agent.bestie.connection.ManagedHttpsInvocation.CONTRA
 import static io.yupiik.ia.agent.bestie.connection.ManagedHttpsInvocation.Route.QUALIFIED_STATUS_V1;
 import static io.yupiik.ia.agent.bestie.connection.NamedHttpsReads.Outcome.BODY_LIMIT_EXCEEDED;
 import static io.yupiik.ia.agent.bestie.connection.NamedHttpsReads.Outcome.CANCELLED;
+import static io.yupiik.ia.agent.bestie.connection.NamedHttpsReads.Outcome.FAILED;
 import static io.yupiik.ia.agent.bestie.connection.NamedHttpsReads.Outcome.REDIRECT_DENIED;
 import static io.yupiik.ia.agent.bestie.connection.NamedHttpsReads.Outcome.RESPONSE_DENIED;
 import static io.yupiik.ia.agent.bestie.connection.NamedHttpsReads.Outcome.SUCCEEDED;
@@ -17,6 +18,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,6 +30,7 @@ import io.yupiik.ia.agent.bestie.connection.ManagedHttpsInvocation.Name;
 import io.yupiik.ia.agent.bestie.connection.ManagedHttpsInvocation.OwnerPolicy;
 import io.yupiik.ia.agent.bestie.connection.ManagedHttpsInvocation.Selection;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.core.wiring.HttpClientProducer.RestrictedHttps;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -45,7 +48,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -76,15 +78,26 @@ class NamedHttpsReadsTest {
                 }
             });
             final var name = new Name("monitor", "health");
-            final var owner = new OwnerPolicy("owner-1", Map.of(name, fixture.operation("/owner", MARKER.length())));
-            final var drift = new OwnerPolicy("owner-2", owner.operations());
-            final var scope = ManagedHttpsInvocation.admit(
-                    "run", new Selection(CONTRACT, Set.of(name)), owner, QUALIFIED_STATUS_V1);
+            final var owner = new OwnerPolicy(
+                    "owner-1", Map.of(name, fixture.operation("/owner", MARKER.length())), fixture.transport);
+            final var drift = new OwnerPolicy("owner-2", owner.operations(), fixture.transport);
+            final var defaults = new OwnerPolicy(owner.revision(), owner.operations());
+            final var selection = new Selection(CONTRACT, Set.of(name));
+            final var scope = ManagedHttpsInvocation.admit("run", selection, owner, QUALIFIED_STATUS_V1);
+            final var defaultScope = ManagedHttpsInvocation.admit("run", selection, defaults, QUALIFIED_STATUS_V1);
+            assertNotEquals(defaultScope.grants().get(name), scope.grants().get(name));
             final var unavailable = new ManagedHttpsEvidence(new BestieJournal(root.resolve("unavailable"), path -> {
                 throw new IOException("Synthetic durability failure");
             }));
-            try (final var denied = new ManagedHttpsInvocation(scope, binding, fixture.trust);
-                    final var allowed = new ManagedHttpsInvocation(scope, binding, fixture.trust)) {
+            try (final var denied = new ManagedHttpsInvocation(scope, binding);
+                    final var oldDefault = new ManagedHttpsInvocation(defaultScope, binding);
+                    final var allowed = new ManagedHttpsInvocation(scope, binding)) {
+                assertTrue(oldDefault
+                        .dispatchRecorded(binding, owner, QUALIFIED_STATUS_V1, "monitor", "health", evidence)
+                        .isEmpty());
+                assertTrue(
+                        allowed.dispatchRecorded(binding, defaults, QUALIFIED_STATUS_V1, "monitor", "health", evidence)
+                                .isEmpty());
                 assertTrue(allowed.dispatchRecorded(binding, drift, QUALIFIED_STATUS_V1, "monitor", "health", evidence)
                         .isEmpty());
                 assertFalse(evidence.hasUnresolvedDrainage("run", "attempt", 1));
@@ -113,7 +126,7 @@ class NamedHttpsReadsTest {
                     pending.getKey().transactionId() + "\n" + exact + "\nSUCCEEDED",
                     new String(observation.getValue(), UTF_8));
 
-            try (final var replay = new ManagedHttpsInvocation(scope, binding, fixture.trust)) {
+            try (final var replay = new ManagedHttpsInvocation(scope, binding)) {
                 assertTrue(replay.dispatchRecorded(binding, owner, QUALIFIED_STATUS_V1, "monitor", "health", recovered)
                         .isEmpty());
             }
@@ -135,21 +148,45 @@ class NamedHttpsReadsTest {
                 }
             });
             final var name = new Name("monitor", "health");
-            final var owner = new OwnerPolicy("owner-1", Map.of(name, fixture.operation("/status", 0)));
+            final var owner =
+                    new OwnerPolicy("owner-1", Map.of(name, fixture.operation("/status", 0)), fixture.transport);
             final var scope = ManagedHttpsInvocation.admit(
                     "run", new Selection(CONTRACT, Set.of(name)), owner, QUALIFIED_STATUS_V1);
-            try (final var first = new ManagedHttpsInvocation(scope, binding, fixture.trust)) {
+            try (final var first = new ManagedHttpsInvocation(scope, binding)) {
                 assertEquals(
                         Optional.of(SUCCEEDED),
-                        first.dispatchFenced(binding, owner, "monitor", "health", evidence, () -> {}));
+                        first.dispatchFenced(binding, owner, "monitor", "health", evidence, () -> {}, () -> {}));
             }
             final var recovered = new ManagedHttpsEvidence(new BestieJournal(directory));
             assertFalse(recovered.hasUnresolvedDrainage("run", "attempt", 1));
             final var next = new Binding("run", "next-attempt", 2, "next-process", "next-session");
-            try (final var replay = new ManagedHttpsInvocation(scope, next, fixture.trust)) {
-                assertTrue(replay.dispatchFenced(next, owner, "monitor", "health", recovered, () -> {})
+            try (final var replay = new ManagedHttpsInvocation(scope, next)) {
+                assertTrue(replay.dispatchFenced(next, owner, "monitor", "health", recovered, () -> {}, () -> {})
                         .isEmpty());
             }
+
+            final var fresh = new Binding("fresh-run", "attempt", 1, "process", "session");
+            final var freshScope = ManagedHttpsInvocation.admit(
+                    fresh.runId(), new Selection(CONTRACT, Set.of(name)), owner, QUALIFIED_STATUS_V1);
+            final var releases = new AtomicInteger();
+            try (final var refused = new ManagedHttpsInvocation(freshScope, fresh)) {
+                assertEquals(
+                        Optional.of(FAILED),
+                        refused.dispatchFenced(
+                                fresh,
+                                owner,
+                                "monitor",
+                                "health",
+                                evidence,
+                                () -> {
+                                    assertTrue(evidence.hasUnresolvedDrainage(
+                                            fresh.runId(), fresh.attempt(), fresh.generation()));
+                                    throw new SecurityException("Live configuration changed");
+                                },
+                                releases::incrementAndGet));
+            }
+            assertEquals(1, releases.get());
+            assertFalse(recovered.hasUnresolvedDrainage(fresh.runId(), fresh.attempt(), fresh.generation()));
             assertEquals(1, requests.get());
         }
     }
@@ -168,15 +205,17 @@ class NamedHttpsReadsTest {
             });
             final var name = new Name("monitor", "health");
             final var task = new Selection(CONTRACT, Set.of(name));
-            final var owner = new OwnerPolicy("owner-1", Map.of(name, fixture.operation("/owner", 0)));
-            final var drift = new OwnerPolicy("owner-1", Map.of(name, fixture.operation("/other", 0)));
+            final var owner =
+                    new OwnerPolicy("owner-1", Map.of(name, fixture.operation("/owner", 0)), fixture.transport);
+            final var drift =
+                    new OwnerPolicy("owner-1", Map.of(name, fixture.operation("/other", 0)), fixture.transport);
             final var binding = new Binding("run", "attempt", 1, "process", "session");
             final var empty = ManagedHttpsInvocation.admit("run", null, owner, QUALIFIED_STATUS_V1);
             final var scope = ManagedHttpsInvocation.admit("run", task, owner, QUALIFIED_STATUS_V1);
-            final var revoked = new ManagedHttpsInvocation(scope, binding, fixture.trust);
+            final var revoked = new ManagedHttpsInvocation(scope, binding);
             revoked.close();
-            try (final var omitted = new ManagedHttpsInvocation(empty, binding, fixture.trust);
-                    final var admitted = new ManagedHttpsInvocation(scope, binding, fixture.trust)) {
+            try (final var omitted = new ManagedHttpsInvocation(empty, binding);
+                    final var admitted = new ManagedHttpsInvocation(scope, binding)) {
                 assertTrue(omitted.dispatch(binding, owner, QUALIFIED_STATUS_V1, "monitor", "health")
                         .isEmpty());
                 assertTrue(revoked.dispatch(binding, owner, QUALIFIED_STATUS_V1, "monitor", "health")
@@ -212,7 +251,8 @@ class NamedHttpsReadsTest {
                     final var bytes = MARKER.getBytes(UTF_8);
                     exchange.getResponseHeaders().set("Set-Cookie", "fixture=" + MARKER);
                     exchange.getResponseHeaders().set("X-Fixture", MARKER);
-                    exchange.sendResponseHeaders(200, bytes.length);
+                    // Status-only reads accept all 2xx responses and never return the body.
+                    exchange.sendResponseHeaders(202, bytes.length);
                     exchange.getResponseBody().write(bytes);
                 }
             });
@@ -330,6 +370,27 @@ class NamedHttpsReadsTest {
     }
 
     @Test
+    void directOperationsUseTheirExplicitLimitsAboveTheDefaults() throws Exception {
+        try (final var fixture = new Fixture()) {
+            final var body = new byte[70_000];
+            fixture.server.createContext("/large", exchange -> {
+                try (exchange) {
+                    exchange.sendResponseHeaders(200, 0);
+                    exchange.getResponseBody().write(body);
+                }
+            });
+            final var target = fixture.uri("/large");
+            final var timeout = Duration.ofSeconds(20);
+            try (final var adapter = fixture.adapter(Map.of(
+                    "fits", new NamedHttpsReads.Operation(target, timeout, body.length),
+                    "overflow", new NamedHttpsReads.Operation(target, timeout, body.length - 1)))) {
+                assertEquals(SUCCEEDED, adapter.read("fits"));
+                assertEquals(BODY_LIMIT_EXCEEDED, adapter.read("overflow"));
+            }
+        }
+    }
+
+    @Test
     void deadlineAlsoBoundsAStalledSuccessBody() throws Exception {
         final var headers = new CountDownLatch(1);
         final var release = new CountDownLatch(1);
@@ -394,14 +455,22 @@ class NamedHttpsReadsTest {
         }
         final var uri = URI.create("https://localhost/health");
         assertThrows(IllegalArgumentException.class, () -> new NamedHttpsReads.Operation(uri, Duration.ZERO, 1));
+        assertThrows(IllegalArgumentException.class, () -> new NamedHttpsReads.Operation(uri, TIMEOUT, -1));
+        final var max = Duration.ofNanos(Long.MAX_VALUE);
+        assertEquals(
+                Long.MAX_VALUE,
+                new NamedHttpsReads.Operation(uri, max, Integer.MAX_VALUE)
+                        .timeout()
+                        .toNanos());
+        assertThrows(IllegalArgumentException.class, () -> new NamedHttpsReads.Operation(uri, max.plusNanos(1), 1));
         assertThrows(
-                IllegalArgumentException.class, () -> new NamedHttpsReads.Operation(uri, Duration.ofSeconds(11), 1));
-        assertThrows(IllegalArgumentException.class, () -> new NamedHttpsReads.Operation(uri, TIMEOUT, 65537));
+                IllegalArgumentException.class,
+                () -> new NamedHttpsReads.Operation(uri, Duration.ofSeconds(Long.MAX_VALUE), 1));
     }
 
     private static final class Fixture implements AutoCloseable {
         private final HttpsServer server;
-        private final TrustManager[] trust;
+        private final RestrictedHttps transport;
 
         private Fixture() throws Exception {
             final var store = KeyStore.getInstance("PKCS12");
@@ -417,7 +486,7 @@ class NamedHttpsReadsTest {
             tls.init(keys.getKeyManagers(), null, null);
             final var trusted = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             trusted.init(store);
-            trust = trusted.getTrustManagers();
+            transport = RestrictedHttps.forTrustManagers(trusted.getTrustManagers());
             server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.setHttpsConfigurator(new HttpsConfigurator(tls));
             server.start();
@@ -446,12 +515,14 @@ class NamedHttpsReadsTest {
         }
 
         private NamedHttpsReads adapter(final Map<String, NamedHttpsReads.Operation> operations) {
-            return new NamedHttpsReads(operations, trust);
+            return new NamedHttpsReads(operations, transport);
         }
 
         @Override
         public void close() {
-            server.stop(0);
+            try (transport) {
+                server.stop(0);
+            }
         }
     }
 }

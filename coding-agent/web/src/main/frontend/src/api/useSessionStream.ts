@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { SubagentActivityBuffer, type ActivityAgent } from './subagentActivity';
+import { isSubagentFeedback, isSubagentLifecycle, SubagentActivityBuffer, type ActivityAgent } from './subagentActivity';
 import { call, dispatchServerRequest } from './rpc';
 import { openSessionEventStream, type SessionEventStream } from './transport';
 
@@ -111,7 +111,9 @@ export function eventKey(ev: WebEvent): string {
 export const STATE_CARRYING = new Set(['title-changed', 'usage-updated', 'turn-metrics', 'status', 'notice', 'btw', 'settings', 'web-command', 'feedback-started', 'user-integrated']);
 
 function occurrenceScoped(ev: WebEvent): boolean {
-  return STATE_CARRYING.has(ev.type) || (ev.type === 'user' && ev.data?.pendingIntegration === true);
+  // Child deltas can repeat verbatim (and tool ordinals restart). Raw child feedback is live-only,
+  // so these are distinct deliveries, not structural frames duplicated by snapshot replay.
+  return isSubagentFeedback(ev) || STATE_CARRYING.has(ev.type) || (ev.type === 'user' && ev.data?.pendingIntegration === true);
 }
 
 /** The dedup key of {@code ev} in a connection where it is the {@code seq}-th state-carrying occurrence. */
@@ -178,6 +180,7 @@ export function useSessionStream(sessionId: string | undefined) {
   // persisted history (the effect owns the in-memory event log it mutates). Kept in a ref so the
   // hook can expose a stable wrapper without re-registering on every render.
   const loadEarlierRef = useRef<() => Promise<void>>(async () => {});
+  const inlineEventsRef = useRef<() => WebEvent[]>(() => []);
 
   useEffect(() => {
     sessionRef.current = sessionId;
@@ -188,6 +191,7 @@ export function useSessionStream(sessionId: string | undefined) {
     totalReplayRef.current = 0;
     liveOutCharsRef.current = 0;
     loadEarlierRef.current = async () => {};
+    inlineEventsRef.current = () => [];
     setActivityAgents([]);
     if (!sessionId) {
       setEvents([]);
@@ -201,6 +205,9 @@ export function useSessionStream(sessionId: string | undefined) {
     setBootstrapped(false);
     const activity = new SubagentActivityBuffer();
     const history: WebEvent[] = [];
+    // Keep references to child frames that have aged out of the parent window. Only inline mode
+    // reads this prefix, and it can do so even if enabled after the frames were received.
+    const olderChildEvents: WebEvent[] = [];
     // Explicitly requested pages are not part of the rotating live display window.
     const earlier: WebEvent[] = [];
     const earlierKeys = new Set<string>();
@@ -222,9 +229,14 @@ export function useSessionStream(sessionId: string | undefined) {
           if (!closed && sessionRef.current === sessionId) {
             setActivityAgents(activity.snapshot());
             const liveWindow = [...history.slice(-TAIL_LIMIT), ...tail];
-            setEvents(earlier.length === 0 ? liveWindow : [
-              ...earlier, ...liveWindow.filter((ev) => occurrenceScoped(ev) || !earlierKeys.has(eventKey(ev))),
-            ]);
+            const earlierPage = earlier.slice();
+            const notInEarlier = (ev: WebEvent) => occurrenceScoped(ev) || !earlierKeys.has(eventKey(ev));
+            const visible = earlierPage.length === 0 ? liveWindow : [...earlierPage, ...liveWindow.filter(notInEarlier)];
+            const childCount = olderChildEvents.length;
+            inlineEventsRef.current = childCount === 0 ? () => visible : () => [
+              ...earlierPage, ...olderChildEvents.slice(0, childCount).filter(notInEarlier), ...visible.slice(earlierPage.length),
+            ];
+            setEvents(visible);
           }
         });
       }
@@ -250,7 +262,12 @@ export function useSessionStream(sessionId: string | undefined) {
       if (tail.length > TAIL_LIMIT) {
         // rotate the oldest live events into the history prefix so the hot tail stays bounded;
         // the ordered view still contains them, just outside the always-rendered window
-        history.push(...tail.splice(0, tail.length - TAIL_LIMIT));
+        const agingOut = history[history.length - TAIL_LIMIT];
+        if (agingOut && (isSubagentFeedback(agingOut) || isSubagentLifecycle(agingOut)
+            || (agingOut.type === 'web-command' && agingOut.data?.command === 'clear'))) {
+          olderChildEvents.push(agingOut);
+        }
+        history.push(tail.shift()!);
       }
       publish();
     };
@@ -460,6 +477,7 @@ export function useSessionStream(sessionId: string | undefined) {
       window.clearInterval(livenessTimer);
       source?.close();
       // flush any pending batch so the teardown never leaves a stale render scheduled
+      inlineEventsRef.current = () => [];
       setEvents([]);
     };
   }, [sessionId]);
@@ -479,6 +497,7 @@ export function useSessionStream(sessionId: string | undefined) {
 
   return {
     events,
+    getInlineEvents: inlineEventsRef.current,
     activityAgents,
     connected,
     bootstrapped,
@@ -508,6 +527,9 @@ export function foldStatus(events: WebEvent[]): SessionStatus {
   // reloaded session with a no-usage provider would have no token source and render empty metrics.
   let liveOutChars = 0;
   for (const ev of events) {
+    if (ev.subagentId) {
+      continue; // Child feedback cannot end the parent turn or replace its usage/status.
+    }
     if (ev.type === 'text-delta' || ev.type === 'thinking-delta') {
       liveOutChars += ev.message?.length ?? 0;
     } else if (ev.type === 'user') {
@@ -686,6 +708,9 @@ function num(v: unknown, fallback?: number): number | undefined {
  * displays as a chars≈tokens proxy (÷4) until the exact turn-metrics tokens arrive.
  */
 export function foldLiveOutChars(prev: number, ev: WebEvent): number {
+  if (ev.subagentId) {
+    return prev;
+  }
   if (ev.type === 'text-delta' || ev.type === 'thinking-delta') {
     return prev + (ev.message?.length ?? 0);
   }

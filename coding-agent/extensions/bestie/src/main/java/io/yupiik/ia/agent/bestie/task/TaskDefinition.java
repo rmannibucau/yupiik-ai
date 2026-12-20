@@ -93,7 +93,43 @@ public record TaskDefinition(
         @Property(
                 documentation =
                         "Permit independent future runs after verified local closure even if remote effects remain unknown. Requires a managed workspace and no continuation, Git grants or explicit conflict keys.")
-        Boolean independentRuns) {
+        Boolean independentRuns,
+
+        @Property(documentation = "Recovery policy pinned at admission for interrupted custom commands.")
+        Recovery recovery) {
+    @JsonModel
+    public record Recovery(
+            @Property(
+                    defaultValue = "io.yupiik.ia.agent.bestie.task.TaskDefinition.UnconfirmedEffects.ALLOW_NEXT_RUN",
+                    documentation =
+                            "After verified failed closure, allow-next-run releases claims despite unknown command effects; require-reconciliation holds them.")
+            UnconfirmedEffects onUnconfirmedEffects) {
+        public static boolean valid(final Object value) {
+            for (final var policy : UnconfirmedEffects.values()) {
+                if (policy.toJsonString().equals(value)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    @JsonModel
+    public enum UnconfirmedEffects {
+        ALLOW_NEXT_RUN("allow-next-run"),
+        REQUIRE_RECONCILIATION("require-reconciliation");
+
+        private final String jsonValue;
+
+        UnconfirmedEffects(final String jsonValue) {
+            this.jsonValue = jsonValue;
+        }
+
+        public String toJsonString() {
+            return jsonValue;
+        }
+    }
+
     public TaskDefinition(
             final String name,
             final String agent,
@@ -138,6 +174,7 @@ public record TaskDefinition(
                 delivery,
                 enrichment,
                 compactionModelRef,
+                null,
                 null);
     }
 
@@ -270,7 +307,10 @@ public record TaskDefinition(
     /** Resolve defaults for new work without rewriting a previously pinned run specification. */
     public TaskDefinition withDefaultLimits() {
         final var effective = Limits.forTask(limits);
-        return effective == limits
+        final var policy = recovery == null || recovery.onUnconfirmedEffects() == null
+                ? new Recovery(UnconfirmedEffects.ALLOW_NEXT_RUN)
+                : recovery;
+        return effective == limits && policy == recovery
                 ? this
                 : new TaskDefinition(
                         name,
@@ -294,7 +334,8 @@ public record TaskDefinition(
                         delivery,
                         enrichment,
                         compactionModelRef,
-                        independentRuns);
+                        independentRuns,
+                        policy);
     }
 
     public boolean permitsIndependentRuns() {

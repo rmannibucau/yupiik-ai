@@ -18,7 +18,8 @@ import java.util.Objects;
 @DefaultScoped
 @Command(
         name = {"bestie", "cli"},
-        description = "Send one explicitly authorized foreground conversation turn.")
+        description =
+                "Send one foreground prompt with --send true, using a configured project and model route. No background task is launched.")
 public class BestieForegroundCommand implements Runnable {
     private final Conf options;
     private final BestieForegroundFrontend frontend;
@@ -48,7 +49,9 @@ public class BestieForegroundCommand implements Runnable {
     @Override
     public void run() {
         if (!options.send() || options.prompt() == null || options.prompt().isBlank()) {
-            throw new IllegalArgumentException("bestie cli requires --send true and an explicit --prompt");
+            throw new IllegalArgumentException(
+                    "bestie cli requires --send true and a non-blank --prompt for each turn. "
+                            + "See bestie cli --help for setup options.");
         }
         final var trusted = Objects.requireNonNull(entry.resolve(options));
         // The prompt and remember directive are authenticated input, never history replay or tool arguments.
@@ -67,25 +70,35 @@ public class BestieForegroundCommand implements Runnable {
 
     @RootConfiguration("bestie.cli")
     public record Conf(
-            @Property(documentation = "Human prompt; never replayed automatically.")
+            @Property(
+                    documentation =
+                            "Non-blank human prompt for this turn; no tools by default. Never replayed on resume.")
             String prompt,
 
-            @Property(documentation = "Explicit authorization for this ordinary chat turn.", defaultValue = "false")
+            @Property(
+                    documentation = "Set --send true to authorize a real model turn, not a setup check.",
+                    defaultValue = "false")
             boolean send,
 
-            @Property(documentation = "Previously bridge-owned session to resume.")
+            @Property(
+                    documentation = "Bestie foreground session ID from a previous turn; keeps its project and workdir.")
             String resume,
 
-            @Property(documentation = "Foreground project ID, or an absolute custom project directory if enabled.")
+            @Property(
+                    documentation = "Foreground-enabled project ID (or configured default for a new session). "
+                            + "An absolute custom project directory requires bestie.foreground.allowCustomProjectDir.")
             String project,
 
-            @Property(value = "working-dir", documentation = "Working directory contained in the selected project.")
+            @Property(
+                    value = "working-dir",
+                    documentation = "With bestie.foreground, an existing directory relative to the selected project "
+                            + "(e.g. src); omit for the project root on a new session.")
             String workingDir,
 
-            @Property(documentation = "Exact configured provider identity.")
+            @Property(documentation = "Exact configured provider ID allowed by the foreground data policy.")
             String provider,
 
-            @Property(documentation = "Exact literal model, not an implicit fallback.")
+            @Property(documentation = "Exact model ID without the $provider/ prefix; policy uses $provider/model.")
             String model,
 
             @Property(documentation = "Optional explicit human remember directive, validated by trusted entry.")

@@ -69,6 +69,9 @@ class BestiePreparationCleanupTest {
         final var rules = RetentionRules.defaults();
         final var backup = journal.createBackup(
                 "backup", 1, "copy", Set.copyOf(source.digests()), Instant.EPOCH, rules, Duration.ofSeconds(1));
+        assertEquals(
+                Instant.EPOCH.plusSeconds(1),
+                journal.sweepStorage(rules, Instant.EPOCH, 128).nextBackupExpiry());
         final var orphan = prepare(home, "uncommitted bytes");
         final var result = journal.maintainStorage(rules, Instant.EPOCH.plusSeconds(1), 128);
         assertEquals(Set.of(orphan.getFileName().toString()), result.deleted());

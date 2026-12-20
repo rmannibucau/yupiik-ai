@@ -6,6 +6,7 @@ package io.yupiik.ia.agent.bestie.connection;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
+import io.yupiik.ia.agent.core.wiring.HttpClientProducer.RestrictedHttps;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -13,7 +14,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
-import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -24,15 +24,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.net.ssl.KeyManager;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLParameters;
-import javax.net.ssl.TrustManager;
 
 /** Standalone status-only reads. Construction and lifecycle belong to trusted code, not the caller of {@link #read(String)}. */
 public final class NamedHttpsReads implements AutoCloseable {
-    private static final Duration MAX_TIMEOUT = Duration.ofSeconds(10);
-    private static final int MAX_BODY_BYTES = 64 * 1024;
+    // Both the read deadline and the admission fingerprint use a signed nanosecond count.
+    private static final Duration MAX_TIMEOUT = Duration.ofNanos(Long.MAX_VALUE);
 
     private final Map<String, Operation> operations;
     private final HttpClient client;
@@ -41,7 +37,7 @@ public final class NamedHttpsReads implements AutoCloseable {
         this(operations, null);
     }
 
-    NamedHttpsReads(final Map<String, Operation> operations, final TrustManager[] trustManagers) {
+    NamedHttpsReads(final Map<String, Operation> operations, final RestrictedHttps transport) {
         if (operations == null || operations.isEmpty() || operations.size() > 32) {
             throw invalidConfiguration();
         }
@@ -54,28 +50,25 @@ public final class NamedHttpsReads implements AutoCloseable {
         });
         this.operations = Map.copyOf(copy);
         try {
-            final var tls = SSLContext.getInstance("TLS");
-            tls.init(new KeyManager[0], trustManagers, null);
-            final var parameters = new SSLParameters();
-            parameters.setEndpointIdentificationAlgorithm("HTTPS");
-            client = HttpClient.newBuilder()
-                    .sslContext(tls)
-                    .sslParameters(parameters)
-                    .proxy(HttpClient.Builder.NO_PROXY)
-                    .followRedirects(HttpClient.Redirect.NEVER)
-                    .version(HttpClient.Version.HTTP_1_1)
-                    .connectTimeout(MAX_TIMEOUT)
-                    .build();
-        } catch (final GeneralSecurityException | RuntimeException e) {
+            final var timeout = copy.values().stream()
+                    .map(Operation::timeout)
+                    .max(Duration::compareTo)
+                    .orElseThrow();
+            client = (transport == null ? DefaultTransport.INSTANCE : transport).isolated(timeout);
+        } catch (final RuntimeException e) {
             throw new IllegalStateException("Cannot initialize managed HTTPS client");
         }
     }
 
-    public Outcome read(final String name) {
-        return read(name, () -> {});
+    private static final class DefaultTransport {
+        private static final RestrictedHttps INSTANCE = new RestrictedHttps(null);
     }
 
-    Outcome read(final String name, final Runnable started) {
+    public Outcome read(final String name) {
+        return read(name, () -> {}, () -> {});
+    }
+
+    Outcome read(final String name, final Runnable beforeSend, final Runnable started) {
         final long start = System.nanoTime();
         final var operation = name == null || name.length() > 64 ? null : operations.get(name);
         if (operation == null) {
@@ -93,6 +86,10 @@ public final class NamedHttpsReads implements AutoCloseable {
                     .timeout(operation.timeout())
                     .GET()
                     .build();
+            beforeSend.run();
+            if (Thread.currentThread().isInterrupted()) {
+                return Outcome.CANCELLED;
+            }
             if (timeout - (System.nanoTime() - start) <= 0) {
                 return Outcome.TIMED_OUT;
             }
@@ -172,6 +169,7 @@ public final class NamedHttpsReads implements AutoCloseable {
         FAILED
     }
 
+    /** Explicit limits for a trusted caller. Loaded managed policy validates its deployment limits separately. */
     public record Operation(URI target, Duration timeout, int maxBodyBytes) {
         public Operation {
             if (target == null
@@ -192,8 +190,7 @@ public final class NamedHttpsReads implements AutoCloseable {
                     || timeout.isZero()
                     || timeout.isNegative()
                     || timeout.compareTo(MAX_TIMEOUT) > 0
-                    || maxBodyBytes < 0
-                    || maxBodyBytes > MAX_BODY_BYTES) {
+                    || maxBodyBytes < 0) {
                 throw invalidConfiguration();
             }
         }

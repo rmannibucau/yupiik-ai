@@ -31,6 +31,53 @@ function round(prompt: string, answer: string): WebEvent[] {
 }
 
 describe('YCA display message projector', () => {
+  it('scopes inline text, retries, tools and terminal boundaries by child and invocation', () => {
+    const project = createYcaMessageProjector();
+    const child = (actor: string, type: string, message = '', data?: Record<string, unknown>) =>
+      ({ ...event(type, message, data), subagentId: actor, subagentName: actor });
+    const mark = (actor: string, invocation: number, state: string) =>
+      child(actor, 'subagent-invocation-changed', '', { invocation, state, subagentName: actor });
+    const events = [
+      event('text-delta', 'main '), mark('Alpha', 1, 'running'), mark('Beta', 1, 'running'),
+      child('Alpha', 'text-delta', 'discard me'), child('Beta', 'text-delta', 'beta '),
+      child('Alpha', 'text-reset'), child('Alpha', 'text-delta', 'alpha'),
+      event('text-delta', 'answer'), child('Beta', 'text-delta', 'answer'),
+      event('tool-started', 'edit_file', { ordinal: 1 }),
+      child('Alpha', 'tool-started', 'edit_file', { ordinal: 1 }),
+      child('Beta', 'tool-started', 'edit_file', { ordinal: 1 }),
+      child('Alpha', 'tool-stream', 'edit_file', { ordinal: 99, fragment: 'unmatched stream' }),
+      child('Alpha', 'tool-finished', 'edit_file', { ordinal: 99, output: 'unmatched result' }),
+      mark('Alpha', 1, 'budget_exhausted'), child('Alpha', 'text-delta', 'late output'),
+      mark('Alpha', 2, 'continuing'), mark('Alpha', 1, 'failed'),
+      child('Alpha', 'tool-started', 'edit_file', { ordinal: 1 }),
+      event('turn-cancelled'),
+    ];
+    const first = project(events, true);
+    const next = project([...events,
+      child('Alpha', 'tool-files-changed', 'edit_file', { ordinal: 1, files: [{ path: 'a', kind: 'update', oldText: 'old', newText: 'new' }] }),
+      child('Alpha', 'tool-finished', 'edit_file', { ordinal: 1, output: 'alpha result' }),
+      child('Alpha', 'turn-done', 'alpha final'), mark('Alpha', 2, 'succeeded'),
+    ], true);
+    const blocks = next.map(message => message.metadata.custom.ycaBlock);
+    expect(blocks).toEqual([
+      expect.objectContaining({ kind: 'text', content: 'main answer' }),
+      expect.objectContaining({ kind: 'subagent', name: 'Alpha', invocation: 2, state: 'succeeded', transcript: [
+        expect.objectContaining({ kind: 'text', content: 'alpha', writing: false }),
+        expect.objectContaining({ kind: 'tool', state: 'interrupted', content: '' }),
+        expect.objectContaining({ kind: 'tool', state: 'done', output: 'alpha result', files: [expect.objectContaining({ newText: 'new' })] }),
+        expect.objectContaining({ kind: 'text', content: 'alpha final' }),
+      ] }),
+      expect.objectContaining({ kind: 'subagent', name: 'Beta', state: 'running', transcript: [
+        expect.objectContaining({ kind: 'text', content: 'beta answer' }),
+        expect.objectContaining({ kind: 'tool', state: 'running' }),
+      ] }),
+      expect.objectContaining({ kind: 'tool', state: 'interrupted' }),
+    ]);
+    expect(ids(next)).toEqual(ids(first));
+    expect(next[2]).toBe(first[2]);
+    expect(project([...events, event('web-command', '', { command: 'clear' })], true)).toEqual([]);
+  });
+
   it('keeps IDs compact for large prompts/arguments and reconciles exact replay anchors', () => {
     const project = createYcaMessageProjector();
     const prompt = 'dummy prompt '.repeat(4000);

@@ -93,6 +93,21 @@ class CoordinatorCustomToolsTest {
     }
 
     @Test
+    void interruptedInvocationsRespectPinnedRecoveryPolicyAndLaunchEvidence() throws Exception {
+        for (final var mode : List.of(
+                "effects-interrupted-unlaunched",
+                "effects-interrupted-public-read",
+                "effects-interrupted-auth-read",
+                "effects-interrupted-manual",
+                "effects-interrupted-launched",
+                "effects-interrupted-strict-launched",
+                "effects-interrupted-purged-launch",
+                "effects-interrupted-legacy")) {
+            run(directory.resolve(mode), mode);
+        }
+    }
+
+    @Test
     void successfulSynchronousCompletionIsDurableBeforeAcknowledgmentAndAllowsCompletion() throws Exception {
         run(directory.resolve("effects-executable"), "effects-executable");
     }
@@ -269,6 +284,33 @@ class CoordinatorCustomToolsTest {
                                 "authorityCheckIntervalMillis", 20));
                 raw.put("tools", tools);
             }
+            if (mode.endsWith("-read")) {
+                raw.put(
+                        "tools",
+                        Map.of(
+                                "custom",
+                                List.of(Map.of(
+                                        "name",
+                                        "mail",
+                                        "description",
+                                        "Product listing",
+                                        "jsonSchema",
+                                        "{\"type\":\"object\"}",
+                                        "binary",
+                                        "/bestie/https-read",
+                                        "args",
+                                        List.of("https://shop.example/products"),
+                                        "readonly",
+                                        true,
+                                        "enabled",
+                                        true,
+                                        "timeoutSeconds",
+                                        10,
+                                        "maxInputBytes",
+                                        1024,
+                                        "maxOutputBytes",
+                                        1024))));
+            }
             final var runtime = mapper.fromString(CodingAgentConfiguration.class, mapper.toString(raw));
             final var settings = mapper.fromString(BestieConfiguration.class, "{\"customTools\":{\"enabled\":true}}");
             final var resolved = new BestieConfigurationService.Resolved(raw, Map.of(), null, null, settings);
@@ -334,13 +376,22 @@ class CoordinatorCustomToolsTest {
             final var task = mapper.fromString(TaskDefinition.class, """
                     {"name":"Audit","agent":"auditor","project":"project","prompt":"Audit mail",
                      "executionPolicy":"audit","mode":"BUILD","modelRef":"model",
-                     "restrictions":{"tools":["mail"]},
+                     %s"restrictions":{"tools":["mail"]},
                      "limits":{"maxDuration":"PT1H","maxInvocationDuration":"PT5M","maxModelRoundsPerInvocation":4,
                                "maxRequests":8,"maxInputTokens":1000,"maxOutputTokens":1000,"maxToolCalls":3,
                                "maxResultBytes":65536,"maxArtifactBytes":100000}}
-                    """);
+                    """.formatted(
+                            mode.contains("-strict-")
+                                    ? "\"recovery\":{\"onUnconfirmedEffects\":\"require-reconciliation\"},"
+                                    : ""));
             final var catalog = new CoordinatorModels.Catalog(
-                    "v1", Map.of("audit", new CoordinatorModels.Task("v1", task)), Map.of());
+                    "v1",
+                    Map.of(
+                            "audit",
+                            new CoordinatorModels.Task("v1", task),
+                            "independent",
+                            new CoordinatorModels.Task("v1", task)),
+                    Map.of());
             final var authority = new AdmissionAuthority() {
                 @Override
                 public Pin authorize(
@@ -348,6 +399,44 @@ class CoordinatorCustomToolsTest {
                         final String taskId,
                         final TaskDefinition definition,
                         final Map<String, TaskDefinition.Value> inputs) {
+                    final var pins = new HashMap<String, String>();
+                    if (mode.endsWith("-read")) {
+                        pins.put(
+                                "bestie.controller-custom-command.v1",
+                                mapper.toString(Map.of(
+                                        "operation",
+                                        "https-read",
+                                        "readUrl",
+                                        "https://shop.example/products",
+                                        "grants",
+                                        mode.endsWith("public-read")
+                                                ? List.of()
+                                                : List.of(Map.of(
+                                                        "reference",
+                                                        "removed",
+                                                        "revision",
+                                                        "old",
+                                                        "environment",
+                                                        "READER_TOKEN",
+                                                        "fingerprint",
+                                                        "0".repeat(64))))));
+                    }
+                    pins.put(BestieCustomTools.PIN, mapper.toString(custom.select(definition)));
+                    pins.put(
+                            WorkerSessionPin.KEY,
+                            mapper.toString(Map.of(
+                                    "taskDirectory",
+                                    root.toString(),
+                                    "workspace",
+                                    root.toString(),
+                                    "sandbox",
+                                    runtime.sandbox(),
+                                    "filesystem",
+                                    List.of(),
+                                    "domains",
+                                    mode.endsWith("-read") ? List.of("shop.example:443") : List.of(),
+                                    "tools",
+                                    List.of("mail"))));
                     return new Pin(
                             new TaskValidationService.Bindings(
                                     Set.of("auditor"),
@@ -359,34 +448,25 @@ class CoordinatorCustomToolsTest {
                                     Map.of(),
                                     Map.of(),
                                     "admission"),
-                            Map.of(
-                                    BestieCustomTools.PIN,
-                                    mapper.toString(custom.select(definition)),
-                                    WorkerSessionPin.KEY,
-                                    mapper.toString(Map.of(
-                                            "taskDirectory",
-                                            root.toString(),
-                                            "workspace",
-                                            root.toString(),
-                                            "sandbox",
-                                            runtime.sandbox(),
-                                            "filesystem",
-                                            List.of(),
-                                            "domains",
-                                            List.of(),
-                                            "tools",
-                                            List.of("mail")))),
+                            pins,
                             List.of());
                 }
 
                 @Override
                 public void revalidate(final CoordinatorModels.RunSpec spec) {
-                    custom.revalidate(spec);
+                    if (!mode.endsWith("-read")) {
+                        custom.revalidate(spec);
+                    }
                 }
             };
             final var receiptOnly = mode.startsWith("effects-") && !executable && !mode.equals("effects-missing");
             try (final var workers = receiptOnly
-                            ? new CoordinatorReceiptWorker(root)
+                            ? new CoordinatorReceiptWorker(root) {
+                                @Override
+                                public void verifyOwnership() {
+                                    // Trusted callback fixture without a socket or owner lock.
+                                }
+                            }
                             : WorkerLauncher.create(
                                     root.resolve("control"),
                                     mapper,
@@ -571,7 +651,7 @@ class CoordinatorCustomToolsTest {
                                         Object.class,
                                         mapper.toString(Map.of(
                                                 "version",
-                                                1,
+                                                2,
                                                 "binding",
                                                 entry.entityId(),
                                                 "invocation",
@@ -582,6 +662,16 @@ class CoordinatorCustomToolsTest {
                                         Object.class,
                                         support.journal()
                                                 .readBlob(entry.digests().getFirst())));
+                        final var launchId = hash("custom-launch-intent|" + entry.transactionId());
+                        final var launch = support.journal().snapshot().entries().stream()
+                                .filter(candidate -> launchId.equals(candidate.transactionId()))
+                                .findFirst();
+                        assertEquals(executable, launch.isPresent(), mode);
+                        launch.ifPresent(intent -> {
+                            assertEquals("custom-launch-intent", intent.kind());
+                            assertEquals(entry.entityId(), intent.entityId());
+                            assertTrue(intent.sequence() > entry.sequence());
+                        });
                     }
                     assertEquals(
                             "effects-executable".equals(mode)
@@ -716,15 +806,40 @@ class CoordinatorCustomToolsTest {
                 run.invocation(),
                 run.attempt(),
                 BestieConfigurationFingerprint.digest(mapper, run.spec()))));
+        final var interrupted = mode.startsWith("effects-interrupted-");
         for (var index = 0; index < 2; index++) {
             final var invocation = hash("fixture-invocation-" + index);
+            final var tracked = interrupted && index == 0 && !mode.endsWith("-legacy");
             final var consumed = journal.commit(
                     invocation,
                     journal.snapshot().revision(),
                     "custom-invocation",
                     binding,
-                    mapper.toBytes(
-                            Map.of("version", 1, "binding", binding, "invocation", invocation, "consumed", true)));
+                    mapper.toBytes(Map.of(
+                            "version",
+                            tracked ? 2 : 1,
+                            "binding",
+                            binding,
+                            "invocation",
+                            invocation,
+                            "consumed",
+                            true)));
+            if (index == 0 && interrupted) {
+                if (mode.endsWith("-launched") || mode.endsWith("-purged-launch") || mode.endsWith("-read")) {
+                    final var launch = journal.commit(
+                            hash("custom-launch-intent|" + invocation),
+                            journal.snapshot().revision(),
+                            "custom-launch-intent",
+                            binding,
+                            mapper.toBytes(Map.of(
+                                    "version", 1, "binding", binding, "invocation", invocation, "launchIntent", true)));
+                    if (mode.endsWith("-purged-launch")) {
+                        journal.purge(
+                                hash("purge-launch"), journal.snapshot().revision(), Set.copyOf(launch.digests()));
+                    }
+                }
+                continue;
+            }
             if (index == 0 && mode.equals("effects-later-only")) {
                 continue;
             }
@@ -787,6 +902,68 @@ class CoordinatorCustomToolsTest {
         coordinator.tick();
         assertEquals(completed, coordinator.task(run.id()), mode);
         assertEquals(1, workers.attempts().size(), mode);
+        if (interrupted) {
+            assertEquals(
+                    "held",
+                    coordinator
+                            .recoverFailedRun(run.id(), run.generation(), true)
+                            .status());
+            worker.qualifiedExit(1, false);
+            final var allowNext = mode.equals("effects-interrupted-launched");
+            final var safe =
+                    allowNext || mode.endsWith("-unlaunched") || mode.endsWith("-manual") || mode.endsWith("-read");
+            final var before = journal.snapshot().revision();
+            final var inspection = coordinator.recoverFailedRun(run.id(), run.generation(), false);
+            assertEquals(safe ? "ready" : "held", inspection.status(), mode);
+            assertEquals(before, journal.snapshot().revision(), "Dry-run cannot write acceptance or release claims");
+            if (mode.endsWith("-manual") || !safe) {
+                assertEquals(
+                        safe ? "released" : "held",
+                        coordinator
+                                .recoverFailedRun(run.id(), run.generation(), true)
+                                .status(),
+                        mode);
+            }
+            coordinator.tick();
+            final var after = coordinator.task(run.id());
+            assertEquals(safe ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED, after.status(), mode);
+            assertEquals(!safe, after.claimsHeld(), mode);
+            assertEquals(run.generation(), after.generation(), mode);
+            assertEquals(1, workers.attempts().size(), "An interrupted invocation must never be replayed");
+            assertEquals(
+                    1,
+                    journal.snapshot().entries().stream()
+                            .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
+                            .count(),
+                    "The other invocation stays the only acceptance");
+            if (allowNext || mode.endsWith("-strict-launched")) {
+                final var next = coordinator.runNow("owner", "next", "audit", "v1", Map.of());
+                coordinator.tick();
+                assertEquals(allowNext ? 2 : 1, workers.attempts().size());
+                if (allowNext) {
+                    assertEquals(next.id(), workers.attempts().getLast().runId());
+                    workers.attempts().getLast().qualifiedExit(1, true);
+                } else {
+                    assertEquals(RunStatus.QUEUED, coordinator.task(next.id()).status());
+                }
+            }
+        }
+        if (mode.equals("effects-later-only")) {
+            final var conflicting = coordinator.runNow("owner", "conflict", "audit", "v1", Map.of());
+            final var independent = coordinator.runNow("owner", "independent", "independent", "v1", Map.of());
+            coordinator.tick();
+            assertEquals(RunStatus.QUEUED, coordinator.task(independent.id()).status());
+            assertEquals(1, workers.attempts().size(), "An unverified exit still occupies the slot");
+
+            worker.qualifiedExit(1, false);
+            coordinator.tick();
+            assertEquals(completed, coordinator.task(run.id()), "Unresolved effects retain the original claim");
+            assertEquals(RunStatus.QUEUED, coordinator.task(conflicting.id()).status());
+            assertEquals(0, coordinator.task(conflicting.id()).generation());
+            assertEquals(2, workers.attempts().size());
+            assertEquals(independent.id(), workers.attempts().getLast().runId());
+            workers.attempts().getLast().qualifiedExit(1, true);
+        }
     }
 
     private static void awaitFile(final Path root, final String name) throws Exception {

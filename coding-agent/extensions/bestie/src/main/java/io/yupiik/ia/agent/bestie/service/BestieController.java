@@ -13,6 +13,7 @@ import io.yupiik.ia.agent.bestie.learning.BestieLearningService;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -38,10 +39,11 @@ public final class BestieController implements AutoCloseable {
     private final ServiceControlServer.LearningBatch manualLearning;
     private final ReentrantLock lock = new ReentrantLock();
     private String after;
-    private String daemonAfter;
-    private WakeDeadline deliverySweep = new WakeDeadline();
+    private List<String> deliveryRemaining = List.of();
+    private final LinkedHashSet<String> deliveryConfirmations = new LinkedHashSet<>();
+    private final LinkedHashSet<String> deliveryRetries = new LinkedHashSet<>();
+    private WakeDeadline deliveryExpiry = new WakeDeadline();
     private Instant executionDue = Instant.MIN;
-    private Instant deliveryDue = Instant.MIN;
     private Instant learningDue = Instant.MIN;
     private Instant maintenanceDue = Instant.MIN;
     private CoordinatorModels.Snapshot daemonExecution;
@@ -209,10 +211,11 @@ public final class BestieController implements AutoCloseable {
             }
             final var executionReady = changed || !now.isBefore(executionDue);
             final var maintenanceReady = changed || !now.isBefore(maintenanceDue);
+            final var deliveryReady = !now.isBefore(deliveryDeadline());
             if (fallback && !executionReady) {
                 coordinator.recheckDaemonClosures();
             }
-            if (executionReady || maintenanceReady || !now.isBefore(deliveryDue) || !now.isBefore(learningDue)) {
+            if (executionReady || maintenanceReady || deliveryReady || !now.isBefore(learningDue)) {
                 if (coordinator.serviceGate().state().fenced()) {
                     return Instant.MAX; // A durable change to the fence wakes the daemon again.
                 }
@@ -228,10 +231,8 @@ public final class BestieController implements AutoCloseable {
                     executionDue = deadline.next;
                     runsChanged = previous == null || !previous.runs().equals(daemonExecution.runs());
                 }
-                if (changed || runsChanged || !now.isBefore(deliveryDue)) {
-                    final var deadline = new WakeDeadline();
-                    deliver(daemonExecution, deadline);
-                    deliveryDue = deadline.next;
+                if (changed || runsChanged || deliveryReady) {
+                    deliverDaemon(now, changed || runsChanged);
                 }
                 if (changed || runsChanged || !now.isBefore(learningDue)) {
                     final var deadline = new WakeDeadline();
@@ -249,7 +250,7 @@ public final class BestieController implements AutoCloseable {
             final var next = new WakeDeadline();
             next.accept(executionDue);
             next.accept(maintenanceDue);
-            next.accept(deliveryDue);
+            next.accept(deliveryDeadline());
             next.accept(learningDue);
             return next.next;
         } finally {
@@ -273,7 +274,7 @@ public final class BestieController implements AutoCloseable {
                 deadlines.accept(maintenanceDeadline.get());
             }
             final var snapshot = deadlines == null ? coordinator.tick() : coordinator.tick(deadlines);
-            final var results = deliver(snapshot, deadlines);
+            final var results = deliverForeground(snapshot);
             final LearningObservation learning;
             try {
                 learning = Objects.requireNonNull(idleWork.apply(deadlines));
@@ -287,51 +288,77 @@ public final class BestieController implements AutoCloseable {
         }
     }
 
-    private Map<String, BestieRunDelivery.Result> deliver(
-            final CoordinatorModels.Snapshot snapshot, final WakeDeadline deadlines) {
-        final var candidates = snapshot.runs().stream()
+    private List<String> deliveryCandidates(final CoordinatorModels.Snapshot snapshot) {
+        return snapshot.runs().stream()
                 .filter(run -> !run.status().active())
                 .map(CoordinatorModels.RunView::id)
                 .sorted()
                 .toList();
+    }
+
+    private Map<String, BestieRunDelivery.Result> deliverForeground(final CoordinatorModels.Snapshot snapshot) {
+        final var candidates = deliveryCandidates(snapshot);
         final var results = new LinkedHashMap<String, BestieRunDelivery.Result>();
-        final var cursor = deadlines == null ? after : daemonAfter;
-        final var remaining = candidates.stream().filter(id -> cursor == null || id.compareTo(cursor) > 0);
-        if (deadlines == null) {
-            remaining.limit(deliveryLimit).forEach(id -> results.put(id, delivery.deliver(id)));
-        } else {
-            // Settled candidates share a read. Only fresh attempts consume the daemon batch
-            // budget, so a long settled history doesn't repeat the whole controller tick.
-            results.putAll(delivery.deliverBatch(remaining.toList(), deliverySweep, deliveryLimit));
-            if (results.values().stream()
-                    .anyMatch(result -> result.status() == BestieRunDelivery.Status.CONFLICT
-                            || result.status() == BestieRunDelivery.Status.FAILED
-                            || result.status() == BestieRunDelivery.Status.DELIVERED)) {
-                deliverySweep.accept(Instant.MIN);
-            }
+        candidates.stream()
+                .filter(id -> after == null || id.compareTo(after) > 0)
+                .limit(deliveryLimit)
+                .forEach(id -> results.put(id, delivery.deliver(id)));
+        if (results.isEmpty()) {
+            candidates.stream().limit(deliveryLimit).forEach(id -> results.put(id, delivery.deliver(id)));
         }
-        if (deadlines == null && results.isEmpty()) {
-            after = null;
-            for (final var id : candidates) {
-                results.put(id, delivery.deliver(id));
-                if (results.size() == deliveryLimit) {
-                    break;
-                }
-            }
-        }
-        final var last = results.isEmpty() ? null : results.sequencedKeySet().getLast();
-        if (deadlines == null) {
-            after = last;
-        } else if (last != null && !last.equals(candidates.getLast())) {
-            daemonAfter = last;
-            deadlines.accept(Instant.MIN);
-        } else {
-            // Retain deadlines from earlier batches, but stop polling once the sweep ends.
-            daemonAfter = null;
-            deadlines.accept(deliverySweep.next);
-            deliverySweep = new WakeDeadline();
-        }
+        after = results.isEmpty() ? null : results.sequencedKeySet().getLast();
         return results;
+    }
+
+    private Instant deliveryDeadline() {
+        return deliveryRemaining.isEmpty() && deliveryConfirmations.isEmpty() && deliveryRetries.isEmpty()
+                ? deliveryExpiry.next
+                : Instant.MIN;
+    }
+
+    private void deliverDaemon(final Instant now, final boolean refresh) {
+        if (refresh || (deliveryRemaining.isEmpty() && !now.isBefore(deliveryExpiry.next))) {
+            // Changes can invalidate any receipt (including its retention policy). Refresh
+            // candidates, but put unfinished work first even if our own writes wake serve.
+            final var candidates = new LinkedHashSet<>(deliveryCandidates(daemonExecution));
+            final var pending = new LinkedHashSet<>(deliveryRemaining);
+            pending.retainAll(candidates);
+            pending.addAll(candidates);
+            deliveryRemaining = List.copyOf(pending);
+            deliveryConfirmations.clear(); // The refreshed sweep covers these receipts.
+            deliveryRetries.retainAll(candidates);
+            deliveryExpiry = new WakeDeadline();
+        }
+        if (!deliveryRemaining.isEmpty()) {
+            final var results = delivery.deliverBatch(deliveryRemaining, deliveryExpiry, deliveryLimit);
+            results.forEach(this::recordDelivery);
+            deliveryRemaining = results.size() == deliveryRemaining.size()
+                    ? List.of()
+                    : deliveryRemaining.subList(results.size(), deliveryRemaining.size());
+        } else if (!deliveryConfirmations.isEmpty()) {
+            // Confirm only newly committed receipts to learn their effective expiry. A shared
+            // settled view lets these read-only confirmations avoid the fresh attempt budget.
+            delivery.deliverBatch(List.copyOf(deliveryConfirmations), deliveryExpiry, deliveryLimit)
+                    .forEach(this::recordDelivery);
+        } else {
+            // Retry failed IDs through the fresh path, without loading unrelated inbox
+            // receipts into a settled view. Rotate persistent failures behind their peers.
+            final var attempts = Math.min(deliveryLimit, deliveryRetries.size());
+            for (int i = 0; i < attempts && !deliveryRetries.isEmpty(); i++) {
+                final var id = deliveryRetries.removeFirst();
+                recordDelivery(id, delivery.deliver(id, deliveryExpiry));
+            }
+        }
+    }
+
+    private void recordDelivery(final String id, final BestieRunDelivery.Result result) {
+        deliveryConfirmations.remove(id);
+        deliveryRetries.remove(id);
+        if (result.retryable()) {
+            deliveryRetries.add(id);
+        } else if (result.status() == BestieRunDelivery.Status.DELIVERED) {
+            deliveryConfirmations.add(id);
+        }
     }
 
     private static final class WakeDeadline implements Consumer<Instant> {

@@ -224,7 +224,8 @@ public class BestieForegroundProducer {
             final var workdir = scope.workingDirectory();
             final var dataPolicy = scope.dataPolicy();
             if (resume != null && (!project.toString().equals(resume.project()) || !workdir.equals(resume.workdir()))) {
-                throw new IllegalArgumentException("Foreground project/workdir changed");
+                throw new IllegalArgumentException(
+                        "Foreground project/workdir changed; start a new session to change them");
             }
             final var settings = BestieForegroundPresets.resolve(
                     store, input.resume(), input.provider(), input.model(), routes.defaults(runtime));
@@ -235,7 +236,8 @@ public class BestieForegroundProducer {
                     || !policyConfig
                             .allowedModelRefs()
                             .contains("$" + settings.providerId() + "/" + settings.model())) {
-                throw new IllegalArgumentException("Foreground exact route is outside the configured data policy");
+                throw new IllegalArgumentException("Foreground exact route is outside the configured data policy; "
+                        + "check --provider and --model against its allowedModelRefs ($provider/model)");
             }
             final var retention = resolved.settings().retention();
             final var age = retention == null ? Duration.ofDays(7) : Duration.parse(retention.maxAge());

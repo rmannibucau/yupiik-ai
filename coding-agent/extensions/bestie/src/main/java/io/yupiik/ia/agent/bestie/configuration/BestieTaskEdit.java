@@ -10,6 +10,7 @@ import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocumen
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationMerger.validateReportStylesheetApprovals;
 
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Recovery;
 import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -55,6 +56,7 @@ public final class BestieTaskEdit {
                             "maxResultBytes",
                             "maxArtifactBytes"),
             "continuation", Set.of("maxInvocations", "minDelay", "defaultDelay"),
+            "recovery", Set.of("onUnconfirmedEffects"),
             "reports", Set.of("enabled", "required", "maxReportBytes", "retention", "stylesheets"),
             "enrichment", Set.of("structuralCodeGraph", "mavenRepositoryKnowledge"));
 
@@ -140,7 +142,9 @@ public final class BestieTaskEdit {
             });
             if (draft.containsKey(key)) {
                 object(draft.get(key)).forEach((field, value) -> {
-                    if (!controls.contains(field) || HIDDEN.equals(shown.get(field))) {
+                    if (!controls.contains(field)
+                            || HIDDEN.equals(shown.get(field))
+                            || ("onUnconfirmedEffects".equals(field) && !Recovery.valid(value))) {
                         throw withheld();
                     }
                     if ("stylesheets".equals(field)) {
@@ -187,6 +191,10 @@ public final class BestieTaskEdit {
         final var result = new LinkedHashMap<String, Object>();
         keys.stream().sorted().filter(map::containsKey).forEach(key -> {
             final var field = map.get(key);
+            if ("onUnconfirmedEffects".equals(key)) {
+                result.put(key, Recovery.valid(field) ? field : HIDDEN);
+                return;
+            }
             if ("stylesheets".equals(key)) {
                 // Never expose malformed approvals or any of their nested keys.
                 try {

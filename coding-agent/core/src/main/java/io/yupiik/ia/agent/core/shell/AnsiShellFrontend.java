@@ -73,12 +73,14 @@ public class AnsiShellFrontend implements ShellFrontend {
     private SubagentOutputMode subagentOutput = SubagentOutputMode.SEPARATE;
     private final SubagentFeedbackBuffer childFeedback =
             new SubagentFeedbackBuffer(this::feedbackLabel, this::renderChildBlock);
+    private final InlineSubagentTools inlineTools = new InlineSubagentTools(this::renderInlineTool);
 
     /** Selects command-local append-only presentation, without registering a slash command. */
     public void subagentOutput(final SubagentOutputMode mode) {
         eventLock.lock();
         try {
             childFeedback.flushAll();
+            inlineTools.drain(call -> true);
             subagentOutput = Objects.requireNonNull(mode, "mode");
         } finally {
             eventLock.unlock();
@@ -91,11 +93,33 @@ public class AnsiShellFrontend implements ShellFrontend {
         ensureStderrNewline();
         final var heading = subagentPrefix(block.event()) + (block.label().isBlank() ? "" : block.label() + " ")
                 + block.kind() + ":\n";
-        final var buffer = new StreamTextBuffer(colorizer::colorizeLine);
+        // A child's fence state must neither inherit nor change the parent's.
+        final var renderer = subagentOutput == SubagentOutputMode.INLINE ? new MarkdownColorizer(tty) : colorizer;
+        final var buffer = new StreamTextBuffer(renderer::colorizeLine);
         buffer.bindCompression(compression);
         final var body = buffer.append(block.text()) + buffer.flush();
         // A whole attributed block uses a single write through the prompt-aware sink.
-        printErr(heading + ("thinking".equals(block.kind()) ? MarkdownColorizer.thinking(body) : body));
+        if ("thinking".equals(block.kind())) {
+            printErr(heading + MarkdownColorizer.thinking(body));
+        } else if (subagentOutput == SubagentOutputMode.INLINE) {
+            print(textBuffer.flush());
+            print("\n" + heading + body);
+        } else {
+            printErr(heading + body);
+        }
+    }
+
+    private void renderInlineTool(final InlineSubagentTools.Block block) {
+        stopSpinner();
+        closeThinkingRound();
+        ensureStderrNewline();
+        print(textBuffer.flush());
+        final var text = block.text();
+        printErr("[" + block.name() + "] " + text + (text.endsWith("\n") ? "" : "\n"));
+    }
+
+    private List<String> renderInlineDiff(final List<String> lines, final String language) {
+        return CliDiffRenderer.render(lines, language, diffViewMode, promptOutput.columns(), tty, colorizer);
     }
 
     private volatile Function<Long, String> feedbackLabel;
@@ -261,6 +285,7 @@ public class AnsiShellFrontend implements ShellFrontend {
         eventLock.lock();
         try {
             childFeedback.flushAll();
+            inlineTools.drain(call -> true);
             subagentLifecycle.reset();
             final var generation = subagentLifecycle.generation();
             return event -> {
@@ -290,6 +315,7 @@ public class AnsiShellFrontend implements ShellFrontend {
         eventLock.lock();
         try {
             childFeedback.flushSession(sessionId);
+            inlineTools.drain(call -> sessionId.equals(call.session()));
             subagentLifecycle.disposeSession(sessionId);
         } finally {
             eventLock.unlock();
@@ -628,10 +654,6 @@ public class AnsiShellFrontend implements ShellFrontend {
      */
     @Override
     public void endTurn() {
-        closeThinkingRound();
-        // a thinking round may have left an open newline-less stderr line: the
-        // trailing metrics/usage/prompt must not glue onto it
-        ensureStderrNewline();
         // Flip the turn flag BEFORE stopping: the flag write and any racing
         // beginSpinner are serialized by spinnerLock, so a spinner started by
         // a late event thread either fails the turnActive check or is seen and
@@ -646,7 +668,10 @@ public class AnsiShellFrontend implements ShellFrontend {
         stopSpinner();
         eventLock.lock();
         try {
+            closeThinkingRound();
+            ensureStderrNewline();
             childFeedback.flushAvailable();
+            inlineTools.flushAvailable();
             if (showToolOutput.shown() && verbosity != CliVerbosity.COMPACT) {
                 for (final var call : toolCalls.active()) {
                     final var rest = call.flush();
@@ -655,10 +680,10 @@ public class AnsiShellFrontend implements ShellFrontend {
                     }
                 }
             }
+            print(textBuffer.flush());
         } finally {
             eventLock.unlock();
         }
-        print(textBuffer.flush());
         stdout.stream().flush();
         stderr.stream().flush();
     }
@@ -693,7 +718,14 @@ public class AnsiShellFrontend implements ShellFrontend {
         if (!subagentLifecycle.accept(event)) {
             return;
         }
-        if (subagentOutput == SubagentOutputMode.GROUPED && childFeedback.accept(event, showThinking)) {
+        final var inline = subagentOutput == SubagentOutputMode.INLINE;
+        if (subagentOutput != SubagentOutputMode.SEPARATE && childFeedback.accept(event, showThinking, inline)) {
+            return;
+        }
+        if (inline && inlineTools.accept(event, showToolOutput, presenter, this::redactDiff, this::renderInlineDiff)) {
+            if (event instanceof AgentEvent.ToolFinished) {
+                stats.incToolsRun();
+            }
             return;
         }
         if (event instanceof AgentEvent.SubagentInvocationChanged changed) {

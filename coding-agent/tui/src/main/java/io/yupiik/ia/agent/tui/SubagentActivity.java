@@ -30,7 +30,14 @@ public final class SubagentActivity {
     private static final Pattern CONTROLS = Pattern.compile("[\\p{Cntrl}&&[^\\n\\t]]");
     private final List<String> order = new ArrayList<>();
     private final List<String> slots = new ArrayList<>();
-    private boolean rolling = true;
+
+    private enum Mode {
+        ROLLING,
+        SEPARATE,
+        INLINE
+    }
+
+    private Mode mode = Mode.ROLLING;
     private boolean paused;
     private long nextRotation = -1;
 
@@ -49,7 +56,7 @@ public final class SubagentActivity {
                 order.add(id);
             }
         }
-        final var capacity = rolling ? Math.min(Math.max(0, configured), Math.max(0, availableRows - 1)) : 0;
+        final var capacity = rolling() ? Math.min(Math.max(0, configured), Math.max(0, availableRows - 1)) : 0;
         while (slots.size() > capacity) {
             slots.removeLast();
         }
@@ -121,8 +128,9 @@ public final class SubagentActivity {
 
     public boolean command(final String argument, final long now) {
         switch (argument == null ? "" : argument.strip()) {
-            case "rolling" -> rolling = true;
-            case "separate" -> rolling = false;
+            case "rolling" -> mode = Mode.ROLLING;
+            case "separate" -> mode = Mode.SEPARATE;
+            case "inline" -> mode = Mode.INLINE;
             case "previous", "prev" -> page(-1, now);
             case "next" -> page(1, now);
             case "pause" -> paused = true;
@@ -136,7 +144,11 @@ public final class SubagentActivity {
     }
 
     public boolean rolling() {
-        return rolling;
+        return mode == Mode.ROLLING;
+    }
+
+    public boolean inline() {
+        return mode == Mode.INLINE;
     }
 
     public boolean paused() {

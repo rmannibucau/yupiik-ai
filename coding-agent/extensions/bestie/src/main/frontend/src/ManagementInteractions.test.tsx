@@ -28,6 +28,8 @@ afterEach(async () => { await act(async () => root.unmount()); container.remove(
 
 const pickerSection = () => container.querySelector<HTMLElement>('[aria-label="Create from picker"]')!;
 const definitionDraft = () => JSON.parse(container.querySelector<HTMLTextAreaElement>('[aria-label="JSON input"]')!.value).definition;
+const recoveryLabel = 'Unconfirmed external effects';
+const recoverySelect = () => container.querySelector<HTMLSelectElement>(`select[aria-label="${recoveryLabel}"]`);
 it('browses delayed choices by keyboard and refreshes the tool catalog without replacing selected tools', async () => {
   const pending: ((response: Response) => void)[] = [];
   configureWebTransport(((url: string) => String(url).includes('task-choices')
@@ -340,6 +342,53 @@ it('edits the full task without dropping advanced policy/continuation fields and
   expect(container.textContent).toContain('Action receipt');
 });
 
+it('shows the default recovery policy for a new task without rewriting its draft, and saves an explicit choice', async () => {
+  const commands: Command[] = [];
+  const view = { ...projection('tasks'), actions: [action('SAVE', true)] };
+  configureWebTransport((async (_url, init) => {
+    if (init?.method !== 'POST') { return Response.json(view); }
+    commands.push(JSON.parse(String(init.body)));
+    return Response.json({ status: 'applied', message: 'Saved', data: {} });
+  }) as typeof fetch);
+  await mount('tasks'); await click('New task');
+  expect(recoverySelect()?.value).toBe('allow-next-run');
+  expect(container.textContent).toContain('can duplicate external effects');
+  expect(definitionDraft()).not.toHaveProperty('recovery');
+  await input('Target identity', 'new-task');
+  await input('Task name', 'New task name');
+  await input(recoveryLabel, 'require-reconciliation');
+  expect(definitionDraft()).toEqual({ name: 'New task name', recovery: { onUnconfirmedEffects: 'require-reconciliation' } });
+  expect(commands).toHaveLength(0);
+  await authorize(); await click('Save task');
+  expect(commands).toHaveLength(1);
+  expect(commands[0].input).toEqual({ definition: { name: 'New task name', recovery: { onUnconfirmedEffects: 'require-reconciliation' } } });
+});
+
+it('prefills the saved recovery policy and changes only its value in the protected draft', async () => {
+  const view = projection('tasks');
+  const savedDefinition = { name: 'Original', limits: { maxRequests: 12 }, recovery: { onUnconfirmedEffects: 'require-reconciliation' } };
+  view.rows[0].fields = { ...savedDefinition, name: '<redacted>' };
+  const commands: Command[] = [];
+  configureWebTransport((async (url, init) => {
+    if (String(url).endsWith('/draft')) { return editDraft(view, { definition: savedDefinition }); }
+    if (init?.method !== 'POST') { return Response.json(view); }
+    commands.push(JSON.parse(String(init.body)));
+    return Response.json({ status: 'applied', message: 'Saved', data: {} });
+  }) as typeof fetch);
+  await mount('tasks'); await click('Edit task');
+  expect(recoverySelect()?.value).toBe('require-reconciliation');
+  await input('Task name', 'Local edit'); await authorize();
+  await input(recoveryLabel, 'allow-next-run');
+  const definition = { ...savedDefinition, name: 'Local edit', recovery: { onUnconfirmedEffects: 'allow-next-run' } };
+  expect(definitionDraft()).toEqual(definition);
+  expect([...container.querySelectorAll('button')].find(button => button.textContent === 'Save task')?.disabled).toBe(true);
+  expect(commands).toHaveLength(0);
+  await authorize(); await click('Save task');
+  expect(commands).toHaveLength(1);
+  expect(commands[0]).toMatchObject({ target: 'task', expectedRevision: 'config-7', targetRevision: 'definition-3', consent: true });
+  expect(commands[0].input).toEqual({ definition, preserveHidden: true });
+});
+
 it('duplicates only through an advertised save and accepts a complete new identity without dispatch on edit', async () => {
   const commands: Command[] = [];
   configureWebTransport((async (url, init) => {
@@ -608,12 +657,14 @@ it('edits trigger-specific fields without schedule activation on inspection or e
 
 it.each(['RESUME', 'RECONCILE'])('sends %s only when advertised and explicitly authorized with exact generation', async id => {
   const commands: Command[] = [];
-  configureWebTransport((async (_url, init) => { if (init?.method === 'POST') { commands.push(JSON.parse(String(init.body))); return Response.json({ status: 'recorded', message: 'Owner observation, not termination proof', data: { generation: 4 } }); } return Response.json(projection('runs', [{ ...action(id), destructive: id === 'RECONCILE' }])); }) as typeof fetch);
-  const label = id === 'RESUME' ? 'Resume run' : 'Reconcile run';
-  await mount('runs'); expect(commands).toHaveLength(0); await click(id === 'RESUME' ? `${label} (paid)` : label);
+  const view = projection('runs', [{ ...action(id), destructive: id === 'RECONCILE' }]);
+  view.rows[0].fields = { status: id === 'RESUME' ? 'WAITING' : 'RECONCILIATION_REQUIRED', claimsHeld: true };
+  view.rows[0].revision = '4';
+  configureWebTransport((async (_url, init) => { if (init?.method === 'POST') { commands.push(JSON.parse(String(init.body))); return Response.json({ status: 'recorded', message: 'Owner observation, not termination proof', data: { generation: 4 } }); } return Response.json(view); }) as typeof fetch);
+  await mount('runs'); expect(commands).toHaveLength(0); await click(id === 'RESUME' ? 'Resume run (paid)' : 'Review run recovery');
   if (id === 'RECONCILE') { expect(document.querySelector('[aria-label="JSON input"]')).toBeNull(); }
-  await authorize(); await click(`Confirm: ${label}`);
-  expect(commands[0]).toMatchObject({ expectedRevision: 'config-7', targetRevision: 'definition-3', target: 'task' });
+  await authorize(); await click(id === 'RESUME' ? 'Confirm: Resume run' : 'Check and release claims if verified');
+  expect(commands[0]).toMatchObject({ expectedRevision: 'config-7', targetRevision: '4', target: 'task' });
   if (id === 'RECONCILE') { expect(commands[0].input).toEqual({}); }
 });
 

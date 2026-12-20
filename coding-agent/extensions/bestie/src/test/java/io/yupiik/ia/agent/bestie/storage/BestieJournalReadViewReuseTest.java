@@ -13,18 +13,22 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Set;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class BestieJournalReadViewReuseTest {
     @TempDir
     Path temporary;
 
-    @Test
-    void selectedAliasesReuseOnlyTheBytesValidatedInThisOperation() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void selectedAliasesReuseOnlyTheBytesValidatedInThisOperation(final boolean readEntries) throws Exception {
         final var directory = temporary.toRealPath().resolve("journal");
         final var journal = new BestieJournal(directory);
         final var value = "shared selected bytes".getBytes(UTF_8);
@@ -38,12 +42,21 @@ class BestieJournalReadViewReuseTest {
             recording.enable("jdk.FileRead").withThreshold(Duration.ZERO).withoutStackTrace();
             recording.start();
             for (int i = 0; i < 2; i++) {
-                final var view = journal.readView(Set.of("selected"));
-                assertEquals(Set.of(selected, alias), view.content().keySet());
-                final var copy = view.content();
-                copy.get(selected)[0] = '!';
-                assertArrayEquals(value, copy.get(alias));
-                assertArrayEquals(value, view.content().get(selected));
+                if (readEntries) {
+                    final var content = journal.readEntries("selected");
+                    assertEquals(List.of(selected, alias), List.copyOf(content.keySet()));
+                    assertArrayEquals(value, content.get(selected));
+                    content.get(selected)[0] = '!';
+                    assertArrayEquals(value, content.get(alias));
+                } else {
+                    final var view = journal.readView(Set.of("selected"));
+                    assertEquals(
+                            List.of(selected, alias), List.copyOf(view.content().keySet()));
+                    final var copy = view.content();
+                    copy.get(selected)[0] = '!';
+                    assertArrayEquals(value, copy.get(alias));
+                    assertArrayEquals(value, view.content().get(selected));
+                }
             }
             recording.stop();
             recording.dump(file);

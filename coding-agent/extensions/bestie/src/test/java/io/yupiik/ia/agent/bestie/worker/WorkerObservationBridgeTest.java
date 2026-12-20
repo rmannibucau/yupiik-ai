@@ -37,6 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Handler;
@@ -335,6 +336,38 @@ class WorkerObservationBridgeTest {
     }
 
     @Test
+    void ownerDispatchWaitsWithoutATimerResumesOnObservationAndStopsWhileIdle() throws Exception {
+        final var deliveries = new LinkedBlockingQueue<Thread>();
+        final var emitter = new Emitter() {
+            @Override
+            public <T> void emit(final T event) {
+                if (event instanceof WorkerObservations.Received) {
+                    deliveries.add(Thread.currentThread());
+                }
+            }
+        };
+        final Thread dispatch;
+        try (final var _ = new WorkerObservationServer(directory.resolve("obs.sock"), emitter, auth -> CORRELATION);
+                final var channel = connect();
+                final var output = new DataOutputStream(Channels.newOutputStream(channel))) {
+            writeAuth(output, "c".repeat(64));
+            WorkerObservations.writeFrame(
+                    output,
+                    WorkerObservations.encode(WorkerObservations.session(WorkerObservations.Kind.OPENED, SESSION)));
+            dispatch = deliveries.poll(3, TimeUnit.SECONDS);
+            assertNotNull(dispatch, "First observation must be delivered");
+            await(() -> dispatch.getState() == Thread.State.WAITING, "Idle dispatch must wait without a timer");
+
+            WorkerObservations.writeFrame(
+                    output,
+                    WorkerObservations.encode(WorkerObservations.session(WorkerObservations.Kind.CLOSED, SESSION)));
+            assertSame(dispatch, deliveries.poll(3, TimeUnit.SECONDS), "An observation must wake idle dispatch");
+            await(() -> dispatch.getState() == Thread.State.WAITING, "Dispatch must return to untimed idle waiting");
+        }
+        await(() -> !dispatch.isAlive(), "Closing the server must wake and stop idle dispatch");
+    }
+
+    @Test
     void ownerCloseHasFiniteDrainEvenWithAnUnresponsiveObserverAndPartialFrame() throws Exception {
         final var entered = new CountDownLatch(1);
         final var release = new CountDownLatch(1);
@@ -463,10 +496,14 @@ class WorkerObservationBridgeTest {
     }
 
     private void await(final BooleanSupplier condition) throws InterruptedException {
+        await(condition, "Owner delivery did not arrive within its bound");
+    }
+
+    private void await(final BooleanSupplier condition, final String message) throws InterruptedException {
         final var until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!condition.getAsBoolean() && System.nanoTime() < until) {
             Thread.sleep(10);
         }
-        assertTrue(condition.getAsBoolean(), "Owner delivery did not arrive within its bound");
+        assertTrue(condition.getAsBoolean(), message);
     }
 }

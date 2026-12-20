@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.cli.CliVerbosity;
 import io.yupiik.ia.agent.core.cli.MarkdownColorizer;
 import io.yupiik.ia.agent.core.cli.Symbols;
@@ -30,6 +31,7 @@ import io.yupiik.ia.agent.core.cli.prompt.PromptOutput;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.todo.TodoItem;
+import io.yupiik.ia.agent.core.tools.FileMutation;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -58,6 +60,65 @@ class AnsiShellFrontendTest {
 
     @TempDir
     private static Path eventWorkdir;
+
+    @Test
+    void inlineRoutesNamedAnswerBlocksAndExpandedToolsThroughTheOwningShell() {
+        final var frontend = frontend(false, false);
+        frontend.subagentOutput(SubagentOutputMode.INLINE);
+        final var subagents = new SubagentRegistry(null, null);
+        final var registry = new ShellRegistry(
+                new Emitter() {
+                    @Override
+                    public <T> void emit(final T event) {}
+                },
+                subagents);
+        final var env = new ShellEnv(frontend, null, new ShellSession().sessionId("s"), null);
+        registry.register(env);
+        registry.onEvent(new AgentEvent.TextDelta("parent before", "s", eventWorkdir));
+        registry.onEvent(new AgentEvent.TextDelta("alpha ", "s", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.TextDelta("wrong session", "other", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.TextDelta("beta ", "s", "b", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.ThinkingDelta("hidden reason", "s", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.TextDelta(
+                "answer\n\n```text\nfirst\n\nsecond\n```", "s", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(
+                new AgentEvent.ToolStarted("write", "{\"path\":\"a.txt\"}", 7, "s", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.ToolStream("write", "a part", 7, "s", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.ToolStream("write", "b part", 7, "s", "b", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.ToolStream("write", "ial line\n", 7, "s", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.ToolFilesChanged(
+                "write",
+                List.of(new FileMutation(
+                        eventWorkdir.resolve("a.txt"),
+                        FileMutation.Kind.UPDATE,
+                        new FileMutation.Content("before\n", "after\n"))),
+                7,
+                "s",
+                "a",
+                "Reviewer",
+                eventWorkdir));
+        registry.onEvent(new AgentEvent.ToolFinished(
+                "write", "a partial line\nfull result", true, false, 7, "s", "a", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.TextDelta("answer", "s", "b", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.TurnDone("", "s", "b", "Reviewer", eventWorkdir));
+        registry.onEvent(new AgentEvent.TextDelta("parent after", "s", eventWorkdir));
+        frontend.endTurn();
+        registry.unregister(env);
+
+        final var main = out.toString(StandardCharsets.UTF_8);
+        assertEquals(
+                "parent before\n\n[Reviewer] text:\nalpha answer\n\n```text\nfirst\n\nsecond\n```\n"
+                        + "\n[Reviewer] text:\nbeta answer\nparent after\n",
+                main);
+        final var tools = ANSI.matcher(err.toString(StandardCharsets.UTF_8)).replaceAll("");
+        assertTrue(tools.contains("[Reviewer] #7 write output:\na partial line\n"), tools);
+        assertTrue(tools.contains("[Reviewer] #7 write output:\nb part\n"), tools);
+        assertTrue(tools.contains("[Reviewer] #7 write result:\nfull result\n"), tools);
+        assertTrue(tools.contains("applied update: ") && tools.contains("-before") && tools.contains("+after"), tools);
+        assertFalse(tools.contains("hidden reason"), tools);
+        final var detail = subagents.transcriptOf("a").markdown("", "");
+        assertTrue(detail.contains("alpha") && detail.contains("answer") && !detail.contains("beta"), detail);
+    }
 
     @Test
     void groupedChildrenPublishWholeBlocksWithCapturedLabelsBeforeCompletion() {

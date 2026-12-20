@@ -6,24 +6,21 @@
  */
 package io.yupiik.ia.agent.bestie.service;
 
-import static java.util.stream.Collectors.toSet;
-
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import io.yupiik.ia.agent.bestie.storage.RetentionAccounting;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
-import java.util.stream.Stream;
 
 /** Explicit controller-owned housekeeping; never starts a timer or infers safety holds from timestamps. */
 public final class BestieRoutineMaintenance implements Runnable {
     private static final Duration INTERVAL = Duration.ofMinutes(1);
-    private static final Duration RECONCILIATION_INTERVAL = Duration.ofHours(1);
+    private static final Duration PREPARATION_INTERVAL = Duration.ofHours(1);
     private final BestieJournal journal;
     private final ReportService reports;
     private final BestieRunRetention runs;
@@ -32,9 +29,18 @@ public final class BestieRoutineMaintenance implements Runnable {
     private final Clock clock;
     private final Supplier<RetentionRules> rules;
     private final ReentrantLock lock = new ReentrantLock();
+    private final BestieRetentionPass runPass = new BestieRetentionPass();
+    private final BestieRetentionPass taskExpiry = new BestieRetentionPass();
+    private final BestieRetentionPass foregroundExpiry = new BestieRetentionPass();
+    private final BestieRetentionPass taskCompression = new BestieRetentionPass();
+    private final BestieRetentionPass foregroundCompression = new BestieRetentionPass();
+    private final List<BestieRetentionPass> passes =
+            List.of(runPass, taskExpiry, foregroundExpiry, taskCompression, foregroundCompression);
     private Instant completed;
     private Instant deadline = Instant.MIN;
-    private Instant sweepDue = Instant.MIN;
+    private Instant storageDue = Instant.MIN;
+    private Instant reportDue = Instant.MAX;
+    private Instant batchDue = Instant.MAX;
     private BestieJournal.Snapshot swept;
     private Duration sweptAge;
     private boolean foregroundFirst;
@@ -70,8 +76,8 @@ public final class BestieRoutineMaintenance implements Runnable {
         lock.lock();
         try {
             final var now = clock.instant();
-            if (now.isBefore(deadline) && now.isBefore(completed.plus(INTERVAL))) {
-                // A wake during the write throttle must not be lost until the hourly check.
+            if (completed != null && now.isBefore(deadline) && now.isBefore(completed.plus(INTERVAL))) {
+                // A change wake during the write throttle must be reobserved afterwards.
                 if (!now.isBefore(completed)) {
                     deadline = earlier(deadline, completed.plus(INTERVAL));
                 }
@@ -82,120 +88,145 @@ public final class BestieRoutineMaintenance implements Runnable {
             final var currentRules = Objects.requireNonNull(rules.get());
             final var age = currentRules.effectiveAge(null);
             final var before = journal.snapshot();
-            if (!retrying && now.isBefore(sweepDue) && before.equals(swept) && age.equals(sweptAge)) {
-                deadline = sweepDue;
-                return;
+            final var changed = retrying || !before.equals(swept) || !age.equals(sweptAge);
+            final var reportsReady = changed || !now.isBefore(reportDue);
+            final var storageReady = changed || !now.isBefore(storageDue);
+            final var batchReady = changed || !now.isBefore(batchDue);
+            final var ownersReady = batchReady || passes.stream().anyMatch(pass -> !now.isBefore(pass.expiry()));
+            if (reportsReady) {
+                reports.retain();
+                reportDue = hasLiveReport(before) ? observeReportDeadline(now) : Instant.MAX;
             }
-            sweepDue = now.plus(RECONCILIATION_INTERVAL);
-            reports.retain();
-            final var runResult = runs.maintain(currentRules, 128);
-            var pending = runResult.heldRuns() >= 128;
-            // These are the only candidate kinds for the two session sweepers. This fresh
-            // observation can prove both sweeps empty, but never authorizes session work.
-            // If either kind exists, keep the full owner checks and their own fresh views.
-            if (journal.snapshot().entries().stream()
-                    .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
-                            && (entry.kind().equals("task-transcript-time")
-                                    || entry.kind().equals("foreground")))) {
-                pending |= maintainSessions(currentRules);
-                // Expiry gets the first pass; a retained transcript may then change representation.
-                pending |= retry(sessions.compressRetained(currentRules, this::wakeBy), 250);
-                pending |= retry(foreground.compressRetained(currentRules, this::wakeBy), 128);
+            if (ownersReady) {
+                if (ready(runPass, now, changed, batchReady)) {
+                    runs.maintain(currentRules, 128, runPass);
+                }
+                maintainSessions(before, currentRules, now, changed, batchReady);
+                if (passes.stream().anyMatch(BestieRetentionPass::pending)) {
+                    batchDue = batchReady ? now.plus(INTERVAL) : earlier(batchDue, now.plus(INTERVAL));
+                } else {
+                    batchDue = Instant.MAX;
+                }
             }
-            // With an empty owner manifest every ordinary PUT remains protected. Storage owns
-            // backup expiry metadata itself, including durable exclusions after clock rollback.
-            // Never guess eligibility for sessions, knowledge, runs, or safety/accounting receipts.
-            final var preparations = journal.maintainStorage(currentRules, now, 128);
-            if (!preparations.blocked().isEmpty()) {
-                throw new BestieJournal.JournalException(
-                        "reconciliation-required", "Controlled preparation cleanup is held");
+            if (storageReady) {
+                // Unjournaled preparations still need periodic reconciliation.
+                final var storage = journal.sweepStorage(currentRules, now, 128);
+                if (!storage.preparations().blocked().isEmpty()) {
+                    throw new BestieJournal.JournalException(
+                            "reconciliation-required", "Controlled preparation cleanup is held");
+                }
+                storageDue = earlier(storage.nextBackupExpiry(), now.plus(PREPARATION_INTERVAL));
             }
-            final var after = journal.snapshot();
-            // A revision observed after the pass need not have been seen by every owner.
-            // Treat our own writes the same way: there may be another bounded batch to drain.
-            if (pending || !after.equals(before)) {
-                wakeBy(now.plus(INTERVAL));
+            var next = earlier(storageDue, earlier(reportDue, batchDue));
+            for (final var pass : passes) {
+                next = earlier(next, pass.expiry());
             }
-            wakeBy(observeDeadline(after, currentRules, now));
-            deadline = sweepDue;
+            if (reportsReady || ownersReady || storageReady) {
+                // Do not acknowledge concurrent or maintenance writes that another owner may not
+                // have seen. A follow-up observes them even without another external wake.
+                if (!journal.snapshot().equals(before)) {
+                    next = earlier(next, now.plus(INTERVAL));
+                }
+                completed = now;
+            }
             swept = before;
             sweptAge = age;
-            completed = now;
-            foregroundFirst = !foregroundFirst;
+            deadline = next;
+        } catch (final BestieJournal.JournalException failure) {
+            if (!"stale-revision".equals(failure.code())) {
+                throw failure;
+            }
+            // A concurrent journal writer invalidated this pass. Keep the revision fence
+            // and retry from a fresh snapshot on the next tick without stopping dispatch.
+            deadline = Instant.MIN;
         } finally {
             lock.unlock();
         }
     }
 
-    private Instant observeDeadline(
-            final BestieJournal.Snapshot snapshot, final RetentionRules currentRules, final Instant now) {
-        final var kinds = snapshot.entries().stream()
-                .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
-                        && !snapshot.exclusions().contains(entry.digests().getFirst()))
-                .map(BestieJournal.Entry::kind)
-                .collect(toSet());
-        // Storage owns backup metadata and does not expose a wake deadline. Preserve its
-        // former cadence while there is a live backup rather than guessing its expiry.
-        final var fallback = kinds.contains("storage-backup") ? now.plus(INTERVAL) : Instant.MAX;
-        final var hasReports = kinds.contains("report");
-        final var hasRuns = kinds.contains("run-content") || kinds.contains("coordinator-retention-content");
-        if (!hasReports && !hasRuns) {
-            return fallback;
-        }
+    private Instant observeReportDeadline(final Instant now) {
         try {
-            return journal.inspect(inspection -> {
-                final var reportClaims = hasReports
-                        ? reports.planRetention(inspection, now).claims().stream()
-                        : Stream.<RetentionAccounting.Claim>empty();
-                final var runClaims = hasRuns
-                        ? runs.planRetention(inspection, currentRules, now).stream()
-                        : Stream.<RetentionAccounting.Claim>empty();
-                return Stream.concat(reportClaims, runClaims)
-                        .filter(claim -> claim.expiresAt() != null)
-                        .map(claim -> Instant.parse(claim.expiresAt()))
-                        .filter(expiry -> expiry.isAfter(now))
-                        .reduce(fallback, BestieRoutineMaintenance::earlier);
-            });
+            return journal.inspect(inspection -> reports.planRetention(inspection, now).claims().stream()
+                    .filter(claim -> claim.expiresAt() != null)
+                    .map(claim -> Instant.parse(claim.expiresAt()))
+                    .filter(expiry -> expiry.isAfter(now))
+                    .reduce(Instant.MAX, BestieRoutineMaintenance::earlier));
         } catch (final BestieJournal.JournalException unavailable) {
             // The read-only hint is bounded independently of the authoritative sweep.
             return now.plus(INTERVAL);
         }
     }
 
-    private void wakeBy(final Instant expiry) {
-        sweepDue = earlier(sweepDue, expiry);
+    private boolean hasLiveReport(final BestieJournal.Snapshot snapshot) {
+        return snapshot.entries().stream()
+                .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
+                        && entry.kind().equals("report")
+                        && !snapshot.exclusions().contains(entry.digests().getFirst()));
     }
 
     private static Instant earlier(final Instant first, final Instant second) {
         return first.isBefore(second) ? first : second;
     }
 
-    private boolean maintainSessions(final RetentionRules currentRules) {
+    private boolean ready(
+            final BestieRetentionPass pass, final Instant now, final boolean changed, final boolean batchReady) {
+        if (changed || !now.isBefore(pass.expiry())) {
+            pass.reset();
+            return true;
+        }
+        return batchReady && pass.pending();
+    }
+
+    private void maintainSessions(
+            final BestieJournal.Snapshot before,
+            final RetentionRules currentRules,
+            final Instant now,
+            final boolean changed,
+            final boolean batchReady) {
+        final var taskReady = ready(taskExpiry, now, changed, batchReady)
+                && hasCandidates(before, "task-transcript-time", taskExpiry);
+        final var foregroundReady = ready(foregroundExpiry, now, changed, batchReady)
+                && hasCandidates(before, "foreground", foregroundExpiry);
         // Alternate priority so a full closed descendant group cannot permanently starve
         // the other category. Both charge attempted/reserved writes, including interruptions.
-        if (foregroundFirst) {
-            final var result = foreground.maintain(currentRules, 250);
-            final var remaining = 250 - result.rewritten();
-            return remaining == 0
-                    || retry(sessions.maintain(currentRules, 128, remaining), remaining)
-                    || retry(result, 250);
-        } else {
-            final var result = sessions.maintain(currentRules, 128, 250);
-            final var remaining = 250 - result.rewritten();
-            return remaining == 0
-                    || retry(foreground.maintain(currentRules, remaining), remaining)
-                    || retry(result, 250);
+        if (foregroundFirst && foregroundReady) {
+            final var remaining = 250
+                    - foreground.maintain(currentRules, 250, foregroundExpiry).rewritten();
+            if (taskReady && remaining > 0) {
+                sessions.maintain(currentRules, 128, remaining, taskExpiry);
+            }
+        } else if (taskReady) {
+            final var remaining =
+                    250 - sessions.maintain(currentRules, 128, 250, taskExpiry).rewritten();
+            if (foregroundReady && remaining > 0) {
+                foreground.maintain(currentRules, remaining, foregroundExpiry);
+            }
+        } else if (foregroundReady) {
+            foreground.maintain(currentRules, 250, foregroundExpiry);
+        }
+        if (taskReady || foregroundReady) {
+            foregroundFirst = !foregroundFirst;
+        }
+        // Expiry gets the first pass; compression is representation-only and rechecks its own authority.
+        if (ready(taskCompression, now, changed, batchReady)
+                && hasCandidates(before, "task-transcript-time", taskCompression)) {
+            sessions.compressRetained(currentRules, taskCompression);
+        }
+        if (ready(foregroundCompression, now, changed, batchReady)
+                && hasCandidates(before, "foreground", foregroundCompression)) {
+            foreground.compressRetained(currentRules, foregroundCompression);
         }
     }
 
-    private boolean retry(final BestieTaskSessionRetention.Result result, final int limit) {
-        return result.examined() == 128 || result.rewritten() == limit || (result.held() > 0 && result.rewritten() > 0);
-    }
-
-    private boolean retry(final BestieForegroundSessionRetention.Result result, final int limit) {
-        return result.examined() == limit
-                || result.rewritten() == limit
-                || result.held().containsKey("sweep-rewrite-capacity-held")
-                || result.held().containsKey("controlled-representation-held");
+    private boolean hasCandidates(
+            final BestieJournal.Snapshot snapshot, final String kind, final BestieRetentionPass pass) {
+        // A negative observation can skip the owner; a positive one grants no authority.
+        if (snapshot.entries().stream()
+                .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
+                        && entry.kind().equals(kind))) {
+            return true;
+        }
+        pass.visited(0, 0);
+        return false;
     }
 }

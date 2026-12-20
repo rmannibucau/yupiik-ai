@@ -22,6 +22,23 @@ class BestieConfigurationMergerTest {
     private final BestieConfigurationMerger merger = new BestieConfigurationMerger();
 
     @Test
+    void recoveryPolicyOnlyAcceptsKnownValues() {
+        for (final var value : List.of("allow-next-run", "require-reconciliation", "typo", true)) {
+            final var task = Map.<String, Object>of("recovery", Map.of("onUnconfirmedEffects", value));
+            final var config = Map.<String, Object>of("bestie", Map.of("tasks", Map.of("audit", task)));
+            if (value.equals("typo") || value.equals(true)) {
+                assertThrows(IllegalArgumentException.class, () -> merger.merge(Map.of(), config));
+                assertThrows(
+                        IllegalArgumentException.class, () -> BestieTaskEdit.replaceVisible(Map.of(), Map.of(), task));
+            } else {
+                assertEquals(config, merger.merge(Map.of(), config));
+                assertEquals(task, BestieTaskEdit.draft(config, task));
+                assertEquals(task, BestieTaskEdit.replaceVisible(config, Map.of(), task));
+            }
+        }
+    }
+
+    @Test
     void compactionRouteShapeAndExplicitOptOutArePreservedForBothDefinitionKinds() {
         final var base = compaction("$local/small");
         assertEquals(base, merger.merge(base, Map.of()));

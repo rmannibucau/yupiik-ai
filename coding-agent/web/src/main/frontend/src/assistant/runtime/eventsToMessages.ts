@@ -1,5 +1,6 @@
 import type { ThreadMessageLike } from '@assistant-ui/react';
 import { eventsToBlocks, type Block } from '../../api/eventLog';
+import { inlineSubagentTranscript } from '../../api/inlineSubagentTranscript';
 import { eventKey, type WebEvent } from '../../api/useSessionStream';
 
 /** A display projection, never a provider message or an authoritative conversation record. */
@@ -109,6 +110,19 @@ function sameBlock(previous: Block, next: Block): boolean {
 }
 
 type TurnOrigin = { event: WebEvent; key: string; text: string; anchor?: string; origin?: string };
+
+function reuseChildBlocks(previous: Block | undefined, next: Block): void {
+  if (previous?.kind !== 'subagent' || next.kind !== 'subagent' || !next.transcript || !previous.transcript) {
+    return;
+  }
+  const cached = new Map(previous.transcript.map(block => [block.id, block]));
+  const children = next.transcript.map(block => {
+    const old = cached.get(block.id);
+    return old && sameBlock(old, block) ? old : block;
+  });
+  next.transcript = children.length === previous.transcript.length && children.every((block, index) => block === previous.transcript![index])
+    ? previous.transcript : children;
+}
 
 function turnOrigins(events: WebEvent[], keys: WeakMap<WebEvent, string>): TurnOrigin[] {
   const turns: TurnOrigin[] = [];
@@ -225,7 +239,7 @@ function reconcileOrigins(previous: TurnOrigin[], next: TurnOrigin[], origins: W
  * array. Adapter work/storage is linear in the current blocks, in addition to eventsToBlocks itself.
  * No React lifecycle, subscription, network access or source-event mutation is involved.
  */
-export function createYcaMessageProjector(): (events: WebEvent[]) => YcaThreadMessage[] {
+export function createYcaMessageProjector(): (events: WebEvent[], inlineSubagents?: boolean) => YcaThreadMessage[] {
   let previous = new Map<string, YcaThreadMessage>();
   let messages: YcaThreadMessage[] = [];
   let turns: TurnOrigin[] = [];
@@ -244,8 +258,8 @@ export function createYcaMessageProjector(): (events: WebEvent[]) => YcaThreadMe
     session: number; scope: string; kind: Block['kind']; originId: number;
     key: string; occurrence: number; id: string;
   }>();
-  return (events) => {
-    const nextTurns = turnOrigins(events, keys);
+  return (events, inlineSubagents = false) => {
+    const nextTurns = turnOrigins(inlineSubagents ? events.filter(event => !event.subagentId) : events, keys);
     reconcileOrigins(turns, nextTurns, origins);
     for (const turn of nextTurns) {
       turn.origin ??= String(++nextTurnId);
@@ -255,7 +269,8 @@ export function createYcaMessageProjector(): (events: WebEvent[]) => YcaThreadMe
     const occurrences = new Map<string, number>();
     const next = new Map<string, YcaThreadMessage>();
     let turn = '';
-    const projected = eventsToBlocks(events, (event, kind) => {
+    const reduce = inlineSubagents ? inlineSubagentTranscript : eventsToBlocks;
+    const projected = reduce(events, (event, kind) => {
       let session = sessions.get(event.sessionId);
       if (session === undefined) {
         session = sessions.size + 1;
@@ -298,6 +313,7 @@ export function createYcaMessageProjector(): (events: WebEvent[]) => YcaThreadMe
       return id;
     }).map((block) => {
       const cached = block.id === undefined ? undefined : previous.get(block.id);
+      reuseChildBlocks(cached?.metadata.custom.ycaBlock, block);
       const message = cached && sameBlock(cached.metadata.custom.ycaBlock, block)
         ? cached
         : projectBlock(block);

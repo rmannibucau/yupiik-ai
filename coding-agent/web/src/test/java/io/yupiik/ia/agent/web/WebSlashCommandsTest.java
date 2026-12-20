@@ -301,8 +301,11 @@ class WebSlashCommandsTest {
         assertEquals("separate", frontend.subagentOutputMode());
         assertEquals("separate", events.getLast().data().get("subagentOutputMode"));
         assertEquals(4, ((Number) events.getLast().data().get("subagentActivityVisibleAgents")).intValue());
+        assertInstanceOf(ShellOutcome.None.class, dispatch("/subagent-output inline"));
+        assertEquals("inline", frontend.subagentOutputMode());
+        assertEquals("inline", events.getLast().data().get("subagentOutputMode"));
         assertInstanceOf(ShellOutcome.Error.class, dispatch("/subagent-output invalid"));
-        assertEquals("separate", frontend.subagentOutputMode());
+        assertEquals("inline", frontend.subagentOutputMode());
         assertInstanceOf(ShellOutcome.None.class, dispatch("/subagent-output rolling"));
         assertEquals("rolling", frontend.subagentOutputMode());
         assertTrue(new CliCommands(null)
@@ -312,7 +315,7 @@ class WebSlashCommandsTest {
         assertTrue(events.stream().noneMatch(event -> "transcript".equals(event.type())));
         final var completion = new CompletionEngine(commands.registry(), new ArgCompletion.Env() {});
         assertEquals(
-                List.of("rolling", "separate"),
+                List.of("inline", "rolling", "separate"),
                 completion.suggest("/subagent-output ", 17).items());
     }
 

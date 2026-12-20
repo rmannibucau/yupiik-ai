@@ -389,6 +389,7 @@ final class UiState {
         final var limits =
                 toolOutput == null ? new TuiConfiguration.ToolOutputConfiguration(128, 256 * 1024, 0) : toolOutput;
         this.toolOutputs = new ToolOutputStore(limits.maxEntries(), limits.maxOutputChars(), limits.maxTotalChars());
+        this.inlineSubagents = new InlineSubagents(limits);
         this.killRing = new KillRing();
         this.undoStack = new UndoStack();
         this.interruptor = new InterruptCoordinator(clock, true);
@@ -399,6 +400,8 @@ final class UiState {
 
     /** Captured tool outputs of this tab (Ctrl+O overlay, copy from tool cards). */
     final ToolOutputStore toolOutputs;
+
+    final InlineSubagents inlineSubagents;
 
     /** Ctrl+U/Ctrl+K last-deleted text ring. */
     final KillRing killRing;

@@ -9,9 +9,12 @@ package io.yupiik.ia.agent.bestie.runtime;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
 import io.yupiik.ia.agent.bestie.configuration.BestieExecutionConfiguration;
+import io.yupiik.ia.agent.bestie.configuration.BestieHttpsConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
@@ -21,9 +24,13 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.sandbox.SandboxCredentialGrant;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolCatalog;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolExecutor;
+import io.yupiik.ia.agent.core.wiring.HttpClientProducer.RestrictedHttps;
 import java.io.StringReader;
+import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -183,6 +190,173 @@ class BestieCustomToolsTest {
                     () -> {});
             assertEquals("INPUT_LIMIT", result.code());
             assertNull(result.output());
+        }
+    }
+
+    @Test
+    void httpsConfigurationChecksStartupTrustAndLiveLimitsWithoutPinningUnrelatedSettings() throws Exception {
+        final var store = KeyStore.getInstance("PKCS12");
+        try (final var in = HttpsReadTest.class.getResourceAsStream("budget-provider.p12")) {
+            assertNotNull(in);
+            store.load(in, "changeit".toCharArray());
+        }
+        try (final var support = new BestieConfigurationTestSupport()) {
+            final var mapper = support.mapper();
+            final var http = mapper.toString(Map.of(
+                    "certificates",
+                    Map.of(
+                            "importGlobalCertificate",
+                            false,
+                            "custom",
+                            List.of(Map.of("pem", HttpsReadTest.pem(store))))));
+            final var httpsRuntime = RUNTIME.replace("/private/controller-only-reader", HttpsRead.BINARY);
+            final var runtimeJson = "{\"httpClient\":" + http + "," + httpsRuntime.substring(1);
+            final var runtime = mapper.fromString(CodingAgentConfiguration.class, runtimeJson);
+            final var settings = """
+                    {"customTools":{"enabled":true},"execution":{
+                      "https":{"maxTimeoutSeconds":20,"maxResponseBytes":131072}}}
+                    """;
+            final var base = directory.resolve("configuration.json");
+            final var home = directory.resolve("bestie");
+            final var configuration = support.service(
+                    new BestieProductProfile(directory, base, home, home.resolve("configuration.json")));
+            final var document = configurationDocument(runtimeJson, settings);
+            Files.writeString(base, document);
+            final var limits = new BestieHttpsConfiguration(20, 131_072);
+            assertEquals(limits, configuration.resolve().settings().execution().https());
+            final var service = new BestieCustomTools(
+                    configuration::resolve,
+                    runtime,
+                    new CustomToolCatalog(runtime, mapper, new CustomToolExecutor(mapper, null)),
+                    mapper);
+            final RestrictedHttps transport;
+            final HttpClient client;
+            try (service) {
+                assertEquals(limits, service.httpsLimits());
+                assertFalse(service.restrictedHttps().trustId().isEmpty());
+                transport = service.restrictedHttps();
+                client = transport.shared();
+                assertEquals(Duration.ofSeconds(20), client.connectTimeout().orElseThrow());
+                assertSame(client, service.restrictedHttps().shared());
+                assertDoesNotThrow(service::checkHttpsConfiguration);
+                final var task = task(mapper);
+                assertTrue(service.hasHttpsRead(service.select(task)));
+                Files.writeString(base, document.replace("Read mail", "Changed description"));
+                assertDoesNotThrow(service::checkHttpsConfiguration);
+                Files.writeString(base, document.replace("\"maxResponseBytes\":131072", "\"maxResponseBytes\":2048"));
+                assertThrows(SecurityException.class, service::checkHttpsConfiguration);
+                assertThrows(SecurityException.class, () -> service.select(task));
+                Files.writeString(base, document.replace("\"maxTimeoutSeconds\":20", "\"maxTimeoutSeconds\":2"));
+                assertThrows(SecurityException.class, service::checkHttpsConfiguration);
+                assertThrows(SecurityException.class, () -> service.select(task));
+                Files.writeString(base, configurationDocument(httpsRuntime, settings));
+                assertThrows(SecurityException.class, service::checkHttpsConfiguration);
+                assertThrows(SecurityException.class, () -> service.select(task));
+                Files.writeString(base, document);
+                assertDoesNotThrow(service::checkHttpsConfiguration);
+            }
+            assertTrue(client.isTerminated());
+            assertThrows(IllegalStateException.class, transport::shared);
+            assertThrows(SecurityException.class, service::checkHttpsConfiguration);
+        }
+    }
+
+    @Test
+    void httpsReadDoesNotGrantExecutableAccessOrRecoverWithCurrentToken() throws Exception {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var mapper = support.mapper();
+            final var reference = new BestieWorkerCredentials.Reference(
+                    "r1",
+                    "bestie.workerSecrets.reader",
+                    "READER_TOKEN",
+                    HttpsRead.CONTRACT,
+                    true,
+                    false,
+                    List.of("$p/m"),
+                    null,
+                    "https://forge.example/issues?state=open");
+            final var current = new AtomicReference<>(Map.of("reader", reference));
+            final var reads = new AtomicInteger();
+            final var credentials = new BestieWorkerCredentials(
+                    current::get,
+                    () -> Map.of("strict", Set.of("reader")),
+                    key -> {
+                        reads.incrementAndGet();
+                        return Optional.of("synthetic-fixture");
+                    },
+                    value -> {},
+                    () -> {
+                        throw new AssertionError();
+                    },
+                    mapper);
+            final var grants = credentials.select(List.of("reader"), Set.of("reader"), "$p/m");
+            final var url = reference.readUrl();
+            final var json = RUNTIME.replace("{\"tools\"", "{\"mode\":\"BUILD\",\"tools\"")
+                    .replace("/private/controller-only-reader", HttpsRead.BINARY)
+                    .replace("--private-argument", url)
+                    .replace("\"set\":{\"API_KEY\":\"private-environment-value\"}", "\"set\":{}")
+                    .replace("\"trustedIntegrations\"", "\"unix\":{\"socketBridges\":[]},\"trustedIntegrations\"");
+            final var runtime = mapper.fromString(CodingAgentConfiguration.class, json);
+            final var live = resolved(mapper, json, "{\"customTools\":{\"enabled\":true}}");
+            final var service = new BestieCustomTools(
+                    () -> live,
+                    runtime,
+                    new CustomToolCatalog(runtime, mapper, new CustomToolExecutor(mapper, null)),
+                    mapper,
+                    UnaryOperator.identity(),
+                    credentials,
+                    new BestieScratch(new BestieConfiguration(BestieExecutionConfiguration.scratchOnly(
+                            directory.resolve("scratch").toString()))));
+            final var task = mapper.fromString(TaskDefinition.class, """
+                    {"mode":"BUILD","modelRef":"$p/m","executionPolicy":"strict","restrictions":{"tools":["mail"]}}
+                    """);
+            final var pin = new WorkerSessionPin(
+                    "p",
+                    "m",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    directory.toString(),
+                    directory.toString(),
+                    runtime.sandbox(),
+                    List.of(),
+                    List.of("forge.example:443"),
+                    List.of("mail"),
+                    0,
+                    0,
+                    false);
+            final var selection = service.select(task);
+            assertTrue(service.hasHttpsRead(selection));
+            for (final var selected : List.of(grants, List.<SandboxCredentialGrant>of())) {
+                final var command = service.selectCommand(task, pin, selection, selected);
+                assertEquals(url, command.readUrl());
+                assertEquals(selected, command.grants());
+                assertEquals(HttpsRead.CONTRACT, command.operation());
+            }
+            assertEquals("https://forge.example/issues?state=open", credentials.readUrl("$p/m", grants));
+            assertThrows(
+                    SecurityException.class,
+                    () -> credentials.bind("$p/m", "strict", grants).resolve(grants.getFirst()));
+            assertThrows(SecurityException.class, () -> credentials.bearerToken("$p/m", "wrong", grants.getFirst()));
+            assertEquals(0, reads.get());
+            assertEquals("synthetic-fixture", credentials.bearerToken("$p/m", "strict", grants.getFirst()));
+            current.set(Map.of());
+            assertThrows(SecurityException.class, () -> credentials.bearerToken("$p/m", "strict", grants.getFirst()));
+            assertEquals(1, reads.get());
+            final var domains = List.of("shop.example:443");
+            assertTrue(HttpsRead.allowed("https://shop.example/products?sku=42", domains));
+            for (final var invalid : List.of(
+                    "http://shop.example",
+                    "https://shop.example:444",
+                    "https://shop.example@other.example",
+                    "https://user@shop.example",
+                    "https://shop.example/#fragment",
+                    "https://other.example",
+                    "invalid")) {
+                assertFalse(HttpsRead.allowed(invalid, domains), invalid);
+            }
         }
     }
 
@@ -371,13 +545,16 @@ class BestieCustomToolsTest {
     private BestieConfigurationService.Resolved resolved(
             final JsonMapper mapper, final String runtime, final String bestie) {
         return new BestieConfigurationService.Resolved(
-                (Map<String, Object>) mapper.fromString(
-                        Object.class,
-                        runtime.strip().substring(0, runtime.strip().length() - 1) + ",\"bestie\":" + bestie + "}"),
+                (Map<String, Object>) mapper.fromString(Object.class, configurationDocument(runtime, bestie)),
                 Map.of(),
                 null,
                 null,
                 mapper.fromString(BestieConfiguration.class, bestie));
+    }
+
+    private static String configurationDocument(final String runtime, final String bestie) {
+        final var trimmed = runtime.strip();
+        return trimmed.substring(0, trimmed.length() - 1) + ",\"bestie\":" + bestie + "}";
     }
 
     private TaskDefinition task(final JsonMapper mapper) {

@@ -248,8 +248,9 @@ public class RunCommand implements Runnable {
                     value = "subagent-output",
                     defaultValue = "\"separate\"",
                     documentation =
-                            "Child feedback: separate (compatibility presentation and separate transcripts) or grouped "
-                                    + "(bounded, attributed feedback blocks; no terminal redraw). Independent of the TUI/web activity limit.")
+                            "Child output: separate (default), grouped (attributed feedback), or inline "
+                                    + "(named blocks and expanded child tools/diffs unless hidden). "
+                                    + "Child output stays on stderr; stdout remains the main answer. Independent of the TUI/web activity limit.")
             String subagentOutput) {
         public RunConf {
             SubagentOutputMode.parse(subagentOutput);
@@ -373,6 +374,7 @@ public class RunCommand implements Runnable {
         final var workdir = sessionRuntimeFactory.resolveWorkdir(null, sessionId);
         final var runtime = sessionRuntimeFactory.create(sessionId, workdir, conf.sandbox());
         shellSession.runtime(runtime);
+        frontend.diffRedactor(runtime::redactForDisplay);
         if (speakerLabels != null) {
             frontend.eventFeedbackLabel((event, at) -> {
                 final var identity =

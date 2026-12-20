@@ -2,6 +2,8 @@
 
 Managed connections are an optional design for narrowly scoped external operations owned by Bestie, not a way to give a worker a network client.
 Bestie has one optional managed HTTPS status contract; there is no generic managed-connection route.
+The separate xref:custom-tasks.adoc#mediated-https-read[HTTPS read] uses a controller-bound custom tool, not this status adapter or a command environment.
+See xref:coordinator.adoc#run-states[recovery] for interrupted invocations.
 Absent an explicit, qualified grant, the default is no connection authority.
 
 == Adapter boundary
@@ -37,7 +39,11 @@ Omitted grants convey no authority, and descendants may retain only an exact sub
 Do not silently migrate a running invocation to a new target or fall back to another adapter or route.
 
 The adapter runtime, owner configuration, resolver, and TLS trust store must be outside worker control.
-Keep JVM and transport debug logging disabled for managed traffic; adapter output minimization does not sanitize independent runtime diagnostics.
+Both controller HTTPS routes use JVM trust by default and honor the trusted `httpClient.certificates.custom` PEM certificates.
+Set `httpClient.certificates.importGlobalCertificate` to `false` to trust only the configured certificates; otherwise they augment JVM trust.
+The restricted clients enforce certificate and hostname verification even if `httpClient.disableTlsCheck` is set for the ordinary client, and do not inherit its proxies, cookies, default headers, or authentication.
+With `httpClient.debug` enabled, restricted HTTPS logs only a numeric response status or a generic failure to `yca.http`, not URLs, headers, bodies, credentials, or raw exceptions.
+Keep independent JVM HTTP and TLS diagnostics disabled for these routes; they are not covered by this filtering.
 Normal HTTPS certificate and hostname verification authenticates the configured name against the trusted roots; it does not pin IP addresses or prevent the name from resolving to private or unexpected addresses.
 A deployment must constrain egress independently of the URI allowlist and qualify the actual DNS, certificates, destinations, and network boundary before opting in.
 Do not accept redirects, including same-origin, relative, or scheme-changing redirects; do not inspect or follow their `Location` targets.
@@ -59,13 +65,25 @@ Record only classified outcomes and trusted invocation identifiers, and keep aut
 Cancellation, worker exit, a later success, or loss of live handles after restart cannot establish earlier completion or retire unresolved drainage debt.
 The standalone transport emits no durable receipts and does not create, retire, or reconcile controller claims.
 
+[#https-limits]
+== HTTPS limits
+
+In trusted Bestie configuration, `bestie.execution.https.maxTimeoutSeconds` and `bestie.execution.https.maxResponseBytes` each accept a positive integer.
+The defaults are 10 seconds and 65,536 bytes (64 KiB), respectively; an administrator can raise or lower either limit independently.
+These settings do not grant network access.
+The managed status policy rejects an operation if its timeout or body limit exceeds the corresponding configured ceiling; it does not clamp either value.
+The xref:custom-tasks.adoc#mediated-https-read[custom HTTPS read] instead takes the smaller of the global and per-tool values for each limit.
+Certificate configuration and these ceilings are loaded at controller startup; a live mismatch blocks authorization rather than hot-reloading the client.
+After changing them, restart through the supported controller lifecycle, review the policy or tool configuration against the new settings, and admit a fresh run rather than relying on an existing run to pick them up.
+
 == HTTPS transport and controller evidence
 
 `io.yupiik.ia.agent.bestie.connection.NamedHttpsReads` is the internal Java transport helper; workers cannot call it directly.
 It copies a table of up to 32 owner-defined operations, each bound to one HTTPS URI with a fixed simple path and no userinfo, query, or fragment.
-The call takes only an exact operation name and issues a bodyless GET over direct HTTPS with hostname verification, using JDK trust and no cookies, HTTP authentication, or client certificates.
+The call takes only an exact operation name and issues a bodyless GET over direct HTTPS with the restricted trust policy above and no cookies, HTTP authentication, or client certificates.
+Each recorded invocation owns an isolated HTTP/1.1 client with its own connection pool and shutdown lifecycle; it does not borrow the shared custom-read client.
 All 3xx statuses are denied without following redirects, and non-2xx bodies are not consumed by the adapter.
-For 2xx, it counts and discards body bytes, with a ceiling of at most 64 KiB and a deadline of at most 10 seconds per operation.
+For 2xx, it counts and discards body bytes subject to the operation's configured byte limit and deadline, both of which must fit within the global HTTPS limits.
 The byte ceiling covers delivered payload, not transport framing, TLS records, JDK buffering, or headers; header parsing remains subject to JDK limits.
 The result is a fixed outcome enum, never a URL, status number, header, response body, or raw exception.
 Timeout and interruption request exchange cancellation, and closing the helper requests client shutdown without asserting resource drainage.
@@ -77,8 +95,8 @@ Such tests are adapter-level evidence only, not evidence of production worker ex
 `ManagedHttpsInvocation` provides the internal policy and dispatch boundary around `NamedHttpsReads`, separately from worker authentication and run budgeting.
 An explicit `bestie.managed-https.status.v1` task selection of connection and operation names must fit entirely within the owner table and use an independently qualified route.
 Omission yields an empty scope, and each descendant can retain only exact pins from its immediate parent's scope.
-Each pin carries the contract, names, owner revision, and a SHA-256 fingerprint of the exact URI, timeout, body ceiling, and fixed unauthenticated JDK trust policy contract.
-This does not fingerprint the contents of the JVM trust store; the owner must rotate the revision when changing the trusted runtime policy.
+Each pin carries the contract, names, owner revision, and a SHA-256 fingerprint of the exact URI, operation timeout, body ceiling, and restricted trust policy, including the trust mode and effective anchors when explicit trust configuration is used.
+The default JVM trust mode does not fingerprint the JVM trust store contents; rotate the managed owner revision when changing the trusted runtime policy and re-admit the run.
 
 A handle is bound to an exact run, attempt, generation, process incarnation, and session.
 Before creating the transport it checks that binding, the current qualified route, and the current owner revision and fingerprint.
@@ -118,7 +136,7 @@ Use the service admission fence before replacing or removing the policy; do not 
 A changed or missing policy rejects dispatch and does not refresh an existing pin.
 The admitted metadata exposes only operation names, the owner revision, and configuration fingerprints, never targets.
 
-The tool accepts only `connection` and `operation` names on the registered worker channel and returns only a fixed classification.
+The tool accepts only `connection` and `operation` names on the registered worker channel and returns only a fixed outcome classification or `MANAGED_HTTPS_UNAVAILABLE`, not the transport's numeric status or raw diagnostics.
 The existing tool-call budget applies, plus a durable one-dispatch ceiling per run across every worker generation; failed and ambiguous attempts do not refund the slot.
 Polling is observational, never a dispatch or retry.
 Worker cancellation, channel loss, and service drain request shutdown of the owned client.

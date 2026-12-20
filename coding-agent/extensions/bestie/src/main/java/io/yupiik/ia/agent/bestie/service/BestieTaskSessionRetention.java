@@ -32,7 +32,6 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
@@ -93,15 +92,20 @@ public final class BestieTaskSessionRetention {
 
     /** Shared maintenance rewrite allowance; candidate selection and TASK retention policy are unchanged. */
     public Result maintain(final RetentionRules rules, final int maximum, final int rewriteMaximum) {
-        return sweep(rules, maximum, rewriteMaximum, false, ignored -> {});
+        return maintain(rules, maximum, rewriteMaximum, new BestieRetentionPass());
+    }
+
+    Result maintain(
+            final RetentionRules rules, final int maximum, final int rewriteMaximum, final BestieRetentionPass pass) {
+        return sweep(rules, maximum, rewriteMaximum, false, pass);
     }
 
     void compressRetained(final RetentionRules rules) {
-        compressRetained(rules, ignored -> {});
+        compressRetained(rules, new BestieRetentionPass());
     }
 
-    Result compressRetained(final RetentionRules rules, final Consumer<Instant> wake) {
-        return sweep(rules, 128, 250, true, wake);
+    void compressRetained(final RetentionRules rules, final BestieRetentionPass pass) {
+        sweep(rules, 128, 250, true, pass);
     }
 
     private Result sweep(
@@ -109,7 +113,7 @@ public final class BestieTaskSessionRetention {
             final int maximum,
             final int rewriteMaximum,
             final boolean compress,
-            final Consumer<Instant> wake) {
+            final BestieRetentionPass pass) {
         require(maximum > 0 && maximum <= 250, "Task retention batch must be at most 250");
         require(rewriteMaximum > 0 && rewriteMaximum <= 250, "Task rewrite allowance must be at most 250");
         try (final var _ = gate.exclusive()) {
@@ -118,6 +122,7 @@ public final class BestieTaskSessionRetention {
             if (records.entries("learning-source").size() > 8192
                     || records.entries("task-transcript-time").size() > 16384
                     || records.entries("child-transcript-owner").size() > 1024) {
+                pass.visited(0, 0);
                 return new Result(0, 0, 1, "capacity-held", 0);
             }
             final var revision = records.revision();
@@ -154,10 +159,12 @@ public final class BestieTaskSessionRetention {
             int redacted = 0;
             int held = 0;
             int rewritten = 0;
-            while (examined < Math.min(maximum, candidates.size()) && (!compress || compression.hasAllowance())) {
+            final var limit = pass.limit(Math.min(maximum, candidates.size()));
+            while (examined < limit && (!compress || compression.hasAllowance())) {
                 final var candidate = candidates.get((start + examined++) % candidates.size());
                 final var session = candidate.getKey();
                 final var timing = candidate.getValue();
+                var rewriting = false;
                 try {
                     require(
                             timing.owner()
@@ -201,8 +208,8 @@ public final class BestieTaskSessionRetention {
                     }
                     final var observed = records.latest("task-retention-expired", session, Map.class)
                             .isPresent();
-                    if (!observed && now.isBefore(deadline)) {
-                        wake.accept(deadline);
+                    if (!compress && !observed && now.isBefore(deadline)) {
+                        pass.wakeBy(deadline);
                     }
                     if (compress == (observed || !now.isBefore(deadline))) {
                         continue;
@@ -307,6 +314,7 @@ public final class BestieTaskSessionRetention {
                     for (final var member : group.values()) {
                         expected = sources.expire(expected, member.sourceId(), now);
                     }
+                    rewriting = true;
                     final var digests = new LinkedHashMap<String, Set<String>>();
                     for (final var member : group.keySet()) {
                         digests.put(member, contentDigests(member));
@@ -319,7 +327,11 @@ public final class BestieTaskSessionRetention {
                                             .allowedInvocations()
                                             .contains(timing.owner().invocation()),
                             "Holds changed");
-                    require(rewritten + group.size() <= rewriteMaximum, "Sweep rewrite bound reached");
+                    if (rewritten + group.size() > rewriteMaximum) {
+                        pass.retry();
+                        held++;
+                        continue;
+                    }
                     rewritten += group.size();
                     for (final var member : group.entrySet()) {
                         store.redactClosedSession(
@@ -330,15 +342,24 @@ public final class BestieTaskSessionRetention {
                         | IllegalArgumentException
                         | IllegalStateException
                         | NoSuchElementException pending) {
+                    if (rewriting) {
+                        pass.retry();
+                    } else {
+                        pass.retryOnFailure(pending);
+                    }
                     // Do not persist parser diagnostics, paths or raw expired text in a receipt.
                     held++;
                 }
             }
             if (compress) {
                 compressionCursor = start + examined;
+                if (!compression.hasAllowance()) {
+                    pass.retry();
+                }
             } else {
                 cursor = start + examined;
             }
+            pass.visited(examined, candidates.size());
             return new Result(examined, redacted, held, "task-only-foreground-legacy-protected", rewritten);
         }
     }

@@ -12,6 +12,7 @@ import static io.yupiik.ia.agent.bestie.task.TaskValidationService.MAX_REPORT_ST
 import static io.yupiik.ia.agent.bestie.task.TaskValidationService.isExactModelRef;
 import static io.yupiik.ia.agent.bestie.task.TaskValidationService.validateReportStylesheets;
 
+import io.yupiik.ia.agent.bestie.task.TaskDefinition.Recovery;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition.Reports.Stylesheet;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -220,6 +221,7 @@ public final class BestieConfigurationMerger {
                                             "bestie",
                                             "bestie.execution",
                                             "bestie.execution.dailyLimits",
+                                            "bestie.execution.https",
                                             "bestie.foreground",
                                             "bestie.customTools",
                                             "bestie.learning",
@@ -306,7 +308,15 @@ public final class BestieConfigurationMerger {
         }
         if (bestie.containsKey("execution")) {
             final var execution = object(bestie.get("execution"));
-            unknown(execution, Set.of("tempRoot", "dailyLimits", "money", "foregroundTools", "foregroundMode"));
+            unknown(
+                    execution,
+                    Set.of("tempRoot", "dailyLimits", "money", "foregroundTools", "foregroundMode", "https"));
+            if (execution.containsKey("https")) {
+                final var https = object(execution.get("https"));
+                unknown(https, Set.of("maxTimeoutSeconds", "maxResponseBytes"));
+                // Check source shape before merging. Positivity is checked on the typed effective limits.
+                https.forEach(BestieConfigurationMerger::validateHttpsInteger);
+            }
             if (execution.containsKey("foregroundMode")
                     && (!(execution.get("foregroundMode") instanceof String mode)
                             || !Set.of("PLAN", "BUILD").contains(mode))) {
@@ -365,6 +375,7 @@ public final class BestieConfigurationMerger {
                                 "enabled",
                                 "allowOutputDisclosure",
                                 "allowedModelRefs",
+                                "readUrl",
                                 "exactArgv")));
         if (bestie.containsKey("learning")) {
             final var learning = object(bestie.get("learning"));
@@ -391,6 +402,13 @@ public final class BestieConfigurationMerger {
         object(bestie.getOrDefault("tasks", Map.of())).values().forEach(task -> {
             compactionModelRef(object(task));
             reportStylesheets(object(task));
+            final var recovery = object(object(task).getOrDefault("recovery", Map.of()));
+            if (!Set.of("onUnconfirmedEffects").containsAll(recovery.keySet())
+                    || (recovery.containsKey("onUnconfirmedEffects")
+                            && !Recovery.valid(recovery.get("onUnconfirmedEffects")))) {
+                throw new IllegalArgumentException(
+                        "Expected recovery.onUnconfirmedEffects: allow-next-run or require-reconciliation");
+            }
         });
         object(bestie.getOrDefault("automations", Map.of())).values().forEach(automation -> {
             if (object(automation).get("action") instanceof Map<?, ?> action) {
@@ -539,6 +557,18 @@ public final class BestieConfigurationMerger {
             stylesheets.put(url, new Stylesheet(css, (Boolean) stylesheet.get("auto")));
         });
         validateReportStylesheets(stylesheets);
+    }
+
+    private static void validateHttpsInteger(final String key, final Object value) {
+        if (value instanceof Number number) {
+            try {
+                Integer.parseInt(number.toString());
+                return;
+            } catch (final NumberFormatException ignored) {
+                // Fractional, not in integer notation, or outside the range of an int.
+            }
+        }
+        throw new IllegalArgumentException("bestie.execution.https." + key + " must be an integer");
     }
 
     private static void positiveReportAuthLimit(final Map<String, Object> http, final String key) {

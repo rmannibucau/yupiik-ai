@@ -202,7 +202,7 @@ it('refreshes Activity sequentially at configured cadence, retains stale observa
   expect(container.querySelectorAll('table:first-of-type thead th').length).toBeGreaterThan(0);
   expect([...container.querySelectorAll('table')].every(table => table.querySelectorAll('thead th').length === 2)).toBe(true);
   expect(container.querySelector('[aria-label="Run state WAITING"]')?.textContent).toContain('claims held: true');
-  expect(container.querySelector('[aria-label="Run state WAITING"]')?.textContent).toContain('2026-11-29T01:00:00Z');
+  expect(container.querySelector('[aria-label="Run state WAITING"] time')?.getAttribute('datetime')).toBe('2026-11-29T01:00:00.000Z');
   await act(async () => { await vi.advanceTimersByTimeAsync(2999); }); expect(calls).toBe(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1); }); expect(calls).toBe(2);
   await act(async () => { await vi.advanceTimersByTimeAsync(60000); }); expect(calls).toBe(2);
@@ -213,6 +213,36 @@ it('refreshes Activity sequentially at configured cadence, retains stale observa
   await act(async () => root.render(<ManagementPage page="tasks" />)); await flush();
   const stopped = calls;
   await act(async () => { await vi.advanceTimersByTimeAsync(60000); }); expect(calls).toBe(stopped);
+});
+
+it.each(['runs', 'activity'] as const)('shows resume timing only for waiting runs in %s', async (page) => {
+  const nextEligible = '2026-11-29T01:00:00Z';
+  const records = [
+    { runId: 'valid', status: 'waiting', nextEligible },
+    { runId: 'missing', status: 'WAITING' },
+    { runId: 'invalid', status: 'waiting', nextEligible: 'not a timestamp' },
+    { runId: 'failed', status: 'failed' },
+    { runId: 'cancelled', status: 'cancelled', nextEligible },
+  ];
+  const row = { revision: '1', actions: [] };
+  configureWebTransport((async () => Response.json({ revision: '1', status: 'available', message: '', actions: [], rows: page === 'activity'
+    ? [{ ...row, id: 'activity', title: 'Activity', fields: { runRecords: records.map(record => ({ ...record, taskId: record.runId })) } }]
+    : records.map(record => ({ ...row, id: record.runId, title: record.runId, fields: record }))
+  })) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page={page} />));
+  await flush();
+  const entry = (id: string) => [...container.querySelectorAll(page === 'runs' ? 'article' : '.bestie-activity-runs > li')]
+    .find(element => element.querySelector(page === 'runs' ? 'h2' : 'strong')?.textContent?.split(' / ')[0] === id)!;
+  expect(entry('valid').textContent).toContain('Earliest resume time:');
+  expect(entry('valid').querySelector('time')?.getAttribute('datetime')).toBe('2026-11-29T01:00:00.000Z');
+  for (const id of ['missing', 'invalid']) {
+    expect(entry(id).textContent).toContain('Earliest resume time: Unavailable. Inspect run diagnostics.');
+    expect(entry(id).querySelector('time')).toBeNull();
+  }
+  for (const id of ['failed', 'cancelled']) {
+    expect(entry(id).textContent).not.toContain('Earliest resume time:');
+    expect(entry(id).querySelector('time')).toBeNull();
+  }
 });
 
 it('shows recent limits without accounting and separates a retained worker claim from publication evidence', async () => {
@@ -336,6 +366,25 @@ it('groups reports by owning task and run and drills into exact records with mod
   expect(calls.at(-1)).toBe('/api/bestie/runs/run1');
 });
 
+it('shows purged report dates as unknown while preserving real report dates', async () => {
+  const publishedAt = Date.parse('2026-12-03T00:00:00Z');
+  const expiresAt = Date.parse('2026-12-04T00:00:00Z');
+  configureWebTransport((async () => Response.json({ revision: '2', status: 'available', message: '', actions: [], rows: [
+    { id: 'purged', revision: '1', title: 'Unavailable report', fields: { status: 'expired', publishedAt: 0, expiresAt: 0 }, actions: [] },
+    { id: 'dated', revision: '2', title: 'Dated report', fields: { status: 'expired', publishedAt, expiresAt }, actions: [] },
+  ] })) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="reports" />));
+  await flush();
+  const articles = [...container.querySelectorAll('article')];
+  const purged = articles.find(article => article.textContent?.includes('Unavailable report'))!;
+  const dated = articles.find(article => article.textContent?.includes('Dated report'))!;
+  expect(purged.querySelector('dl')?.textContent).toContain('PublicationexpiredPublished atunknownExpires atunknown');
+  expect(purged.querySelector('time')).toBeNull();
+  expect([...dated.querySelectorAll('time')].map(time => time.dateTime)).toEqual([
+    '2026-12-03T00:00:00.000Z', '2026-12-04T00:00:00.000Z',
+  ]);
+});
+
 it('shows recorded run state and drills into a run and its sanitized diagnostics without POSTing', async () => {
   const calls: string[] = [];
   const failureCause = { code: 'TURN_INTERNAL', phase: 'agent turn', detail: 'An unexpected internal error stopped the agent.' };
@@ -357,7 +406,6 @@ it('shows recorded run state and drills into a run and its sanitized diagnostics
   expect(admitted.getAttribute('datetime')).toBe('2026-12-03T00:00:00.094Z');
   expect(admitted.getAttribute('title')).toBe('2026-12-03T00:00:00.094805218Z');
   expect(expires.getAttribute('datetime')).toBe('2026-12-03T00:30:00.000Z');
-  expect(container.querySelector('article dl')?.textContent).toContain('Next eligibleunknown');
   expect(container.querySelector('article')?.textContent).toContain('The worker ended without an accepted completion');
   expect(container.querySelector('[aria-label="Failure cause"]')?.textContent).toContain(failureCause.detail);
   expect(container.querySelector('article dl')?.textContent).toContain('Cancellation requestedfalse');
@@ -372,6 +420,103 @@ it('shows recorded run state and drills into a run and its sanitized diagnostics
   expect(container.querySelector('article')?.textContent).toContain('<script>untrusted</script>');
   expect(container.querySelector('[aria-label="Failure cause"]')?.textContent).toContain(failureCause.code);
   expect(container.querySelector('script')).toBeNull();
+});
+
+const recoveryAction = { id: 'RECONCILE', paid: false, destructive: true, input: false };
+const heldRun = { id: 'held-run', title: 'Held task', revision: '4', actions: [recoveryAction], fields: {
+  status: 'RECONCILIATION_REQUIRED', claimsHeld: true, reason: 'effects-unconfirmed',
+} };
+const runsObservation = (rows = [heldRun], revision = '42') => Response.json({ status: 'observed', revision, message: '', actions: [], rows });
+const reviewRecovery = 'Review run recovery';
+const confirmRecovery = 'Check and release claims if verified';
+const authorizeRecovery = async () => { await act(async () => {
+  container.querySelector<HTMLInputElement>('.bestie-management-editor input[type=checkbox]')!.click();
+}); };
+
+it.each(['list', 'detail'])('offers direct recovery from the held run %s, then requires exact-attempt consent', async (entry) => {
+  const calls: string[] = [];
+  const commands: unknown[] = [];
+  configureWebTransport((async (url, init) => {
+    calls.push(String(url));
+    if (init?.method === 'POST') {
+      commands.push(JSON.parse(init.body as string));
+      return Response.json({ status: 'recorded', message: '', data: { generation: 4, blockers: [] } });
+    }
+    return runsObservation(commands.length ? [{ ...heldRun, actions: [], fields: { ...heldRun.fields, status: 'FAILED', claimsHeld: false } }] : [heldRun]);
+  }) as typeof fetch);
+  const scope = entry === 'detail' ? '/api/bestie/runs/held-run' : '/api/bestie/runs';
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={entry === 'detail' ? heldRun.id : ''} />));
+  await click(reviewRecovery, container.querySelector('article')!);
+  const editor = () => container.querySelector('.bestie-management-editor')!;
+  expect(document.activeElement).toBe(editor());
+  expect(editor().querySelector<HTMLInputElement>('[aria-label="Target identity"]')).toMatchObject({ value: heldRun.id, disabled: true });
+  expect(editor().textContent).toContain('Run generation: 4');
+  expect(editor().textContent).toContain('does not retry, resume, or start a run');
+  await click(confirmRecovery, editor());
+  await authorizeRecovery();
+  await click('Cancel without changes', editor());
+  expect(document.activeElement?.textContent).toBe(reviewRecovery);
+  await click(reviewRecovery);
+  expect(editor().querySelector<HTMLInputElement>('input[type=checkbox]')?.checked).toBe(false);
+  expect(calls).toEqual([scope]);
+  await authorizeRecovery();
+  await click(confirmRecovery, editor());
+  expect(calls).toEqual([scope, '/api/bestie/runs/actions/RECONCILE', scope]);
+  expect(commands).toEqual([{ target: heldRun.id, expectedRevision: '42', targetRevision: '4', consent: true, input: {}, requestId: expect.any(String) }]);
+  expect(container.querySelector('[aria-label="Run recovery result"]')?.textContent).toContain('Run closed as failed; claims released without replay');
+  expect([...container.querySelectorAll('button')].map(button => button.textContent)).not.toContain(reviewRecovery);
+});
+
+it('explains every recovery blocker and does not offer unadvertised or inapplicable recovery', async () => {
+  const guidance = {
+    'service-fenced': 'verify ownership and drain status',
+    'active-owner-or-drain-required': 'complete a drain before inspecting recovery offline',
+    'attempt-unavailable': 'investigate the controller record',
+    'nonzero-worker-exit-unverified': 'check the worker exit record',
+    'resources-not-drained': 'check custom tool, HTTPS, and Git activity',
+    'mediated-effects-unsettled': 'investigate the recorded effects',
+    'outcome-present': 'Review the run and Inbox outcome',
+    'request-accounting-unsettled': 'review the request records',
+    'report-staging-cleanup-unverified': 'check managed report staging',
+    'future-blocker': 'ask the service operator to investigate',
+  };
+  const rows = [heldRun, { ...heldRun, id: 'no-action', actions: [] },
+    { ...heldRun, id: 'waiting', fields: { ...heldRun.fields, status: 'WAITING' } }];
+  configureWebTransport((async (_url, init) => init?.method === 'POST'
+    ? Response.json({ status: 'held', message: '', data: { generation: 4, blockers: Object.keys(guidance) } }) : runsObservation(rows)) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  expect([...container.querySelectorAll('button')].filter(button => button.textContent === reviewRecovery)).toHaveLength(1);
+  expect(container.textContent).toContain('Recovery is not offered in this observation');
+  await click(reviewRecovery);
+  await authorizeRecovery();
+  await click(confirmRecovery);
+  const result = container.querySelector('[aria-label="Run recovery result"]')!;
+  expect(result.textContent).toContain('Run held-run, generation 4: Claims retained');
+  expect(result.textContent).toContain('Do not retry this run or submit a replacement');
+  const items = [...result.querySelectorAll('li')].map(item => item.textContent);
+  for (const [code, detail] of Object.entries(guidance)) {
+    expect(items.find(text => text?.startsWith(`${code}:`))).toContain(detail);
+  }
+});
+
+it.each([409, 503])('does not replay a rejected or uncertain recovery (%s)', async (status) => {
+  const calls: string[] = [];
+  configureWebTransport((async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    return init?.method === 'POST' ? new Response(null, { status }) : runsObservation([heldRun], calls.length === 1 ? '42' : '43');
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
+  await click(reviewRecovery);
+  await authorizeRecovery();
+  await click(confirmRecovery);
+  expect(container.querySelector('[aria-label="Run recovery result"]')).toBeNull();
+  expect(container.textContent).not.toContain('Recover exact request receipt');
+  expect(container.textContent).toContain(status === 409 ? 'Revision changed' : 'Run recovery outcome is unknown');
+  await click(status === 409 ? 'Refresh' : 'Refresh run observation');
+  expect(calls).toEqual(['GET /api/bestie/runs/held-run', 'POST /api/bestie/runs/actions/RECONCILE', 'GET /api/bestie/runs/held-run']);
+  await click(reviewRecovery);
+  expect(container.querySelector('.bestie-management-editor')?.textContent).toContain('Revision 43');
+  expect(container.querySelector<HTMLInputElement>('.bestie-management-editor input[type=checkbox]')?.checked).toBe(false);
 });
 
 it('does not request diagnostics for a run identity until the bounded lookup is submitted', async () => {

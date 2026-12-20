@@ -45,6 +45,26 @@ class TaskJsonModelsTest {
         try (final var container = ConfiguringContainer.of().register(codecs).start();
                 final var handle = container.lookup(JsonMapper.class)) {
             final var mapper = handle.instance();
+            assertEquals(
+                    TaskDefinition.UnconfirmedEffects.ALLOW_NEXT_RUN,
+                    mapper.fromString(TaskDefinition.class, "{}")
+                            .withDefaultLimits()
+                            .recovery()
+                            .onUnconfirmedEffects());
+            Map.of(
+                            "allow-next-run",
+                            TaskDefinition.UnconfirmedEffects.ALLOW_NEXT_RUN,
+                            "require-reconciliation",
+                            TaskDefinition.UnconfirmedEffects.REQUIRE_RECONCILIATION)
+                    .forEach((value, policy) -> {
+                        final var json = "{\"onUnconfirmedEffects\":\"" + value + "\"}";
+                        final var recovery = mapper.fromString(TaskDefinition.Recovery.class, json);
+                        assertEquals(policy, recovery.onUnconfirmedEffects());
+                        assertEquals(json, mapper.toString(recovery));
+                    });
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> mapper.fromString(TaskDefinition.Recovery.class, "{\"onUnconfirmedEffects\":\"typo\"}"));
             final var value = mapper.fromString(
                     TaskDefinition.Value.class, "{\"type\":\"integer\",\"integerValue\":9223372036854775807}");
             assertEquals(Long.MAX_VALUE, value.integerValue());

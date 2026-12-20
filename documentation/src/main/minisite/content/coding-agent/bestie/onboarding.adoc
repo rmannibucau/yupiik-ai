@@ -1,64 +1,52 @@
-= Model-free onboarding and audit-first operation
+= Bestie onboarding: Try, Read project, Automate
 
 WARNING: Bestie is not release-qualified; this guide distinguishes implemented local inspection from execution that still needs independent route/platform qualification and explicit authority.
 
-For the day-to-day workflow, start with xref:custom-tasks.adoc[creating, running and following custom tasks].
 A packaged executable or a passing component test does not authorize paid work.
 Do not validate a configured provider, corporate VPN/proxy route, repository credential or service by making a trial request during setup.
 
-== Inspect an isolated home
+[#try]
+== Try
 
-Select an absolute private Bestie home and scratch root before constructing any runtime.
-Keep them outside the task workspace, ordinary YCA storage, repository-controlled configuration and every worker-visible mount.
+If you already have a configured Bestie profile, use the native launcher below for one conversation-only turn.
+No controller, task, schedule or learning setup is needed.
+
+=== Send one prompt
+
+Use the profile's reviewed YCA base configuration and private Bestie home and scratch root, with any required provider credentials already set up for that profile.
+Before constructing any runtime, select absolute paths for the home and scratch root outside the task workspace, ordinary YCA storage, repository-controlled configuration and every worker-visible mount.
 The scratch root must be private mode `0700`; `/tmp/yca-work` and its aliases are not supported Bestie scratch roots.
 Do not repair an unexpected existing directory's ownership or permissions merely to make startup proceed.
 
-The following commands are local inspection, not activation; replace every placeholder before using them.
-The JVM property options precede `-jar` deliberately.
+Use a registered foreground project (`app` below) with a data policy that allows the exact `$provider/model` reference, and send only if the selected provider is authorized to receive the prompt.
+On a fresh setup, leave `bestie.execution.foregroundTools` unset; on an existing setup, check that the effective ceiling grants no tools for this example.
+If you still need to set up the profile, see <<provider-access>> and <<foreground-setup>> below before sending.
+
+WARNING: This sends a real provider request, may incur cost, and stores an owned transcript even with inferred learning disabled.
+
+Replace every placeholder, using the two parts of the allowed `$provider/model` reference for `--provider` and `--model`.
 
 [source,bash]
 ----
-java -Dyca.bestie.home=/absolute/private/bestie-home \
-     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
-     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar bestie configuration
-
-java -Dyca.bestie.home=/absolute/private/bestie-home \
-     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
-     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar bestie tasks list
-
-java -Dyca.bestie.home=/absolute/private/bestie-home \
-     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
-     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar bestie learning status
+YCA_BESTIE_HOME=/absolute/private/bestie-home \
+YCA_CONFIGURATION_JSON=/absolute/private/bestie-base.json \
+YCA_BESTIE_EXECUTION_TEMPROOT=/absolute/private/bestie-scratch \
+/absolute/path/to/bestie bestie cli --project app --provider CONFIGURED_PROVIDER --model EXACT_MODEL \
+    --send true --prompt 'Explain the difference between a conversation and a saved task in two sentences.'
 ----
 
-The ordinary inherited configuration remains an input, so inspect the reported origins as well as the redacted effective settings.
-Set `--configuration-json` (or `YCA_CONFIGURATION_JSON`) to either a single base JSON file or a directory following the xref:../configuration.adoc#global-configuration-directory[YCA fragment ordering and merge rules].
-Bestie merges the directory into one read-only base before applying its separate owner overlay; configuration edits continue to target the overlay.
-A model-free configuration read does not prove that the configured endpoint, authentication, tokenizer, billing, sandbox route or native worker will work.
+`--send true` and a non-blank `--prompt` are required for every turn.
+Run `bestie cli --help` with the same launcher for the option list.
+Bestie prints a foreground session ID that you can pass to `--resume` with a new explicitly sent prompt; it does not automatically replay an old prompt.
+Use `bestie tui` for an ongoing conversation.
 
-Run `bestie config validate` after configuring a provider and saving tasks, with the same Bestie home, base configuration and overrides used to start Bestie.
-It checks the configuration already loaded for that invocation, including the default model, saved task routes and existing task scratch permissions, without making provider requests or starting tasks.
-It exits nonzero on errors, and a pass does not verify provider authentication, connectivity, or whether previously blocked runs can be retried.
-
-Bestie creates new task scratch directories under `$YCA_BESTIE_HOME/tasks` with mode `0700`.
-For an existing installation, verify the home, task root, and affected task directory are real directories owned by the account running Bestie, with no symlink in the path.
-If the validator reports unsafe permissions, restore mode `0700` on the reported directory only, for example `chmod 0700 -- "$YCA_BESTIE_HOME/tasks/my-task"`, and validate again.
-Do not recursively change permissions or apply this command to a symlink.
-`config export` is different from a redacted inspection: it exports the editable owner overlay and can contain literal overlay secrets, so keep its output private.
-For cooperating writers, preserve the presented revision through `config import`; do not substitute a newly observed revision automatically after a conflict.
-Arbitrary external editors retain the documented check-to-replace race.
-Run `bestie config wizard` in a terminal to choose a default provider, keep or ignore Bestie dollar budgeting for that provider, and keep, disable, or configure review-mode learning.
-The wizard suggests current values or examples, shows only the proposed settings without existing secrets, and defaults to not saving.
-It edits only the revision-checked Bestie overlay, never the inherited base, and does not grant consent, contact a provider, or restart a service.
-Review setup in the wizard supports cost-budget opt-out with existing learning sources and disclosure policies; use the configuration schema for priced learning policies.
-Provider concurrency is not changed, and provider token caps are requested only if needed for learning admission.
-
-== Configure provider access
+[#provider-access]
+=== Configure provider access
 
 Bestie can inherit provider definitions from your YCA base configuration, but it uses its own storage directory for provider login state.
 Signing in to a provider in your ordinary YCA profile does not sign in the Bestie daemon.
 
-=== Sign in to Codex for Bestie
+==== Sign in to Codex for Bestie
 
 Run the Bestie login command as the profile owner from a terminal.
 Use the same Bestie home, inherited base file, and scratch root as the runtime you want to sign in, and replace `codex-yupiik` with the exact ID of a Codex provider in that profile's merged configuration.
@@ -98,7 +86,8 @@ yca acp --login true --provider codex-yupiik \
     --configuration-json "$YCA_CONFIGURATION_JSON"
 ----
 
-== Configure foreground sessions without inferred learning
+[#foreground-setup]
+=== Configure foreground sessions without inferred learning
 
 Use the link:../../jsonschema/bestie-configuration.jsonschema.json[generated Bestie configuration schema] for editor completion and validation.
 In a local repository build, the schema path is `documentation/target/site/jsonschema/bestie-configuration.jsonschema.json`, relative to the repository root.
@@ -119,7 +108,7 @@ Replace the example paths and model reference with the values for your installat
     "foreground": {
       "defaultProject": "app", <3>
       "dataPolicy": "foreground",
-      "allowCustomProjectDir": true <4>
+      "allowCustomProjectDir": false <4>
     },
     "learning": {"enabled": false, "publication": "off"},
     "dataPolicies": {
@@ -131,12 +120,13 @@ Replace the example paths and model reference with the values for your installat
 <1> Point your editor at the generated schema, for example with an absolute `file:` URI after a local site build.
 <2> Include this project in the foreground picker; projects with this flag omitted or false remain task-only.
 <3> Optional initial choice for new foreground sessions; it does not change task definitions or the project of a resumed session.
-<4> Opt in to selecting an existing absolute directory without registering it; omit or set false to require a registered foreground project.
+<4> Keep this false (or omit it) to require registered projects; true explicitly allows selecting an existing absolute directory without registering it.
 <5> The named data policy must allow the exact `$provider/model` selected for the session, including for a custom directory.
 
 Choose a registered project or, if enabled, a custom directory when starting a new chat in the TUI or Web UI.
 For `bestie cli`, pass the project ID or custom absolute path as `--project`.
-The working directory must resolve inside the selected project root (or to the root itself), and a custom directory cannot bypass a task-only project restriction.
+With `bestie.foreground` configured, omit `--working-dir` to start at the project root, or pass an existing project-relative directory such as `--working-dir src`.
+An absolute workdir or a path that resolves outside the project is rejected, and a custom project directory cannot bypass a task-only project restriction.
 A custom directory is not added to the registry and does not change any task's project or workspace.
 To switch projects, start a new conversation; resuming keeps the original project and working directory.
 
@@ -147,6 +137,48 @@ This is not a purge or an offline mode: foreground turns still require their own
 To make new chats eligible for inferred learning, enable learning, choose `review` or `automatic` publication, and configure `bestie.learning.sources.foreground` with the actual Bestie session-store path, the eligible canonical project paths, the same data policy, and no session IDs.
 That source is not a bulk historical import and does not authorize a learning batch by itself.
 Older configurations without `bestie.foreground` retain their existing source-bound admission rules until migrated.
+
+[#read-project]
+== Read project
+
+After the conversation-only turn, opt in to reading a registered project by adding this fragment to the trusted owner overlay, not to the repository:
+
+[source,json]
+----
+{
+  "bestie": {
+    "execution": {
+      "foregroundMode": "PLAN",
+      "foregroundTools": ["read", "glob", "grep"]
+    }
+  }
+}
+----
+
+This list replaces the current list and applies to foreground sessions, so review it before saving and start a fresh conversation.
+Choose the same project and route, optionally adding `--working-dir src` if `src` exists, and ask: `Read the README and list the main components and their paths. Do not edit files.`
+These tools are confined to the admitted workspace by the foreground sandbox; this example grants no writes, shell or network tools.
+The provider can receive file content returned by the tools, so use only a project and route approved for that data.
+See xref:foreground-integration.adoc[foreground integration] for the tool and sandbox boundaries.
+
+[#automate]
+== Automate
+
+Turn a useful procedure into a xref:custom-tasks.adoc#automate[saved task], with its own execution policy, workspace, route and finite budget.
+Review and run it manually first, inspect the outcome, and enable a schedule only as a separate decision.
+Foreground project access does not authorize background execution.
+
+=== Inspect saved tasks and validate permissions
+
+Use `bestie tasks list` for optional local inspection, not activation.
+Run `bestie config validate` after configuring a provider and saving tasks, with the same Bestie home, base configuration and overrides used to start Bestie.
+It checks the configuration already loaded for that invocation, including the default model, saved task routes and existing task scratch permissions, without making provider requests or starting tasks.
+It exits nonzero on errors, and a pass does not verify provider authentication, connectivity, or whether previously blocked runs can be retried.
+
+Bestie creates new task scratch directories under `$YCA_BESTIE_HOME/tasks` with mode `0700`.
+For an existing installation, verify the home, task root, and affected task directory are real directories owned by the account running Bestie, with no symlink in the path.
+If the validator reports unsafe permissions, restore mode `0700` on the reported directory only, for example `chmod 0700 -- "$YCA_BESTIE_HOME/tasks/my-task"`, and validate again.
+Do not recursively change permissions or apply this command to a symlink.
 
 == Configure management chat
 
@@ -228,12 +260,43 @@ Unknown Activity/readiness observations are not zero workers or permission to st
 
 == Learning freshness
 
+Use `bestie learning status` for optional local inspection, not activation.
+
 An explicit authenticated remember action can save permitted knowledge without an inference call.
 Inferred learning is batch-only: eligible conversation content can still await a stable read, a bounded assessment or the next publication/snapshot boundary.
 A live runtime retains its pin; new publication does not silently refresh its prompt or tool catalog.
 Use the explicit remember path for something required immediately, and open or explicitly refresh a correctly bound runtime to obtain a new snapshot.
 Empty or insufficient-context reassessment does not restore context-stale guidance.
 The xref:utility-qualification.adoc[32-case paired local corpus] is scripted pipeline evidence, not a real-route model-quality score.
+
+== Inspect and edit configuration locally
+
+For optional local inspection, use the same reviewed profile as for chat.
+Run `bestie configuration` with the native launcher or use the packaged JAR as shown below; this does not activate anything.
+Replace every placeholder and keep the JVM property options before `-jar`.
+
+[source,bash]
+----
+YCA_CONFIGURATION_JSON=/absolute/private/bestie-base.json \
+java -Dyca.bestie.home=/absolute/private/bestie-home \
+     -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
+     -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar bestie configuration
+----
+
+With the JAR launcher, use the same prefix for `bestie cli` or the other `bestie` commands in this guide.
+The ordinary inherited configuration remains an input, so inspect the reported origins as well as the redacted effective settings.
+Set `--configuration-json` (or `YCA_CONFIGURATION_JSON`) to either a single base JSON file or a directory following the xref:../configuration.adoc#global-configuration-directory[YCA fragment ordering and merge rules].
+Bestie merges the directory into one read-only base before applying its separate owner overlay; configuration edits continue to target the overlay.
+A model-free configuration read does not prove that the configured endpoint, authentication, tokenizer, billing, sandbox route or native worker will work.
+
+`config export` is different from a redacted inspection: it exports the editable owner overlay and can contain literal overlay secrets, so keep its output private.
+For cooperating writers, preserve the presented revision through `config import`; do not substitute a newly observed revision automatically after a conflict.
+Arbitrary external editors retain the documented check-to-replace race.
+Run `bestie config wizard` in a terminal to choose a default provider, keep or ignore Bestie dollar budgeting for that provider, and keep, disable, or configure review-mode learning.
+The wizard suggests current values or examples, shows only the proposed settings without existing secrets, and defaults to not saving.
+It edits only the revision-checked Bestie overlay, never the inherited base, and does not grant consent, contact a provider, or restart a service.
+Review setup in the wizard supports cost-budget opt-out with existing learning sources and disclosure policies; use the configuration schema for priced learning policies.
+Provider concurrency is not changed, and provider token caps are requested only if needed for learning admission.
 
 == Troubleshooting without unsafe retries
 

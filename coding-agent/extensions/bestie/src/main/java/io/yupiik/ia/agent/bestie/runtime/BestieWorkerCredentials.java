@@ -148,11 +148,38 @@ public final class BestieWorkerCredentials {
 
     public SandboxCredentialResolver bind(
             final String modelRef, final String policy, final List<SandboxCredentialGrant> grants) {
+        return resolver(modelRef, policy, grants, "local-trust");
+    }
+
+    String readUrl(final String modelRef, final List<SandboxCredentialGrant> grants) {
+        final var current = references.get();
+        String mediated = null;
+        for (final var retained : grants) {
+            final var reference = current.get(retained.reference());
+            require(retained.equals(grant(retained.reference(), reference, modelRef)));
+            if (HttpsRead.CONTRACT.equals(reference.trustMode())) {
+                require(grants.size() == 1);
+                mediated = reference.readUrl();
+            }
+        }
+        return mediated;
+    }
+
+    String bearerToken(final String modelRef, final String policy, final SandboxCredentialGrant grant) {
+        return resolver(modelRef, policy, List.of(grant), HttpsRead.CONTRACT).resolve(grant);
+    }
+
+    private SandboxCredentialResolver resolver(
+            final String modelRef,
+            final String policy,
+            final List<SandboxCredentialGrant> grants,
+            final String trustMode) {
         final var retained = List.copyOf(grants);
         return requested -> {
             require(retained.contains(requested));
             checkPolicy(policy, retained);
             final var reference = references.get().get(requested.reference());
+            require(reference != null && trustMode.equals(reference.trustMode()));
             require(requested.equals(grant(requested.reference(), reference, modelRef)));
             if (TaskSecretReferences.isReference(reference.configurationKey())) {
                 return resolveVault(modelRef, policy, retained, requested, reference);
@@ -235,8 +262,11 @@ public final class BestieWorkerCredentials {
     private static void validate(final Reference reference, final String modelRef) {
         require(reference != null
                 && reference.enabled()
-                && "local-trust".equals(reference.trustMode())
-                && reference.allowOutputDisclosure()
+                && (("local-trust".equals(reference.trustMode()) && reference.allowOutputDisclosure())
+                        || (HttpsRead.CONTRACT.equals(reference.trustMode())
+                                && !reference.allowOutputDisclosure()
+                                && reference.exactArgv() == null
+                                && reference.readUrl() != null))
                 && modelRef != null
                 && reference.allowedModelRefs().contains(modelRef)
                 && reference.configurationKey() != null
@@ -296,7 +326,7 @@ public final class BestieWorkerCredentials {
 
     private static void require(final boolean allowed) {
         if (!allowed) {
-            throw new SecurityException("Worker local-trust credential grant unavailable or changed");
+            throw new SecurityException("Worker credential grant unavailable or changed");
         }
     }
 
@@ -323,7 +353,7 @@ public final class BestieWorkerCredentials {
 
             @Property(
                     documentation =
-                            "Trust declaration for command access to the full credential. The supported value is local-trust.")
+                            "local-trust for command access, or https-read for controller-only HTTPS GET without executing the command.")
             String trustMode,
 
             @Property(documentation = "Whether this credential reference is eligible for use by authorized tasks.")
@@ -340,7 +370,31 @@ public final class BestieWorkerCredentials {
             @Property(
                     documentation =
                             "Optional exact argument vector for a direct, shell-free launch in a read-only task workspace.")
-            List<String> exactArgv) {
+            List<String> exactArgv,
+
+            @Property(documentation = "Exact owner-approved safe HTTPS GET URL for https-read. Never include a secret.")
+            String readUrl) {
+        public Reference(
+                final String revision,
+                final String configurationKey,
+                final String environment,
+                final String trustMode,
+                final boolean enabled,
+                final boolean allowOutputDisclosure,
+                final List<String> allowedModelRefs,
+                final List<String> exactArgv) {
+            this(
+                    revision,
+                    configurationKey,
+                    environment,
+                    trustMode,
+                    enabled,
+                    allowOutputDisclosure,
+                    allowedModelRefs,
+                    exactArgv,
+                    null);
+        }
+
         public Reference(
                 final String revision,
                 final String configurationKey,

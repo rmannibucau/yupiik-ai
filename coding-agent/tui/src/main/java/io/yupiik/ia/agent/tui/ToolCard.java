@@ -39,6 +39,10 @@ public record ToolCard(
         long ordinal) {
     private static final Pattern TRAILING_ASTERISKS = Pattern.compile("\\*$");
 
+    ToolCard withOrdinal(final long displayOrdinal) {
+        return new ToolCard(name, args, output, failed, pending, elapsedMs, running, displayOrdinal);
+    }
+
     /** Uses the completed capture when the transcript contains only streamed/capped stdout. */
     public ToolCard withCapturedStatus(final ToolOutputStore.Entry entry) {
         if (entry == null || running || pending || entry.running() || entry.pending()) {

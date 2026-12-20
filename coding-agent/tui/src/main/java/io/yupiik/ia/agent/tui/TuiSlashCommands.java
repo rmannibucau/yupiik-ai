@@ -129,10 +129,10 @@ public class TuiSlashCommands implements SlashCommandSet {
                 SlashCommand.of(
                         new SlashCommandSpec(
                                 "/subagent-output",
-                                "rolling|separate|previous|next|pause|resume",
-                                "control the session's active subagent recent-output panel",
+                                "rolling|separate|inline|previous|next|pause|resume",
+                                "show subagent output in rolling previews, only in /subagents, or in the main transcript; previous/next/pause/resume control previews",
                                 SlashGroup.SESSION),
-                        List.of("rolling", "separate", "previous", "next", "pause", "resume"),
+                        List.of("rolling", "separate", "inline", "previous", "next", "pause", "resume"),
                         SlashAction.sync((arg, env) -> {
                             final var control = subagentOutput;
                             return control == null

@@ -10,8 +10,10 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -19,10 +21,13 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -158,6 +163,12 @@ class BestieJournalPrefixValidationTest {
                 receipt("second", BestieJournal.Operation.PURGE_INTENT, "content", UNKNOWN));
         final var file = directory.resolve("journal.bin");
         Files.write(file, journalBytes(intents, checkpointSize, 1));
+        writeBlob(directory, PARENT, "parent");
+        final var pending = journal.inspect(BestieJournal.Inspection::snapshot);
+        assertEquals(2, pending.revision());
+        assertEquals(Set.of(PARENT, UNKNOWN), pending.exclusions());
+        assertEquals(2, journal.inspect(BestieJournal.Inspection::snapshot).revision());
+        assertTrue(Files.exists(directory.resolve("blobs").resolve(PARENT)), "Inspection must not unlink exclusions");
         final var expectedEntries = numbered(List.of(
                 intents.getFirst(),
                 intents.getLast(),
@@ -165,6 +176,8 @@ class BestieJournalPrefixValidationTest {
                 receipt("second", BestieJournal.Operation.PURGE_COMPLETE, "content")));
         final var expected = new BestieJournal.Snapshot(4, expectedEntries, Set.of(PARENT, UNKNOWN));
         assertEquals(expected, journal.snapshot());
+        assertFalse(
+                Files.exists(directory.resolve("blobs").resolve(PARENT)), "Writer must still repair cached intents");
         assertEquals(expected, journal.snapshot(), "Recovery must not append another completion");
         assertEquals(expected, journal.checkpoint());
         assertEquals(expected, journal.snapshot());
@@ -174,6 +187,93 @@ class BestieJournalPrefixValidationTest {
                         5, "second", BestieJournal.Operation.PURGE_COMPLETE, "memory", "content", List.of()))),
                 StandardOpenOption.APPEND);
         assertCode("reconciliation-required", journal::snapshot);
+    }
+
+    @Test
+    void inspectionReusesOnlyAnExactValidatedStampAndNeverRepairsTails() throws Exception {
+        final var directory = temporary.toRealPath().resolve("journal");
+        assumeTrue(directory.getFileSystem().supportedFileAttributeViews().contains("unix"));
+        final var writer = new BestieJournal(directory);
+        writer.commit("put", 0, "memory", "parent", "parent".getBytes(UTF_8));
+        writer.checkpoint();
+        final var file = directory.resolve("journal.bin");
+        final var good = Files.readAllBytes(file);
+        final var observer = new BestieJournal(directory);
+        final var original = observer.inspect(BestieJournal.Inspection::snapshot);
+        assertSame(original, observer.inspect(BestieJournal.Inspection::snapshot));
+
+        writer.commit("child", 1, "memory", "child", "child".getBytes(UTF_8));
+        final var latest = observer.inspect(BestieJournal.Inspection::snapshot);
+        assertEquals(2, latest.revision());
+        assertSame(latest, observer.inspect(BestieJournal.Inspection::snapshot));
+        final var length = Files.size(file);
+        Files.write(file, new byte[] {0x42, 0x53}, StandardOpenOption.APPEND);
+        assertCode("not-ready", () -> observer.inspect(BestieJournal.Inspection::snapshot));
+        assertEquals(length + 2, Files.size(file));
+        assertEquals(latest, writer.snapshot());
+
+        Files.write(file, good);
+        Files.setLastModifiedTime(file, FileTime.from(Instant.EPOCH));
+        assertEquals(original, observer.inspect(BestieJournal.Inspection::snapshot));
+        final var replacement = directory.resolve("replacement");
+        final var corrupt = good.clone();
+        corrupt[corrupt.length - 1] ^= 1;
+        Files.createFile(
+                replacement, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Files.write(replacement, corrupt);
+        Files.setLastModifiedTime(replacement, Files.getLastModifiedTime(file));
+        Files.move(replacement, file, StandardCopyOption.REPLACE_EXISTING);
+        assertCode("reconciliation-required", () -> observer.inspect(BestieJournal.Inspection::snapshot));
+        assertArrayEquals(corrupt, Files.readAllBytes(file));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 10000, 10001})
+    void inspectionEntryCeilingAppliesColdAndAfterWriterRecovery(final int checkpointSize) throws Exception {
+        final var directory = temporary.toRealPath().resolve("journal");
+        final var journal = new BestieJournal(directory);
+        journal.snapshot();
+        final var entries = IntStream.range(0, 10001)
+                .mapToObj(i -> receipt("put-" + i, BestieJournal.Operation.PUT, "parent", PARENT))
+                .toList();
+        final var file = directory.resolve("journal.bin");
+        Files.write(file, journalBytes(entries.subList(0, 10000), Math.min(checkpointSize, 10000), 1));
+        assertEquals(10000, journal.inspect(BestieJournal.Inspection::snapshot).revision());
+        Files.write(file, journalBytes(entries, checkpointSize, 1));
+        assertCode("capacity-exhausted", () -> journal.inspect(BestieJournal.Inspection::snapshot));
+        assertEquals(10001, journal.snapshot().revision());
+        assertCode("capacity-exhausted", () -> journal.inspect(BestieJournal.Inspection::snapshot));
+    }
+
+    @Test
+    void warmAppendsAcrossHistoryBoundariesKeepEarlierSnapshotsImmutable() throws Exception {
+        final var directory = temporary.toRealPath().resolve("journal");
+        final var journal = new BestieJournal(directory);
+        journal.snapshot();
+        writeBlob(directory, PARENT, "parent");
+        final var entries = IntStream.range(0, 1023)
+                .mapToObj(i -> receipt("put-" + i, BestieJournal.Operation.PUT, "parent", PARENT))
+                .toList();
+        Files.write(directory.resolve("journal.bin"), journalBytes(entries, 1000, 1));
+        final var before = journal.snapshot();
+        final var last = journal.commit("put-last", 1023, "memory", "parent", "parent".getBytes(UTF_8));
+        final var boundary = journal.snapshot();
+        final var child =
+                journal.commitDependent("child", 1024, "child", "child", "child".getBytes(UTF_8), Set.of(PARENT));
+        final var after = journal.snapshot();
+
+        assertEquals(numbered(entries), before.entries());
+        assertEquals(before.entries(), boundary.entries().subList(0, 1023));
+        assertEquals(last, boundary.entries().getLast());
+        assertEquals(boundary.entries(), after.entries().subList(0, 1024));
+        assertEquals(
+                BestieJournal.Operation.DEPENDENCIES, after.entries().get(1024).operation());
+        assertEquals(child, after.entries().getLast());
+        assertEquals(before.entries().getFirst(), before.entries().reversed().getLast());
+        assertThrows(UnsupportedOperationException.class, () -> before.entries().add(last));
+        assertEquals(
+                child, journal.commitDependent("child", 0, "child", "child", "child".getBytes(UTF_8), Set.of(PARENT)));
+        assertEquals(after, new BestieJournal(directory).snapshot());
     }
 
     @Test

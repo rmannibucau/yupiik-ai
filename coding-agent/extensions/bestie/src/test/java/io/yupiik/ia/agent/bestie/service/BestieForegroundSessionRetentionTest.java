@@ -535,16 +535,34 @@ class BestieForegroundSessionRetentionTest {
                     foreground,
                     f.support.clock(),
                     RetentionRules::defaults);
-            f.advance(7);
             assertFalse(f.sources.expired(session.sourceId()), "Construction must stay model-free and lazy");
             maintenance.run();
+            final var expiry = Instant.parse((String) f.records
+                    .latest("foreground-retention-deadline", session.id(), Map.class)
+                    .orElseThrow()
+                    .get("expiresAt"));
+            f.support.clock().set(expiry.minusSeconds(30).toEpochMilli());
+            maintenance.run();
+            assertFalse(f.sources.expired(session.sourceId()));
+            assertTrue(f.store.load(session.id()).toString().contains("maintenance-owned"));
+            assertEquals(expiry, maintenance.nextDeadline());
+            f.support.clock().set(expiry.toEpochMilli());
+            maintenance.run();
             assertTrue(f.sources.expired(session.sourceId()));
-            assertFalse(Files.readString(f.store.path(session.id())).contains("maintenance-owned"));
+            assertFalse(f.store.load(session.id()).toString().contains("maintenance-owned"));
             f.store.append(session.id(), f.entry("maintenance-owned"));
+            f.failAfterRewrite.set(true);
             f.support
                     .clock()
                     .set(f.support.clock().millis() + Duration.ofMinutes(1).toMillis());
-            maintenance.run(); // Exercise foreground-first composition too, with the remaining TASK allowance.
+            maintenance.run();
+            assertFalse(f.failAfterRewrite.get());
+            assertFalse(Files.readString(f.store.path(session.id())).contains("maintenance-owned"));
+            final var retry = expiry.plus(Duration.ofMinutes(2));
+            assertEquals(retry, maintenance.nextDeadline(), "Physical failure must retry without a journal change");
+            f.store.append(session.id(), f.entry("maintenance-owned"));
+            f.support.clock().set(retry.toEpochMilli());
+            maintenance.run();
             assertFalse(Files.readString(f.store.path(session.id())).contains("maintenance-owned"));
         }
     }

@@ -17,8 +17,9 @@ const convertMessage = (message: ThreadMessageLike): ThreadMessageLike => {
 };
 
 /** A presentation adapter only: YCA RPC/SSE remains the sole owner of conversation history. */
-export function YcaRuntime({ events, busy, initializing, sending, onNew, onCancel, children }: {
+export function YcaRuntime({ events, inlineSubagents, busy, initializing, sending, onNew, onCancel, children }: {
   events: WebEvent[];
+  inlineSubagents?: boolean;
   busy: boolean;
   initializing: boolean;
   sending: boolean;
@@ -27,7 +28,7 @@ export function YcaRuntime({ events, busy, initializing, sending, onNew, onCance
   children: ReactNode;
 }) {
   const project = useMemo(() => createYcaMessageProjector(), []);
-  const messages = useMemo(() => project(events), [project, events]);
+  const messages = useMemo(() => project(events, inlineSubagents), [project, events, inlineSubagents]);
   const runtime = useExternalStoreRuntime({
     messages,
     convertMessage,

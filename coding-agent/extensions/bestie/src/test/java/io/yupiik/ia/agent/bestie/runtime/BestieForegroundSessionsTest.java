@@ -3302,6 +3302,94 @@ class BestieForegroundSessionsTest {
     }
 
     @Test
+    void foregroundCliHelpAndRejectedFirstUseDoNotCreateASession() throws Exception {
+        final var service = modernForegroundConfiguration();
+        try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            final var runner = new TurnRunner(noIndexing(), executor, null);
+            final var help = assertThrows(
+                    IllegalArgumentException.class, () -> foregroundCli(service, runner, List.of("--help")));
+            for (final var text : List.of(
+                    "bestie/cli",
+                    "no tools by default",
+                    "--send true",
+                    "--prompt",
+                    "--project",
+                    "--working-dir",
+                    "relative",
+                    "--provider",
+                    "--model",
+                    "--resume")) {
+                assertTrue(help.getMessage().contains(text), help::getMessage);
+            }
+            final var send = List.of("--send", "true", "--prompt", "Hello");
+            final var project = List.of("--project", "app", "--provider", "p", "--model", "m");
+            for (final var input : List.of(
+                    List.of("--prompt", "Hello"),
+                    List.of("--send", "true"),
+                    List.of("--send", "true", "--prompt", " "))) {
+                assertForegroundCliRejected(service, runner, "--send true and a non-blank --prompt", project, input);
+            }
+            assertForegroundCliRejected(service, runner, "bestie.foreground.defaultProject", send, List.of());
+            assertForegroundCliRejected(
+                    service,
+                    runner,
+                    "allowedModelRefs",
+                    send,
+                    List.of("--project", "app", "--provider", "p", "--model", "unapproved"));
+            final var valid = new ArrayList<>(project);
+            valid.addAll(send);
+            for (final var invalid : Map.of(
+                            temporary.toString(),
+                            "--working-dir must be relative",
+                            "missing",
+                            "(--working-dir) is unavailable",
+                            "..",
+                            "--working-dir resolves outside the project")
+                    .entrySet()) {
+                assertForegroundCliRejected(
+                        service, runner, invalid.getValue(), valid, List.of("--working-dir", invalid.getKey()));
+            }
+        }
+        assertEquals(0, constructions.get());
+        assertEquals(0, models.get());
+        assertTrue(sources.all().isEmpty());
+        assertTrue(store.list().isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void foregroundCliUsesProjectRootOrRelativeWorkdirAndResumesWithoutReplay(final boolean useSubdirectory)
+            throws Exception {
+        scriptedReply = Message.assistant("Fusion fixture reply.", List.of());
+        expectedCalls = 2;
+        final var service = modernForegroundConfiguration();
+        final var project = temporary.resolve("app").toRealPath();
+        final var subdirectory = Files.createDirectory(project.resolve("src"));
+        final var args = new ArrayList<>(List.of(
+                "--project", "app", "--provider", "p", "--model", "m", "--send", "true", "--prompt", "First prompt."));
+        if (useSubdirectory) {
+            args.addAll(List.of("--working-dir", "src"));
+        }
+        try (final var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            final var runner = new TurnRunner(noIndexing(), executor, null);
+            foregroundCli(service, runner, args);
+            final var trace = sources.all().getFirst();
+            final var id = trace.session();
+            assertFalse(trace.eligible(), "Foreground does not require inferred learning");
+            assertEquals(1, models.get());
+            assertEquals(
+                    new BestieForegroundSessions.ResumeScope(
+                            project.toString(), useSubdirectory ? subdirectory : project),
+                    bridge.resumeScope(id));
+            foregroundCli(service, runner, List.of("--resume", id, "--send", "true", "--prompt", "Next prompt."));
+            assertEquals(
+                    List.of("First prompt.", "Fusion fixture reply.", "Next prompt.", "Fusion fixture reply."),
+                    store.load(id).stream().map(Message::content).toList());
+            assertEquals(1, sources.all().size());
+        }
+    }
+
+    @Test
     void productionUndrainedExchangeRetainsOwnershipDebt() throws Exception {
         scriptedReply = Message.assistant("Reply before transport drain.", List.of());
         expectedCalls = 1;
@@ -3587,6 +3675,69 @@ class BestieForegroundSessionsTest {
     }
 
     private RuntimeContainer foregroundContainer(final BestieConfigurationService service, final TurnRunner runner) {
+        return foregroundContainer(
+                service,
+                runner,
+                List.of(
+                        "bestie",
+                        "cli",
+                        "--prompt",
+                        "Fusion human prompt.",
+                        "--send",
+                        "true",
+                        "--project",
+                        temporary.toString(),
+                        "--working-dir",
+                        temporary.toString(),
+                        "--provider",
+                        "p",
+                        "--model",
+                        "m"));
+    }
+
+    private BestieConfigurationService modernForegroundConfiguration() throws Exception {
+        final var project = Files.createDirectory(temporary.resolve("app"));
+        Files.createDirectories(store.dir());
+        Files.writeString(
+                temporary.resolve("configuration.json"),
+                mapper.toString(Map.of(
+                        "bestie",
+                        Map.of(
+                                "projects", Map.of("app", Map.of("path", project.toString(), "foreground", true)),
+                                "foreground", Map.of("dataPolicy", "foreground"),
+                                "learning", Map.of("enabled", false, "publication", "off"),
+                                "dataPolicies", Map.of("foreground", Map.of("allowedModelRefs", List.of("$p/m")))))));
+        return new BestieConfigurationService(
+                profile(),
+                mapper,
+                new BestieRuntimeConfiguration(
+                        configuration.storageHome(), configuration.memory(), configuration.skills()));
+    }
+
+    private void foregroundCli(
+            final BestieConfigurationService service, final TurnRunner runner, final List<String> options) {
+        final var args = new ArrayList<>(List.of("bestie", "cli"));
+        args.addAll(options);
+        try (final var composition = foregroundContainer(service, runner, args);
+                final var awaiter = composition.lookup(CliAwaiter.class)) {
+            awaiter.instance().await();
+        }
+    }
+
+    private void assertForegroundCliRejected(
+            final BestieConfigurationService service,
+            final TurnRunner runner,
+            final String expected,
+            final List<String> base,
+            final List<String> options) {
+        final var args = new ArrayList<>(base);
+        args.addAll(options);
+        final var failure = assertThrows(IllegalArgumentException.class, () -> foregroundCli(service, runner, args));
+        assertTrue(failure.getMessage().contains(expected), failure::getMessage);
+    }
+
+    private RuntimeContainer foregroundContainer(
+            final BestieConfigurationService service, final TurnRunner runner, final List<String> args) {
         final var builder = ConfiguringContainer.of().register(streams).register(new FusionModule() {
             @Override
             public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
@@ -3637,29 +3788,13 @@ class BestieForegroundSessionsTest {
                 provided(TurnRunner.class, runner),
                 provided(BestieManagement.Owner.class, new BestieDomainProducer().managementOwner(profile())),
                 provided(Prompt.class, (Prompt) Proxy.newProxyInstance(
-                        getClass().getClassLoader(), new Class<?>[] {Prompt.class}, (proxy, method, args) -> {
+                        getClass().getClassLoader(), new Class<?>[] {Prompt.class}, (proxy, method, invocationArgs) -> {
                             if (method.isDefault()) {
-                                return InvocationHandler.invokeDefault(proxy, method, args);
+                                return InvocationHandler.invokeDefault(proxy, method, invocationArgs);
                             }
                             throw new AssertionError("No terminal reads in scripted composition");
                         })),
-                provided(
-                        Args.class,
-                        new Args(List.of(
-                                "bestie",
-                                "cli",
-                                "--prompt",
-                                "Fusion human prompt.",
-                                "--send",
-                                "true",
-                                "--project",
-                                temporary.toString(),
-                                "--working-dir",
-                                temporary.toString(),
-                                "--provider",
-                                "p",
-                                "--model",
-                                "m"))));
+                provided(Args.class, new Args(args)));
         return builder.start();
     }
 

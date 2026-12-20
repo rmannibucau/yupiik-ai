@@ -7,14 +7,16 @@ export const ACTIVITY_LINE_CHARS = 240;
 export const ACTIVITY_LINES = 4;
 export type ActivityAgent = { id: string; name: string; model?: string; speakerLabel?: string; output: string; outputWithoutThinking: string };
 const lifecycle = new Set(['subagent-started', 'subagent-invocation-changed', 'subagent-completed']);
+export const isSubagentLifecycle = (event: WebEvent) => !!event.subagentId && lifecycle.has(event.type);
 const rawFeed = new Set(['feedback-started', 'text-delta', 'text-reset', 'thinking-delta', 'tool-started',
   'tool-stream', 'tool-diagnostic', 'tool-finished', 'tool-files-changed', 'turn-done', 'turn-cancelled',
   'error', 'notice', 'status', 'pause']);
+export const isSubagentFeedback = (event: WebEvent) => !!event.subagentId && rawFeed.has(event.type);
 type OutputKind = { output?: string; outputWithoutThinking?: string };
 
 /** Display-only filtering: never mutate SSE history or remove lifecycle/report cards. */
 export function rollingTranscript(events: WebEvent[]): WebEvent[] {
-  return events.filter(event => !event.subagentId || !rawFeed.has(event.type));
+  return events.filter(event => !isSubagentFeedback(event));
 }
 
 /** Project replay events through the same invocation guard and bounded tails as live SSE. */

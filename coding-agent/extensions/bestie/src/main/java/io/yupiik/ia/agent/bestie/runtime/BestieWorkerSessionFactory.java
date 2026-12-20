@@ -298,8 +298,11 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                                 && pin.credentials().isEmpty()
                                 && pin.compactionModel() == null
                                 && !pin.repositoryControl()
-                                && !controllerCommand.grants().isEmpty()
-                                && controllerCommand.grants().stream().allMatch(grant -> grant.exactArgv() != null)),
+                                && (controllerCommand.operation() == null
+                                        ? !controllerCommand.grants().isEmpty()
+                                                && controllerCommand.grants().stream()
+                                                        .allMatch(grant -> grant.exactArgv() != null)
+                                        : BestieCustomTools.pinnedHttpsRead(spec, mapper))),
                 "controller-only credential ceiling");
         // Validate metadata, but never pass controller grants (or a resolver for them) to taskPolicy.
         final var retainedCredentials = controllerCommand == null ? pin.credentials() : controllerCommand.grants();
@@ -557,15 +560,19 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
     /** Production Bestie path: durable creation and evidence authority precede runtime construction. */
     public AgentWorkerRuntime.Scope openTask(
             final RunSpec spec, final WorkerControl control, final BestieTaskSessions taskSessions) {
-        return openSession(spec, control, Objects.requireNonNull(taskSessions));
-    }
-
-    private AgentWorkerRuntime.Scope openSession(
-            final RunSpec spec, final WorkerControl control, final BestieTaskSessions taskSessions) {
+        Objects.requireNonNull(taskSessions);
         require(!control.cancelled(), "revoked worker");
+        // Admission preflight is not a receipt: qualify again before consuming the worker.
         final var pin = preflight(spec);
         require(used.compareAndSet(false, true), "fresh worker process required");
-        require(taskSessions != null, "owned task transcript authority required");
+        return assembleSession(spec, pin, control, taskSessions);
+    }
+
+    private AgentWorkerRuntime.Scope assembleSession(
+            final RunSpec spec,
+            final WorkerSessionPin pin,
+            final WorkerControl control,
+            final BestieTaskSessions taskSessions) {
         final var budget = new WorkerDispatchBudget(
                 provider(pin.providerId()), pin, control, knowledge::checkActive, qualification);
         final var toolEvidence = new TaskToolEvidence();

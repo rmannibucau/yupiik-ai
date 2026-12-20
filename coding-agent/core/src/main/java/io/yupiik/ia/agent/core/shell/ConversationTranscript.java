@@ -1319,6 +1319,16 @@ public class ConversationTranscript {
         return result;
     }
 
+    /** A single capture's coherent live display, including thought from the same revision when requested. */
+    public synchronized String liveMarkdown(final String spinner, final String fallback, final boolean showThinking) {
+        final var markdown = markdown(spinner, fallback);
+        final var thought = showThinking ? thinkingText().stripLeading() : "";
+        if (thought.isEmpty()) {
+            return markdown;
+        }
+        return markdown + "\n\n" + THOUGHT_BEGIN + "\n**" + thinkingLabel() + "**\n\n" + thought + "\n" + THOUGHT_END;
+    }
+
     public record Region(String text, boolean thought, boolean tool, boolean log) {}
 
     /**

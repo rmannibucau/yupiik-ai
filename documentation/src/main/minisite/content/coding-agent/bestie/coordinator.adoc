@@ -111,10 +111,10 @@ No second learner, implicit activation, or paid idle polling is introduced.
 Nonempty artifact/report references need the report/artifact owner's trusted metadata and publication integration; they are not accepted merely because the worker names them.
 Report publication and separately mediated external-effect operations are not yet control-protocol operations.
 * Unknown termination, ambiguous accepted completion, and unresolved mediated Git effects retain claims.
-A qualified nonzero worker exit can instead close as `failed` with reason `effects-unconfirmed` when no outcome was accepted, resources are drained, and mediated effects, report staging and request accounting are settled.
+A qualified nonzero worker exit can instead close as `failed` with reason `effects-unconfirmed` when no outcome was accepted, resources are drained, Git, report staging and request accounting are settled, and the pinned recovery policy permits closing the custom invocations.
 This also applies to tasks that share a workspace; for legacy attempts without staging tracking, absence of an intent alone does not establish cleanup.
 This keeps the uncertainty in history, releases the run's claims, and lets normal admission handle a new manual or scheduled run without replaying the old attempt.
-There is no operator evidence-verification/reconciliation API or automatic uncertain-attempt retry in this slice.
+An operator can request the checks below, but cannot override missing evidence or replay uncertain work.
 * Explicit model-free inbox delivery is available through `BestieRunDelivery.deliver(runId)` using the inbox journal commit as its receipt; see xref:artifacts.adoc[the delivery contract].
 Neither coordinator inspection nor `tick()` invokes delivery; the parent must wire an authorized explicit controller/command boundary.
 Per-run event-file rotation, artifact-byte reservations, journal checkpoint/compaction, protected-state reclamation and purge dependency indexing remain separate integration work.
@@ -132,9 +132,87 @@ Runs recorded before this information was available cannot be backfilled with a 
 The bounded coordinator authority envelope is journal-backed, not an independently authoritative JSON index.
 New publications separate disposable summaries/checkpoint bodies from that envelope; qualified physical reclamation and historical mixed-blob limits are described in xref:run-retention.adoc[run-content retention].
 
+[#run-states]
+== Why is my task not running?
+
+A task is a reusable definition and an automation schedules it; each manual or scheduled request creates a separate run.
+Disabling a schedule prevents future triggers, not the execution of an already admitted run.
+In *Management > Runs*, compare the full run IDs for this task, starting with the oldest unfinished one.
+The generation identifies an attempt within that run, not the revision of the task definition.
+
+[cols="1,3",options="header"]
+|===
+|Run state |Meaning and next step
+|`queued` |Admitted but waiting for capacity or a conflicting claim. Check older runs of this task and other tasks sharing the workspace before submitting more work.
+|`preparing` |Bestie is setting up an attempt. Check diagnostics if the worker never registers.
+|`running` |A worker is executing. Follow Activity or request cancellation once.
+|`finishing` |Bestie is checking the result, exit and cleanup. A visible report alone does not establish completion.
+|`cancellation-pending` |A stop was requested. Wait for termination and cleanup; cancellation is not a rollback.
+|`waiting` |A continuation is deferred. Check the next eligible time; Bestie can queue it automatically then. Resume cannot bypass that time.
+|`blocked` |A continuation needs intervention. Read the reason, resolve the prerequisite and choose *Resume run* for the same generation, or cancel.
+|`reconciliation-required` |Bestie cannot safely settle the attempt. Inspect the reason and follow the recovery procedure below. Resume is not recovery.
+|`succeeded` |Finished successfully. Open Inbox or Reports for the result.
+|`failed` |Finished unsuccessfully. Inspect the reason and diagnostics, address the cause and consider a new run only after checking possible external effects.
+|`cancelled` |Stopped without resuming. Check for any work already performed before starting again.
+|===
+
+`limits.maxDuration` includes queue time and continuations, not just worker time.
+For example, `PT30M` can expire after 30 minutes in the queue with zero invocations (`run-lifetime-expired`); increasing the invocation timeout will not remove a conflict.
+A worker slot and a claim protect different things: after verified exit and resource closure a held attempt no longer occupies a worker slot, but its claims can still block the same task or shared workspace.
+
+=== Interrupted custom commands
+
+New runs default to `recovery.onUnconfirmedEffects: allow-next-run`.
+If a tracked command was launched but its result was lost, Bestie can close the run as failed after the checks below and let a new manual or scheduled run start.
+It never replays the invocation or records it as successful.
+
+WARNING: A new run can repeat a remote change that already happened, such as sending a message or creating an order.
+
+For commands that cannot safely repeat, set this field on the saved task before scheduling it:
+
+[source,json]
+----
+{
+  "recovery": { "onUnconfirmedEffects": "require-reconciliation" }
+}
+----
+
+With `require-reconciliation`, a launched command without an acceptance receipt keeps its claims unless it was a verified managed read.
+Both policies allow a proven pre-launch failure to close without accepting a result.
+Neither policy overrides missing or corrupt launch evidence, changes older pinned runs, or requires `independentRuns`.
+
+.How an interrupted custom invocation affects recovery
+[mermaid]
+....
+flowchart TD
+    A[Interrupted attempt] --> B{Verified nonzero exit and drain?}
+    B -->|No| H[Keep hold and inspect blockers]
+    B -->|Yes| C{No outcome and accounting, staging and Git settled?}
+    C -->|No| H
+    C -->|Yes| D{Every invocation accepted or proven not launched?}
+    D -->|Yes| F[Close as failed and release claims]
+    D -->|No| E{All other calls proven owner-approved HTTPS reads?}
+    E -->|Yes| F
+    E -->|No| P{Valid tracked launches with missing results and allow-next-run pinned?}
+    P -->|Yes| F
+    P -->|No| H
+    F --> G[New schedule or manual run under current policy]
+....
+
+* Without credentials, a custom executable can still change files or call a service. A missing result after launch is not proof of no effects.
+* With `local-trust`, the command gets the full credential even when the controller launches it. Neither `readonly`, an exact command nor an allowed host proves which remote operation ran.
+* With xref:custom-tasks.adoc#mediated-https-read[a fixed HTTPS read], only the controller can use the credential for that invocation. Recovery checks the retained operation and invocation records, not today's token. A lost response can be abandoned as failure, never counted as an accepted result.
+
+For new tracked invocations Bestie records consumption before dispatch and launch intent before executing a command or sending a read.
+Every invocation matters: a later accepted result cannot settle an earlier missing one.
+Changing configuration or rotating a token does not convert an old command into a mediated read.
+
+[#reconcile]
 == Reconcile a held failed run
 
-In Management, open *Runs*, select the held run, choose *Reconcile run*, and confirm the exact attempt.
+In Management, open *Runs*, select the older held run (not its queued successor), and choose *Review run recovery*.
+Check the run ID and generation, then choose *Check and release claims if verified* to request reconciliation.
+This is not a preview: it applies immediately if the controller verifies all conditions.
 Bestie reports any checks that still block release; no browser-supplied evidence is accepted.
 If the checks pass, the run remains in history as `failed` with reason `effects-unconfirmed`, and only its claims are released.
 The operation does not replay the attempt, delete its workspace, or certify unknown effects.
@@ -152,6 +230,26 @@ If the drain is refused or the command reports `held`, leave the state intact an
 For a legacy run without any staging records, the offline CLI can verify that the entire fixed, private staging location contains no artifacts after a completed drain.
 Missing or unsafe directories and any staged artifacts still block release, and the check does not delete anything.
 This does not replace a missing cleanup receipt for a run with recorded staging.
+
+[cols="2,3",options="header"]
+|===
+|Blocker |What to do
+|`active-owner-or-drain-required` |Use the active owner's Management UI or follow the xref:service-lifecycle.adoc[service stop and drain procedure] before offline apply.
+|`service-fenced` |Resolve service ownership and health first. Do not start a second writer.
+|`attempt-unavailable` |Refresh Runs and verify the full ID and generation. If the attempt is missing, preserve the journal for investigation.
+|`nonzero-worker-exit-unverified` |Check worker diagnostics. A missing process is not evidence of a recorded failed exit.
+|`resources-not-drained` |Wait for owned processes and resources to close, then recheck after a supported drain.
+|`mediated-effects-unsettled` |Inspect tool and Git diagnostics and the external system for possible changes. A lost command receipt can leave a permanent hold; external observations cannot substitute for controller evidence.
+|`outcome-present` |Inspect the existing result and Inbox. Failed-attempt recovery cannot discard an outcome.
+|`request-accounting-unsettled` |Have the operator check outstanding request reservations and accounting records. Do not reset counters.
+|`report-staging-cleanup-unverified` |Check report cleanup diagnostics and the offline legacy check above. Do not remove staging files to manufacture an empty directory.
+|===
+
+If still held, pause recurring triggers to avoid more queued runs and give the operator the run ID, generation, reason and blocker codes, not secrets.
+There is no force-release button: do not edit the journal, delete claims or create a renamed task to bypass the hold.
+After release, check for queued successors before requesting a fresh run and restart the service if stopped.
+
+include::content/coding-agent/_partials/mermaid.js.adoc[]
 
 == Coordinator/worker audit verification
 

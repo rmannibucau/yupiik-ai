@@ -40,6 +40,10 @@ public final class SubagentFeedbackBuffer {
 
     /** Returns true only for feedback events handled instead of the ordinary stream renderer. */
     public boolean accept(final AgentEvent event, final boolean showThinking) {
+        return accept(event, showThinking, false);
+    }
+
+    boolean accept(final AgentEvent event, final boolean showThinking, final boolean inline) {
         if (event.subagentId() == null) {
             return false;
         }
@@ -78,7 +82,11 @@ public final class SubagentFeedbackBuffer {
                     || event instanceof AgentEvent.SubagentCompleted
                     || event instanceof AgentEvent.SubagentInvocationChanged
                     || event instanceof AgentEvent.Error
-                    || event instanceof AgentEvent.Notice) {
+                    || event instanceof AgentEvent.Notice
+                    || (inline
+                            && (event instanceof AgentEvent.ToolFilesChanged
+                                    || event instanceof AgentEvent.Status
+                                    || event instanceof AgentEvent.Pause))) {
                 flush(actor);
             }
             return false;
@@ -95,11 +103,17 @@ public final class SubagentFeedbackBuffer {
             if (pending.size() >= MAX_ACTORS) {
                 flush(pending.keySet().iterator().next());
             }
-            value = new Pending(event, kind, at, labels.apply(event, at));
+            // A delta can be arbitrarily large. Retain its identity, not its payload.
+            final var source = event instanceof AgentEvent.FeedbackStarted
+                    ? event
+                    : new AgentEvent.FeedbackStarted(
+                            kind, 0, event.sessionId(), event.subagentId(), event.subagentName(), event.workdir());
+            value = new Pending(source, kind, at, labels.apply(event, at));
             pending.put(actor, value);
         }
         for (var offset = 0; offset < delta.length(); ) {
-            if (!value.text.isEmpty()
+            if (!inline
+                    && !value.text.isEmpty()
                     && value.text.charAt(value.text.length() - 1) == '\n'
                     && delta.charAt(offset) == '\n') {
                 value.text.append('\n');
@@ -107,12 +121,23 @@ public final class SubagentFeedbackBuffer {
                 emit(value);
                 continue;
             }
-            final var paragraph = delta.indexOf("\n\n", offset);
-            final var end =
+            final var paragraph = inline ? -1 : delta.indexOf("\n\n", offset);
+            var end =
                     Math.min(paragraph < 0 ? delta.length() : paragraph + 2, offset + MAX_CHARS - value.text.length());
+            if (end < delta.length()
+                    && Character.isHighSurrogate(delta.charAt(end - 1))
+                    && Character.isLowSurrogate(delta.charAt(end))) {
+                end--;
+            }
             value.text.append(delta, offset, end);
+            final var atCapacity = end < delta.length() && value.text.length() >= MAX_CHARS - 1;
             offset = end;
-            if (value.text.length() == MAX_CHARS || value.text.toString().endsWith("\n\n")) {
+            if (atCapacity
+                    || value.text.length() == MAX_CHARS
+                    || (!inline
+                            && value.text.length() >= 2
+                            && value.text.charAt(value.text.length() - 2) == '\n'
+                            && value.text.charAt(value.text.length() - 1) == '\n')) {
                 emit(value);
             }
         }

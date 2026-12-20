@@ -16,6 +16,7 @@ import io.yupiik.fusion.framework.api.container.FusionListener;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.event.Emitter;
+import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.json.serialization.JsonCodec;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningSchedule;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BiPredicate;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
@@ -32,6 +34,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class BestieSettingsValidationTest {
     private RuntimeContainer container() {
+        return containerBuilder().start();
+    }
+
+    private ConfiguringContainer containerBuilder() {
         final var builder = ConfiguringContainer.of();
         builder.register(new FusionModule() {
             @Override
@@ -50,7 +56,7 @@ class BestieSettingsValidationTest {
                 return (runtime, listener) -> false;
             }
         });
-        return builder.start();
+        return builder;
     }
 
     @Test
@@ -61,6 +67,51 @@ class BestieSettingsValidationTest {
             assertNotNull(learning);
             assertFalse(Boolean.TRUE.equals(learning.schedule().enabled()));
             assertNull(BestieLearningSchedule.configured("r1", learning));
+        }
+    }
+
+    @Test
+    void generatedRootFactoryDefaultsEachOmittedHttpsLimit() {
+        assertEquals(new BestieHttpsConfiguration(10, 65_536), generatedHttpsLimits(Map.of()));
+        assertEquals(new BestieHttpsConfiguration(3, 65_536), generatedHttpsLimits(Map.of("maxTimeoutSeconds", "3")));
+        assertEquals(new BestieHttpsConfiguration(10, 1024), generatedHttpsLimits(Map.of("maxResponseBytes", "1024")));
+    }
+
+    @Test
+    void generatedRootFactoryAcceptsHttpsLimitsAboveDefaults() {
+        assertEquals(
+                new BestieHttpsConfiguration(30, 131_072),
+                generatedHttpsLimits(Map.of("maxTimeoutSeconds", "30", "maxResponseBytes", "131072")));
+    }
+
+    @Test
+    void generatedRootFactoryRejectsExplicitInvalidHttpsLimits() {
+        for (final var limit : List.of("maxTimeoutSeconds", "maxResponseBytes")) {
+            for (final var invalid : List.of("0", "-1")) {
+                final var failure = assertThrows(
+                        IllegalArgumentException.class, () -> generatedHttpsLimits(Map.of(limit, invalid)));
+                assertTrue(failure.getMessage().contains("bestie.execution.https." + limit));
+            }
+        }
+    }
+
+    private BestieHttpsConfiguration generatedHttpsLimits(final Map<String, String> limits) {
+        final var values = new HashMap<String, String>();
+        limits.forEach((key, value) -> values.put("yca.bestie.execution.https." + key, value));
+        try (final var container = containerBuilder()
+                        .register(
+                                new ProvidedInstanceBean<>(
+                                        DefaultScoped.class,
+                                        Configuration.class,
+                                        () -> key -> Optional.ofNullable(values.get(key))) {
+                                    @Override
+                                    public int priority() {
+                                        return 2000;
+                                    }
+                                })
+                        .start();
+                final var settings = container.lookup(BestieConfiguration.class)) {
+            return settings.instance().execution().https();
         }
     }
 

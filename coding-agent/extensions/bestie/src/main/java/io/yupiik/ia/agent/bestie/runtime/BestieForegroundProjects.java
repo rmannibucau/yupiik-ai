@@ -75,22 +75,26 @@ public final class BestieForegroundProjects {
 
         final var requested = project == null ? foreground.defaultProject() : project;
         if (requested == null || requested.isBlank()) {
-            throw new IllegalArgumentException("Select a foreground project or configure a default");
+            throw new IllegalArgumentException(
+                    "Select a foreground project with --project or set bestie.foreground.defaultProject");
         }
         final var registered = resolved.settings().projects().get(requested);
         final Path directory;
         if (registered != null) {
             if (!registered.foreground()) {
-                throw new IllegalArgumentException("Project is not enabled for foreground use");
+                throw new IllegalArgumentException(
+                        "Project is not enabled for foreground use; choose a project marked foreground: true");
             }
             directory = registered.directory();
         } else {
             directory = Path.of(requested);
             if (!directory.isAbsolute()) {
-                throw new IllegalArgumentException("Unknown foreground project ID");
+                throw new IllegalArgumentException(
+                        "Unknown foreground project ID; check --project against bestie.projects");
             }
             if (!foreground.allowCustomProjectDir()) {
-                throw new IllegalArgumentException("Custom foreground directories are not allowed");
+                throw new IllegalArgumentException(
+                        "Custom foreground directories are not allowed; choose a registered foreground project ID");
             }
         }
         final var root =
@@ -100,7 +104,9 @@ public final class BestieForegroundProjects {
         }
         final var relative = Path.of(workingDirectory);
         if (workingDirectory.isBlank() || relative.isAbsolute() || relative.getRoot() != null) {
-            throw new IllegalArgumentException("Foreground working directory must be relative to the project");
+            throw new IllegalArgumentException(
+                    "--working-dir must be relative to the selected foreground project (e.g. src); "
+                            + "omit it to use the project root for a new session");
         }
         return selection(root, root.resolve(relative), foreground.dataPolicy());
     }
@@ -149,9 +155,10 @@ public final class BestieForegroundProjects {
     }
 
     private static Selection selection(final Path root, final Path directory, final String dataPolicy) {
-        final var workdir = realDirectory(directory, "Foreground working directory");
+        final var workdir = realDirectory(directory, "Foreground working directory (--working-dir)");
         if (!workdir.startsWith(root)) {
-            throw new IllegalArgumentException("Foreground working directory is outside the project");
+            throw new IllegalArgumentException(
+                    "--working-dir resolves outside the project; choose a directory inside it");
         }
         return new Selection(root, workdir, dataPolicy);
     }

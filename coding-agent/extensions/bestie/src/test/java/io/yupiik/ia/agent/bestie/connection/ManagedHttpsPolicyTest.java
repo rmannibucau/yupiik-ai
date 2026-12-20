@@ -11,10 +11,12 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.ia.agent.bestie.configuration.BestieHttpsConfiguration;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -43,6 +45,66 @@ class ManagedHttpsPolicyTest {
         denied(policy);
         final var moved = Files.move(path, home.resolve("elsewhere"));
         Files.createSymbolicLink(path, moved);
+        denied(policy);
+    }
+
+    @Test
+    void enforcesDeploymentCeilingsAndLiveConfiguration(@TempDir final Path temporary) throws Exception {
+        final var home = temporary.toRealPath();
+        Files.setPosixFilePermissions(home, PosixFilePermissions.fromString("rwx------"));
+        final var changed = new AtomicBoolean();
+        final var policy = new ManagedHttpsPolicy(home, null, new BestieHttpsConfiguration(2, 128), () -> {
+            if (changed.get()) {
+                throw new SecurityException("Configuration changed");
+            }
+        });
+        final var path = home.resolve(ManagedHttpsPolicy.FILE);
+        final var operation = ManagedHttpsInvocation.CONTRACT
+                + "\nowner-1\naudit\nrev-1\nmonitor health https://example.invalid/status ";
+        Files.writeString(path, operation + "2001 128\n");
+        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+        denied(policy);
+        Files.writeString(path, operation + "2000 129\n");
+        denied(policy);
+        Files.writeString(path, operation + "2000 128\n");
+        assertTrue(policy.pin("audit", "rev-1").startsWith("owner-1\n"));
+        changed.set(true);
+        denied(policy);
+
+        final var defaults = new ManagedHttpsPolicy(home);
+        Files.writeString(path, operation + "10000 65536\n");
+        assertTrue(defaults.pin("audit", "rev-1").startsWith("owner-1\n"));
+        Files.writeString(path, operation + "10001 65536\n");
+        denied(defaults);
+        Files.writeString(path, operation + "10000 65537\n");
+        denied(defaults);
+
+        final var raised = new ManagedHttpsPolicy(home, null, new BestieHttpsConfiguration(20, 131_072), () -> {});
+        Files.writeString(path, operation + "20000 131072\n");
+        assertTrue(raised.pin("audit", "rev-1").startsWith("owner-1\n"));
+        Files.writeString(path, operation + "20001 131072\n");
+        denied(raised);
+        Files.writeString(path, operation + "20000 131073\n");
+        denied(raised);
+    }
+
+    @Test
+    void policyLimitsFitTheDeadlineAndRejectUnrepresentableNumbers(@TempDir final Path temporary) throws Exception {
+        final var home = temporary.toRealPath();
+        Files.setPosixFilePermissions(home, PosixFilePermissions.fromString("rwx------"));
+        final var policy = new ManagedHttpsPolicy(
+                home, null, new BestieHttpsConfiguration(Integer.MAX_VALUE, Integer.MAX_VALUE), () -> {});
+        final var path = home.resolve(ManagedHttpsPolicy.FILE);
+        final var operation = ManagedHttpsInvocation.CONTRACT
+                + "\nowner-1\naudit\nrev-1\nmonitor health https://example.invalid/status ";
+        Files.writeString(path, operation + "2147483647000 2147483647\n");
+        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+        assertTrue(policy.pin("audit", "rev-1").startsWith("owner-1\n"));
+        Files.writeString(path, operation + "2147483647000 2147483648\n");
+        denied(policy);
+        Files.writeString(path, operation + Long.MAX_VALUE + " 1\n");
+        denied(policy);
+        Files.writeString(path, operation + "9223372036854775808 1\n");
         denied(policy);
     }
 

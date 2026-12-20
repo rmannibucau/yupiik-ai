@@ -33,7 +33,6 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
@@ -77,25 +76,30 @@ public final class BestieForegroundSessionRetention {
     }
 
     public Result maintain(final RetentionRules rules, final int maximum) {
-        return sweep(rules, maximum, false, ignored -> {});
+        return maintain(rules, maximum, new BestieRetentionPass());
+    }
+
+    Result maintain(final RetentionRules rules, final int maximum, final BestieRetentionPass pass) {
+        return sweep(rules, maximum, false, pass);
     }
 
     void compressRetained(final RetentionRules rules) {
-        compressRetained(rules, ignored -> {});
+        compressRetained(rules, new BestieRetentionPass());
     }
 
-    Result compressRetained(final RetentionRules rules, final Consumer<Instant> wake) {
-        return sweep(rules, 128, true, wake);
+    void compressRetained(final RetentionRules rules, final BestieRetentionPass pass) {
+        sweep(rules, 128, true, pass);
     }
 
     private Result sweep(
-            final RetentionRules rules, final int maximum, final boolean compress, final Consumer<Instant> wake) {
+            final RetentionRules rules, final int maximum, final boolean compress, final BestieRetentionPass pass) {
         require(maximum > 0 && maximum <= 250, "Foreground retention batch must be at most 250");
         try (final var ignored = gate.exclusive()) {
             if (records.entries("learning-source").size() > 8192
                     || records.entries("foreground").size() > 16384
                     || records.entries("foreground-closure").size() > 16384
                     || records.entries("child-transcript-owner").size() > 1024) {
+                pass.visited(0, 0);
                 return new Result(0, 0, Map.of("capacity-held", 1));
             }
             var expected = records.revision();
@@ -114,7 +118,8 @@ public final class BestieForegroundSessionRetention {
             final var held = new LinkedHashMap<String, Integer>();
             int examined = 0;
             int rewritten = 0;
-            while (examined < Math.min(maximum, candidates.size()) && (!compress || compression.hasAllowance())) {
+            final var limit = pass.limit(Math.min(maximum, candidates.size()));
+            while (examined < limit && (!compress || compression.hasAllowance())) {
                 final var session = candidates.get((start + examined++) % candidates.size());
                 var reason = "missing-trusted-timing";
                 try {
@@ -169,8 +174,8 @@ public final class BestieForegroundSessionRetention {
                     final var now = clock.instant();
                     final var observed = records.latest("foreground-retention-expired", session, Map.class)
                             .isPresent();
-                    if (!observed && now.isBefore(deadline)) {
-                        wake.accept(deadline);
+                    if (!compress && !observed && now.isBefore(deadline)) {
+                        pass.wakeBy(deadline);
                     }
                     if (compress == (observed || !now.isBefore(deadline))) {
                         continue;
@@ -275,6 +280,9 @@ public final class BestieForegroundSessionRetention {
                         continue;
                     }
                     reason = "sweep-rewrite-capacity-held";
+                    if (group.size() <= 250 && rewritten + group.size() > maximum) {
+                        pass.retry();
+                    }
                     require(rewritten + group.size() <= maximum, "Sweep rewrite bound");
                     reason = "controlled-representation-held";
                     final var digests = new LinkedHashMap<String, Set<String>>();
@@ -295,14 +303,23 @@ public final class BestieForegroundSessionRetention {
                         | IllegalStateException
                         | NoSuchElementException
                         | DateTimeException pending) {
+                    if (reason.equals("controlled-representation-held")) {
+                        pass.retry();
+                    } else {
+                        pass.retryOnFailure(pending);
+                    }
                     held.merge(reason, 1, Integer::sum);
                 }
             }
             if (compress) {
                 compressionCursor = start + examined;
+                if (!compression.hasAllowance()) {
+                    pass.retry();
+                }
             } else {
                 cursor = start + examined;
             }
+            pass.visited(examined, candidates.size());
             return new Result(examined, rewritten, held);
         }
     }

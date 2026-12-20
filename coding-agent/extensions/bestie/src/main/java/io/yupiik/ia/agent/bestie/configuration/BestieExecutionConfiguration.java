@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.configuration;
 
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.fusion.framework.build.api.json.JsonProperty;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import java.util.List;
 import java.util.Set;
@@ -48,7 +49,14 @@ public record BestieExecutionConfiguration(
                         + " BUILD lets you list editing and task tools, but grants no tools by itself."
                         + " Neither mode enables shell commands, network tools, or integrations."
                         + " To use subagents, explicitly list the relevant tools in foregroundTools.")
-        AgentMode foregroundMode) {
+        AgentMode foregroundMode,
+
+        @JsonProperty("https")
+        @Property(
+                value = "https",
+                documentation = "Home-wide limits the Bestie owner sets for controller HTTPS reads."
+                        + " These limits do not grant network access. Restart the controller to apply changes.")
+        BestieHttpsConfiguration httpsLimits) {
     public BestieExecutionConfiguration {
         dailyLimits = dailyLimits == null ? new BestieDailyExecutionLimits(null, null, null, null) : dailyLimits;
         foregroundMode = foregroundMode == null ? AgentMode.PLAN : foregroundMode;
@@ -69,6 +77,19 @@ public record BestieExecutionConfiguration(
         if (!allowed.containsAll(foregroundTools) || Set.copyOf(foregroundTools).size() != foregroundTools.size()) {
             throw new IllegalArgumentException("Unsupported or duplicate foreground tool ceiling");
         }
+    }
+
+    public BestieExecutionConfiguration(
+            final String tempRoot,
+            final BestieDailyExecutionLimits dailyLimits,
+            final BestieTaskMoneyConfiguration money,
+            final List<String> foregroundTools,
+            final AgentMode foregroundMode) {
+        this(tempRoot, dailyLimits, money, foregroundTools, foregroundMode, null);
+    }
+
+    public BestieHttpsConfiguration https() {
+        return httpsLimits == null ? BestieHttpsConfiguration.DEFAULT : httpsLimits;
     }
 
     public static BestieExecutionConfiguration scratchOnly(final String tempRoot) {

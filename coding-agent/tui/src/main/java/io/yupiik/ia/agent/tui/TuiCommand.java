@@ -828,7 +828,8 @@ public class TuiCommand implements Runnable {
         });
         slashCommands.bindSubagents(this::openSubagents);
         slashCommands.bindSubagentOutput(this::controlSubagentOutput);
-        shellRegistry.bindSubagents(subagentRegistry);
+        // ShellRegistry captures child streams before forwarding them. The frontend keeps
+        // only child tool UI data here; child events never reach the parent event reducer.
         if (persistHistory && productLifecycle == null) {
             this.promptHistory.replaceWith(PromptHistory.load(historyStoragePath(), promptHistory.capacity()));
         }
@@ -1213,6 +1214,7 @@ public class TuiCommand implements Runnable {
         cancelHidden(state);
         clearRenderCaches();
         state.toolOutputs.clear();
+        state.inlineSubagents.clear(Set.of());
         state.toolOverlay = null;
         final var product = productSessions.remove(state);
         if (product != null) {
@@ -1785,6 +1787,17 @@ public class TuiCommand implements Runnable {
     }
 
     private void onEvent(final AgentEvent event, final UiState state) {
+        if (event.subagentId() != null
+                && !(event instanceof AgentEvent.ToolDiagnostic)
+                && !(event instanceof AgentEvent.SubagentStarted)
+                && !(event instanceof AgentEvent.SubagentInvocationChanged)
+                && !(event instanceof AgentEvent.SubagentCompleted)) {
+            if (Objects.equals(event.sessionId(), state.sessionId)) {
+                state.inlineSubagents.onEvent(
+                        event, text -> secretRedactor == null ? text : secretRedactor.redact(text, state.sessionId));
+            }
+            return;
+        }
         if (event instanceof AgentEvent.TitleChanged changed) {
             if (state.sessionId != null && state.sessionId.equals(changed.sessionId())) {
                 state.title = changed.title();
@@ -2274,7 +2287,7 @@ public class TuiCommand implements Runnable {
                 for (final var anchor : state.toolAnchors) {
                     if (anchor.ordinal() >= 0 && anchor.header().contains(mouse.x(), mouse.y())) {
                         state.selection.clear();
-                        final var runningEntry = state.toolOutputs.get(anchor.ordinal());
+                        final var runningEntry = toolOutput(state, anchor.ordinal());
                         if (runningEntry != null && runningEntry.running()) {
                             openToolOverlay(state, anchor.ordinal());
                         } else if (anchor.runMember()) {
@@ -3269,6 +3282,7 @@ public class TuiCommand implements Runnable {
             state.sessionId = state.session.sessionId();
             if (switched) {
                 state.toolOutputs.clear();
+                state.inlineSubagents.clear(Set.of());
                 state.toolOverlay = null;
                 state.pendingToolArgs.clear();
                 state.pendingToolOrdinals.clear();
@@ -3421,7 +3435,9 @@ public class TuiCommand implements Runnable {
                 runLater(state, () -> {
                     clearRenderCaches();
                     state.toolOutputs.clear();
+                    state.inlineSubagents.clear(childIds(state));
                     state.toolOverlay = null;
+                    state.focusedToolOrdinal = -1;
                 });
             }
 
@@ -3430,7 +3446,9 @@ public class TuiCommand implements Runnable {
                 runLater(state, () -> {
                     clearRenderCaches();
                     state.toolOutputs.clear();
+                    state.inlineSubagents.clear(childIds(state));
                     state.toolOverlay = null;
+                    state.focusedToolOrdinal = -1;
                 });
             }
         };
@@ -5395,15 +5413,19 @@ public class TuiCommand implements Runnable {
         final var welcome = slashCommands == null
                 ? WELCOME
                 : contribution().map(TuiUiContribution::welcome).orElse(WELCOME);
+        final var children = inlineSections(state);
         final var laidOut = layoutContent(
                 state.managementMarkdown == null
-                        ? state.model.markdown(RUNNING_TOOL_MARKER, welcome)
+                        ? (children.isEmpty()
+                                ? state.model.markdown(RUNNING_TOOL_MARKER, welcome)
+                                : state.model.liveMarkdown(RUNNING_TOOL_MARKER, welcome, state.showThinking))
                         : state.managementMarkdown,
                 content.width(),
-                state);
+                state,
+                children);
         final var tailChunks = new ArrayList<RenderedChunk>();
         final var tailRows = new ArrayList<String>();
-        if (state.managementMarkdown == null) {
+        if (state.managementMarkdown == null && children.isEmpty()) {
             appendLiveChunks(tailChunks, content.width(), state, tailRows);
         }
         final var chunks = concat(laidOut.chunks(), tailChunks);
@@ -5653,11 +5675,13 @@ public class TuiCommand implements Runnable {
     /** Everything that, when unchanged, lets a frame reuse the previous chunk render. */
     private record ContentKey(
             String md,
+            List<InlineSubagents.Section> children,
             int width,
             boolean showThinking,
             ToolOutputVisibility showToolActions,
             DiffViewMode diffViewMode,
             long toolOutputs,
+            long childToolOutputs,
             int collapsedToolsHash,
             int runStateHash,
             int paletteId,
@@ -5950,17 +5974,26 @@ public class TuiCommand implements Runnable {
     }
 
     private ContentResult layoutContent(final String md, final int width, final UiState state) {
+        return layoutContent(md, width, state, List.of());
+    }
+
+    private record ScopedRegion(String childId, ConversationTranscript.Region region) {}
+
+    private ContentResult layoutContent(
+            final String md, final int width, final UiState state, final List<InlineSubagents.Section> children) {
         final var layout = state.contentLayout;
         if (layout.generation != layoutGeneration) {
             layout.clear(layoutGeneration);
         }
         final var key = new ContentKey(
                 md,
+                children,
                 width,
                 state.showThinking,
                 state.showToolActions,
                 state.diffViewMode,
                 state.toolOutputs.revision(),
+                children.isEmpty() ? 0 : state.inlineSubagents.outputs().revision(),
                 state.collapsedTools.hashCode(),
                 state.runCollapsed.hashCode(),
                 System.identityHashCode(palette),
@@ -6009,7 +6042,15 @@ public class TuiCommand implements Runnable {
             }
             pendingRuns.clear();
         };
-        final var regions = TuiTranscriptModel.displayRegions(md, state.showThinking);
+        final var regions = new ArrayList<ScopedRegion>();
+        TuiTranscriptModel.displayRegions(md, state.showThinking)
+                .forEach(region -> regions.add(new ScopedRegion(null, region)));
+        for (final var child : children) {
+            regions.add(new ScopedRegion(
+                    child.id(), new ConversationTranscript.Region(child.heading(), false, false, false)));
+            TuiTranscriptModel.displayRegions(child.markdown(), state.showThinking)
+                    .forEach(region -> regions.add(new ScopedRegion(child.id(), region)));
+        }
         final var toolSources = new HashSet<String>();
         if (state.toolOverlay != null) {
             final var overlayEntry = state.toolOverlay.entry();
@@ -6018,15 +6059,16 @@ public class TuiCommand implements Runnable {
         // Keep only sources present in this frame: streaming revisions and trimmed or
         // switched-away history must not accumulate in the cache.
         final var sources = new HashSet<String>();
-        for (final var region : regions) {
-            sources.add(region.text());
+        for (final var scoped : regions) {
+            sources.add(scoped.region().text());
         }
         regionUnitCache.keySet().removeIf(k -> !sources.contains(k.text()));
         regionUnitCacheWeight = regionUnitCache.entrySet().stream()
                 .mapToLong(e -> regionWeight(e.getKey(), e.getValue()))
                 .sum();
         state.lastCodeBlock = null;
-        for (final var region : regions) {
+        for (final var scoped : regions) {
+            final var region = scoped.region();
             if (region.thought()) {
                 flushRuns.run();
                 if (!state.showThinking) {
@@ -6035,14 +6077,17 @@ public class TuiCommand implements Runnable {
                 final var part = regionUnit("thought", region.text(), contentWidth, state);
                 appendPart(local, localRows, part);
             } else if (region.tool()) {
-                final var parsed = ToolCard.parse(region.text());
+                final var source = ToolCard.parse(region.text());
+                final var parsed = scoped.childId() == null
+                        ? source
+                        : source.withOrdinal(state.inlineSubagents.displayOrdinal(scoped.childId(), source.ordinal()));
                 toolSources.add(parsed.output());
                 if (parsed.running()) {
-                    final var full = state.toolOutputs.get(parsed.ordinal());
+                    final var full = toolOutput(state, parsed.ordinal());
                     toolSources.add(stripLeadingCommandEcho(
                             parsed.output(), full == null ? parsed.name() : commandArgOf(full.args())));
                 }
-                final var card = parsed.withCapturedStatus(state.toolOutputs.get(parsed.ordinal()));
+                final var card = parsed.withCapturedStatus(toolOutput(state, parsed.ordinal()));
                 if (!card.running() && !pendingRuns.isEmpty()) {
                     pendingRuns.get(pendingRuns.size() - 1).add(new ToolRun.Member(card, region.text()));
                 } else {
@@ -6622,7 +6667,7 @@ public class TuiCommand implements Runnable {
         final var collapsed = new HashSet<Long>();
         for (final var member : run.members()) {
             final var ordinal = member.card().ordinal();
-            final var entry = state.toolOutputs.get(ordinal);
+            final var entry = toolOutput(state, ordinal);
             if (entry != null) {
                 outputs.put(ordinal, entry);
             }
@@ -6637,7 +6682,7 @@ public class TuiCommand implements Runnable {
                 palette,
                 state.showToolActions,
                 state.diffViewMode,
-                state.toolOutputs.revision(),
+                toolStore(state, run.id()).revision(),
                 state.runCollapsed.getOrDefault(run.id(), state.showToolActions == ToolOutputVisibility.COLLAPSED),
                 collapsed);
         state.contentLayout.liveTools.add(key);
@@ -6691,7 +6736,7 @@ public class TuiCommand implements Runnable {
             // a lone tool keeps its historical rendering (no run header): the grouping is
             // only meaningful for bursts of consecutive calls
             final var member = run.members().get(0);
-            addToolCardChunk(out, member.regionText(), width, state, toolTops, footerLinks, rows);
+            addToolCardChunk(out, member.card(), width, state, toolTops, footerLinks, rows);
             return;
         }
         final var collapsed = runCollapsedState(run, state);
@@ -6876,14 +6921,13 @@ public class TuiCommand implements Runnable {
     /** Renders a finished tool action as a bordered "card" with a status icon and diff-aware output. */
     private void addToolCardChunk(
             final List<RenderedChunk> out,
-            final String regionText,
+            final ToolCard parsed,
             final int width,
             final UiState state,
             final List<UiState.ToolTop> toolTops,
             final List<UiState.FooterLink> footerLinks,
             final List<String> rows) {
-        var card = ToolCard.parse(regionText);
-        card = card.withCapturedStatus(state.toolOutputs.get(card.ordinal()));
+        var card = parsed;
         if (card.running() && card.ordinal() < 0) {
             // first render before a (#n) header exists: resolve from the started-not-
             // finished FIFO so the live card is still anchored (clickable overlay).
@@ -6951,7 +6995,7 @@ public class TuiCommand implements Runnable {
             headerSpans.add(Span.styled((card.pending() || card.failed() ? "  " : " ") + card.args(), muted));
         }
         lines.add(Line.from(headerSpans.toArray(Span[]::new)));
-        final var full = card.ordinal() >= 0 ? state.toolOutputs.get(card.ordinal()) : null;
+        final var full = card.ordinal() >= 0 ? toolOutput(state, card.ordinal()) : null;
         final var diffs = toolDiffLines(card, state, innerW);
         lines.addAll(diffs);
         rows.addAll(diffs.stream().map(TuiCommand::plainText).toList());
@@ -7006,8 +7050,8 @@ public class TuiCommand implements Runnable {
     }
 
     private List<Line> toolDiffLines(final ToolCard card, final UiState state, final int width) {
-        final var files = state.toolOutputs.files(card.ordinal());
-        final var entry = state.toolOutputs.get(card.ordinal());
+        final var files = toolStore(state, card.ordinal()).files(card.ordinal());
+        final var entry = toolOutput(state, card.ordinal());
         if (!files.isEmpty()) {
             return appliedDiffLines(files, width, state.diffViewMode, entry);
         }
@@ -8227,15 +8271,58 @@ public class TuiCommand implements Runnable {
     private ShellOutcome controlSubagentOutput(final String arg) {
         final var state = active();
         if (state == null || !activity(state).command(arg, clock.millis())) {
-            return ShellOutcome.status("usage: /subagent-output rolling|separate|previous|next|pause|resume");
+            return ShellOutcome.status("usage: /subagent-output rolling|separate|inline|previous|next|pause|resume");
+        }
+        if (!activity(state).inline() && InlineSubagents.isChildTool(state.focusedToolOrdinal)) {
+            state.focusedToolOrdinal = -1;
         }
         state.dirty = true;
         return ShellOutcome.none();
     }
 
+    private List<SubagentRegistry.SubagentState> sessionChildren(final UiState state) {
+        return subagentRegistry == null || state.sessionId == null || state.sessionId.isBlank()
+                ? List.of()
+                : subagentRegistry.listAll(state.sessionId);
+    }
+
+    private Set<String> childIds(final UiState state) {
+        final var ids = new HashSet<String>();
+        sessionChildren(state).forEach(child -> ids.add(child.id()));
+        return ids;
+    }
+
+    private List<InlineSubagents.Section> inlineSections(final UiState state) {
+        if (!activity(state).inline() || state.managementMarkdown != null) {
+            return List.of();
+        }
+        final var children = sessionChildren(state);
+        final var ids = new HashSet<String>();
+        final var sections = new ArrayList<InlineSubagents.Section>();
+        for (final var child : children) {
+            ids.add(child.id());
+            if (!state.inlineSubagents.visible(child.id())) {
+                continue;
+            }
+            final var name = child.name() == null || child.name().isBlank() ? child.id() : child.name();
+            sections.add(new InlineSubagents.Section(
+                    child.id(),
+                    "### Subagent: " + name.replace('\n', ' ').replace('\r', ' '),
+                    subagentRegistry
+                            .transcriptOf(child.id())
+                            .liveMarkdown(RUNNING_TOOL_MARKER, "", state.showThinking)));
+        }
+        state.inlineSubagents.retain(ids);
+        return List.copyOf(sections);
+    }
+
     /** A clipped strip: the parent transcript and all detail modals stay independent. */
     private Rect renderSubagentActivity(final Rect chat, final Frame frame, final UiState state) {
         final var projection = activity(state);
+        if (!projection.rolling()) {
+            state.subagentActivityVisible = false;
+            return chat;
+        }
         final var children = subagentRegistry == null || state.sessionId == null || state.sessionId.isBlank()
                 ? List.<SubagentRegistry.SubagentState>of()
                 : subagentRegistry.listAll(state.sessionId).stream()
@@ -8714,19 +8801,29 @@ public class TuiCommand implements Runnable {
         return true;
     }
 
+    private static ToolOutputStore toolStore(final UiState state, final long ordinal) {
+        return InlineSubagents.isChildTool(ordinal) ? state.inlineSubagents.outputs() : state.toolOutputs;
+    }
+
+    private static ToolOutputStore.Entry toolOutput(final UiState state, final long ordinal) {
+        return toolStore(state, ordinal).get(ordinal);
+    }
+
     private void openToolOverlay(final UiState state, final long ordinal) {
         if (ordinal < 0) {
             notify(state, "no tool output captured yet - Ctrl+O opens the latest tool call");
             return;
         }
-        final var entry = state.toolOutputs.get(ordinal);
+        final var entry = toolOutput(state, ordinal);
         if (entry == null) {
             notify(
                     state,
-                    ordinal <= state.toolOutputs.maxOrdinalSeen()
-                            ? "tool #" + ordinal
-                                    + " output was evicted to bound memory (oldest tool outputs are dropped first)"
-                            : "tool #" + ordinal + " output is no longer in memory");
+                    InlineSubagents.isChildTool(ordinal)
+                            ? "subagent tool output is no longer in memory"
+                            : ordinal <= state.toolOutputs.maxOrdinalSeen()
+                                    ? "tool #" + ordinal
+                                            + " output was evicted to bound memory (oldest tool outputs are dropped first)"
+                                    : "tool #" + ordinal + " output is no longer in memory");
             return;
         }
         state.focusedToolOrdinal = ordinal;
@@ -8756,7 +8853,11 @@ public class TuiCommand implements Runnable {
             // Esc while a tool is still running cancels that tool (the overlay closes and
             // the running card shows the aborted result); the turn itself keeps running.
             // Ctrl+O/q only ever close the modal.
-            if (cancel && entry.running() && state.session != null && state.session.runtime() != null) {
+            if (cancel
+                    && entry.running()
+                    && !InlineSubagents.isChildTool(state.toolOverlay.ordinal())
+                    && state.session != null
+                    && state.session.runtime() != null) {
                 final var runtime = state.session.runtime();
                 runtime.loop().cancelTool(state.toolOverlay.ordinal());
             }
@@ -9134,7 +9235,7 @@ public class TuiCommand implements Runnable {
     }
 
     private void renderToolOverlay(final Frame frame, final UiState state) {
-        final var latestEntry = state.toolOutputs.get(state.toolOverlay.ordinal());
+        final var latestEntry = toolOutput(state, state.toolOverlay.ordinal());
         if (latestEntry != null && latestEntry != state.toolOverlay.entry()) {
             state.toolOverlay = state.toolOverlay.withEntry(latestEntry);
         }
@@ -9170,7 +9271,7 @@ public class TuiCommand implements Runnable {
                 inner.width(),
                 state.toolOverlay.raw(),
                 state.diffViewMode,
-                state.toolOutputs.files(state.toolOverlay.ordinal()));
+                toolStore(state, state.toolOverlay.ordinal()).files(state.toolOverlay.ordinal()));
         final var maxScroll =
                 Math.max(0, text.height() - Math.max(1, splits.getFirst().height()));
         final var overlay = state.toolOverlay;

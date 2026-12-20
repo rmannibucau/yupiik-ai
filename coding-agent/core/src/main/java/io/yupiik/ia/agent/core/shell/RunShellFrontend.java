@@ -16,10 +16,13 @@
 package io.yupiik.ia.agent.core.shell;
 
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.cli.CliDiffRenderer;
+import io.yupiik.ia.agent.core.cli.MarkdownColorizer;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
@@ -56,10 +59,19 @@ public class RunShellFrontend implements ShellFrontend {
     private SubagentOutputMode subagentOutput = SubagentOutputMode.SEPARATE;
     private final SubagentFeedbackBuffer childFeedback =
             new SubagentFeedbackBuffer(this::feedbackPrefix, this::renderChildBlock);
+    private final InlineSubagentTools inlineTools = new InlineSubagentTools(this::renderInlineTool);
+    private final MarkdownColorizer plainDiff = new MarkdownColorizer(false);
+    private BiFunction<String, String, String> diffRedactor = (text, session) -> text;
+
+    /** Binds the owning runtime's redaction boundary for execution-time file diffs. */
+    public synchronized void diffRedactor(final BiFunction<String, String, String> redactor) {
+        diffRedactor = Objects.requireNonNull(redactor, "redactor");
+    }
 
     /** Command-local presentation; never reads the global TUI/web activity limit. */
     public synchronized void subagentOutput(final SubagentOutputMode mode) {
         childFeedback.flushAll();
+        inlineTools.drain(call -> true);
         subagentOutput = Objects.requireNonNull(mode, "mode");
     }
 
@@ -69,6 +81,21 @@ public class RunShellFrontend implements ShellFrontend {
                 Level.INFO,
                 subagentPrefix(block.event()) + block.label() + block.kind() + ":\n" + block.text(),
                 block.at());
+    }
+
+    private void renderInlineTool(final InlineSubagentTools.Block block) {
+        ensureStderrNewline();
+        final var message = "[" + block.name() + "] " + block.text();
+        if (block.displayOnly()) {
+            // Execution-time file content and private diagnostics must not enter JUL handlers.
+            stderr.stream().println(message);
+        } else {
+            log(block.warning() ? Level.WARNING : Level.INFO, message);
+        }
+    }
+
+    private List<String> renderInlineDiff(final List<String> lines, final String language) {
+        return CliDiffRenderer.render(lines, language, DiffViewMode.SIMPLE, 120, false, plainDiff);
     }
 
     private volatile BiFunction<AgentEvent, Long, String> eventFeedbackLabel;
@@ -105,13 +132,13 @@ public class RunShellFrontend implements ShellFrontend {
     }
 
     @Override
-    public void status(final String message) {
+    public synchronized void status(final String message) {
         ensureStderrNewline();
         LOGGER.info(message);
     }
 
     @Override
-    public void notice(final AgentEvent.Notice.Level level, final String message) {
+    public synchronized void notice(final AgentEvent.Notice.Level level, final String message) {
         ensureStderrNewline();
         log(
                 switch (level) {
@@ -128,7 +155,7 @@ public class RunShellFrontend implements ShellFrontend {
     }
 
     @Override
-    public void error(final String message) {
+    public synchronized void error(final String message) {
         ensureStderrNewline();
         LOGGER.severe(message);
     }
@@ -146,6 +173,7 @@ public class RunShellFrontend implements ShellFrontend {
     @Override
     public synchronized Consumer<AgentEvent> bindSession(final String sessionId) {
         childFeedback.flushAll();
+        inlineTools.drain(call -> true);
         subagentLifecycle.reset();
         final var generation = subagentLifecycle.generation();
         return event -> {
@@ -161,6 +189,7 @@ public class RunShellFrontend implements ShellFrontend {
     @Override
     public synchronized void disposeSession(final String sessionId) {
         childFeedback.flushSession(sessionId);
+        inlineTools.drain(call -> sessionId.equals(call.session()));
         subagentLifecycle.disposeSession(sessionId);
     }
 
@@ -169,7 +198,11 @@ public class RunShellFrontend implements ShellFrontend {
         if (!subagentLifecycle.accept(event)) {
             return;
         }
-        if (subagentOutput == SubagentOutputMode.GROUPED && childFeedback.accept(event, showThinking)) {
+        final var inline = subagentOutput == SubagentOutputMode.INLINE;
+        if (subagentOutput != SubagentOutputMode.SEPARATE && childFeedback.accept(event, showThinking, inline)) {
+            return;
+        }
+        if (inline && inlineTools.accept(event, showToolOutput, presenter, diffRedactor, this::renderInlineDiff)) {
             return;
         }
         final var prefix = subagentPrefix(event);
@@ -184,7 +217,7 @@ public class RunShellFrontend implements ShellFrontend {
                                     ? ""
                                     : ": " + ConversationTranscript.firstLine(changed.summary())),
                     changed.occurredAt());
-        } else if (event instanceof AgentEvent.SubagentCompleted completed && eventFeedbackLabel != null) {
+        } else if (event instanceof AgentEvent.SubagentCompleted completed && (inline || eventFeedbackLabel != null)) {
             ensureStderrNewline();
             log(
                     completed.success() || completed.cancelled() ? Level.INFO : Level.WARNING,
@@ -324,6 +357,7 @@ public class RunShellFrontend implements ShellFrontend {
     @Override
     public synchronized void endTurn() {
         childFeedback.flushAvailable();
+        inlineTools.flushAvailable();
         if (showToolOutput.shown()) {
             for (final var call : toolCalls.active()) {
                 final var rest = call.flush();

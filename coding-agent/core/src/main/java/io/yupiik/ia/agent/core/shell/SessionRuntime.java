@@ -177,6 +177,18 @@ public final class SessionRuntime {
         return workdir;
     }
 
+    /** Redacts display-only file content before it crosses the terminal boundary. */
+    public String redactForDisplay(final String text, final String sessionId) {
+        if (secretRedactor == null || text == null) {
+            return text;
+        }
+        try {
+            return secretRedactor.redact(text, sessionId);
+        } catch (final RuntimeException unavailable) {
+            return "(redacted content unavailable)";
+        }
+    }
+
     /** Session setup instructions and extra context roots; does not widen this runtime's permission ceiling. */
     public void configureSessionContext(final List<Path> directories, final SessionMetadata.Instructions instructions) {
         if (systemPromptBuilder == null) {

@@ -203,7 +203,12 @@ When a model reference was requested, `/subagents` shows the resolved model in l
 
 == Watching concurrent sub-agents
 
-The web and TUI frontends show a rolling activity panel containing only active children.
+To review a child's work alongside the main agent's replies, use `/subagent-output inline` in the web UI or TUI.
+This replaces the rolling panel with named transcript blocks, so you can read tool output and review patches in diff mode without opening each child's detail view.
+Concurrent agents update their own blocks rather than appending fragments to each other's messages.
+Use `/subagent-output rolling` to return to the compact view.
+
+By default, the web and TUI frontends show a rolling activity panel containing only active children.
 Each window shows up to four lines of recent activity in chronological order: assistant messages and compact tool calls, including the command for `bash`.
 Successful tool output stays in the detail view; failed tools add a short error excerpt within the same four-line budget.
 The reasoning visibility setting also applies to these previews.
@@ -238,8 +243,9 @@ Use `/subagent-output separate` to hide the rolling panel for the current sessio
 These session controls do not change the stored transcript, sub-agent execution or completion delivery.
 
 CLI and `run` never use rolling/redrawn terminal regions.
-They have independent command-specific `--subagent-output=separate|grouped` options instead of using the global visible-window count.
+They have independent command-specific `--subagent-output=separate|grouped|inline` options instead of using the global visible-window count.
 `separate` keeps the existing output behavior; `grouped` emits attributed child feedback blocks without interleaving child token fragments.
+Use `--subagent-output=inline` to include named tool output and diffs as well as child feedback.
 In `run`, child diagnostics stay on stderr and stdout remains the raw product output.
 The `/subagent-output` slash command is available only in the web and TUI frontends.
 

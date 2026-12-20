@@ -18,6 +18,7 @@ package io.yupiik.ia.agent.core.wiring;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.framework.build.api.scanning.Bean;
+import io.yupiik.fusion.httpclient.core.DelegatingHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.httpclient.core.listener.RequestListener;
@@ -26,6 +27,7 @@ import io.yupiik.fusion.httpclient.core.listener.impl.SetUserAgent;
 import io.yupiik.fusion.httpclient.core.request.UnlockedHttpRequest;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.HttpClientCertificateConfiguration;
+import io.yupiik.ia.agent.core.configuration.HttpClientConfiguration;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
 import io.yupiik.ia.agent.core.llm.UnixProviderHttpClient;
 import io.yupiik.ia.agent.core.mcp.SessionMcpHttpClient;
@@ -42,26 +44,37 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManager;
@@ -142,6 +155,254 @@ public class HttpClientProducer {
         } catch (final RuntimeException | Error e) {
             base.close(); // A failed provider/configuration wrapper must not orphan its transport.
             throw e;
+        }
+    }
+
+    /** A direct HTTPS transport factory. Only the shared client is owned by this factory. */
+    public static final class RestrictedHttps implements AutoCloseable {
+        private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(10);
+        private final SSLContext tls;
+        private final String trustId;
+        private final boolean debug;
+        private final Duration sharedConnectTimeout;
+        private final ReentrantLock lock = new ReentrantLock();
+        private HttpClient shared;
+        private boolean closed;
+
+        public RestrictedHttps(final HttpClientConfiguration config) {
+            this(config, DEFAULT_CONNECT_TIMEOUT);
+        }
+
+        /** Sets the shared client's connection timeout; isolated clients use their own timeout. */
+        public RestrictedHttps(final HttpClientConfiguration config, final Duration sharedConnectTimeout) {
+            this(configuredTrust(config), config != null && config.debug(), sharedConnectTimeout);
+        }
+
+        private RestrictedHttps(final Trust trust, final boolean debug, final Duration sharedConnectTimeout) {
+            this.debug = debug;
+            this.sharedConnectTimeout = Objects.requireNonNull(sharedConnectTimeout, "sharedConnectTimeout");
+            if (sharedConnectTimeout.isZero() || sharedConnectTimeout.isNegative()) {
+                throw new IllegalArgumentException("Shared HTTPS connection timeout must be positive");
+            }
+            try {
+                tls = SSLContext.getInstance("TLS");
+                tls.init(
+                        new KeyManager[0], trust.manager() == null ? null : new TrustManager[] {trust.manager()}, null);
+                trustId = trust.id();
+            } catch (final GeneralSecurityException e) {
+                throw new IllegalStateException("Cannot initialize restricted HTTPS trust", e);
+            }
+        }
+
+        /**
+         * For existing trusted X.509 managers whose accepted issuers describe their trust anchors
+         * and which honor JSSE HTTPS endpoint identification. Null uses JVM trust.
+         */
+        public static RestrictedHttps forTrustManagers(final TrustManager[] managers) {
+            final var trust = managers == null
+                    ? new Trust(null, TrustMode.JVM)
+                    : new Trust(x509Manager(managers), TrustMode.MANAGERS);
+            return new RestrictedHttps(trust, false, DEFAULT_CONNECT_TIMEOUT);
+        }
+
+        /** An empty ID for JVM defaults; otherwise a fingerprint of the trust mode and anchors. */
+        public String trustId() {
+            return trustId;
+        }
+
+        public HttpClient shared() {
+            lock.lock();
+            try {
+                checkOpen();
+                if (shared == null) {
+                    shared = new RestrictedClient(builder(sharedConnectTimeout).build(), debug);
+                }
+                return shared;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** Creates a caller-owned HTTP/1.1 client with an independent connection pool and lifecycle. */
+        public HttpClient isolated(final Duration timeout) {
+            lock.lock();
+            try {
+                checkOpen();
+                return new RestrictedClient(
+                        builder(timeout).version(HttpClient.Version.HTTP_1_1).build(), debug);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private HttpClient.Builder builder(final Duration timeout) {
+            final var parameters = new SSLParameters();
+            parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            return HttpClient.newBuilder()
+                    .sslContext(tls)
+                    .sslParameters(parameters)
+                    .proxy(HttpClient.Builder.NO_PROXY)
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .connectTimeout(timeout);
+        }
+
+        private void checkOpen() {
+            if (closed) {
+                throw new IllegalStateException("Restricted HTTPS transport is closed");
+            }
+        }
+
+        @Override
+        public void close() {
+            final HttpClient owned;
+            lock.lock();
+            try {
+                closed = true;
+                owned = shared;
+                shared = null;
+            } finally {
+                lock.unlock();
+            }
+            if (owned != null) {
+                owned.close();
+            }
+        }
+
+        private static Trust configuredTrust(final HttpClientConfiguration config) {
+            final var certificates = config == null ? null : config.certificates();
+            if (certificates == null || (certificates.importGlobalCertificate() && !hasCertificates(certificates))) {
+                return new Trust(null, TrustMode.JVM);
+            }
+            try {
+                final var managers = certificateTrustManagers(certificateKeyStore(certificates, true));
+                return new Trust(
+                        x509Manager(managers),
+                        certificates.importGlobalCertificate() ? TrustMode.GLOBAL_AND_CUSTOM : TrustMode.CUSTOM_ONLY);
+            } catch (final GeneralSecurityException e) {
+                throw new IllegalStateException("Cannot initialize restricted HTTPS trust", e);
+            }
+        }
+
+        private static X509TrustManager x509Manager(final TrustManager[] managers) {
+            return Arrays.stream(managers)
+                    .filter(X509TrustManager.class::isInstance)
+                    .map(X509TrustManager.class::cast)
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("An X.509 trust manager is required"));
+        }
+
+        private enum TrustMode {
+            JVM,
+            CUSTOM_ONLY,
+            GLOBAL_AND_CUSTOM,
+            MANAGERS
+        }
+
+        private record Trust(X509TrustManager manager, TrustMode mode) {
+            private String id() throws GeneralSecurityException {
+                if (manager == null) {
+                    return "";
+                }
+                final var sha256 = MessageDigest.getInstance("SHA-256");
+                final var hex = HexFormat.of();
+                final var anchors = new TreeSet<String>();
+                for (final var certificate : manager.getAcceptedIssuers()) {
+                    anchors.add(hex.formatHex(sha256.digest(certificate.getEncoded())));
+                }
+                sha256.update(mode.name().getBytes(StandardCharsets.US_ASCII));
+                sha256.update((byte) 0);
+                anchors.forEach(anchor -> sha256.update(hex.parseHex(anchor)));
+                return hex.formatHex(sha256.digest());
+            }
+        }
+
+        private static final class RestrictedClient extends DelegatingHttpClient {
+            private static final Logger HTTP_LOGGER = Logger.getLogger("yca.http");
+            private final boolean debug;
+
+            private RestrictedClient(final HttpClient delegate, final boolean debug) {
+                super(delegate);
+                this.debug = debug;
+            }
+
+            @Override
+            public <T> HttpResponse<T> send(final HttpRequest request, final HttpResponse.BodyHandler<T> handler)
+                    throws IOException, InterruptedException {
+                requireHttps(request);
+                final HttpResponse<T> response;
+                try {
+                    response = delegate.send(request, handler);
+                } catch (final IOException | InterruptedException | RuntimeException e) {
+                    log(null);
+                    throw e;
+                }
+                log(response);
+                return response;
+            }
+
+            @Override
+            public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                    final HttpRequest request, final HttpResponse.BodyHandler<T> handler) {
+                return sendAsync(request, handler, null);
+            }
+
+            @Override
+            public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                    final HttpRequest request,
+                    final HttpResponse.BodyHandler<T> handler,
+                    final HttpResponse.PushPromiseHandler<T> pushHandler) {
+                requireHttps(request);
+                final var future = delegate.sendAsync(request, handler, pushHandler);
+                if (debug) {
+                    future.whenComplete((response, error) -> log(response));
+                }
+                // Return the JDK future so cancellation still reaches the exchange.
+                return future;
+            }
+
+            private static void requireHttps(final HttpRequest request) {
+                if (!"https".equalsIgnoreCase(request.uri().getScheme())) {
+                    throw new IllegalArgumentException("Restricted transport requires HTTPS");
+                }
+            }
+
+            private void log(final HttpResponse<?> response) {
+                if (debug) {
+                    HTTP_LOGGER.info(() -> response == null
+                            ? "Restricted HTTPS exchange failed"
+                            : "Restricted HTTPS status " + response.statusCode());
+                }
+            }
+
+            @Override
+            public WebSocket.Builder newWebSocketBuilder() {
+                throw new UnsupportedOperationException("Restricted transport does not support WebSockets");
+            }
+
+            @Override
+            public void shutdown() {
+                delegate.shutdown();
+            }
+
+            @Override
+            public void shutdownNow() {
+                delegate.shutdownNow();
+            }
+
+            @Override
+            public boolean awaitTermination(final Duration timeout) throws InterruptedException {
+                return delegate.awaitTermination(timeout);
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return delegate.isTerminated();
+            }
+
+            @Override
+            public void close() {
+                delegate.close();
+            }
         }
     }
 
@@ -354,22 +615,31 @@ public class HttpClientProducer {
     /** Builds an SSL context trusting the JVM global trust store (optional) plus the configured PEMs. */
     private static SSLContext certificateSslContext(final HttpClientCertificateConfiguration certificates) {
         try {
-            final var tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            tmf.init(certificateKeyStore(certificates));
             final var ctx = SSLContext.getInstance("TLS");
-            ctx.init(null, tmf.getTrustManagers(), new SecureRandom());
+            ctx.init(null, certificateTrustManagers(certificateKeyStore(certificates)), new SecureRandom());
             return ctx;
         } catch (final Exception e) {
             throw new IllegalStateException("Cannot build custom-certificates SSL context", e);
         }
     }
 
+    private static TrustManager[] certificateTrustManagers(final KeyStore keyStore) throws GeneralSecurityException {
+        final var tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(keyStore);
+        return tmf.getTrustManagers();
+    }
+
     private static KeyStore certificateKeyStore(final HttpClientCertificateConfiguration certificates) {
+        return certificateKeyStore(certificates, false);
+    }
+
+    private static KeyStore certificateKeyStore(
+            final HttpClientCertificateConfiguration certificates, final boolean strict) {
         try {
             final var keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
             keyStore.load(null, null);
             if (certificates.importGlobalCertificate()) {
-                importGlobalTrustStore(keyStore);
+                importGlobalTrustStore(keyStore, strict);
             }
             final var factory = CertificateFactory.getInstance("X.509");
             final var custom = certificates.custom();
@@ -377,10 +647,21 @@ public class HttpClientProducer {
                 for (int i = 0; i < custom.size(); i++) {
                     final var pem = custom.get(i).pem();
                     if (pem == null || pem.isBlank()) {
+                        if (strict) {
+                            throw new IllegalArgumentException("Empty PEM certificate");
+                        }
                         continue;
                     }
-                    final var certificate = (X509Certificate) factory.generateCertificate(
-                            new ByteArrayInputStream(Base64.getMimeDecoder().decode(pemBody(pem))));
+                    final var body = pemBody(pem);
+                    final var bytes = strict
+                            ? Base64.getDecoder()
+                                    .decode(PEM_WHITESPACE.matcher(body).replaceAll(""))
+                            : Base64.getMimeDecoder().decode(body);
+                    final var input = new ByteArrayInputStream(bytes);
+                    final var certificate = (X509Certificate) factory.generateCertificate(input);
+                    if (strict && input.available() != 0) {
+                        throw new IllegalArgumentException("Unexpected data after PEM certificate");
+                    }
                     keyStore.setCertificateEntry("custom-" + i, certificate);
                 }
             }
@@ -393,10 +674,9 @@ public class HttpClientProducer {
     /**
      * Seeds {@code keyStore} with the JVM global trust store: {@code javax.net.ssl.trustStore}
      * when set and loadable, else the JDK cacerts (falling back from the default password to
-     * an empty one). Failures to load the global store are ignored (the agent keeps working
-     * with the custom certificates only).
+     * an empty one). In non-strict mode failures to load the global store are ignored.
      */
-    private static void importGlobalTrustStore(final KeyStore keyStore) {
+    private static void importGlobalTrustStore(final KeyStore keyStore, final boolean strict) throws Exception {
         try {
             final var props = System.getProperties();
             final var configured = props.getProperty("javax.net.ssl.trustStore");
@@ -404,6 +684,9 @@ public class HttpClientProducer {
                     ? Path.of(System.getProperty("java.home"), "lib", "security", "cacerts")
                     : Path.of(configured);
             if (!Files.isReadable(path)) {
+                if (strict) {
+                    throw new IOException("Cannot read the JVM global trust store");
+                }
                 return;
             }
             final var type = props.getProperty("javax.net.ssl.trustStoreType", KeyStore.getDefaultType());
@@ -426,6 +709,9 @@ public class HttpClientProducer {
                 }
             }
         } catch (final Exception e) {
+            if (strict) {
+                throw e;
+            }
             LOGGER.warning("Cannot import the JVM global trust store: " + e.getMessage());
         }
     }
@@ -433,19 +719,19 @@ public class HttpClientProducer {
     private static String pemBody(final String pem) {
         final var matcher = PEM_BEGIN.matcher(pem);
         if (!matcher.find()) {
-            throw new IllegalArgumentException(
-                    "No PEM certificate marker (-----BEGIN CERTIFICATE-----) found in: " + pem);
+            throw new IllegalArgumentException("Missing PEM begin certificate marker");
         }
         final var end = matcher.end();
         final var closing = pem.indexOf("-----END CERTIFICATE-----", end);
         if (closing < 0) {
-            throw new IllegalArgumentException("Missing PEM end marker (-----END CERTIFICATE-----) in: " + pem);
+            throw new IllegalArgumentException("Missing PEM end certificate marker");
         }
         return pem.substring(end, closing);
     }
 
     private static final Logger LOGGER = Logger.getLogger(HttpClientProducer.class.getName());
     private static final Pattern PEM_BEGIN = Pattern.compile("-----BEGIN CERTIFICATE-----\\s*", Pattern.DOTALL);
+    private static final Pattern PEM_WHITESPACE = Pattern.compile("\\s+");
 
     private static SSLContext trustAllSslContext() {
         final var tm = new X509TrustManager() {

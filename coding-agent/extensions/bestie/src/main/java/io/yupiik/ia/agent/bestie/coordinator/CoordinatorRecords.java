@@ -61,11 +61,9 @@ public final class CoordinatorRecords {
     }
 
     Publication readForPublish() {
-        final var view = journal.readView(Set.of("run-retention", "run-content"), Set.of("coordinator"));
-        final var snapshot = view.snapshot();
-        final var blobs = new HashMap<String, byte[]>();
-        view.content().forEach((entry, bytes) -> blobs.put(entry.digests().getFirst(), bytes));
-        return prepare(snapshot, blobs::get);
+        // Only the committed envelope can select disposable run content. Historical checkpoints
+        // and orphan PUTs remain visible to retention and explicit integrity verification.
+        return journal.readSelected(Set.of("run-retention", "run-content", "coordinator"), this::prepare);
     }
 
     /** Decode coordinator state from the caller's single coherent journal observation. */
@@ -218,12 +216,18 @@ public final class CoordinatorRecords {
         if (prior != null) {
             requireVersion(prior);
         }
-        publish(snapshot, prior, retention(snapshot), privacy(snapshot), next);
+        publish(snapshot, prior, retention(snapshot), privacy(snapshot), Map.of(), next);
     }
 
     /** Reuse one validated update read; journal commits still recover and compare revisions under the writer lock. */
     void publish(final Publication observed, final Commit next) {
-        publish(observed.snapshot(), observed.prior(), observed.retention(), observed.privacy(), next);
+        publish(
+                observed.snapshot(),
+                observed.prior(),
+                observed.retention(),
+                observed.privacy(),
+                observed.loaded().state().runs(),
+                next);
     }
 
     private void publish(
@@ -231,6 +235,7 @@ public final class CoordinatorRecords {
             final SeparatedCommit prior,
             final Map<String, ContentRetention> retention,
             final Set<String> privacy,
+            final Map<String, Run> validated,
             final Commit next) {
         // Earlier envelopes still embedded worker-authored reason/qualification text.
         // Rewriting them does not qualify their historical blobs for physical deletion.
@@ -243,6 +248,16 @@ public final class CoordinatorRecords {
                 .forEach(isolatedRuns::add);
         final var runs = new HashMap<String, Run>();
         final var contents = new HashMap<String, String>();
+        record Reference(String id, String digest) {}
+        final var known = new HashSet<Reference>();
+        for (final var entry : snapshot.entries()) {
+            if (entry.operation() == BestieJournal.Operation.PUT && entry.kind().equals("run-content")) {
+                final var digest = entry.digests().getFirst();
+                if (!snapshot.exclusions().contains(digest)) {
+                    known.add(new Reference(entry.entityId(), digest));
+                }
+            }
+        }
         long revision = snapshot.revision();
         for (final var run : next.runs().values()) {
             if (privacy.contains(run.id())) {
@@ -258,6 +273,13 @@ public final class CoordinatorRecords {
             runs.put(run.id(), withoutContent(run));
             if (run.outcome() == null && run.checkpoints().isEmpty()) {
                 continue;
+            }
+            if (prior != null && Integer.valueOf(2).equals(prior.contentVersion()) && run == validated.get(run.id())) {
+                final var previous = prior.contents().get(run.id());
+                if (previous != null && known.contains(new Reference(run.id(), previous))) {
+                    contents.put(run.id(), previous);
+                    continue;
+                }
             }
             final var outcome = run.outcome();
             final var text = outcome == null
@@ -279,13 +301,7 @@ public final class CoordinatorRecords {
             } catch (final NoSuchAlgorithmException impossible) {
                 throw new IllegalStateException(impossible);
             }
-            final var known = snapshot.entries().stream()
-                    .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
-                            && entry.kind().equals("run-content")
-                            && entry.entityId().equals(run.id())
-                            && entry.digests().getFirst().equals(digest)
-                            && !snapshot.exclusions().contains(digest));
-            if (!known) {
+            if (!known.contains(new Reference(run.id(), digest))) {
                 revision = journal.commit(UUID.randomUUID().toString(), revision, "run-content", run.id(), bytes)
                         .sequence();
             }

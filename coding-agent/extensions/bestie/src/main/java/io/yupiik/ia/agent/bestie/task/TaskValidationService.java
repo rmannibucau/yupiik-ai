@@ -75,6 +75,7 @@ public class TaskValidationService {
         validateLimits(task.limits());
         validateContinuation(task.continuation(), task.limits());
         require(!Boolean.TRUE.equals(task.independentRuns()) || task.permitsIndependentRuns(), "independentRuns");
+        require(task.recovery().onUnconfirmedEffects() != null, "recovery.onUnconfirmedEffects");
         if (task.reports() != null) {
             require(
                     !Boolean.TRUE.equals(task.reports().required())

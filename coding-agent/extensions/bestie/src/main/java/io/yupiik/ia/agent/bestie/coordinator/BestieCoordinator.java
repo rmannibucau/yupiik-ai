@@ -55,6 +55,7 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -185,7 +186,13 @@ public final class BestieCoordinator implements AutoCloseable {
         this.journal = Objects.requireNonNull(journal);
         this.emitter = Objects.requireNonNull(emitter);
         this.serviceGate = new ServiceAdmissionGate(workers.home(), journal, mapper);
-        this.managedHttps = new ManagedHttpsPolicy(serviceGate.home());
+        this.managedHttps = customTools == null
+                ? new ManagedHttpsPolicy(serviceGate.home())
+                : new ManagedHttpsPolicy(
+                        serviceGate.home(),
+                        customTools.restrictedHttps(),
+                        customTools.httpsLimits(),
+                        customTools::checkHttpsConfiguration);
         this.httpsEvidence = new ManagedHttpsEvidence(journal);
         this.mapper = Objects.requireNonNull(mapper);
         this.records = new CoordinatorRecords(journal, mapper);
@@ -444,7 +451,7 @@ public final class BestieCoordinator implements AutoCloseable {
                         || (git != null && !git.attemptResourcesDrained(run))) {
                     blockers.add("resources-not-drained");
                 }
-                if (!customEffectsResolved(run) || (git != null && !git.attemptEffectsResolved(run))) {
+                if (!customInvocationsAbandonable(run) || (git != null && !git.attemptEffectsResolved(run))) {
                     blockers.add("mediated-effects-unsettled");
                 }
             }
@@ -867,10 +874,8 @@ public final class BestieCoordinator implements AutoCloseable {
             return;
         }
         final var state = load().state();
-        // Uncertain attempts count against capacity too: no competing local semaphore clears debt.
-        final var occupied = state.runs().values().stream()
-                .filter(value -> value.status().active() || value.status() == RunStatus.RECONCILIATION_REQUIRED)
-                .count();
+        final var occupied =
+                state.runs().values().stream().filter(this::occupiesWorkerSlot).count();
         if (occupied >= maxWorkers || conflict(state, run)) {
             return;
         }
@@ -962,26 +967,7 @@ public final class BestieCoordinator implements AutoCloseable {
             // A late receipt only reduces an attempt-owned existing reservation. It cannot renew
             // a lease, reopen admissions, change run state or grant work after revocation.
             if (request.operation() == WorkerProtocol.Operation.SETTLE) {
-                require(
-                        run.pid() > 0
-                                && run.pid() == request.pid()
-                                && Objects.equals(run.processStart(), request.processStart()),
-                        "revoked",
-                        "Registered worker process changed");
-                require(
-                        request.completion() == null && request.report() == null && request.custom() == null,
-                        "invalid-definition",
-                        "Receipt payload");
-                observeBudget(
-                        run.id(),
-                        () -> ledger.settleRequest(
-                                hash("dispatch|" + run.attempt() + "|" + bounded(request.requestId())),
-                                run.id(),
-                                hash("reservation|" + run.attempt() + "|" + bounded(request.operationId())),
-                                request.inputTokens(),
-                                request.outputTokens()));
-                return new WorkerProtocol.Reply(
-                        1, true, "settled", load().revision(), null, null, Map.of(), null, null);
+                return settleRequest(run, request);
             }
             serviceGate.requireOpen();
             require(
@@ -1007,127 +993,164 @@ public final class BestieCoordinator implements AutoCloseable {
                         "revoked",
                         "Registered worker process changed");
             }
-            if (request.operation() == WorkerProtocol.Operation.CUSTOM_INVOKE
-                    || request.operation() == WorkerProtocol.Operation.CUSTOM_POLL) {
-                return invokeCustom(run, request);
-            }
-            if (request.operation() == WorkerProtocol.Operation.MANAGED_HTTPS_INVOKE
-                    || request.operation() == WorkerProtocol.Operation.MANAGED_HTTPS_POLL) {
-                return invokeHttps(run, request);
-            }
-            require(request.custom() == null, "invalid-definition", "Unexpected custom payload");
-            if (request.operation() == WorkerReportProtocol.OPERATION) {
-                return submitReport(run, request);
-            }
-            require(request.report() == null, "invalid-definition", "Report payload requires report submission");
-            if (request.operation() == WorkerProtocol.Operation.GIT_OPEN
-                    || request.operation() == WorkerProtocol.Operation.GIT_CLOSE) {
-                require(
-                        git != null
-                                && request.completion() == null
-                                && request.inputTokens() == 0
-                                && request.outputTokens() == 0
-                                && request.operationId() != null,
-                        "invalid-definition",
-                        "Invalid private Git session exchange");
-                if (request.operation() == WorkerProtocol.Operation.GIT_CLOSE) {
-                    git.closeInvocation(run, request.operationId());
-                    return reply(true, "git-closed", run, false);
-                }
-                require(registrations.containsKey(run.attempt()), "revoked", "Registration required");
-                final var handoff = git.open(run, request.operationId(), () -> checkGitAuthority(run));
-                return new WorkerProtocol.Reply(
-                        1, true, "git-opened", load().revision(), run.leaseUntil(), null, Map.of(), null, handoff);
-            }
-            final var operationKey = hash("dispatch|" + run.attempt() + "|" + bounded(request.requestId()));
-            switch (request.operation()) {
-                case REGISTER, HEARTBEAT -> {}
-                case REQUEST ->
-                    observeDenial(
-                            run,
-                            operationKey,
-                            () -> observeBudget(
-                                    run.id(),
-                                    () -> ledger.reserveRequest(
-                                            operationKey,
-                                            run.id(),
-                                            hash("reservation|" + run.attempt() + "|" + bounded(request.operationId())),
-                                            request.inputTokens(),
-                                            request.outputTokens())));
-                case TOOL -> {
-                    observeDenial(run, operationKey, () -> ledger.reserveToolCall(operationKey, run.id()));
-                    if (request.operationId() != null) {
-                        customReservations.put(run.attempt(), request.operationId());
-                    }
-                }
-                case COMPLETE -> {
-                    closeGit(run.attempt());
-                    closeReports(run.attempt());
-                    acceptCompletion(run, sanitizer.sanitize(request.completion()));
-                    return reply(true, "closing", run, false);
-                }
-                default -> throw failure("unsupported-capability", "Unsupported dispatch boundary");
-            }
-            final var permitted = new Run(
-                    run.id(),
-                    run.spec(),
-                    run.source(),
-                    run.intent(),
-                    RunStatus.RUNNING,
-                    run.generation(),
-                    run.invocation(),
-                    true,
-                    false,
-                    run.attempt(),
-                    run.boot(),
-                    registered ? request.pid() : run.pid(),
-                    registered ? request.processStart() : run.processStart(),
-                    clock.instant().plusMillis(control.leaseMillis()).toString(),
-                    run.invocationDeadline(),
-                    null,
-                    run.outcome(),
-                    run.checkpoints(),
-                    null);
-            change(run, permitted); // Permission/reservation is durable BEFORE the reply.
-            if (registered) {
-                registrations.put(run.attempt(), request);
-            }
-            if (registered || request.operation() == WorkerProtocol.Operation.HEARTBEAT) {
-                final var receivedAt = clock.instant();
-                BestieEvents.workerOwner(emitter, mapper, permitted, receivedAt, receivedAt);
-            }
-            return reply(true, "permitted", permitted, registered);
+            return dispatchAuthorized(run, request, registered);
         } catch (final RuntimeException denied) {
-            if (request.operation() == WorkerReportProtocol.OPERATION) {
-                logReportFailure(
-                        request.runId(), request.generation(), code(denied), ReportRevocation.reasonOf(denied));
-            }
-            closeGit(request.attempt());
-            closeReports(request.attempt());
-            if (request.operation() == WorkerProtocol.Operation.COMPLETE) {
-                final var current = required(load().state(), request.runId());
-                if (current.status() == RunStatus.RUNNING && Objects.equals(current.attempt(), request.attempt())) {
-                    change(
-                            current,
-                            transition(
-                                    current,
-                                    RunStatus.RECONCILIATION_REQUIRED,
-                                    true,
-                                    current.cancelRequested(),
-                                    null,
-                                    !customEffectsResolved(current)
-                                                    || (request.completion() != null
-                                                            && !request.completion()
-                                                                    .effectsResolved())
-                                            ? "effects-unconfirmed"
-                                            : "invalid-completion"));
-                }
-            }
-            return new WorkerProtocol.Reply(
-                    1, false, code(denied), load().revision(), null, null, Map.of(), null, null);
+            return denyDispatch(request, denied);
         } finally {
             lock.unlock();
         }
+    }
+
+    private WorkerProtocol.Reply settleRequest(final Run run, final WorkerProtocol.Request request) {
+        require(
+                run.pid() > 0
+                        && run.pid() == request.pid()
+                        && Objects.equals(run.processStart(), request.processStart()),
+                "revoked",
+                "Registered worker process changed");
+        require(
+                request.completion() == null && request.report() == null && request.custom() == null,
+                "invalid-definition",
+                "Receipt payload");
+        observeBudget(
+                run.id(),
+                () -> ledger.settleRequest(
+                        hash("dispatch|" + run.attempt() + "|" + bounded(request.requestId())),
+                        run.id(),
+                        hash("reservation|" + run.attempt() + "|" + bounded(request.operationId())),
+                        request.inputTokens(),
+                        request.outputTokens()));
+        return new WorkerProtocol.Reply(1, true, "settled", load().revision(), null, null, Map.of(), null, null);
+    }
+
+    private WorkerProtocol.Reply dispatchAuthorized(
+            final Run run, final WorkerProtocol.Request request, final boolean registered) {
+        if (request.operation() == WorkerProtocol.Operation.CUSTOM_INVOKE
+                || request.operation() == WorkerProtocol.Operation.CUSTOM_POLL) {
+            return invokeCustom(run, request);
+        }
+        if (request.operation() == WorkerProtocol.Operation.MANAGED_HTTPS_INVOKE
+                || request.operation() == WorkerProtocol.Operation.MANAGED_HTTPS_POLL) {
+            return invokeHttps(run, request);
+        }
+        require(request.custom() == null, "invalid-definition", "Unexpected custom payload");
+        if (request.operation() == WorkerReportProtocol.OPERATION) {
+            return submitReport(run, request);
+        }
+        require(request.report() == null, "invalid-definition", "Report payload requires report submission");
+        if (request.operation() == WorkerProtocol.Operation.GIT_OPEN
+                || request.operation() == WorkerProtocol.Operation.GIT_CLOSE) {
+            return exchangeGitSession(run, request);
+        }
+        final var operationKey = hash("dispatch|" + run.attempt() + "|" + bounded(request.requestId()));
+        switch (request.operation()) {
+            case REGISTER, HEARTBEAT -> {}
+            case REQUEST ->
+                observeDenial(
+                        run,
+                        operationKey,
+                        () -> observeBudget(
+                                run.id(),
+                                () -> ledger.reserveRequest(
+                                        operationKey,
+                                        run.id(),
+                                        hash("reservation|" + run.attempt() + "|" + bounded(request.operationId())),
+                                        request.inputTokens(),
+                                        request.outputTokens())));
+            case TOOL -> {
+                observeDenial(run, operationKey, () -> ledger.reserveToolCall(operationKey, run.id()));
+                if (request.operationId() != null) {
+                    customReservations.put(run.attempt(), request.operationId());
+                }
+            }
+            case COMPLETE -> {
+                closeGit(run.attempt());
+                closeReports(run.attempt());
+                acceptCompletion(run, sanitizer.sanitize(request.completion()));
+                return reply(true, "closing", run, false);
+            }
+            default -> throw failure("unsupported-capability", "Unsupported dispatch boundary");
+        }
+        return permitDispatch(run, request, registered);
+    }
+
+    private WorkerProtocol.Reply exchangeGitSession(final Run run, final WorkerProtocol.Request request) {
+        require(
+                git != null
+                        && request.completion() == null
+                        && request.inputTokens() == 0
+                        && request.outputTokens() == 0
+                        && request.operationId() != null,
+                "invalid-definition",
+                "Invalid private Git session exchange");
+        if (request.operation() == WorkerProtocol.Operation.GIT_CLOSE) {
+            git.closeInvocation(run, request.operationId());
+            return reply(true, "git-closed", run, false);
+        }
+        require(registrations.containsKey(run.attempt()), "revoked", "Registration required");
+        final var handoff = git.open(run, request.operationId(), () -> checkGitAuthority(run));
+        return new WorkerProtocol.Reply(
+                1, true, "git-opened", load().revision(), run.leaseUntil(), null, Map.of(), null, handoff);
+    }
+
+    private WorkerProtocol.Reply permitDispatch(
+            final Run run, final WorkerProtocol.Request request, final boolean registered) {
+        final var permitted = new Run(
+                run.id(),
+                run.spec(),
+                run.source(),
+                run.intent(),
+                RunStatus.RUNNING,
+                run.generation(),
+                run.invocation(),
+                true,
+                false,
+                run.attempt(),
+                run.boot(),
+                registered ? request.pid() : run.pid(),
+                registered ? request.processStart() : run.processStart(),
+                clock.instant().plusMillis(control.leaseMillis()).toString(),
+                run.invocationDeadline(),
+                null,
+                run.outcome(),
+                run.checkpoints(),
+                null);
+        change(run, permitted); // Permission/reservation is durable BEFORE the reply.
+        if (registered) {
+            registrations.put(run.attempt(), request);
+        }
+        if (registered || request.operation() == WorkerProtocol.Operation.HEARTBEAT) {
+            final var receivedAt = clock.instant();
+            BestieEvents.workerOwner(emitter, mapper, permitted, receivedAt, receivedAt);
+        }
+        return reply(true, "permitted", permitted, registered);
+    }
+
+    private WorkerProtocol.Reply denyDispatch(final WorkerProtocol.Request request, final RuntimeException denied) {
+        if (request.operation() == WorkerReportProtocol.OPERATION) {
+            logReportFailure(request.runId(), request.generation(), code(denied), ReportRevocation.reasonOf(denied));
+        }
+        closeGit(request.attempt());
+        closeReports(request.attempt());
+        if (request.operation() == WorkerProtocol.Operation.COMPLETE) {
+            final var current = required(load().state(), request.runId());
+            if (current.status() == RunStatus.RUNNING && Objects.equals(current.attempt(), request.attempt())) {
+                change(
+                        current,
+                        transition(
+                                current,
+                                RunStatus.RECONCILIATION_REQUIRED,
+                                true,
+                                current.cancelRequested(),
+                                null,
+                                !customEffectsResolved(current)
+                                                || (request.completion() != null
+                                                        && !request.completion().effectsResolved())
+                                        ? "effects-unconfirmed"
+                                        : "invalid-completion"));
+            }
+        }
+        return new WorkerProtocol.Reply(1, false, code(denied), load().revision(), null, null, Map.of(), null, null);
     }
 
     private WorkerProtocol.Reply invokeHttps(final Run run, final WorkerProtocol.Request request) {
@@ -1206,7 +1229,13 @@ public final class BestieCoordinator implements AutoCloseable {
                                 checkGitAuthority(run);
                                 final var current = managedHttps.requireCurrent(run.spec());
                                 return handle.dispatchFenced(
-                                                binding, current.owner(), parts[1], parts[2], httpsEvidence, release)
+                                                binding,
+                                                current.owner(),
+                                                parts[1],
+                                                parts[2],
+                                                httpsEvidence,
+                                                managedHttps::checkConfiguration,
+                                                release)
                                         .orElseThrow(() -> failure("revoked", "Managed HTTPS dispatch unavailable"));
                             } finally {
                                 release.run();
@@ -1285,8 +1314,18 @@ public final class BestieCoordinator implements AutoCloseable {
                         && result.output() != null
                         && invocation.id().equals(result.invocationId())) {
                     final var accepted = journal.snapshot();
+                    final var launchId = customReceiptId("custom-launch-intent", consumed);
+                    final var launch = accepted.entries().stream()
+                            .filter(entry -> launchId.equals(entry.transactionId()))
+                            .findFirst()
+                            .orElse(null);
+                    require(
+                            launch != null
+                                    && customLaunched(launch, accepted.exclusions(), pending.binding(), consumed),
+                            "reconciliation-required",
+                            "Custom launch intent unavailable");
                     journal.commit(
-                            hash("custom-effect-acceptance|" + consumed),
+                            customReceiptId("custom-effect-acceptance", consumed),
                             accepted.revision(),
                             "custom-effect-acceptance",
                             pending.binding(),
@@ -1308,9 +1347,13 @@ public final class BestieCoordinator implements AutoCloseable {
                     snapshot.revision(),
                     "custom-invocation",
                     binding,
-                    mapper.toBytes(customConsumedReceipt(binding, consumed)));
+                    mapper.toBytes(customConsumedReceipt(2, binding, consumed)));
             final var task = new FutureTask<>(() -> {
-                final var outcome = customTools.invoke(run.spec(), invocation, () -> checkGitAuthority(run));
+                final var outcome = customTools.invoke(
+                        run.spec(),
+                        invocation,
+                        () -> checkGitAuthority(run),
+                        () -> recordCustomLaunch(run, binding, consumed));
                 if (!outcome.success()) {
                     // Report once even if the worker never polls. The result code and exit status
                     // are controller-generated; do not log output, arguments or exception details.
@@ -1323,7 +1366,7 @@ public final class BestieCoordinator implements AutoCloseable {
                 return outcome;
             });
             // Only dispatch starts work. Polls observe this one task, never resubmit it.
-            // The executable and its authority polling hold neither coordinator lock nor home gate.
+            // Only the launch-intent callback needs the home gate; never hold it during execution.
             final var execution = Thread.ofVirtual().name("bestie-custom").unstarted(task);
             customInvocations.put(
                     run.attempt(),
@@ -1333,6 +1376,37 @@ public final class BestieCoordinator implements AutoCloseable {
         }
         return new WorkerProtocol.Reply(
                 1, true, "custom-result", load().revision(), run.leaseUntil(), null, Map.of(), null, null, result);
+    }
+
+    private void recordCustomLaunch(final Run run, final String binding, final String consumed) {
+        try (final var admission = serviceGate.exclusive()) {
+            verifyAdmission(admission);
+            final var snapshot = journal.snapshot();
+            checkGitAuthority(run);
+            require(!Thread.currentThread().isInterrupted(), "revoked", "Custom invocation cancelled");
+            final var id = customReceiptId("custom-launch-intent", consumed);
+            require(
+                    snapshot.entries().stream()
+                            .anyMatch(entry -> consumed.equals(entry.transactionId())
+                                    && customReceiptMatches(
+                                            entry,
+                                            snapshot.exclusions(),
+                                            "custom-invocation",
+                                            binding,
+                                            customConsumedReceipt(2, binding, consumed))),
+                    "revoked",
+                    "Custom consumption unavailable");
+            require(
+                    snapshot.entries().stream().noneMatch(entry -> id.equals(entry.transactionId())),
+                    "revoked",
+                    "Custom launch already recorded");
+            journal.commit(
+                    id,
+                    snapshot.revision(),
+                    "custom-launch-intent",
+                    binding,
+                    mapper.toBytes(customLaunchReceipt(binding, consumed)));
+        }
     }
 
     private String customEffectBinding(final Run run) {
@@ -1370,8 +1444,16 @@ public final class BestieCoordinator implements AutoCloseable {
             FutureTask<WorkerCustomToolProtocol.Result> task,
             Thread execution) {}
 
-    private Map<String, Object> customConsumedReceipt(final String binding, final String consumed) {
-        return Map.of("version", 1, "binding", binding, "invocation", consumed, "consumed", true);
+    private String customReceiptId(final String kind, final String consumed) {
+        return hash(kind + "|" + consumed);
+    }
+
+    private Map<String, Object> customConsumedReceipt(final int version, final String binding, final String consumed) {
+        return Map.of("version", version, "binding", binding, "invocation", consumed, "consumed", true);
+    }
+
+    private Map<String, Object> customLaunchReceipt(final String binding, final String consumed) {
+        return Map.of("version", 1, "binding", binding, "invocation", consumed, "launchIntent", true);
     }
 
     private Map<String, Object> customAcceptedReceipt(final String binding, final String consumed) {
@@ -1380,12 +1462,29 @@ public final class BestieCoordinator implements AutoCloseable {
 
     /** Re-derive every debt from immutable journal frames, never worker assertions or a latest result. */
     private boolean customEffectsResolved(final Run run) {
+        return customEffectsResolved(run, false);
+    }
+
+    /** Only for a drained failed attempt. Never use abandonment to accept a worker outcome or retry. */
+    private boolean customInvocationsAbandonable(final Run run) {
+        return customEffectsResolved(run, true);
+    }
+
+    private boolean customEffectsResolved(final Run run, final boolean allowAbandonment) {
         if (run.attempt() == null) {
             return true;
         }
         try {
             final var binding = customEffectBinding(run);
             final var snapshot = journal.snapshot();
+            final var receipts = new LinkedHashMap<String, BestieJournal.Entry>();
+            final var launches = new HashSet<String>();
+            for (final var entry : snapshot.entries()) {
+                receipts.put(entry.transactionId(), entry);
+                if ("custom-launch-intent".equals(entry.kind()) && binding.equals(entry.entityId())) {
+                    launches.add(entry.transactionId());
+                }
+            }
             for (final var consumed : snapshot.entries()) {
                 if (!"custom-invocation".equals(consumed.kind())) {
                     continue;
@@ -1401,34 +1500,72 @@ public final class BestieCoordinator implements AutoCloseable {
                 if (!binding.equals(consumed.entityId())) {
                     continue;
                 }
-                if (!customReceiptMatches(
+                final var invocation = consumed.transactionId();
+                final var tracked = customReceiptMatches(
                         consumed,
                         snapshot.exclusions(),
                         "custom-invocation",
                         binding,
-                        customConsumedReceipt(binding, consumed.transactionId()))) {
+                        customConsumedReceipt(2, binding, invocation));
+                if (!tracked
+                        && !customReceiptMatches(
+                                consumed,
+                                snapshot.exclusions(),
+                                "custom-invocation",
+                                binding,
+                                customConsumedReceipt(1, binding, invocation))) {
                     return false;
                 }
-                final var acceptanceId = hash("custom-effect-acceptance|" + consumed.transactionId());
-                final var acceptance = snapshot.entries().stream()
-                        .filter(entry -> acceptanceId.equals(entry.transactionId()))
-                        .findFirst()
-                        .orElse(null);
+                final var launchId = customReceiptId("custom-launch-intent", invocation);
+                final var launch = receipts.get(launchId);
+                final var acceptance = receipts.get(customReceiptId("custom-effect-acceptance", invocation));
+                if (tracked && launch == null && acceptance == null && allowAbandonment) {
+                    // Version 2 cannot dispatch without launch intent. Absence is not proof for v1.
+                    continue;
+                }
+                if (tracked) {
+                    if (launch == null
+                            || launch.sequence() <= consumed.sequence()
+                            || !customLaunched(launch, snapshot.exclusions(), binding, invocation)) {
+                        return false;
+                    }
+                    launches.remove(launchId);
+                    // Never apply today's defaults to an older run without a pinned recovery policy.
+                    final var policy = run.spec().task().recovery();
+                    if (allowAbandonment
+                            && acceptance == null
+                            && ((policy != null
+                                            && policy.onUnconfirmedEffects()
+                                                    == TaskDefinition.UnconfirmedEffects.ALLOW_NEXT_RUN)
+                                    || BestieCustomTools.pinnedHttpsRead(run.spec(), mapper))) {
+                        continue;
+                    }
+                }
                 if (acceptance == null
-                        || acceptance.sequence() <= consumed.sequence()
+                        || acceptance.sequence()
+                                <= (tracked && launch != null ? launch.sequence() : consumed.sequence())
                         || !customReceiptMatches(
                                 acceptance,
                                 snapshot.exclusions(),
                                 "custom-effect-acceptance",
                                 binding,
-                                customAcceptedReceipt(binding, consumed.transactionId()))) {
+                                customAcceptedReceipt(binding, invocation))) {
                     return false;
                 }
             }
-            return true;
+            return launches.isEmpty(); // Unexpected launch history cannot prove abandonment or acceptance.
         } catch (final RuntimeException unavailable) {
             return false;
         }
+    }
+
+    private boolean customLaunched(
+            final BestieJournal.Entry entry,
+            final Set<String> exclusions,
+            final String binding,
+            final String consumed) {
+        return customReceiptMatches(
+                entry, exclusions, "custom-launch-intent", binding, customLaunchReceipt(binding, consumed));
     }
 
     private boolean customReceiptMatches(
@@ -1832,6 +1969,25 @@ public final class BestieCoordinator implements AutoCloseable {
         };
     }
 
+    private boolean occupiesWorkerSlot(final Run run) {
+        if (run.status() == RunStatus.RECONCILIATION_REQUIRED || run.status() == RunStatus.FINISHING) {
+            // Closure frees execution capacity, not the claims protecting against unresolved effects.
+            return !attemptResourcesClosed(run) || serviceGate.workerExitCode(run.attempt(), run.generation()) == null;
+        }
+        return run.status().active();
+    }
+
+    private boolean attemptResourcesClosed(final Run run) {
+        if (run.attempt() == null) {
+            return false;
+        }
+        final var custom = customInvocations.get(run.attempt());
+        return (custom == null || !custom.execution().isAlive())
+                && httpsDrained(run)
+                && serviceGate.workerKnownClosed(run.attempt(), run.generation())
+                && (git == null || git.attemptResourcesDrained(run));
+    }
+
     /** Returns the validated observation only when all runs were already terminal. */
     private CoordinatorRecords.Loaded reconcile() {
         workers.reconcileClosures();
@@ -1842,168 +1998,180 @@ public final class BestieCoordinator implements AutoCloseable {
                 continue;
             }
             allTerminal = false;
-            final var now = clock.instant();
-            final var expired = !now.isBefore(Instant.parse(run.spec().budget().expiresAt()));
-            if (run.attempt() != null && httpsCalls.containsKey(run.attempt())) {
-                try {
-                    checkGitAuthority(run);
-                    managedHttps.requireCurrent(run.spec());
-                } catch (final RuntimeException revoked) {
-                    closeHttps(run.attempt());
-                }
-            }
-            final var custom = customInvocations.get(run.attempt());
-            final var closedScope = (custom == null || !custom.execution().isAlive())
-                    && httpsDrained(run)
-                    && serviceGate.workerKnownClosed(run.attempt(), run.generation())
-                    && (git == null || git.attemptResourcesDrained(run));
-            if (run.status() == RunStatus.FINISHING) {
-                // Acceptance is already durable. Recovery projects it; it never dispatches it again.
-                // Only the exact durable cleanup/exit join survives loss of the Process handle.
-                final var exit = serviceGate.workerExitCode(run.attempt(), run.generation());
-                final var effectsUnknown = "effects-unconfirmed".equals(run.reason())
-                        || !serviceGate.workerEffectsResolved(run.attempt(), run.generation());
-                if (!closedScope
-                        || exit == null
-                        || (git != null && !git.attemptEffectsResolved(run))
-                        || !customEffectsResolved(run)
-                        || (effectsUnknown
-                                && (!run.spec().task().permitsIndependentRuns()
-                                        || !run.checkpoints().isEmpty()
-                                        || !localObligationsSettled(run)))) {
-                    if (!closedScope
-                            && (expired
-                                    || !now.isBefore(Instant.parse(run.invocationDeadline()))
-                                    || !now.isBefore(Instant.parse(run.leaseUntil())))) {
-                        workers.cancel(run.attempt());
-                    }
-                    continue;
-                }
-                final var status = run.cancelRequested()
-                        ? RunStatus.CANCELLED
-                        : exit != 0
-                                        || expired
-                                        || (effectsUnknown && run.outcome().status() != TaskOutcome.Status.COMPLETED)
-                                        || ControllerBudgetDenial.fromCode(run.reason()) != null
-                                ? RunStatus.FAILED
-                                : switch (run.outcome().status()) {
-                                    case COMPLETED -> RunStatus.SUCCEEDED;
-                                    case WAITING -> RunStatus.WAITING;
-                                    case BLOCKED -> RunStatus.BLOCKED;
-                                    case FAILED -> RunStatus.FAILED;
-                                };
-                change(
-                        run,
-                        result(
-                                run,
-                                status,
-                                status == RunStatus.WAITING || status == RunStatus.BLOCKED,
-                                run.nextEligible(),
-                                run.outcome(),
-                                run.checkpoints(),
-                                effectsUnknown
-                                        ? "effects-unconfirmed"
-                                        : expired
-                                                ? ControllerBudgetDenial.LIFETIME_EXPIRED.code()
-                                                : exit != 0 ? "worker-exit-" + exit : run.reason()));
-                processes.remove(run.attempt());
-                continue;
-            }
-            // Older recovery may already have erased FINISHING. An outcome is not permission
-            // to replay ambiguous accepted work (nor proof that this attempt accepted it).
-            if (run.status() == RunStatus.RECONCILIATION_REQUIRED && run.outcome() != null) {
-                continue;
-            }
-            if (closedScope
-                    && (git == null || git.attemptEffectsResolved(run))
-                    && run.status() != RunStatus.FINISHING
-                    && (run.status().active() || run.status() == RunStatus.RECONCILIATION_REQUIRED)) {
-                final var effectsResolved = serviceGate.workerEffectsResolved(run.attempt(), run.generation())
-                        && customEffectsResolved(run)
-                        && !"effects-unconfirmed".equals(run.reason());
-                if (!effectsResolved) {
-                    final var exit = serviceGate.workerExitCode(run.attempt(), run.generation());
-                    // A qualified failed exit closes this run, not the question of its external effects.
-                    // In particular, never accept or replay a consumed custom invocation here.
-                    final var failedExit = run.outcome() == null
-                            && exit != null
-                            && exit != 0
-                            && customEffectsResolved(run)
-                            && localObligationsSettled(run);
-                    change(
-                            run,
-                            transition(
-                                    run,
-                                    failedExit ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED,
-                                    !failedExit,
-                                    run.cancelRequested(),
-                                    null,
-                                    "effects-unconfirmed"));
-                } else if (run.cancelRequested()) {
-                    change(run, transition(run, RunStatus.CANCELLED, false, true, null, "cancelled"));
-                } else if (!closing
-                        && !expired
-                        && run.generation() < 3
-                        && now.isBefore(Instant.parse(run.invocationDeadline()))
-                        && !"invalid-completion".equals(run.reason())
-                        && ((run.pid() == 0
-                                        && (processes.get(run.attempt()) == null
-                                                || processes.get(run.attempt()).exitValue() != 0))
-                                || (run.pid() > 0 && safeReadOnly(run)))) {
-                    // Same immutable specification, ledger and absolute invocation deadline.
-                    // Registration-free startup or fully drained exact local reads only.
-                    change(run, transition(run, RunStatus.QUEUED, true, false, null, "safe-retry"));
-                } else {
-                    change(
-                            run,
-                            transition(
-                                    run,
-                                    RunStatus.FAILED,
-                                    false,
-                                    false,
-                                    null,
-                                    expired ? ControllerBudgetDenial.LIFETIME_EXPIRED.code() : "worker-failed"));
-                }
-                processes.remove(run.attempt());
-                continue;
-            }
-            if (run.status() == RunStatus.RECONCILIATION_REQUIRED) {
-                continue;
-            }
-            if (run.status().active()) {
-                final var process = processes.get(run.attempt());
-                if (expired
-                        || !now.isBefore(Instant.parse(run.invocationDeadline()))
-                        || !now.isBefore(Instant.parse(run.leaseUntil()))
-                        || (process != null && !process.isAlive())) {
-                    change(
-                            run,
-                            transition(
-                                    run,
-                                    RunStatus.RECONCILIATION_REQUIRED,
-                                    true,
-                                    true,
-                                    null,
-                                    expired
-                                            ? "expired-termination-unconfirmed"
-                                            : process != null && !process.isAlive()
-                                                    ? "worker-exit-" + process.exitValue()
-                                                    : "worker-termination-unconfirmed"));
-                    workers.cancel(run.attempt());
-                }
-            } else if (expired && !run.status().terminal()) {
-                change(
-                        run,
-                        transition(
-                                run,
-                                RunStatus.FAILED,
-                                false,
-                                run.cancelRequested(),
-                                null,
-                                ControllerBudgetDenial.LIFETIME_EXPIRED.code()));
-            }
+            reconcileRun(run);
         }
         return allTerminal ? observed : null;
+    }
+
+    private void reconcileRun(final Run run) {
+        final var now = clock.instant();
+        final var expired = !now.isBefore(Instant.parse(run.spec().budget().expiresAt()));
+        if (run.attempt() != null && httpsCalls.containsKey(run.attempt())) {
+            try {
+                checkGitAuthority(run);
+                managedHttps.requireCurrent(run.spec());
+            } catch (final RuntimeException revoked) {
+                closeHttps(run.attempt());
+            }
+        }
+        final var closedScope = attemptResourcesClosed(run);
+        if (run.status() == RunStatus.FINISHING) {
+            reconcileFinishing(run, now, expired, closedScope);
+            return;
+        }
+        // Older recovery may already have erased FINISHING. An outcome is not permission
+        // to replay ambiguous accepted work (nor proof that this attempt accepted it).
+        if (run.status() == RunStatus.RECONCILIATION_REQUIRED && run.outcome() != null) {
+            return;
+        }
+        if (closedScope
+                && (git == null || git.attemptEffectsResolved(run))
+                && (run.status().active() || run.status() == RunStatus.RECONCILIATION_REQUIRED)) {
+            reconcileClosedAttempt(run, now, expired);
+            return;
+        }
+        if (run.status() == RunStatus.RECONCILIATION_REQUIRED) {
+            return;
+        }
+        if (run.status().active()) {
+            reconcileActiveAttempt(run, now, expired);
+        } else if (expired && !run.status().terminal()) {
+            change(
+                    run,
+                    transition(
+                            run,
+                            RunStatus.FAILED,
+                            false,
+                            run.cancelRequested(),
+                            null,
+                            ControllerBudgetDenial.LIFETIME_EXPIRED.code()));
+        }
+    }
+
+    private void reconcileFinishing(
+            final Run run, final Instant now, final boolean expired, final boolean closedScope) {
+        // Acceptance is already durable. Recovery projects it; it never dispatches it again.
+        // Only the exact durable cleanup/exit join survives loss of the Process handle.
+        final var exit = serviceGate.workerExitCode(run.attempt(), run.generation());
+        final var effectsUnknown = "effects-unconfirmed".equals(run.reason())
+                || !serviceGate.workerEffectsResolved(run.attempt(), run.generation());
+        if (!closedScope
+                || exit == null
+                || (git != null && !git.attemptEffectsResolved(run))
+                || !customEffectsResolved(run)
+                || (effectsUnknown
+                        && (!run.spec().task().permitsIndependentRuns()
+                                || !run.checkpoints().isEmpty()
+                                || !localObligationsSettled(run)))) {
+            if (!closedScope
+                    && (expired
+                            || !now.isBefore(Instant.parse(run.invocationDeadline()))
+                            || !now.isBefore(Instant.parse(run.leaseUntil())))) {
+                workers.cancel(run.attempt());
+            }
+            return;
+        }
+        final var status = run.cancelRequested()
+                ? RunStatus.CANCELLED
+                : exit != 0
+                                || expired
+                                || (effectsUnknown && run.outcome().status() != TaskOutcome.Status.COMPLETED)
+                                || ControllerBudgetDenial.fromCode(run.reason()) != null
+                        ? RunStatus.FAILED
+                        : switch (run.outcome().status()) {
+                            case COMPLETED -> RunStatus.SUCCEEDED;
+                            case WAITING -> RunStatus.WAITING;
+                            case BLOCKED -> RunStatus.BLOCKED;
+                            case FAILED -> RunStatus.FAILED;
+                        };
+        change(
+                run,
+                result(
+                        run,
+                        status,
+                        status == RunStatus.WAITING || status == RunStatus.BLOCKED,
+                        run.nextEligible(),
+                        run.outcome(),
+                        run.checkpoints(),
+                        effectsUnknown
+                                ? "effects-unconfirmed"
+                                : expired
+                                        ? ControllerBudgetDenial.LIFETIME_EXPIRED.code()
+                                        : exit != 0 ? "worker-exit-" + exit : run.reason()));
+        processes.remove(run.attempt());
+    }
+
+    private void reconcileClosedAttempt(final Run run, final Instant now, final boolean expired) {
+        final var effectsResolved = serviceGate.workerEffectsResolved(run.attempt(), run.generation())
+                && customEffectsResolved(run)
+                && !"effects-unconfirmed".equals(run.reason());
+        if (!effectsResolved) {
+            final var exit = serviceGate.workerExitCode(run.attempt(), run.generation());
+            // A qualified failed exit can abandon work under the pinned policy, but never
+            // accepts it or promotes it to the safe-retry branch below.
+            final var failedExit = run.outcome() == null
+                    && exit != null
+                    && exit != 0
+                    && customInvocationsAbandonable(run)
+                    && localObligationsSettled(run);
+            change(
+                    run,
+                    transition(
+                            run,
+                            failedExit ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED,
+                            !failedExit,
+                            run.cancelRequested(),
+                            null,
+                            "effects-unconfirmed"));
+        } else if (run.cancelRequested()) {
+            change(run, transition(run, RunStatus.CANCELLED, false, true, null, "cancelled"));
+        } else if (!closing
+                && !expired
+                && run.generation() < 3
+                && now.isBefore(Instant.parse(run.invocationDeadline()))
+                && !"invalid-completion".equals(run.reason())
+                && ((run.pid() == 0
+                                && (processes.get(run.attempt()) == null
+                                        || processes.get(run.attempt()).exitValue() != 0))
+                        || (run.pid() > 0 && safeReadOnly(run)))) {
+            // Same immutable specification, ledger and absolute invocation deadline.
+            // Registration-free startup or fully drained exact local reads only.
+            change(run, transition(run, RunStatus.QUEUED, true, false, null, "safe-retry"));
+        } else {
+            change(
+                    run,
+                    transition(
+                            run,
+                            RunStatus.FAILED,
+                            false,
+                            false,
+                            null,
+                            expired ? ControllerBudgetDenial.LIFETIME_EXPIRED.code() : "worker-failed"));
+        }
+        processes.remove(run.attempt());
+    }
+
+    private void reconcileActiveAttempt(final Run run, final Instant now, final boolean expired) {
+        final var process = processes.get(run.attempt());
+        if (expired
+                || !now.isBefore(Instant.parse(run.invocationDeadline()))
+                || !now.isBefore(Instant.parse(run.leaseUntil()))
+                || (process != null && !process.isAlive())) {
+            change(
+                    run,
+                    transition(
+                            run,
+                            RunStatus.RECONCILIATION_REQUIRED,
+                            true,
+                            true,
+                            null,
+                            expired
+                                    ? "expired-termination-unconfirmed"
+                                    : process != null && !process.isAlive()
+                                            ? "worker-exit-" + process.exitValue()
+                                            : "worker-termination-unconfirmed"));
+            workers.cancel(run.attempt());
+        }
     }
 
     private static boolean safeReadOnly(final Run run) {

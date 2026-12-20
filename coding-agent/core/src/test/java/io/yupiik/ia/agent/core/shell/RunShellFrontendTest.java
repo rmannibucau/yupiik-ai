@@ -25,6 +25,7 @@ import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
 import io.yupiik.ia.agent.core.io.Stderr;
 import io.yupiik.ia.agent.core.io.Stdout;
+import io.yupiik.ia.agent.core.tools.FileMutation;
 import io.yupiik.ia.agent.testing.TestJsonMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -54,6 +55,51 @@ class RunShellFrontendTest {
 
     @TempDir
     private static Path eventWorkdir;
+
+    @Test
+    void inlineKeepsPrivateDiffsOutOfLogsAndTheParentProductUntouched() {
+        final var frontend = new RunShellFrontend(true, ToolOutputVisibility.COLLAPSED, presenter, stdout, stderr);
+        frontend.subagentOutput(SubagentOutputMode.INLINE);
+        frontend.diffRedactor((text, session) -> "s".equals(session) && "secret\n".equals(text) ? "filtered" : text);
+        frontend.onEvent(new AgentEvent.TextDelta("exact ", "s", eventWorkdir));
+        frontend.onEvent(new AgentEvent.ThinkingDelta("parent thought", "s", eventWorkdir));
+        frontend.onEvent(new AgentEvent.ThinkingDelta("child thought", "s", "a", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("child answer", "s", "a", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.ToolStarted("write", "{}", 4, "s", "a", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.ToolFilesChanged(
+                "write",
+                List.of(
+                        new FileMutation(
+                                eventWorkdir.resolve("public.txt"),
+                                FileMutation.Kind.CREATE,
+                                new FileMutation.Content(null, "new line\n")),
+                        new FileMutation(
+                                eventWorkdir.resolve("private.txt"),
+                                FileMutation.Kind.CREATE,
+                                new FileMutation.Content(null, "secret\n"))),
+                4,
+                "s",
+                "a",
+                "Worker",
+                eventWorkdir));
+        frontend.onEvent(
+                new AgentEvent.ToolDiagnostic("write", "private diagnostic", 4, "s", "a", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.ToolFinished(
+                "write", "tool content\nsecond line", true, false, 4, "s", "a", "Worker", eventWorkdir));
+        frontend.onEvent(new AgentEvent.TextDelta("product", "s", eventWorkdir));
+        frontend.endTurn();
+
+        assertEquals("exact product", out.toString(StandardCharsets.UTF_8));
+        assertTrue(logs.contains("INFO [Worker] thinking:\nchild thought"), logs.toString());
+        assertTrue(logs.contains("INFO [Worker] text:\nchild answer"), logs.toString());
+        assertTrue(logs.contains("INFO [Worker] #4 write result:\ntool content\nsecond line"), logs.toString());
+        final var display = err.toString(StandardCharsets.UTF_8);
+        assertTrue(display.startsWith("parent thought\n[Worker] #4 write file changes:\n"), display);
+        assertTrue(display.contains("+new line"), display);
+        assertTrue(display.contains("exact diff unavailable") && !display.contains("secret"), display);
+        assertTrue(display.contains("[Worker] #4 write diagnostic:\nprivate diagnostic\n"), display);
+        assertFalse(logs.stream().anyMatch(line -> line.contains("private diagnostic") || line.contains("+new line")));
+    }
 
     @Test
     void groupedChildBlocksNeverInterleaveAndUseOriginalFeedbackTimes() {

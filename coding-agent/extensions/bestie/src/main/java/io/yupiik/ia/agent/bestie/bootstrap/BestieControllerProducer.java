@@ -12,6 +12,7 @@ import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
 import io.yupiik.fusion.framework.build.api.scanning.Bean;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
@@ -180,6 +181,7 @@ public class BestieControllerProducer {
 
     @Bean
     @ApplicationScoped
+    @Destroy(order = 1) // Close the tools' HTTPS transport after the coordinator stops.
     public BestieCustomTools customTools(
             final BestieConfigurationService configuration,
             final CodingAgentConfiguration runtime,
@@ -197,6 +199,7 @@ public class BestieControllerProducer {
                 }
             }
         }
+        final var https = configuration.resolve().settings().execution().https();
         return new BestieCustomTools(
                 configuration::resolve,
                 runtime,
@@ -204,7 +207,8 @@ public class BestieControllerProducer {
                 mapper,
                 new PersistentContentSecrets(secrets)::redact,
                 credentials,
-                scratch);
+                scratch,
+                https);
     }
 
     @Bean

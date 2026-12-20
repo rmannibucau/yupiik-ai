@@ -8,13 +8,16 @@ package io.yupiik.ia.agent.bestie.worker;
 
 import java.util.ArrayDeque;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 /** A fixed item bound, with fail-drop rather than lock waiting on event threads. */
 public final class ObservationQueue<T> {
     private final ReentrantLock lock = new ReentrantLock();
+    private final Condition available = lock.newCondition();
     private final ArrayDeque<T> items = new ArrayDeque<>();
     private final LongAdder dropped = new LongAdder();
+    private boolean takingStopped;
 
     public boolean offer(final T item) {
         if (!lock.tryLock()) {
@@ -27,7 +30,31 @@ public final class ObservationQueue<T> {
                 return false;
             }
             items.addLast(item);
+            available.signal();
             return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    T take() throws InterruptedException {
+        lock.lockInterruptibly();
+        try {
+            while (items.isEmpty() && !takingStopped) {
+                available.await();
+            }
+            return takingStopped ? null : items.removeFirst();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Wake the dispatcher for shutdown, leaving pending items available to the bounded drain. */
+    void stopTaking() {
+        lock.lock();
+        try {
+            takingStopped = true;
+            available.signal();
         } finally {
             lock.unlock();
         }

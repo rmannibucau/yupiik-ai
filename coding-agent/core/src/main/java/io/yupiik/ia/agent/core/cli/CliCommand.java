@@ -404,8 +404,9 @@ public class CliCommand implements Runnable {
                     value = "subagent-output",
                     defaultValue = "\"separate\"",
                     documentation =
-                            "Child feedback: separate (compatibility presentation and separate transcripts) or grouped "
-                                    + "(bounded, attributed feedback blocks; no terminal redraw). Independent of the TUI/web activity limit.")
+                            "Child output: separate (default), grouped (attributed feedback on stderr), or inline "
+                                    + "(named answer blocks in the main output and expanded child tools/diffs on stderr unless hidden). "
+                                    + "Thinking follows showThinking. Independent of the TUI/web activity limit.")
             String subagentOutput) {
         public CliConf {
             SubagentOutputMode.parse(subagentOutput);

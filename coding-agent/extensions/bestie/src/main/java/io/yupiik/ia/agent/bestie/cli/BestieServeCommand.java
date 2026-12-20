@@ -45,6 +45,7 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
             final BestieManagement.Owner owner,
             final BestieViewerLifecycle viewer,
             final BestieProductProfile profile,
+            final BestieJournal storage,
             final Clock clock) {
         this.options = Objects.requireNonNull(options);
         this.controller = Objects.requireNonNull(controller);
@@ -61,7 +62,7 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
                         journal.resolve("restore.pending"),
                         journal.resolve("journal.bin"),
                         journal.resolve("blobs")),
-                new BestieJournal(journal)::snapshot);
+                storage::snapshot);
         if (options.intervalMillis() < 100 || options.intervalMillis() > 60000) {
             throw new IllegalArgumentException("Controller interval must be between 100 and 60000 milliseconds");
         }

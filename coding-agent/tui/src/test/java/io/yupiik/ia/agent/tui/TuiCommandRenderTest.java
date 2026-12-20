@@ -1092,12 +1092,18 @@ class TuiCommandRenderTest {
     }
 
     private static ShellRegistry testRegistry() {
-        return new ShellRegistry(new Emitter() {
-            @Override
-            public <T> void emit(final T event) {
-                // no-op: events are dispatched through ShellRegistry.onEvent in tests
-            }
-        });
+        return testRegistry(null);
+    }
+
+    private static ShellRegistry testRegistry(final SubagentRegistry subagents) {
+        return new ShellRegistry(
+                new Emitter() {
+                    @Override
+                    public <T> void emit(final T event) {
+                        // no-op: events are dispatched through ShellRegistry.onEvent in tests
+                    }
+                },
+                subagents);
     }
 
     /** Clock the test controls explicitly so elapsed-time rendering is deterministic. */
@@ -3733,7 +3739,6 @@ class TuiCommandRenderTest {
 
         @Test
         void executingToolsShowsSubagentSourceWhenParentHasNoRunningTool() throws Exception {
-            final var shellRegistry = testRegistry();
             final var child = new SubagentRegistry.SubagentState("child-tools", "s-render", "run tests", "tests", 1);
             try (final var children = new SubagentRegistry(null, null) {
                 @Override
@@ -3741,6 +3746,7 @@ class TuiCommandRenderTest {
                     return child.parentSessionId().equals(sessionId) ? List.of(child) : List.of();
                 }
             }) {
+                final var shellRegistry = testRegistry(children);
                 final var command = command(
                         shellRegistry,
                         stubAgentLoop(),
@@ -8105,8 +8111,8 @@ class TuiCommandRenderTest {
 
         @Test
         void subagentDetailHomeAndEndJumpToTranscriptBounds() throws Exception {
-            final var shellRegistry = testRegistry();
             final var registry = new SubagentRegistry(tuiConfig, new ProviderManager(tuiConfig, formatMapper));
+            final var shellRegistry = testRegistry(registry);
             final var command = command(
                     shellRegistry,
                     stubAgentLoop(),
@@ -8146,7 +8152,6 @@ class TuiCommandRenderTest {
 
         @Test
         void subagentDetailModalRendersRegionsAndHonorsThinkingToggle() throws Exception {
-            final var shellRegistry = testRegistry();
             final var mapper = formatMapper;
             final var configuration = tuiConfig;
             final var clock = new MutableClock(90_000);
@@ -8154,6 +8159,7 @@ class TuiCommandRenderTest {
                     configuration,
                     new ProviderManager(configuration, mapper),
                     new SpeakerLabels(List.of(new FormatDatePromptHelper(clock)), configuration, null));
+            final var shellRegistry = testRegistry(subagentRegistry);
             final var command = command(
                     shellRegistry,
                     stubAgentLoop(),
@@ -8233,9 +8239,9 @@ class TuiCommandRenderTest {
         @ParameterizedTest
         @CsvSource({"success", "failed", "cancelled"})
         void rollingOutputIsActiveOnlyAndSeparateOverridePreservesDetails(final String terminal) throws Exception {
-            final var shellRegistry = testRegistry();
             final var clock = new MutableClock(90_000);
             final var registry = new SubagentRegistry(tuiConfig, new ProviderManager(tuiConfig, formatMapper));
+            final var shellRegistry = testRegistry(registry);
             final var command = command(
                     shellRegistry,
                     stubAgentLoop(),
@@ -8284,6 +8290,15 @@ class TuiCommandRenderTest {
             awaitNoText("task is not an output preview");
             awaitNoText("full transcript");
 
+            tuiRef.get().dispatch(new PasteEvent("/subagent-output inline"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            awaitText("Subagent: worker");
+            awaitNoText("Subagents:");
+            awaitText("actual recent child output");
+            shellRegistry.onEvent(
+                    new AgentEvent.TextDelta(" continued", sessionId, child.id(), "worker", eventWorkdir));
+            awaitText("actual recent child output continued");
+
             tuiRef.get().dispatch(new PasteEvent("/subagent-output separate"));
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
             awaitNoText("Subagents:");
@@ -8326,7 +8341,6 @@ class TuiCommandRenderTest {
 
         @Test
         void subagentCompletedDetailRendersReportCard() throws Exception {
-            final var shellRegistry = testRegistry();
             final var mapper = formatMapper;
             final var configuration = tuiConfig;
             final var clock = new MutableClock(90_000);
@@ -8334,6 +8348,7 @@ class TuiCommandRenderTest {
                     configuration,
                     new ProviderManager(configuration, mapper),
                     new SpeakerLabels(List.of(new FormatDatePromptHelper(clock)), configuration, null));
+            final var shellRegistry = testRegistry(subagentRegistry);
             final var command = command(
                     shellRegistry,
                     stubAgentLoop(),

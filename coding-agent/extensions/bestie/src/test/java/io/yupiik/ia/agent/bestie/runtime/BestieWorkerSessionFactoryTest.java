@@ -1137,7 +1137,17 @@ class BestieWorkerSessionFactoryTest {
         final var bash = new BashTool(emitter, null);
         final var factory = factory(configuration, configuration, List.of(bash));
         final var denied = pin(factory, configuration, configuration, List.of("bash"));
-        assertThrows(IllegalArgumentException.class, () -> factory.preflight(spec(denied, task(denied.tools()))));
+        final var deniedSpec = spec(denied, task(denied.tools()));
+        assertEquals(denied, factory.revalidateAuthority(deniedSpec));
+        final var probeFailure = assertThrows(IllegalArgumentException.class, () -> factory.preflight(deniedSpec));
+        withControl(
+                new CopyOnWriteArrayList<>(),
+                control -> assertEquals(
+                        probeFailure.getMessage(),
+                        assertThrows(
+                                        IllegalArgumentException.class,
+                                        () -> factory.openTask(deniedSpec, control, taskSources()))
+                                .getMessage()));
         final var pin = edit(denied, WorkerSessionPin.class, json -> json.replace("never-launch", ""));
         assertEquals(pin, factory.preflight(spec(pin, task(pin.tools()))));
         final var scratch = new BestieScratch(new BestieConfiguration(BestieExecutionConfiguration.scratchOnly(
@@ -1899,6 +1909,27 @@ class BestieWorkerSessionFactoryTest {
         assertThrows(UnsupportedOperationException.class, () -> spec.pins().clear());
         assertPreflight(factory, spec, pin);
         assertPreflight(factory, spec, pin); // preflight does not consume the one-shot worker.
+    }
+
+    @Test
+    void openingRevalidatesKnowledgeRevokedAfterSuccessfulPreflight() throws Exception {
+        final var factory = factory(configuration, configuration, List.of());
+        final var pin = pin(factory, configuration, configuration, List.of());
+        final var spec = spec(pin, task(pin.tools()));
+        assertPreflight(factory, spec, pin);
+
+        final var memory = knowledgePin.documents().stream()
+                .filter(document -> document.kind() == BestieKnowledgeService.Kind.MEMORY)
+                .findFirst()
+                .orElseThrow();
+        knowledgeService.forget("forget-before-opening", knowledgeRecords.revision(), memory.id());
+
+        withControl(new CopyOnWriteArrayList<>(), control -> {
+            final var failure = assertThrows(
+                    BestieJournal.JournalException.class, () -> factory.openTask(spec, control, taskSources()));
+            assertEquals("revoked", failure.code());
+            assertEquals("Content has been purged", failure.getMessage());
+        });
     }
 
     @Test

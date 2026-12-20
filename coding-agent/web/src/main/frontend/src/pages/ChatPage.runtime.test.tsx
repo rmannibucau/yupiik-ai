@@ -164,6 +164,44 @@ describe('mounted external-store chat integration', () => {
     expect(host.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it('switches to named inline blocks with normal markdown, applied diffs, and reversible thinking visibility', async () => {
+    const child = (type: string, message: string, data?: Record<string, unknown>) =>
+      ({ ...event(type, message, data), subagentId: 'child', subagentName: 'Worker' });
+    state.events = [child('subagent-started', 'the task', { subagentName: 'Worker' }),
+      child('thinking-delta', 'private thought'), child('text-delta', '**child markdown**'),
+      child('tool-started', 'edit_file', { ordinal: 1, args: '{"path":"demo.txt"}' }),
+      child('tool-files-changed', 'edit_file', { ordinal: 1, files: [{ path: 'demo.txt', kind: 'update', oldText: 'before\n', newText: 'after\n' }] }),
+      child('tool-finished', 'edit_file', { ordinal: 1, output: 'updated' }),
+    ];
+    render(); await settle();
+    const selector = host.querySelector<HTMLSelectElement>('select[aria-label="Subagent output"]')!;
+    act(() => { selector.value = 'inline'; selector.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(rpc).toHaveBeenLastCalledWith('session.slash', { id: 'test', text: '/subagent-output inline' });
+    state.events = [...state.events, event('settings', '', { subagentOutputMode: 'inline', showThinking: false, showToolOutput: 'shown', diffViewMode: 'simple' })];
+    render(); await settle();
+    const transcript = () => host.querySelector('section[aria-label="Worker transcript"]');
+    expect(selector.value).toBe('inline');
+    expect(host.querySelector('section[aria-label="Active subagent recent output"]')).toBeNull();
+    expect(transcript()?.querySelector('strong')?.textContent).toBe('child markdown');
+    expect(transcript()?.textContent).toContain('before');
+    expect(transcript()?.textContent).toContain('after');
+    expect(transcript()?.textContent).not.toContain('private thought');
+    state.events = [...state.events, event('settings', '', { showThinking: true })];
+    render(); await settle();
+    const reasoning = transcript()?.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+    expect(reasoning).not.toBeNull();
+    await act(async () => reasoning?.click());
+    expect(transcript()?.textContent).toContain('private thought');
+    state.events = [...state.events, child('subagent-completed', 'retained report', { success: true }),
+      event('settings', '', { subagentOutputMode: 'rolling' })];
+    render(); await settle();
+    expect(transcript()).toBeNull();
+    expect(host.textContent).toContain('retained report');
+    state.events = [...state.events, event('settings', '', { subagentOutputMode: 'inline' })];
+    render(); await settle();
+    expect(transcript()?.querySelector('strong')?.textContent).toBe('child markdown');
+  });
+
   it('reserves an opendiff tab before RPC and fills it from SSE without an app modal', async () => {
     const child = { document: document.implementation.createHTMLDocument(), opener: window, closed: false, close: vi.fn() };
     const open = vi.spyOn(window, 'open').mockImplementation(() => {

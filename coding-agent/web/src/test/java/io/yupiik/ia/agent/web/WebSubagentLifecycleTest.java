@@ -26,6 +26,33 @@ import org.junit.jupiter.api.io.TempDir;
 @ExtendWith(TestWebJsonMapper.class)
 class WebSubagentLifecycleTest {
     @Test
+    void interleavedChildFeedbackKeepsTheActorAndToolOrdinal(@TempDir final Path workdir) {
+        final var events = List.of(
+                WebEventDto.of(new AgentEvent.SubagentStarted("task", "parent", "a", "Worker A", workdir)),
+                WebEventDto.of(new AgentEvent.TextDelta("parent text", "parent", workdir)),
+                WebEventDto.of(new AgentEvent.TextDelta("child text", "parent", "a", "Worker A", workdir)),
+                WebEventDto.of(new AgentEvent.ToolStarted("bash", "{}", 1, "parent", "a", "Worker A", workdir)),
+                WebEventDto.of(new AgentEvent.ToolStream("bash", "stdout", 1, "parent", "a", "Worker A", workdir)),
+                WebEventDto.of(new AgentEvent.ToolFinished(
+                        "bash", "result", true, false, 1, "parent", "a", "Worker A", workdir)));
+        assertEquals(
+                List.of("subagent-started", "text-delta", "text-delta", "tool-started", "tool-stream", "tool-finished"),
+                events.stream().map(WebEventDto::type).toList());
+        assertEquals("parent text", events.get(1).message());
+        assertEquals("child text", events.get(2).message());
+        for (final var event : events.subList(2, events.size())) {
+            assertEquals("parent", event.sessionId());
+            assertEquals("a", event.subagentId());
+            assertEquals("Worker A", event.subagentName());
+        }
+        for (final var event : events.subList(3, events.size())) {
+            assertEquals(1L, ((Number) event.data().get("ordinal")).longValue());
+        }
+        assertEquals("stdout", events.get(4).data().get("fragment"));
+        assertEquals("result", events.getLast().data().get("output"));
+    }
+
+    @Test
     void restoredInvocationGuardsTheFirstLiveEvent(@TempDir final Path workdir, final JsonMapper mapper) {
         final var broker = new SseBroker(mapper, new SecretRedactor(null, null));
         final var frames = new ArrayList<byte[]>();

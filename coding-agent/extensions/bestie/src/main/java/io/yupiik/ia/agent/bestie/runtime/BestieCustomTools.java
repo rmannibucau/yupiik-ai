@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.runtime;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.configuration.BestieHttpsConfiguration;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
@@ -16,6 +17,7 @@ import io.yupiik.ia.agent.bestie.worker.WorkerCustomToolProtocol;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
+import io.yupiik.ia.agent.core.configuration.HttpClientCertificateConfiguration;
 import io.yupiik.ia.agent.core.configuration.SandboxFilesystemConfiguration;
 import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
 import io.yupiik.ia.agent.core.permissions.PermissionService;
@@ -29,10 +31,12 @@ import io.yupiik.ia.agent.core.tools.ToolDiagnosticException;
 import io.yupiik.ia.agent.core.tools.custom.CustomExecutableTool;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolCatalog;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolDescriptor;
+import io.yupiik.ia.agent.core.wiring.HttpClientProducer.RestrictedHttps;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -41,13 +45,14 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 /** Controller-only executable authority. Worker sessions receive descriptors, never this service or its resolver. */
-public final class BestieCustomTools {
+public final class BestieCustomTools implements AutoCloseable {
     public static final String PIN = "bestie.custom-tools.v1";
     static final String COMMAND_PIN = "bestie.controller-custom-command.v1";
     private static final Set<String> CODES = Set.of(
@@ -60,6 +65,8 @@ public final class BestieCustomTools {
             "EXIT_NONZERO");
     private static final Pattern EXIT =
             Pattern.compile("(EXIT_NONZERO|SNAP_CONFINEMENT): process exited with status (-?[0-9]{1,10})");
+    private static final HttpClientCertificateConfiguration DEFAULT_CERTIFICATES =
+            new HttpClientCertificateConfiguration(true, List.of());
     private final Supplier<BestieConfigurationService.Resolved> configuration;
     private final CodingAgentConfiguration runtime;
     private final CustomToolCatalog catalog;
@@ -68,6 +75,10 @@ public final class BestieCustomTools {
     private final UnaryOperator<String> sanitize;
     private final BestieWorkerCredentials credentials;
     private final BestieScratch scratch;
+    private final BestieHttpsConfiguration httpsLimits;
+    private final RestrictedHttps restrictedHttps;
+    private final HttpsRead httpsRead = new HttpsRead();
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     public BestieCustomTools(
             final Supplier<BestieConfigurationService.Resolved> configuration,
@@ -94,14 +105,55 @@ public final class BestieCustomTools {
             final UnaryOperator<String> sanitize,
             final BestieWorkerCredentials credentials,
             final BestieScratch scratch) {
+        this(configuration, runtime, catalog, mapper, sanitize, credentials, scratch, null);
+    }
+
+    public BestieCustomTools(
+            final Supplier<BestieConfigurationService.Resolved> configuration,
+            final CodingAgentConfiguration runtime,
+            final CustomToolCatalog catalog,
+            final JsonMapper mapper,
+            final UnaryOperator<String> sanitize,
+            final BestieWorkerCredentials credentials,
+            final BestieScratch scratch,
+            final BestieHttpsConfiguration limits) {
         this.configuration = Objects.requireNonNull(configuration);
         this.runtime = Objects.requireNonNull(runtime);
         this.catalog = Objects.requireNonNull(catalog);
         this.mapper = Objects.requireNonNull(mapper);
-        this.startupRevision = runtimeRevision(configuration.get());
+        final var resolved = configuration.get();
+        this.startupRevision = runtimeRevision(resolved);
         this.sanitize = Objects.requireNonNull(sanitize);
         this.credentials = Objects.requireNonNull(credentials);
         this.scratch = scratch;
+        this.httpsLimits = limits == null ? resolved.settings().execution().https() : limits;
+        this.restrictedHttps =
+                new RestrictedHttps(runtime.httpClient(), Duration.ofSeconds(httpsLimits.maxTimeoutSeconds()));
+    }
+
+    /** Borrowed transport; its lifecycle belongs to this controller service. */
+    public RestrictedHttps restrictedHttps() {
+        require(!closed.get());
+        return restrictedHttps;
+    }
+
+    public BestieHttpsConfiguration httpsLimits() {
+        return httpsLimits;
+    }
+
+    /** Check only the HTTPS settings shared with managed connections, not custom executable settings. */
+    public void checkHttpsConfiguration() {
+        require(!closed.get());
+        checkHttpsConfiguration(configuration.get());
+    }
+
+    @Override
+    public void close() {
+        if (closed.compareAndSet(false, true)) {
+            try (restrictedHttps) {
+                httpsRead.close();
+            }
+        }
     }
 
     @JsonModel
@@ -113,6 +165,7 @@ public final class BestieCustomTools {
 
     /** Called only after policy AND agent AND task ceilings have been checked by admission. */
     public Selection select(final TaskDefinition task) {
+        require(!closed.get());
         final var selected = new ArrayList<CustomToolDescriptor>();
         for (final var name : task.restrictions().tools()) {
             final var tool = catalog.find(name);
@@ -128,7 +181,8 @@ public final class BestieCustomTools {
             return new Selection(List.of(), "");
         }
         final var live = configuration.get();
-        require(startupRevision.equals(runtimeRevision(live)));
+        final var revision = runtimeRevision(live);
+        require(startupRevision.equals(revision));
         require(currentDefinitions(live).equals(runtime.tools().custom()));
         final var liveSandbox = object(live.effective().getOrDefault("sandbox", Map.of()));
         final var liveTrust = liveSandbox.getOrDefault("trustedIntegrations", List.of());
@@ -138,7 +192,29 @@ public final class BestieCustomTools {
                 && live.settings().customTools().enabled());
         // The entire trusted raw runtime is pinned, including executable settings not present in descriptors.
         // Existing runtime instances do not hot reload. A changed definition requires a fresh runtime/admission.
-        return new Selection(selected, runtimeRevision(live));
+        final var selection = new Selection(selected, revision);
+        if (!hasHttpsRead(selection)) {
+            return selection;
+        }
+        checkHttpsConfiguration(live);
+        final var trustId = restrictedHttps().trustId();
+        if (trustId.isEmpty() && httpsLimits.equals(BestieHttpsConfiguration.DEFAULT)) {
+            return selection;
+        }
+        // Bind HTTPS-only settings to the existing selection pin without exposing trust material.
+        return new Selection(
+                selected,
+                BestieConfigurationFingerprint.digest(
+                        mapper,
+                        Map.of(
+                                "runtime",
+                                revision,
+                                "trustId",
+                                trustId,
+                                "maxTimeoutSeconds",
+                                httpsLimits.maxTimeoutSeconds(),
+                                "maxResponseBytes",
+                                httpsLimits.maxResponseBytes())));
     }
 
     public void revalidate(final RunSpec spec) {
@@ -146,6 +222,9 @@ public final class BestieCustomTools {
         final var current = select(spec.task());
         require(current.equals(retained));
         final var command = controllerCommand(spec, mapper);
+        if (hasHttpsRead(current)) {
+            require(command != null && HttpsRead.CONTRACT.equals(command.operation()));
+        }
         if (command != null) {
             final var worker =
                     mapper.fromString(WorkerSessionPin.class, spec.pins().get(WorkerSessionPin.KEY));
@@ -159,7 +238,11 @@ public final class BestieCustomTools {
 
     /** Retained metadata only. Never used to build the worker's command policy. */
     @JsonModel
-    public record ControllerCommand(List<SandboxCredentialGrant> grants) {
+    public record ControllerCommand(List<SandboxCredentialGrant> grants, String operation, String readUrl) {
+        public ControllerCommand(final List<SandboxCredentialGrant> grants) {
+            this(grants, null, null);
+        }
+
         public ControllerCommand {
             grants = List.copyOf(grants);
         }
@@ -172,6 +255,14 @@ public final class BestieCustomTools {
         }
         require(content.getBytes(StandardCharsets.UTF_8).length <= 128 * 1024);
         return mapper.fromString(ControllerCommand.class, content);
+    }
+
+    boolean hasHttpsRead(final Selection selected) {
+        return !selected.descriptors().isEmpty()
+                && runtime.tools().custom().stream()
+                        .anyMatch(tool -> HttpsRead.BINARY.equals(tool.binary())
+                                && selected.descriptors().stream()
+                                        .anyMatch(item -> tool.name().equals(item.name())));
     }
 
     ControllerCommand selectCommand(
@@ -189,9 +280,7 @@ public final class BestieCustomTools {
                 && !worker.tools().contains("bash")
                 && worker.credentials().isEmpty()
                 && selected.descriptors().size() == 1
-                && selected.descriptors().getFirst().readonly()
-                && !grants.isEmpty()
-                && grants.stream().allMatch(grant -> grant.exactArgv() != null));
+                && selected.descriptors().getFirst().readonly());
         final var name = selected.descriptors().getFirst().name();
         require(worker.tools().contains(name)
                 && worker.sandbox().trustedIntegrations().contains("custom:" + name));
@@ -203,6 +292,14 @@ public final class BestieCustomTools {
                 && config.readonly()
                 && config.environment().inherit().isEmpty()
                 && config.environment().set().isEmpty());
+        if (HttpsRead.BINARY.equals(config.binary())) {
+            require(config.args().size() == 1);
+            final var url = config.args().getFirst();
+            require(HttpsRead.allowed(url, worker.domains())
+                    && (grants.isEmpty() || url.equals(credentials.readUrl(task.modelRef(), grants))));
+            return new ControllerCommand(grants, HttpsRead.CONTRACT, url);
+        }
+        require(!grants.isEmpty());
         final var workspace = Path.of(worker.workspace());
         final var binary = Path.of(config.binary());
         require((task.workspace() == null
@@ -244,7 +341,16 @@ public final class BestieCustomTools {
     /** Caller owns authenticated sequence/replay checks and the durable budget reservation. */
     public WorkerCustomToolProtocol.Result invoke(
             final RunSpec spec, final WorkerCustomToolProtocol.Invocation invocation, final Runnable checkAuthority) {
+        return invoke(spec, invocation, checkAuthority, () -> {});
+    }
+
+    public WorkerCustomToolProtocol.Result invoke(
+            final RunSpec spec,
+            final WorkerCustomToolProtocol.Invocation invocation,
+            final Runnable checkAuthority,
+            final Runnable beforeLaunch) {
         try {
+            require(!closed.get());
             checkAuthority.run();
             revalidate(spec);
             final var descriptor = selection(spec, mapper).descriptors().stream()
@@ -267,6 +373,59 @@ public final class BestieCustomTools {
             if (command != null && !invocation.arguments().isEmpty()) {
                 return WorkerCustomToolProtocol.Result.failure("INPUT_LIMIT");
             }
+            if (Thread.currentThread().isInterrupted() || closed.get()) {
+                return WorkerCustomToolProtocol.Result.failure("CANCELLED");
+            }
+            beforeLaunch.run();
+            if (command != null && HttpsRead.CONTRACT.equals(command.operation())) {
+                final Runnable liveAuthority = () -> {
+                    require(!closed.get());
+                    checkAuthority.run();
+                    revalidate(spec);
+                };
+                if (Thread.currentThread().isInterrupted() || closed.get()) {
+                    return WorkerCustomToolProtocol.Result.failure("CANCELLED");
+                }
+                liveAuthority.run();
+                final var token = command.grants().isEmpty()
+                        ? null
+                        : credentials.bearerToken(
+                                spec.task().modelRef(),
+                                spec.task().executionPolicy(),
+                                command.grants().getFirst());
+                final var config = runtime.tools().custom().stream()
+                        .filter(item -> descriptor.name().equals(item.name()))
+                        .findFirst()
+                        .orElseThrow();
+                final var maxOutputBytes = Math.min(config.maxOutputBytes(), httpsLimits.maxResponseBytes());
+                final var control = controlConfiguration();
+                final var output = httpsRead.get(
+                        restrictedHttps().shared(),
+                        command.readUrl(),
+                        token,
+                        liveAuthority,
+                        control == null ? 100 : control.authorityCheckIntervalMillis(),
+                        Math.min(config.timeoutSeconds(), httpsLimits.maxTimeoutSeconds()),
+                        maxOutputBytes);
+                if (Thread.currentThread().isInterrupted() || closed.get()) {
+                    return WorkerCustomToolProtocol.Result.failure("CANCELLED");
+                }
+                if (output == null) {
+                    return WorkerCustomToolProtocol.Result.failure("INVOCATION_FAILED");
+                }
+                final var safe = sanitize.apply(output);
+                if (safe == null
+                        || (token != null && safe.contains(token))
+                        || safe.getBytes(StandardCharsets.UTF_8).length
+                                > Math.min(maxOutputBytes, WorkerCustomToolProtocol.MAX_RESULT_BYTES)) {
+                    return WorkerCustomToolProtocol.Result.failure("OUTPUT_LIMIT");
+                }
+                liveAuthority.run();
+                if (Thread.currentThread().isInterrupted() || closed.get()) {
+                    return WorkerCustomToolProtocol.Result.failure("CANCELLED");
+                }
+                return new WorkerCustomToolProtocol.Result(safe, null, null, true, invocation.id());
+            }
             final var permissions = new PermissionService(runtime, workspace);
             final var checkedAt = new AtomicLong(System.nanoTime());
             final var sandbox = command == null
@@ -285,7 +444,7 @@ public final class BestieCustomTools {
                         null,
                         null,
                         () -> {
-                            if (Thread.currentThread().isInterrupted()) {
+                            if (Thread.currentThread().isInterrupted() || closed.get()) {
                                 return true;
                             }
                             final var now = System.nanoTime();
@@ -353,6 +512,21 @@ public final class BestieCustomTools {
         } catch (final RuntimeException denied) {
             return WorkerCustomToolProtocol.Result.failure("REVOKED");
         }
+    }
+
+    /** Historical classification only. Never resolves a secret or authorizes a new request. */
+    public static boolean pinnedHttpsRead(final RunSpec spec, final JsonMapper mapper) {
+        final var command = controllerCommand(spec, mapper);
+        return command != null
+                && HttpsRead.CONTRACT.equals(command.operation())
+                && command.grants().size() <= 1
+                && command.grants().stream().allMatch(grant -> grant.exactArgv() == null)
+                && selection(spec, mapper).descriptors().size() == 1
+                && selection(spec, mapper).descriptors().getFirst().readonly()
+                && HttpsRead.allowed(
+                        command.readUrl(),
+                        mapper.fromString(WorkerSessionPin.class, spec.pins().get(WorkerSessionPin.KEY))
+                                .domains());
     }
 
     private SessionSandbox commandSandbox(
@@ -440,6 +614,36 @@ public final class BestieCustomTools {
         final var runtime = new HashMap<>(resolved.effective());
         runtime.remove("bestie");
         return BestieConfigurationFingerprint.digest(mapper, runtime);
+    }
+
+    private void checkHttpsConfiguration(final BestieConfigurationService.Resolved resolved) {
+        require(httpsLimits.equals(resolved.settings().execution().https()));
+
+        final var http = resolved.effective().get("httpClient");
+        final var certificates = http == null ? null : object(http).get("certificates");
+        final var startup =
+                runtime.httpClient() == null ? null : runtime.httpClient().certificates();
+        require(normalizeCertificates(startup).equals(readCertificates(certificates)));
+    }
+
+    private HttpClientCertificateConfiguration readCertificates(final Object certificates) {
+        if (certificates == null) {
+            return DEFAULT_CERTIFICATES;
+        }
+        final var fields = new HashMap<>(object(certificates));
+        fields.putIfAbsent("importGlobalCertificate", true);
+        fields.putIfAbsent("custom", List.of());
+        return mapper.fromString(HttpClientCertificateConfiguration.class, mapper.toString(fields));
+    }
+
+    private static HttpClientCertificateConfiguration normalizeCertificates(
+            final HttpClientCertificateConfiguration configuration) {
+        if (configuration == null) {
+            return DEFAULT_CERTIFICATES;
+        }
+        return configuration.custom() == null
+                ? new HttpClientCertificateConfiguration(configuration.importGlobalCertificate(), List.of())
+                : configuration;
     }
 
     private static void require(final boolean condition) {

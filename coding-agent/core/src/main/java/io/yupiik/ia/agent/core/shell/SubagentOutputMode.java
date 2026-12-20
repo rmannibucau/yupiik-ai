@@ -18,7 +18,8 @@ package io.yupiik.ia.agent.core.shell;
 /** Command-local terminal presentation; unrelated to the TUI/web activity limit. */
 public enum SubagentOutputMode {
     SEPARATE,
-    GROUPED;
+    GROUPED,
+    INLINE;
 
     /** Separate retains the existing terminal presentation unless explicitly overridden. */
     public static SubagentOutputMode parse(final String value) {
@@ -28,6 +29,10 @@ public enum SubagentOutputMode {
         if ("grouped".equals(value)) {
             return GROUPED;
         }
-        throw new IllegalArgumentException("Invalid --subagent-output: '" + value + "' (expected separate|grouped)");
+        if ("inline".equals(value)) {
+            return INLINE;
+        }
+        throw new IllegalArgumentException(
+                "Invalid --subagent-output: '" + value + "' (expected separate|grouped|inline)");
     }
 }

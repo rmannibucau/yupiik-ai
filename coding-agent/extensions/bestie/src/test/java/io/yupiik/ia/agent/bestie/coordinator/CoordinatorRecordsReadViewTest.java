@@ -196,6 +196,28 @@ class CoordinatorRecordsReadViewTest {
     }
 
     @Test
+    void onlyCommittedRunContentIsReadEvenWithNewerOrphanPuts(@TempDir final Path directory) throws Exception {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var records = new CoordinatorRecords(journal, support.mapper());
+            final var run = run("run", RunStatus.SUCCEEDED, false);
+            publish(records, journal, run);
+            final var before = journal.snapshot();
+            final var selected = before.entries().stream()
+                    .filter(entry -> entry.kind().equals("run-content"))
+                    .findFirst()
+                    .orElseThrow();
+            final var orphan = journal.commit("orphan", before.revision(), "run-content", run.id(), new byte[] {1});
+            final var blobs = directory.resolve("journal/blobs");
+            Files.write(blobs.resolve(orphan.digests().getFirst()), new byte[] {2});
+            assertEquals(run, records.read().state().runs().get(run.id()));
+            assertThrows(BestieJournal.JournalException.class, journal::verifyIntegrity);
+            Files.write(blobs.resolve(selected.digests().getFirst()), new byte[] {3});
+            assertThrows(BestieJournal.JournalException.class, records::read);
+        }
+    }
+
+    @Test
     void tamperedUnselectedBlobFailsOnlyExplicitIntegrityCheck(@TempDir final Path directory) throws Exception {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var journal = support.journal();

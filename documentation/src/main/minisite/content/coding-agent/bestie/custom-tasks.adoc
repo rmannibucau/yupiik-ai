@@ -4,6 +4,8 @@ Bestie's foreground conversation is for interactive work; a saved task is a reus
 You can create and review tasks in the management UI, or ask the assistant to prepare one and confirm it interactively.
 Saving, admitting a run, executing it and reading its result are separate steps.
 
+New to Bestie? Start with xref:onboarding.adoc#try[Try] and xref:onboarding.adoc#read-project[Read project] before granting task or schedule authority.
+
 Tasks can also use explicitly admitted xref:../features/custom-tools.adoc[custom executable tools] when the owner enables controller-side custom-tool execution.
 
 Workspace enrichment is off by default and is pinned to the task revision.
@@ -16,7 +18,8 @@ Definitions and credentials remain on the controller; policy, agent and task too
 
 This guide describes the implemented workflow, not permission to activate a service, spend money or publish to a remote repository.
 
-== Create a task in the management UI
+[#automate]
+== Automate: save and run a task manually
 
 . Open Tasks in the paired management browser, or enter `/management tasks` in `bestie tui`.
 . Use New task or SAVE to create a definition with a stable task ID, instructions, an execution policy and finite budgets.
@@ -42,6 +45,7 @@ An admitted or waiting run is not a successful result.
 The explicit `bestie serve` entry owns the controller loop; `bestie management` starts only the management listener.
 Do not start a second controller for the same home to make a pending run advance.
 
+Review a manual run and its actual outcome before enabling a schedule.
 In Automations, calendar shortcuts only fill the draft: use a future instant for a one-shot, the current UTC instant as an interval anchor, or the current wall time in the selected timezone for a daily schedule.
 Automations can use an existing saved task with its declared inputs, an inline task, a reminder, or a learning action.
 Use the saved-task picker to find an existing task or create one with separate save consent.
@@ -81,13 +85,14 @@ After configuring a private home, scratch directory and permitted provider route
 java -Dyca.bestie.home=/absolute/private/bestie-home \
      -Dyca.bestie.execution.tempRoot=/absolute/private/bestie-scratch \
      -jar /absolute/path/coding-agent-bestie-VERSION-fatjar.jar \
-     bestie cli --project OWNER_PROJECT --working-dir /absolute/project \
+     bestie cli --project OWNER_PROJECT \
      --provider CONFIGURED_PROVIDER --model EXACT_MODEL --send true \
      --prompt 'Prepare my test-audit task; show its definition and ask before saving. Do not run it yet.'
 ----
 
 Replace every placeholder with an already reviewed local setting; sending the prompt is a real foreground model request, not a setup check.
-Use the full-screen `bestie tui` for an ongoing conversation, or resume the displayed session through `bestie cli --resume SESSION_ID` with another explicitly sent prompt and the required project/provider options.
+With `bestie.foreground` configured, this starts at the project root; add `--working-dir src` only if you want to use an existing `src` subdirectory.
+Use the full-screen `bestie tui` for an ongoing conversation, or resume the displayed session through `bestie cli --resume SESSION_ID` with another explicitly sent prompt.
 Interactive input must remain available for confirmation questions.
 
 The assistant can read current task definitions and run, inbox and report projections through `bestie_tasks`.
@@ -109,7 +114,7 @@ Saving a definition and running it are two separate confirmations, so you can sa
 == Example: a private GitHub pull request report
 
 Create a task that reads open pull requests from GitHub and publishes one private Bestie report without changing anything on GitHub.
-Use the same owner-reviewed collector in either strategy below; only the launch and credential binding differ.
+Choose the fixed controller read below for a short list of your own open PRs, or a reviewed executable for custom collection logic.
 Assume `/srv/bestie/pr-report/collect-prs` is an installed executable that reads `GH_TOKEN`, honors the sandbox HTTPS proxy, and emits one xref:../features/custom-tools.adoc#_simple_json_response[`simple-json` response].
 The paths and model below are placeholders; the fragments complement an existing Bestie installation.
 
@@ -123,7 +128,7 @@ Allow `api.github.com:443` both in the execution policy's sandbox network ceilin
 Allow `artifact_output` and the chosen collector capability in the agent, execution policy, and task.
 Select `github-pr-read` in the task's `restrictions.credentials` and allow that same reference in the execution policy's `credentials`.
 
-Add this entry to the owner's `bestie.credentialReferences` map:
+For strategies A and B, add this entry to the owner's `bestie.credentialReferences` map:
 
 [source,json]
 ----
@@ -179,11 +184,77 @@ Tell the task to request `/srv/bestie/pr-report/collect-prs` from its workspace,
 With `exactArgv`, Bestie starts the matching vector directly and delivers the selected credential only to that sandboxed command, not to the worker process or the model.
 Do not combine this exact credential and a selected custom executable in a `bash`-capable task.
 
+[#mediated-https-read]
+=== Strategy C: read a fixed HTTPS endpoint without launching a command
+
+Use this for an owner-reviewed, side-effect-free GET, such as a product listing, a GitLab merge request feed or a Codeberg issue list.
+Only approve an endpoint that is safe to abandon if the response is lost.
+HTTP GET alone cannot guarantee that a remote application makes no changes.
+Never put secrets or signed links in the URL because it is retained in run metadata.
+
+Use Strategy A with one trusted, read-only, empty-input custom tool, no environment bindings and no `bash`.
+Set its `binary` to the reserved marker `/bestie/https-read` and `args` to `["https://shop.example/products?sku=42"]`.
+No file is required at that path.
+Allow just `shop.example:443` in the task and authorize it in the policy.
+For public data omit all credential selections.
+For a bearer-protected API select one authorized credential reference like this, matching the exact URL in the tool arguments and changing the task domain accordingly:
+
+[source,json]
+----
+{
+  "issues-reader": {
+    "revision": "r2",
+    "configurationKey": "${secrets.ISSUES_TOKEN}",
+    "environment": "ISSUES_TOKEN",
+    "trustMode": "https-read",
+    "readUrl": "https://forge.example/api/issues?state=open",
+    "enabled": true,
+    "allowOutputDisclosure": false,
+    "allowedModelRefs": ["$provider/model"]
+  }
+}
+----
+
+Restart the controller after changing trusted tool configuration.
+The controller sends a direct GET without redirects or proxies and accepts no worker-supplied request parameters.
+Fixed reads reuse a controller-owned restricted HTTPS client; cancelling a read cancels its exchange, not the shared client.
+This client is separate from the ordinary HTTP client and from the isolated clients used by xref:managed-connections.adoc[managed HTTPS status checks].
+Only the controller sets the optional Authorization header; `environment` is a binding name, not a delivery channel.
+The entire successful HTTP 200 response is treated as untrusted UTF-8 data for the model, not as instructions.
+Use only trusted endpoints whose full response may be disclosed, never credential reflection services.
+The HTTP timeout is the smaller of the tool's `timeoutSeconds` and `bestie.execution.https.maxTimeoutSeconds`.
+The HTTP response byte limit is the smaller of the tool's `maxOutputBytes` and `bestie.execution.https.maxResponseBytes`.
+An administrator can raise or lower either xref:managed-connections.adoc#https-limits[global HTTPS limit] independently of the other.
+The remaining run and invocation budgets and the separate 64 KiB worker-channel bounds for custom-tool arguments and results still apply.
+There is no pagination or provider-specific parsing.
+Changes to trusted `httpClient.certificates` or the global HTTPS limits require a controller restart and fresh run admission; existing runs do not adopt the new settings.
+Workers get a bounded result or a fixed failure code, not raw transport diagnostics; see xref:managed-connections.adoc#_pinning_and_trust[trust and diagnostic settings].
+
+.Who receives the credential?
+[mermaid]
+....
+flowchart TD
+    T[Tool request] --> P{Admitted route}
+    P -->|Ordinary command| N[Run without task token]
+    P -->|Local trust| L[Sandboxed command receives full token]
+    P -->|Public HTTPS read| G[Controller sends fixed GET]
+    P -->|Authenticated HTTPS read| C[Controller checks pinned grant and resolves token]
+    C --> G
+    G --> R[Return bounded response to worker]
+    N --> U[Unaccepted command may require manual recovery]
+    L --> U
+    G --> F[Interrupted read may close as failed after verification]
+....
+
+No token does not mean no possible side effects.
+After token rotation, new runs need current authorization; an old fixed read can be classified from its retained operation without fetching the previous secret.
+Changing a local-trust grant cannot repair an earlier interrupted command.
+See xref:coordinator.adoc#run-states[run states and manual recovery].
+
 === Run and read the report
 
-In both strategies, ask the task to call the collector once, treat its output as data, and publish one private report through `artifact_output`.
-Report which pull requests were verified, explain any incomplete coverage without claiming a complete inventory, and list pull requests on confirmed archived base repositories separately without suggesting actions.
-A sandbox and a credential do not execute a command by themselves: select one of the two execution capabilities.
+Ask the task to call the chosen tool once, treat its output as data, and publish one private report through `artifact_output`.
+Explain incomplete coverage and mention repository archival only if your collector verified it.
 Save the task, run it manually once, then inspect Runs and Reports before considering an automation.
 For credential rotation and security details, see xref:worker-credentials.adoc[worker credential references].
 
@@ -201,3 +272,5 @@ Cancellation requests do not by themselves prove that a worker or its owned reso
 
 For configuration and provider setup, continue with xref:onboarding.adoc[onboarding] and xref:free-provider-policy.adoc[explicit free-provider policies].
 For task execution details, see xref:coordinator.adoc[the coordinator].
+
+include::content/coding-agent/_partials/mermaid.js.adoc[]

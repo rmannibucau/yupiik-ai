@@ -69,6 +69,16 @@ class CommandSubagentOutputBindingTest {
             assertEquals("separate", cli.instance().subagentOutput());
             assertEquals("grouped", run.instance().subagentOutput());
         }
+        try (final var container = container(Map.of("cli.subagent-output", "inline", "run.subagent-output", "inline"));
+                final var cli = container.lookup(CliCommand.CliConf.class);
+                final var run = container.lookup(RunCommand.RunConf.class)) {
+            assertEquals(
+                    SubagentOutputMode.INLINE,
+                    SubagentOutputMode.parse(cli.instance().subagentOutput()));
+            assertEquals(
+                    SubagentOutputMode.INLINE,
+                    SubagentOutputMode.parse(run.instance().subagentOutput()));
+        }
     }
 
     @ParameterizedTest
@@ -76,7 +86,7 @@ class CommandSubagentOutputBindingTest {
     void unknownModesFailExplicitlyForBothCommands(final String mode) {
         final var error = assertThrows(IllegalArgumentException.class, () -> SubagentOutputMode.parse(mode));
         assertTrue(error.getMessage().contains("--subagent-output"));
-        assertTrue(error.getMessage().contains("separate|grouped"));
+        assertTrue(error.getMessage().contains("separate|grouped|inline"));
         for (final var command : new String[] {"cli", "run"}) {
             try (final var container = container(Map.of(command + ".subagent-output", mode))) {
                 final Class<?> type = "cli".equals(command) ? CliCommand.CliConf.class : RunCommand.RunConf.class;

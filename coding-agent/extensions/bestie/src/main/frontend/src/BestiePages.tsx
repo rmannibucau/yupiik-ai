@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { read, readEditDraft, mutate, reportLink, type Action, type Command, type Page, type Row, type View } from './management';
+import { read, readEditDraft, mutate, reportLink, type Action, type Command, type Page, type Result, type Row, type View } from './management';
 import { containsRedaction, ManagementForm, objectInput, pickerLabel, type CreateFromPicker, type PickerKind } from './ManagementForm';
 import { ConfigurationPairingInstructions, ConfigurationPickerEditor } from './ConfigurationPage';
 import { SecretsPage } from './SecretsPage';
@@ -18,6 +18,8 @@ const isOperationalPage = (page: Page) => page === 'activity' || page === 'runs'
 const boundedIdentity = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const object = (item: unknown): Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : {};
 const identity = (item: unknown) => typeof item === 'string' && boundedIdentity.test(item) ? item : undefined;
+const heldForRecovery = (fields: Record<string, unknown>) => fields.claimsHeld === true
+  && typeof fields.status === 'string' && fields.status.toUpperCase() === 'RECONCILIATION_REQUIRED';
 const editInputKey = (page: Page) => page === 'settings' ? 'overlay' : 'definition';
 const isEditInput = (input: unknown, key: string): input is Record<string, unknown> => {
   const envelope = object(input);
@@ -74,6 +76,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [receipt, setReceipt] = useState<Record<string, unknown>>();
+  const [recoveryResult, setRecoveryResult] = useState<{ command: Command; result: Result }>();
   const [savedTask, setSavedTask] = useState<{ id: string; name: string }>();
   const [uncertain, setUncertain] = useState<Pending>();
   const [pending, setPending] = useState<Pending>();
@@ -201,9 +204,13 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     if (submitting.current) { return; }
     actionTrigger.current = null;
     submitting.current = true; setBusy(true); setError('');
+    setRecoveryResult(undefined);
+    const reconciliation = page === 'runs' && request.action.id === 'RECONCILE';
     try {
       const result = await mutate(page, request.action, request.command, request.runInputJson);
+      if (reconciliation && !['held', 'recorded'].includes(result.status)) { throw new Error('Run recovery outcome could not be verified.'); }
       setReceipt({ requestId: request.command.requestId, ...result });
+      if (reconciliation) { setRecoveryResult({ command: request.command, result }); }
       if (page === 'tasks' && request.action.id === 'SAVE' && result.status === 'applied') {
         const definition = request.command.input.definition as Record<string, unknown> | undefined;
         const id = request.command.target;
@@ -212,12 +219,13 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         setQuery('');
         setTarget('');
       }
-      setMessage(`${result.status}: ${result.message}`); setPending(undefined); setUncertain(undefined); setRefresh(value => value + 1);
+      setMessage(reconciliation ? '' : `${result.status}: ${result.message}`); setPending(undefined); setUncertain(undefined); setRefresh(value => value + 1);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Status unknown. Reload and inspect receipts.');
-      setReceipt({ requestId: request.command.requestId, status: 'not-confirmed' });
-      // Only explicit exact-command replay may recover an uncertain durable receipt. No changed input/new identity.
       const rejected = failure instanceof Error && failure.name === 'ManagementRejected';
+      setError(reconciliation && !rejected ? '' : failure instanceof Error ? failure.message : 'Status unknown. Reload and inspect receipts.');
+      setReceipt({ requestId: request.command.requestId, status: 'not-confirmed' });
+      if (reconciliation && rejected) { setView(undefined); }
+      // Reconciliation has no replay-only receipt lookup: another check could release claims.
       setUncertain(rejected ? undefined : request);
       if (rejected && request.action.id === 'SAVE' && isDefinitionPage(page)) { setConsent(false); }
       else { setPending(undefined); }
@@ -302,6 +310,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     className={action.id === 'SAVE' ? 'bestie-primary' : action.destructive ? 'bestie-danger' : undefined}
     onClick={event => { actionTrigger.current = event.currentTarget; void select(action, row); }}>{actionLabel(page, action, !!row)}{action.paid ? ' (paid)' : ''}</button>;
   const inline = pending?.action.id === 'SAVE' && (isDefinitionPage(page) || page === 'settings');
+  const reviewingRecovery = page === 'runs' && pending?.action.id === 'RECONCILE';
   const heading = pending && (inline && pending.rowId && !pending.lockedTarget ? 'Duplicate with new identity' : actionLabel(page, pending.action, !!pending.rowId));
   const editor = pending && <section hidden={!!picker} ref={editorRef} tabIndex={-1}
       className="bestie-management-editor" aria-label={heading}>
@@ -319,9 +328,11 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         ? 'Delete this exact report, its journal-dependent content and report projection copies. This does not cancel or terminate execution, retry delivery, or change learning outcomes.'
         : 'Privacy purge removes supported controlled report copies, but remains incomplete when running-process erasure or dependent projection participants are missing. It does not prove termination or erase external copies.'}</p>}
       <p>{pending.action.paid ? 'This explicit action can use paid models and tools.' : 'This action does not request a paid model call.'}</p>
-          {pending.action.id === 'RECONCILE'
-            ? <p>Release this run’s claims only if the controller verifies the failed exit and cleanup. The run is not retried.</p>
-            : pending.action.destructive && !inline && <p>Changes or deletes controlled data.</p>}
+      {reviewingRecovery ? <>
+        <p>Run generation: <strong>{pending.command.targetRevision}</strong>.</p>
+        <p>The controller checks its own evidence for this exact attempt. If the checks pass, the run is closed as failed and its claims are released. Otherwise, the claims stay held.</p>
+        <p>This does not retry, resume, or start a run, and does not undo or verify external effects.</p>
+      </> : pending.action.destructive && !inline && <p>Changes or deletes controlled data.</p>}
       {actionConsequences[pending.action.id] && <p>{actionConsequences[pending.action.id]}</p>}
       {page !== 'settings' && <label>{inline && !pending.lockedTarget ? 'New identity' : 'Target identity'}<input aria-label="Target identity" disabled={busy || pending.lockedTarget} value={pending.command.target}
         onChange={event => { setConsent(false); setPending({ ...pending, command: { ...pending.command, target: event.target.value } }); }} /></label>}
@@ -336,7 +347,9 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
           try { return JSON.stringify(saveInput(page, pending, objectInput(input)), null, 2); } catch { return input; }
         })() : input}</pre></details>}
       {formError && <p role="alert">{formError}</p>}
-      <label><input type="checkbox" checked={consent} disabled={busy} onChange={event => setConsent(event.target.checked)} />I authorize this exact action and its displayed cost/data consequences.</label>
+      <label><input type="checkbox" checked={consent} disabled={busy} onChange={event => setConsent(event.target.checked)} />{reviewingRecovery
+        ? 'I authorize releasing this run’s claims only if the controller verifies the failed exit and cleanup.'
+        : 'I authorize this exact action and its displayed cost/data consequences.'}</label>
       <div className="bestie-actions">
         <button className={pending.action.destructive && !inline ? 'bestie-danger' : 'bestie-primary'} disabled={!consent || busy} onClick={() => { void submit(); }}>{submitLabel(page, pending.action)}</button>
         <button disabled={busy} onClick={() => setPending(undefined)}>Cancel without changes</button>
@@ -369,7 +382,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     <header className="bestie-management-header">
       <div><h1 ref={pageHeading} tabIndex={operational ? -1 : undefined}>{pageLabel(page)}</h1><p>{descriptions[page]}</p></div>
       <div className="bestie-actions" aria-label="Page actions">
-        {view?.actions.filter(action => !target || !isDefinitionPage(page) || action.id !== 'SAVE').map(action => actionButton(action))}
+        {view?.actions.filter(action => (page !== 'runs' || action.id !== 'RECONCILE')
+          && (!target || !isDefinitionPage(page) || action.id !== 'SAVE')).map(action => actionButton(action))}
         <button disabled={filteringDisabled} onClick={() => setRefresh(value => value + 1)}>Refresh</button>
       </div>
     </header>
@@ -383,7 +397,11 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       <p>Saved task definition: <strong>{savedTask.name}</strong> ({savedTask.id}). This did not run the task.</p>
       <button disabled={filteringDisabled} onClick={() => inspect(savedTask.id)}>Open saved task</button>
     </section>}
-    {uncertain && <section className="bestie-card" role="alert"><p>Action status is uncertain. Inspect current observations. Recovering a receipt resends only the exact original command; it does not authorize replacement work.</p>
+    {recoveryResult && (!target || recoveryResult.command.target === target) && <RunRecoveryResult {...recoveryResult} />}
+    {uncertain?.action.id === 'RECONCILE' ? <section className="bestie-card" role="alert">
+      <p>Run recovery outcome is unknown. Refresh the run observation before taking another action. Do not retry the run or submit replacement work based on this response.</p>
+      <button disabled={busy} onClick={() => { setUncertain(undefined); inspect(uncertain.command.target); setRefresh(value => value + 1); }}>Refresh run observation</button>
+    </section> : uncertain && <section className="bestie-card" role="alert"><p>Action status is uncertain. Inspect current observations. Recovering a receipt resends only the exact original command; it does not authorize replacement work.</p>
       <button disabled={busy} onClick={() => { void dispatch(uncertain); }}>Recover exact request receipt</button>
     </section>}
     {receipt && <details><summary>Action receipt</summary><pre>{JSON.stringify(receipt, null, 2)}</pre></details>}
@@ -452,7 +470,9 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
             {!grouped && runId && <button disabled={disabled} onClick={() => navigate('runs', runId)}>Inspect referenced run</button>}
             {!grouped && taskId && <button disabled={disabled} onClick={() => navigate('tasks', taskId)}>Inspect referenced task</button>}
             {save && actionButton(save, row)}
-            {row.actions.filter(action => action !== save && !secondary.includes(action)).map(action => actionButton(action, row))}
+            {row.actions.filter(action => action !== save && !secondary.includes(action)
+              && (page !== 'runs' || action.id !== 'RECONCILE' || (identity(row.id) && heldForRecovery(row.fields))))
+              .map(action => actionButton(action, row))}
           </div>
           {(secondary.length > 0 || canDuplicate) && <details><summary>More definition actions</summary><div className="bestie-actions">
             {canDuplicate && <button disabled={disabled} onClick={event => { actionTrigger.current = event.currentTarget; void select(save, row, true); }}>Duplicate with new identity</button>}
@@ -536,7 +556,8 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
       return <li key={value(record.runId)}>
         <strong>{value(record.taskId)} / {value(record.runId)}</strong>
         <p>Invocation: {value(record.invocation)}; claims held: {value(record.claimsHeld)}; cancellation requested: {value(record.cancelRequested)}.</p>
-        <p>Admitted: {value(record.admittedAt)}; deadline: {value(record.expiresAt)}; next eligible: {value(record.nextEligible)}.</p>
+        <p>Admitted: {value(record.admittedAt)}; deadline: {value(record.expiresAt)}.</p>
+        <RunResumeTime fields={record} />
         {runId && <div className="bestie-actions"><button onClick={() => navigate('runs', runId)}>Inspect run {runId}</button></div>}
       </li>;
     })}</ul></section>)}
@@ -611,11 +632,53 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
   </section>;
 }
 
+function RunResumeTime({ fields }: { fields: Record<string, unknown> }) {
+  if (typeof fields.status !== 'string' || fields.status.toLowerCase() !== 'waiting') { return null; }
+  return <p>Earliest resume time: <LocalTimestamp
+    value={fields.nextEligible} fallback="Unavailable. Inspect run diagnostics."
+  /></p>;
+}
+
+const recoveryBlockerGuidance: Record<string, string> = {
+  'service-fenced': 'The controller is fenced. Ask the service operator to verify ownership and drain status before checking again.',
+  'active-owner-or-drain-required': 'Use management on the active controller, or ask the service operator to complete a drain before inspecting recovery offline.',
+  'attempt-unavailable': 'The exact worker attempt is missing. Inspect run diagnostics and ask the service operator to investigate the controller record.',
+  'nonzero-worker-exit-unverified': 'The controller has no verified nonzero exit for this attempt. Ask the service operator to check the worker exit record; a cancellation request or missing worker is not evidence.',
+  'resources-not-drained': 'Managed resources are not confirmed drained. Ask the service operator to check custom tool, HTTPS, and Git activity for this attempt.',
+  'mediated-effects-unsettled': 'Managed tool or Git effects are still unsettled. Inspect run diagnostics and ask the service operator to investigate the recorded effects.',
+  'outcome-present': 'An outcome already exists. Review the run and Inbox outcome instead of using failed-run recovery.',
+  'request-accounting-unsettled': 'Request accounting is still unsettled. Ask the service operator to review the request records for this attempt.',
+  'report-staging-cleanup-unverified': 'The controller cannot verify report staging cleanup. Ask the service operator to check managed report staging for this attempt.',
+};
+
+function RunRecoveryResult({ command, result }: { command: Command; result: Result }) {
+  const rawBlockers = result.data?.blockers;
+  const blockers = Array.isArray(rawBlockers) ? [...new Set(rawBlockers.map((code: unknown) =>
+    typeof code === 'string' && /^[a-z0-9][a-z0-9-]{0,127}$/.test(code) ? code : ''))] : [];
+  const fallback = 'Review the action receipt and run diagnostics, then ask the service operator to investigate.';
+  return <section className="bestie-card" aria-label="Run recovery result">
+    <h2>Run recovery result</h2>
+    <p role="status">Run <strong>{command.target}</strong>, generation <strong>{command.targetRevision}</strong>: {result.status === 'held'
+      ? 'Claims retained' : 'Run closed as failed; claims released without replay'}.</p>
+    {result.status === 'held' ? <>
+      {blockers.length > 0 ? <ul>{blockers.map(code => <li key={code}>
+        {code && <><code>{code}</code>: </>}{(Object.hasOwn(recoveryBlockerGuidance, code) && recoveryBlockerGuidance[code]) || fallback}
+      </li>)}</ul> : <p>No blocker details were returned. {fallback}</p>}
+      <p>Do not retry this run or submit a replacement while its claims are held.</p>
+    </> : <p>No run was retried. Claim release does not establish what happened externally.</p>}
+  </section>;
+}
+
 function Facts({ entries }: { entries: [string, unknown, 'timestamp'?][] }) {
   return <dl className="bestie-operation-facts">{entries.map(([label, item, kind]) => <div key={label}>
     <dt>{label}</dt><dd>{kind === 'timestamp' ? <LocalTimestamp value={item} fallback="unknown" />
       : typeof item === 'boolean' || typeof item === 'number' || (typeof item === 'string' && item) ? String(item) : 'unknown'}</dd>
   </div>)}</dl>;
+}
+
+function reportTimestamp(value: unknown): unknown {
+  // Purged reports retain a history row but use zero for unavailable timestamps.
+  return value === 0 ? undefined : value;
 }
 
 function ReportNavigation({ row, preview }: { row: Row; preview: boolean }) {
@@ -638,8 +701,8 @@ function ReportNavigation({ row, preview }: { row: Row; preview: boolean }) {
     && location.servingStatus === 'ready' && candidate && new URL(candidate).pathname === `/reports/${row.id}` ? candidate : undefined;
   return <>
     <Facts entries={[
-      ['Publication', expired ? 'expired' : row.fields.status], ['Published at', row.fields.publishedAt, 'timestamp'],
-      ['Expires at', expiresAt, 'timestamp'], ['Viewer', location.servingStatus], ['Privacy purge', row.fields.privacyPurgeStatus],
+      ['Publication', expired ? 'expired' : row.fields.status], ['Published at', reportTimestamp(row.fields.publishedAt), 'timestamp'],
+      ['Expires at', reportTimestamp(expiresAt), 'timestamp'], ['Viewer', location.servingStatus], ['Privacy purge', row.fields.privacyPurgeStatus],
     ]} />
     <p>Unverified task output. {href
       ? <a href={href} target="_blank" rel="noopener noreferrer">Open separately paired report viewer</a>
@@ -770,14 +833,17 @@ function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boole
         ['Admitted at', fields.admittedAt, 'timestamp'], ['Expires at', fields.expiresAt, 'timestamp'],
         ['Recorded state', fields.status], ['Run disposition reason', fields.reason], ['Generation', fields.generation], ['Invocation', fields.invocation],
         ['Claims held', fields.claimsHeld], ['Cancellation requested', fields.cancelRequested],
-        ['Next eligible', fields.nextEligible, 'timestamp'],
       ]} />
+      <RunResumeTime fields={fields} />
       <FailureCause fields={fields} />
       {fields.reason === 'invalid-completion' && !hasFailure && <p>Bestie recorded a completion failure but did not retain the exact cause for this run.</p>}
       {fields.reason === 'worker-failed' && <p>The worker ended without an accepted completion. Open run diagnostics for any retained events.</p>}
       {fields.reason === 'expired' && <p>The run or its requested continuation exceeded the admitted execution window.</p>}
       {fields.status === 'failed' && !hasFailure && !fields.reason && <p>No controller-classified cause was retained. Check the Inbox and run diagnostics for the recorded outcome and events.</p>}
-{fields.reason === 'effects-unconfirmed' && <p>External effects could not be confirmed. Do not retry this run or submit a replacement while its claims are held. Open run diagnostics for retained errors and use the recovery workflow to review the hold.</p>}
+      {fields.reason === 'effects-unconfirmed' && <p>External effects could not be confirmed.</p>}
+      {heldForRecovery(fields) && <p>Do not retry this run or submit a replacement while its claims are held. Inspect run diagnostics for retained errors.
+        {row.actions.some(action => action.id === 'RECONCILE') ? ' Use Review run recovery to check whether the controller can release the claims.'
+          : ' Recovery is not offered in this observation. Refresh or ask the service operator to review the hold.'}</p>}
     </>;
   }
   if (page === 'diagnostics') {
@@ -805,7 +871,7 @@ function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boole
 }
 
 const actionLabels: Record<string, string> = {
-  RUN: 'Run task', CANCEL: 'Cancel run', RESUME: 'Resume run', RECONCILE: 'Reconcile run',
+  RUN: 'Run task', CANCEL: 'Cancel run', RESUME: 'Resume run', RECONCILE: 'Review run recovery',
   ACKNOWLEDGE: 'Mark as read', PURGE: 'Purge controlled content', PREVIEW: 'Preview saved definition',
   DELETE: 'Remove definition', RESET: 'Reset to inherited definition', REMEMBER: 'Remember knowledge', IMPORT: 'Import knowledge',
   ACCEPT: 'Accept proposal', REJECT: 'Reject proposal', FORGET: 'Forget item', REVOKE_SOURCE: 'Revoke source',
@@ -826,6 +892,7 @@ function actionLabel(page: Page, action: Action, row: boolean): string {
 function submitLabel(page: Page, action: Action): string {
   if (action.id === 'SAVE') { return page === 'settings' ? 'Save settings overlay' : page === 'tasks' ? 'Save task' : 'Save automation'; }
   if (action.id === 'RUN') { return 'Request task run'; }
+  if (page === 'runs' && action.id === 'RECONCILE') { return 'Check and release claims if verified'; }
   if (page === 'reports' && action.id === 'PURGE') { return 'Confirm privacy purge'; }
   return `Confirm: ${actionLabel(page, action, true)}`;
 }

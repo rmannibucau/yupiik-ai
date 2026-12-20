@@ -26,6 +26,8 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.ConfigurationTestModule;
+import io.yupiik.ia.agent.core.configuration.CustomCertificateConfiguration;
+import io.yupiik.ia.agent.core.configuration.HttpClientCertificateConfiguration;
 import io.yupiik.ia.agent.core.configuration.HttpClientConfiguration;
 import io.yupiik.ia.agent.core.configuration.HttpClientProxyConfiguration;
 import io.yupiik.ia.agent.core.configuration.NativeProviderConfiguration;
@@ -44,6 +46,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.SecureRandom;
+import java.security.cert.CertificateFactory;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -59,7 +63,10 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -140,6 +147,10 @@ class HttpClientProducerTest {
 
     /** An HTTPS server whose private key/certificate are the committed localhost.p12 fixture. */
     private static HttpsServer httpsServer() throws Exception {
+        return httpsServer(new InetSocketAddress("127.0.0.1", 0));
+    }
+
+    private static HttpsServer httpsServer(final InetSocketAddress address) throws Exception {
         final var keyStore = KeyStore.getInstance("PKCS12");
         try (final var in =
                 Files.newInputStream(Path.of("src/test/resources/io/yupiik/ia/agent/core/wiring/localhost.p12"))) {
@@ -150,7 +161,7 @@ class HttpClientProducerTest {
         final var ssl = SSLContext.getInstance("TLS");
         ssl.init(kmf.getKeyManagers(), null, new SecureRandom());
 
-        final var https = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        final var https = HttpsServer.create(address, 0);
         https.setHttpsConfigurator(new HttpsConfigurator(ssl));
         https.createContext("/", exchange -> {
             try (exchange) {
@@ -159,6 +170,176 @@ class HttpClientProducerTest {
         });
         https.start();
         return https;
+    }
+
+    @Test
+    void restrictedHttpsSharesTlsButNotClientOwnership() throws Exception {
+        final var transport = new HttpClientProducer.RestrictedHttps(null);
+        final var timeout = Duration.ofSeconds(2);
+        try (transport;
+                final var isolated = transport.isolated(timeout);
+                final var other = transport.isolated(timeout)) {
+            final var shared = transport.shared();
+            Assertions.assertSame(shared, transport.shared());
+            Assertions.assertNotSame(shared, isolated);
+            Assertions.assertNotSame(other, isolated);
+            Assertions.assertSame(shared.sslContext(), isolated.sslContext());
+            Assertions.assertEquals("", transport.trustId());
+            Assertions.assertEquals(HttpClient.Version.HTTP_2, shared.version());
+            Assertions.assertEquals(
+                    Duration.ofSeconds(10), shared.connectTimeout().orElseThrow());
+            Assertions.assertEquals(HttpClient.Version.HTTP_1_1, isolated.version());
+            Assertions.assertEquals(timeout, isolated.connectTimeout().orElseThrow());
+            transport.close();
+            assertTrue(shared.isTerminated());
+            assertFalse(isolated.isTerminated());
+            assertThrows(IllegalStateException.class, transport::shared);
+            assertThrows(IllegalStateException.class, () -> transport.isolated(timeout));
+            isolated.shutdownNow();
+            assertTrue(isolated.awaitTermination(timeout));
+            assertTrue(isolated.isTerminated());
+        }
+    }
+
+    @Test
+    void restrictedHttpsUsesConfiguredSharedConnectTimeout() {
+        final var sharedTimeout = Duration.ofSeconds(20);
+        final var isolatedTimeout = Duration.ofSeconds(2);
+        try (final var transport = new HttpClientProducer.RestrictedHttps(null, sharedTimeout);
+                final var isolated = transport.isolated(isolatedTimeout)) {
+            Assertions.assertEquals(
+                    sharedTimeout, transport.shared().connectTimeout().orElseThrow());
+            Assertions.assertEquals(isolatedTimeout, isolated.connectTimeout().orElseThrow());
+        }
+        assertThrows(IllegalArgumentException.class, () -> new HttpClientProducer.RestrictedHttps(null, Duration.ZERO));
+    }
+
+    @Test
+    void restrictedHttpsTrustIdBindsEffectiveCertificatesAndImportMode() {
+        try (final var custom = restricted(false, pem());
+                final var same = restricted(false, "\n" + pem(), pem());
+                final var empty = restricted(false);
+                final var global = restricted(true, pem())) {
+            assertTrue(custom.trustId().matches("[0-9a-f]{64}"));
+            Assertions.assertEquals(custom.trustId(), same.trustId());
+            Assertions.assertNotEquals(custom.trustId(), empty.trustId());
+            Assertions.assertNotEquals(custom.trustId(), global.trustId());
+        }
+        assertThrows(IllegalStateException.class, () -> restricted(false, "not-a-pem"));
+        assertThrows(IllegalStateException.class, () -> restricted(false, " "));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> HttpClientProducer.RestrictedHttps.forTrustManagers(new TrustManager[0]));
+    }
+
+    @Test
+    void restrictedHttpsVerifiesTlsAndOnlyLogsStatus() throws Exception {
+        final var https = httpsServer(new InetSocketAddress(0));
+        final var authority = ":" + https.getAddress().getPort();
+        https.createContext("/secret-path", exchange -> {
+            try (exchange) {
+                if (exchange.getRequestHeaders().containsKey("X-Global")) {
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                exchange.getResponseHeaders().set("Location", "https://localhost" + authority + "/");
+                exchange.getResponseHeaders().set("Set-Cookie", "cookie-secret=1");
+                final var body = "body-secret".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(302, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        final var request = HttpRequest.newBuilder(
+                        URI.create("https://localhost" + authority + "/secret-path?q=secret"))
+                .header("Authorization", "Bearer header-secret")
+                .build();
+        final var handler = HttpResponse.BodyHandlers.discarding();
+        try (final var defaults = new HttpClientProducer.RestrictedHttps(null);
+                final var custom = restricted(false, pem());
+                final var empty = restricted(false)) {
+            assertThrows(SSLHandshakeException.class, () -> defaults.shared().send(request, handler));
+            assertThrows(SSLException.class, () -> empty.shared().send(request, handler));
+            final var client = custom.shared();
+            assertTrue(isNoProxy(client.proxy().orElseThrow(), request.uri()));
+            assertTrue(client.authenticator().isEmpty());
+            assertTrue(client.cookieHandler().isEmpty());
+            Assertions.assertEquals(302, client.send(request, handler).statusCode());
+            final var mismatch = HttpRequest.newBuilder(URI.create("https://127.0.0.2" + authority + "/"))
+                    .timeout(Duration.ofSeconds(5))
+                    .build();
+            assertThrows(SSLHandshakeException.class, () -> client.send(mismatch, handler));
+            final var cleartext = HttpRequest.newBuilder(URI.create("http://localhost" + authority))
+                    .build();
+            assertThrows(IllegalArgumentException.class, () -> client.send(cleartext, handler));
+            assertThrows(IllegalArgumentException.class, () -> client.sendAsync(cleartext, handler));
+            final var trace = logs.toString(StandardCharsets.UTF_8);
+            assertTrue(trace.contains("Restricted HTTPS status 302"), trace);
+            assertTrue(trace.contains("Restricted HTTPS exchange failed"), trace);
+            assertFalse(trace.contains("secret"), trace);
+        } finally {
+            https.stop(0);
+        }
+    }
+
+    @Test
+    void restrictedHttpsAsyncCancellationAllowsGracefulDrain() throws Exception {
+        final var store = KeyStore.getInstance("PKCS12");
+        store.load(null, null);
+        final var certificate = CertificateFactory.getInstance("X.509");
+        try (final var in =
+                Files.newInputStream(Path.of("src/test/resources/io/yupiik/ia/agent/core/wiring/localhost.pem"))) {
+            store.setCertificateEntry("localhost", certificate.generateCertificate(in));
+        }
+        final var tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(store);
+        final var https = httpsServer();
+        final var started = new CountDownLatch(1);
+        final var release = new CountDownLatch(1);
+        https.createContext("/stall", exchange -> {
+            try (exchange) {
+                started.countDown();
+                release.await(15, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        final var timeout = Duration.ofSeconds(5);
+        try (final var transport = HttpClientProducer.RestrictedHttps.forTrustManagers(tmf.getTrustManagers());
+                final var client = transport.isolated(timeout)) {
+            try {
+                assertTrue(transport.trustId().matches("[0-9a-f]{64}"));
+                final var request = HttpRequest.newBuilder(URI.create(
+                                "https://localhost:" + https.getAddress().getPort() + "/stall"))
+                        .build();
+                final var future = client.sendAsync(request, HttpResponse.BodyHandlers.discarding());
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                client.shutdown();
+                assertFalse(client.awaitTermination(Duration.ofMillis(50)));
+                assertTrue(future.cancel(true));
+                assertTrue(client.awaitTermination(timeout));
+            } finally {
+                release.countDown();
+                client.shutdownNow();
+            }
+        } finally {
+            https.stop(0);
+        }
+    }
+
+    private static HttpClientProducer.RestrictedHttps restricted(final boolean importGlobal, final String... pems) {
+        return new HttpClientProducer.RestrictedHttps(new HttpClientConfiguration(
+                Map.of("X-Global", "global-secret"),
+                true,
+                true,
+                "HTTP/1.1",
+                1,
+                true,
+                null,
+                new HttpClientCertificateConfiguration(
+                        importGlobal,
+                        Arrays.stream(pems)
+                                .map(CustomCertificateConfiguration::new)
+                                .toList())));
     }
 
     @Test
