@@ -61,6 +61,7 @@ public final class BestieConfigurationMerger {
             "monitoring",
             "reports",
             "management",
+            "jwt",
             "learning");
     // Only schema-owned objects merge. Opaque maps (headers, tool options, etc.) replace.
     private static final Set<String> OBJECTS = Set.of(
@@ -233,6 +234,7 @@ public final class BestieConfigurationMerger {
                                             "bestie.reports.http",
                                             "bestie.management",
                                             "bestie.management.chat",
+                                            "bestie.jwt",
                                             "bestie.inheritance",
                                             "bestie.projects",
                                             "bestie.executionPolicies",
@@ -269,7 +271,13 @@ public final class BestieConfigurationMerger {
         }
         final var bestie = object(document.get("bestie"));
         unknown(bestie, BESTIE_KEYS);
-        BestieManagementChatConfiguration.from(bestie);
+        // Validate even settings that are wholly overridden by the other layer.
+        if (bestie.containsKey("management")) {
+            BestieWebConfiguration.chat(bestie);
+        }
+        if (bestie.containsKey("jwt")) {
+            BestieWebConfiguration.jwt(bestie);
+        }
         if (bestie.containsKey("customTools")) {
             final var customTools = object(bestie.get("customTools"));
             unknown(customTools, Set.of("enabled"));
@@ -400,9 +408,13 @@ public final class BestieConfigurationMerger {
     /** Document shape and strict JSON types; cross-setting invariants are validated on typed records. */
     private void validateSettingsShape(final Map<String, Object> bestie) {
         object(bestie.getOrDefault("tasks", Map.of())).values().forEach(task -> {
-            compactionModelRef(object(task));
-            reportStylesheets(object(task));
-            final var recovery = object(object(task).getOrDefault("recovery", Map.of()));
+            final var fields = object(task);
+            compactionModelRef(fields);
+            reportStylesheets(fields);
+            if (fields.containsKey("independentRuns") && !(fields.get("independentRuns") instanceof Boolean)) {
+                throw new IllegalArgumentException("Expected boolean independentRuns");
+            }
+            final var recovery = object(fields.getOrDefault("recovery", Map.of()));
             if (!Set.of("onUnconfirmedEffects").containsAll(recovery.keySet())
                     || (recovery.containsKey("onUnconfirmedEffects")
                             && !Recovery.valid(recovery.get("onUnconfirmedEffects")))) {

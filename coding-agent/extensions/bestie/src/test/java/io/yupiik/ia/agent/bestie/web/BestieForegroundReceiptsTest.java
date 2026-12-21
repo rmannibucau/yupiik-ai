@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
@@ -14,7 +15,12 @@ import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -72,6 +78,104 @@ class BestieForegroundReceiptsTest {
         assertEquals(2, journal.snapshot().revision());
         assertTrue(journal.snapshot().entries().stream()
                 .allMatch(entry -> !entry.toString().contains("human prompt")));
+    }
+
+    @Test
+    void journalWritesTheLegacyOutcomeShapeAndOmitsAnAbsentRejectionCode() {
+        final var journal = new BestieJournal(home.resolve("state"));
+        try (final var nulls = mapper.as(JsonMapper.Configuring.class)
+                .orElseThrow()
+                .serializeNulls()
+                .build()) {
+            final var receipts = new BestieForegroundReceipts(journal, nulls);
+            for (final var result : List.of(
+                    complete("complete"),
+                    BestieForegroundReceipts.Result.rejected("unexplained", null),
+                    BestieForegroundReceipts.Result.rejected(
+                            "busy", BestieForegroundReceipts.RejectionReason.FOREGROUND_BUSY))) {
+                assertEquals(result, receipts.execute(result.requestId(), input(), () -> result));
+                final var entry = journal.snapshot().entries().stream()
+                        .filter(it -> it.transactionId().equals(hash("foreground-web-outcome:" + result.requestId())))
+                        .findFirst()
+                        .orElseThrow();
+                assertEquals(
+                        result.jsonValue(),
+                        mapper.fromBytes(
+                                Object.class, journal.readBlob(entry.digests().getFirst())));
+                assertEquals(result, receipts.inspect(result.requestId(), input()));
+            }
+        }
+    }
+
+    @Test
+    void replaysLegacyOutcomesUsingTheClaimIdentityAndBoundedRejectionCodes() {
+        final var journal = new BestieJournal(home.resolve("state"));
+        final var receipts = new BestieForegroundReceipts(journal, mapper);
+        seedLegacy(journal, "complete", """
+                {"requestId":"old-id","status":"complete","sessionId":"owned-session","assistantTexts":["assistant answer"]}
+                """);
+        seedLegacy(journal, "busy", """
+                {"status":"rejected","sessionId":"","assistantTexts":[],"rejectionReason":"foreground-busy"}
+                """);
+        seedLegacy(journal, "unknown", """
+                {"requestId":42,"status":"rejected","sessionId":"","assistantTexts":[],"rejectionReason":{"future":true}}
+                """);
+        assertEquals(complete("complete"), receipts.execute("complete", input(), () -> fail("Do not dispatch")));
+        assertEquals(
+                BestieForegroundReceipts.Result.rejected(
+                        "busy", BestieForegroundReceipts.RejectionReason.FOREGROUND_BUSY),
+                receipts.inspect("busy", input()));
+        assertEquals(BestieForegroundReceipts.Result.rejected("unknown", null), receipts.inspect("unknown", input()));
+    }
+
+    @Test
+    void malformedLegacyOutcomesStayUncertainWithoutRedispatch() {
+        final var journal = new BestieJournal(home.resolve("state"));
+        final var receipts = new BestieForegroundReceipts(journal, mapper);
+        final var prefix = "{\"status\":\"complete\",\"sessionId\":\"owned-session\",";
+        final var malformed = List.of(
+                prefix + "\"assistantTexts\":[123]}",
+                prefix + "\"assistantTexts\":[null]}",
+                prefix + "\"assistantTexts\":[],\"status\":\"rejected\"}",
+                prefix + "\"assistantTexts\":[],\"extra\":{\"nested\":null}}",
+                prefix + "\"assistantTexts\":[],\"rejectionReason\":null}",
+                prefix + "\"assistantTexts\":[]} true",
+                "{\"status\":5,\"sessionId\":\"owned-session\",\"assistantTexts\":[]}",
+                "{\"status\":\"complete\",\"assistantTexts\":[]}");
+        for (int i = 0; i < malformed.size(); i++) {
+            final var id = "malformed-" + i;
+            seedLegacy(journal, id, malformed.get(i));
+            assertEquals(
+                    "uncertain",
+                    receipts.execute(id, input(), () -> fail("Do not dispatch")).status(),
+                    malformed.get(i));
+        }
+    }
+
+    private void seedLegacy(final BestieJournal journal, final String id, final String outcome) {
+        final var binding = hash(mapper.toString(Map.of(
+                "arguments",
+                Arrays.asList("human prompt", "true", null, "project", "/work", "provider", "model", null))));
+        journal.commit(
+                hash("foreground-web-claim:" + id),
+                journal.snapshot().revision(),
+                "foreground-web-claim",
+                binding,
+                id.getBytes(UTF_8));
+        journal.commit(
+                hash("foreground-web-outcome:" + id),
+                journal.snapshot().revision(),
+                "foreground-web-outcome",
+                binding,
+                outcome.getBytes(UTF_8));
+    }
+
+    private static String hash(final String value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)));
+        } catch (final NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
     }
 
     @Test

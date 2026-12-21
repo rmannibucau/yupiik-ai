@@ -19,8 +19,6 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.ia.agent.core.agent.AgentProvider;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
-import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
-import io.yupiik.ia.agent.core.configuration.ProviderConfiguration;
 import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.mcp.McpManager;
 import io.yupiik.ia.agent.core.session.SessionStore;
@@ -29,8 +27,8 @@ import io.yupiik.ia.agent.core.shell.ShellSession;
 import io.yupiik.ia.agent.core.shell.ShellUnregistered;
 import io.yupiik.ia.agent.core.shell.slash.ArgCompletion;
 import io.yupiik.ia.agent.core.shell.slash.CompletionEngine;
+import io.yupiik.ia.agent.core.shell.slash.CompletionSources;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
-import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
 import java.util.ArrayList;
 import java.util.List;
@@ -89,27 +87,27 @@ public class SlashCommandCompleter implements Completer {
 
             @Override
             public List<String> providers() {
-                return providersOf(providerManager);
+                return CompletionSources.providersOf(providerManager);
             }
 
             @Override
             public List<String> agents() {
-                return agentsOf(agentProvider);
+                return CompletionSources.agentsOf(agentProvider);
             }
 
             @Override
             public List<String> sessions() {
-                return sessionsOf(sessionStore);
+                return CompletionSources.sessionsOf(sessionStore);
             }
 
             @Override
             public List<String> tools() {
-                return toolsOf(mcpManager);
+                return CompletionSources.toolsOf(mcpManager);
             }
 
             @Override
             public List<String> servers() {
-                return serversOf(mcpManager);
+                return CompletionSources.serversOf(mcpManager);
             }
 
             @Override
@@ -201,78 +199,6 @@ public class SlashCommandCompleter implements Completer {
             final var ids = chatClient.models().ids();
             return ids == null ? List.of() : ids;
         } catch (final Exception e) {
-            return List.of();
-        }
-    }
-
-    private static List<String> providersOf(final ProviderManager providerManager) {
-        if (providerManager == null || providerManager.providers() == null) {
-            return List.of();
-        }
-        try {
-            return providerManager.providers().stream()
-                    .map(ProviderConfiguration::id)
-                    .toList();
-        } catch (final RuntimeException e) {
-            return List.of();
-        }
-    }
-
-    private static List<String> agentsOf(final AgentProvider agentProvider) {
-        if (agentProvider == null || agentProvider.agents() == null) {
-            return List.of();
-        }
-        try {
-            return agentProvider.agents().stream().map(AgentConfiguration::name).toList();
-        } catch (final RuntimeException e) {
-            return List.of();
-        }
-    }
-
-    private static List<String> sessionsOf(final SessionStore sessionStore) {
-        if (sessionStore == null) {
-            return List.of();
-        }
-        try {
-            final var sessions = sessionStore.list();
-            if (sessions == null || sessions.isEmpty()) {
-                return List.of();
-            }
-            return sessions.stream().map(SessionStore.SessionInfo::id).toList();
-        } catch (final RuntimeException e) {
-            return List.of();
-        }
-    }
-
-    private static List<String> toolsOf(final McpManager mcpManager) {
-        if (mcpManager == null) {
-            return List.of();
-        }
-        try {
-            final var byServer = mcpManager.toolsByServer();
-            if (byServer == null || byServer.isEmpty()) {
-                return List.of();
-            }
-            return byServer.values().stream()
-                    .flatMap(List::stream)
-                    .map(EmbeddedTool::name)
-                    .distinct()
-                    .sorted()
-                    .toList();
-        } catch (final RuntimeException e) {
-            return List.of();
-        }
-    }
-
-    private static List<String> serversOf(final McpManager mcpManager) {
-        if (mcpManager == null) {
-            return List.of();
-        }
-        try {
-            return mcpManager.serverStatuses().stream()
-                    .map(status -> status.name())
-                    .toList();
-        } catch (final RuntimeException e) {
             return List.of();
         }
     }

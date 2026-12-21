@@ -11,6 +11,9 @@ import { MEMBERS, sha256, loadBinding, validateMetadata } from './static-artifac
 const { Window } = createRequire(new URL('../../main/frontend/package.json', import.meta.url))('happy-dom');
 const secrets = ['fixture-password-123', 'ab-fixture-long-value-yz', '!a3~', 'fixture-pairing-123', 'fixture-reopened-123'];
 const previews = ['ab****yz', '********'];
+const opaqueRefresh = 'R'.repeat(43);
+const jwt = claims => `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.signature`;
+const signedRefresh = jwt({ purpose: 'refresh', jti: 'fixture-refresh-id' });
 
 export async function regression(jar, root, temporary) {
   const metadata = await prepareArtifact(jar, root);
@@ -54,10 +57,13 @@ export async function regression(jar, root, temporary) {
       try {
         window.document.write(html);
         const document = window.document;
-        const storage = () => Object.create(null, { length: { value: 0, writable: true } });
-        const page = { document, location: { href: 'http://127.0.0.1/manage' }, localStorage: storage(), sessionStorage: storage(),
+        const storage = (entries = {}) => Object.assign(Object.create(null, {
+          length: { get() { return Object.keys(this).length; } },
+        }), entries);
+        const page = { document, location: { href: 'http://127.0.0.1/manage' }, sessionStorage: storage(),
+          localStorage: storage({ 'bestie.refresh': signedRefresh }),
           indexedDB: { databases: async () => [] }, caches: { keys: async () => [] },
-          navigator: { serviceWorker: { getRegistrations: async () => [] } }, crypto: digest, TextEncoder, ArrayBuffer, Uint8Array };
+          navigator: { serviceWorker: { getRegistrations: async () => [] } }, crypto: digest, atob, TextEncoder, ArrayBuffer, Uint8Array };
         action(document, page);
         const before = document.documentElement.outerHTML;
         const evaluate = expression => runInNewContext(expression, page, { timeout: 2000 });
@@ -74,6 +80,13 @@ export async function regression(jar, root, temporary) {
     assert.equal(await fixture(), true);
     assert.equal(await fixture(() => {}, 'bodyClean'), true);
     for (const kind of ['clean', 'bodyClean']) {
+      assert.equal(await fixture((_, p) => { p.localStorage['bestie.refresh'] = opaqueRefresh; }, kind), true);
+      assert.equal(await fixture((_, p) => { delete p.localStorage['bestie.refresh']; }, kind), false);
+      assert.equal(await fixture((_, p) => { p.localStorage['bestie.refresh'] = 'header.payload.signature'; }, kind), false);
+      assert.equal(await fixture((_, p) => { p.localStorage['bestie.refresh'] = jwt({ purpose: 'access', jti: 'access-id' }); }, kind), false);
+      assert.equal(await fixture((_, p) => { p.localStorage['bestie.refresh'] = jwt({ purpose: 'refresh' }); }, kind), false);
+      assert.equal(await fixture((_, p) => { p.localStorage.extra = 'X'.repeat(43); }, kind), false);
+      assert.equal(await fixture((d) => { d.body.dataset.leak = signedRefresh; }, kind), false);
       for (const src of ['/unknown.js', 'https://unknown.invalid/script.js', '', 'data:text/javascript,void 0']) {
         assert.equal(await fixture(d => d.querySelector('script').setAttribute('src', src), kind), false,
           'authenticated inline script must reject an added src attribute');
@@ -137,8 +150,8 @@ export async function regression(jar, root, temporary) {
     for (const flag of ['LOCAL', 'SESSION', 'COOKIE', 'DB', 'CACHE', 'SW']) {
       assert.equal(await fixture((d, p) => {
         switch (flag) {
-          case 'LOCAL': p.localStorage.length = 1; break;
-          case 'SESSION': p.sessionStorage.length = 1; break;
+        case 'LOCAL': p.localStorage.other = 'other'; break;
+        case 'SESSION': p.sessionStorage.other = 'other'; break;
           case 'COOKIE': d.cookie = 'other=value'; break;
           case 'DB': p.indexedDB.databases = async () => [{}]; break;
           case 'CACHE': p.caches.keys = async () => ['other']; break;

@@ -12,6 +12,7 @@ import java.io.PrintStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -56,16 +57,27 @@ public final class AcpConnection {
                 error(-32600, "Invalid Request");
                 continue;
             }
-            final Envelope envelope;
-            try {
-                envelope = mapper.fromString(Envelope.class, line);
-            } catch (final RuntimeException e) {
-                error(-32600, "Invalid Request");
-                continue;
-            }
-            handler.accept(envelope);
+            handler.accept(toEnvelope(fields));
         }
     }
+
+    private static Envelope toEnvelope(final Map<?, ?> fields) {
+        // Keep id/result and extensions in the record's catch-all fields, including explicit nulls.
+        final var others = new LinkedHashMap<String, Object>();
+        fields.forEach((key, value) -> {
+            switch ((String) key) {
+                case "jsonrpc", "method", "params", "error" -> {}
+                default -> others.put((String) key, value);
+            }
+        });
+        final var error = fields.get("error") instanceof Map<?, ?> detail
+                ? new RpcError(
+                        ((Number) detail.get("code")).intValue(), (String) detail.get("message"), detail.get("data"))
+                : null;
+        return new Envelope(
+                (String) fields.get("jsonrpc"), (String) fields.get("method"), fields.get("params"), error, others);
+    }
+
     /** @return false on a broken output stream; never closes either caller-owned stream. */
     public boolean send(final Object message) {
         writeLock.lock();

@@ -36,7 +36,7 @@ public final class UnreadNotifications {
         lock.lock();
         try {
             final var acknowledged = acknowledgedSessions.get(notice.session());
-            if ("session_acknowledged".equals(notice.type())) {
+            if (notice.noticeType() == Notice.Type.SESSION_ACKNOWLEDGED) {
                 if (acknowledged != null && notice.timestamp() <= acknowledged) {
                     return;
                 }
@@ -53,12 +53,12 @@ public final class UnreadNotifications {
                     return;
                 }
                 notices.merge(
-                        new Key(notice.session(), notice.source()),
+                        new Key(notice.session(), notice.noticeSource()),
                         notice,
                         (old, next) -> old.timestamp() > next.timestamp() ? old : next);
                 if (notices.size() > MAX_RETAINED) {
                     final var oldest = notices.values().stream().max(NEWEST).orElseThrow();
-                    notices.remove(new Key(oldest.session(), oldest.source()));
+                    notices.remove(new Key(oldest.session(), oldest.noticeSource()));
                 }
             }
         } finally {
@@ -80,7 +80,7 @@ public final class UnreadNotifications {
         lock.lock();
         try {
             for (final var notice : displayed) {
-                notices.remove(new Key(notice.session(), notice.source()), notice);
+                notices.remove(new Key(notice.session(), notice.noticeSource()), notice);
             }
         } finally {
             lock.unlock();
@@ -88,5 +88,5 @@ public final class UnreadNotifications {
         changeListener.run();
     }
 
-    private record Key(String session, String source) {}
+    private record Key(String session, Notice.Source source) {}
 }

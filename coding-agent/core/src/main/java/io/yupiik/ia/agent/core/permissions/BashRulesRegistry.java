@@ -19,7 +19,6 @@ import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.ia.agent.core.configuration.BashPermissionsConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CommandPermissionConfiguration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -46,7 +45,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * pre-clean state and entries are simply recompiled on demand afterwards.</p>
  *
  * <p>Each combined evaluator is a full {@link BashRules.Compiled}: it carries its own substitution
- * verifier (built-in read-only families ∪ effective rules), so dynamically allowed rules support nested
+ * verifier (configured substitution fallback plus effective rules), so dynamically allowed rules support nested
  * {@code $( ... )} evaluation exactly like configured ones.</p>
  */
 @ApplicationScoped
@@ -154,22 +153,7 @@ public class BashRulesRegistry {
 
     /** Unions the configured rules with the override snapshot (deduplicated) and compiles them. */
     private BashRules.Compiled compileCombined(final List<CommandPermissionConfiguration> snapshot) {
-        final var configured = config();
-        final var configuredRules = configured == null || configured.rules() == null
-                ? List.<CommandPermissionConfiguration>of()
-                : configured.rules();
-        final var merged = new ArrayList<CommandPermissionConfiguration>(configuredRules.size() + snapshot.size());
-        for (final var rule : configuredRules) {
-            if (rule != null && !merged.contains(rule)) {
-                merged.add(rule);
-            }
-        }
-        for (final var rule : snapshot) {
-            if (rule != null && !merged.contains(rule)) {
-                merged.add(rule);
-            }
-        }
-        return BashRules.compile(List.copyOf(merged));
+        return BashRules.compile(config(), snapshot);
     }
 
     /** Post-insert bound check (never mutates the map during a {@code computeIfAbsent} computation). */

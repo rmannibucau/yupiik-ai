@@ -106,7 +106,7 @@ class RunStatusTest {
                         final var next = coordinator.cancel("cli", "cancel", "run", 7);
                         final var uncertain = status.active() || status == RunStatus.RECONCILIATION_REQUIRED;
                         assertEquals(
-                                status.terminal()
+                                status.terminal() || status == RunStatus.FINISHING
                                         ? status
                                         : uncertain ? RunStatus.RECONCILIATION_REQUIRED : RunStatus.CANCELLED,
                                 next.status());

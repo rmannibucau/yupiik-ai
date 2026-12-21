@@ -23,6 +23,7 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 import static java.util.logging.Level.FINEST;
 import static java.util.logging.Level.SEVERE;
 
+import io.yupiik.ai.sse.SseFrames;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.http.HttpMatcher;
 import io.yupiik.fusion.framework.build.api.order.Order;
@@ -507,19 +508,15 @@ public class MCPEndpoint {
                     try (writer) {
                         var id = 0L;
                         for (final var notification : notifications) {
-                            writer.write(event(id, notification));
+                            writer.write(SseFrames.messageText(id, notification));
                             id++;
                         }
-                        writer.write("id: " + id + "\nevent: message\ndata: ");
+                        writer.write(SseFrames.messagePrefix(id));
                         jsons.write(payload, writer);
-                        writer.write("\n\n");
+                        writer.write(SseFrames.END_OF_EVENT);
                     }
                 })
                 .build();
-    }
-
-    private static String event(final long id, final String json) {
-        return "id: " + id + "\nevent: message\ndata: " + json + "\n\n";
     }
 
     /**

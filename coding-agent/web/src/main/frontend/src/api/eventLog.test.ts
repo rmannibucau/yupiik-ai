@@ -125,6 +125,28 @@ describe('eventsToBlocks', () => {
     },
   );
 
+  it('advances phases within one invocation without replacing its first terminal marker', () => {
+    const events = [lifecycle('running', 1)];
+    for (const state of ['continuing', 'budget_exhausted', 'succeeded'] as const) {
+      events.push(lifecycle(state, 1));
+      expect(eventsToBlocks(events)).toEqual([expect.objectContaining({ state, invocation: 1 })]);
+    }
+    expect(eventsToBlocks([...events, lifecycle('failed', 1), lifecycle('budget_exhausted', 1)]))
+      .toEqual(eventsToBlocks(events));
+    expect(eventsToBlocks([...events, lifecycle('running', 2)]))
+      .toEqual([expect.objectContaining({ state: 'running', invocation: 2 })]);
+  });
+
+  it.each(['future_state', 'constructor', '__proto__', 'RUNNING', ['running']].map(state => ({ state })))(
+    'ignores unknown replay state $state without advancing the invocation', ({ state }) => {
+      const current = lifecycle('running', 1);
+      const next = lifecycle('continuing', 2);
+      const unknown: WebEvent = JSON.parse(JSON.stringify({ ...next, data: { state, invocation: 99 } }));
+      expect(eventsToBlocks([unknown])).toEqual([]);
+      expect(eventsToBlocks([current, unknown, next])).toEqual(eventsToBlocks([current, next]));
+    },
+  );
+
   it('uses invocation and state in reconnect identity even with identical summaries', () => {
     const first = { ...lifecycle('running', 1), message: null };
     expect(eventKey(first)).not.toBe(eventKey({ ...lifecycle('running', 2), message: null }));

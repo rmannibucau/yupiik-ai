@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport.statefulJwt;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -62,7 +63,8 @@ class BestieWebSecurityTest {
     void realDispatcherRequiresPairingForRpcSseAndManagement(final boolean logging) throws Exception {
         final var dispatched = new AtomicInteger();
         final var port = new AtomicInteger();
-        final var credentials = new BestieAccessCapabilities(Clock.systemUTC(), Set.of("rpc", "stream", "manage"));
+        final var credentials =
+                new BestieAccessCapabilities(Clock.systemUTC(), Set.of("rpc", "stream", "manage"), statefulJwt());
         try (final var logs = new AccessLogs();
                 final var client = HttpClient.newHttpClient()) {
             final var security = new BestieWebSecurity(credentials, List.of(), mapper);
@@ -102,9 +104,8 @@ class BestieWebSecurityTest {
                 assertEquals(200, paired.statusCode(), paired.body());
                 assertEquals(
                         "no-store", paired.headers().firstValue("cache-control").orElseThrow());
-                final var access = BestieConfigurationDocument.parse(mapper, paired.body())
-                        .get("accessCapability")
-                        .toString();
+                final var pairBody = BestieConfigurationDocument.parse(mapper, paired.body());
+                final var access = pairBody.get("accessCapability").toString();
                 assertEquals(
                         401,
                         post(client, base, "/api/pair", base, payload, null).statusCode());
@@ -145,17 +146,77 @@ class BestieWebSecurityTest {
                                                 .build(),
                                         HttpResponse.BodyHandlers.ofString())
                                 .statusCode());
-                credentials.close();
+                final var refresh = pairBody.get("refreshToken").toString();
+                final var refreshPath = BestieWebSecurity.REFRESH_PATH;
+                assertEquals(
+                        403,
+                        refresh(client, base, refreshPath, "POST", refresh, "http://foreign.test")
+                                .statusCode());
+                assertEquals(
+                        400,
+                        refresh(client, base, refreshPath + "?refreshToken=" + refresh, "POST", refresh, base)
+                                .statusCode());
+                assertEquals(
+                        401,
+                        refresh(client, base, refreshPath, "POST", access, base).statusCode());
+                assertEquals(
+                        401, post(client, base, "/api/rpc", base, "{}", refresh).statusCode());
+                final var rotated = refresh(client, base, refreshPath, "POST", refresh, base);
+                assertEquals(200, rotated.statusCode());
+                assertEquals(
+                        "no-store",
+                        rotated.headers().firstValue("cache-control").orElseThrow());
+                final var rotatedBody = BestieConfigurationDocument.parse(mapper, rotated.body());
+                assertEquals(pairBody.keySet(), rotatedBody.keySet());
+                final var rotatedAccess = rotatedBody.get("accessCapability").toString();
+                assertEquals(
+                        credentials.sessionId("Bearer " + access), credentials.sessionId("Bearer " + rotatedAccess));
+                assertEquals(
+                        401,
+                        refresh(client, base, refreshPath, "POST", refresh, base)
+                                .statusCode());
+                assertEquals(
+                        200,
+                        refresh(
+                                        client,
+                                        base,
+                                        refreshPath,
+                                        "DELETE",
+                                        rotatedBody.get("refreshToken").toString(),
+                                        base)
+                                .statusCode());
+                assertEquals(
+                        401,
+                        post(client, base, "/api/rpc", base, "{}", rotatedAccess)
+                                .statusCode());
                 assertEquals(
                         401, post(client, base, "/api/rpc", base, "{}", access).statusCode());
                 assertFalse(
                         logs.contains(pairing),
                         "Pairing credentials must not appear in access logs, even on rejected requests");
                 assertFalse(logs.contains(access), "Access capabilities must not appear in access logs");
+                assertFalse(logs.contains(refresh), "Refresh credentials must not appear in access logs");
             }
         } finally {
             credentials.close();
         }
+    }
+
+    private HttpResponse<String> refresh(
+            final HttpClient client,
+            final String base,
+            final String path,
+            final String method,
+            final String credential,
+            final String origin)
+            throws Exception {
+        return client.send(
+                HttpRequest.newBuilder(URI.create(base + path))
+                        .header("authorization", "Bearer " + credential)
+                        .header("origin", origin)
+                        .method(method, HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> post(

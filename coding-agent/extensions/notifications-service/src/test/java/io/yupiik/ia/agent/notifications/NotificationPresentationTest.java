@@ -20,6 +20,8 @@ class NotificationPresentationTest {
         assertTrue(NotificationPresentation.preview(notice).startsWith("Sandbox approval requested"));
         assertTrue(NotificationPresentation.details(notice).contains("Source: btw"));
         assertTrue(NotificationPresentation.details(notice).contains("Origin: SANDBOX"));
+        final var permission = new Notice(1, "s", "Title", "approval_required", "main", 1, "PERMISSION");
+        assertEquals("Tool permission requested - Title", NotificationPresentation.preview(permission));
     }
 
     @Test

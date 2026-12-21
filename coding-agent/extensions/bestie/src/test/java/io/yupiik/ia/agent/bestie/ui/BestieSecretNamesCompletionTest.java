@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.ui;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport.statefulJwt;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.http.server.api.Request;
@@ -79,7 +80,8 @@ class BestieSecretNamesCompletionTest {
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         try (final var prompts = new BestieVaultPrompts();
                 final var support = new UiTestSupport(home);
-                final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage"));
+                final var capabilities =
+                        new BestieAccessCapabilities(support.clock(), Set.of("manage"), statefulJwt());
                 final var vault = new Pkcs12Vault(
                         home.resolve("vault"),
                         (policy, purpose) -> {

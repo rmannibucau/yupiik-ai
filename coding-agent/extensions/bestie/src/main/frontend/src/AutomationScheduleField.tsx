@@ -2,10 +2,17 @@ import type { ReactNode } from 'react';
 import { browserTimezone, TimezoneChooser } from './TimezoneChooser';
 import specs from '../../resources/META-INF/bestie/form-spec.json';
 
+export const TRIGGER_KINDS = ['once', 'interval', 'daily', 'cron'] as const;
+export type TriggerKind = typeof TRIGGER_KINDS[number];
+
+export function isTriggerKind(value: unknown): value is TriggerKind {
+  return TRIGGER_KINDS.some(kind => kind === value);
+}
+
 const calendarTrigger = (type: unknown) => type === 'daily' || type === 'cron';
 
 /** Fill a zone only when explicitly creating a calendar trigger, never on load or on Daily/Cron edits. */
-export function changeAutomationTrigger(trigger: Record<string, unknown>, type: string): Record<string, unknown> {
+export function changeAutomationTrigger(trigger: Record<string, unknown>, type: TriggerKind | ''): Record<string, unknown> {
   const previous = trigger.type;
   const next = { ...trigger };
   for (const field of specs.automations.fields) {

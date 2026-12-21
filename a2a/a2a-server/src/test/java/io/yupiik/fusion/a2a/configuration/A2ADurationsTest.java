@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.a2a.test.Configurations;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 
@@ -31,6 +32,31 @@ import org.junit.jupiter.api.Test;
  */
 class A2ADurationsTest {
     private static final Duration FALLBACK = Duration.ofSeconds(300);
+
+    @Test
+    void configurationResolvesDefaultsAndPreservesLegacyValues() {
+        assertEquals(Duration.ofMinutes(5), A2AConfiguration.taskTimeoutDuration(null));
+        assertEquals(Duration.ofMinutes(30), A2AConfiguration.taskRetentionDuration(null));
+        assertEquals(Duration.ofSeconds(30), A2AConfiguration.pushTimeoutDuration(null));
+
+        final var legacy = Configurations.configuration()
+                .taskTimeout("7")
+                .taskRetention("-1")
+                .pushTimeout("0")
+                .build();
+        assertEquals(Duration.ofSeconds(7), A2AConfiguration.taskTimeoutDuration(legacy));
+        assertEquals(Duration.ofSeconds(-1), A2AConfiguration.taskRetentionDuration(legacy));
+        assertEquals(Duration.ofSeconds(30), A2AConfiguration.pushTimeoutDuration(legacy));
+
+        final var iso = Configurations.configuration()
+                .taskTimeout(" ")
+                .taskRetention("0")
+                .pushTimeout("PT0.5S")
+                .build();
+        assertEquals(Duration.ofMinutes(5), A2AConfiguration.taskTimeoutDuration(iso));
+        assertEquals(Duration.ZERO, A2AConfiguration.taskRetentionDuration(iso));
+        assertEquals(Duration.ofMillis(500), A2AConfiguration.pushTimeoutDuration(iso));
+    }
 
     @Test
     void aBareNumberIsSeconds() {

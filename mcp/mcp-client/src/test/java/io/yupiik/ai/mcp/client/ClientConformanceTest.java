@@ -123,7 +123,7 @@ class ClientConformanceTest {
                     }
                 });
                 final var http = HttpClient.newHttpClient()) {
-            try (final var client = new MCPClient(URI.create(server.url("/mcp")), http)) {
+            try (final var client = new MCPClient(URI.create(server.url("/mcp")), http, mapper)) {
                 client.initialize().toCompletableFuture().get(5, TimeUnit.SECONDS);
                 assertEquals(
                         200,
@@ -145,7 +145,7 @@ class ClientConformanceTest {
                     empty(exchange, 401);
                 });
                 final var http = HttpClient.newHttpClient();
-                final var client = new MCPClient(URI.create(server.url("/mcp")), http)) {
+                final var client = new MCPClient(URI.create(server.url("/mcp")), http, mapper)) {
             assertThrows(
                     ExecutionException.class,
                     () -> client.initialize().toCompletableFuture().get(5, TimeUnit.SECONDS));

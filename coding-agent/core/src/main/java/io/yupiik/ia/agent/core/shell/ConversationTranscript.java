@@ -15,7 +15,7 @@
  */
 package io.yupiik.ia.agent.core.shell;
 
-import io.yupiik.fusion.json.internal.JsonMapperImpl;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.FeedbackTiming;
 import io.yupiik.ia.agent.core.cli.ToolPresenter;
@@ -33,7 +33,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
@@ -117,8 +116,11 @@ public class ConversationTranscript {
     }
 
     private String feedbackMarker() {
-        return feedbackLabel == null ? assistantMarker() : "**" + feedbackLabel + "**";
+        final var marker = feedbackLabel == null ? assistantMarker() : "**" + feedbackLabel + "**";
+        return captureSubagentEvents ? ASSISTANT_TURN_BEGIN + '\n' + marker : marker;
     }
+    /** A captured child answer can have a different speaker label at every turn. */
+    public static final String ASSISTANT_TURN_BEGIN = "<!-- yca:assistant-turn -->";
 
     /** Display-only role boundary for report headers whose child label differs from the parent. */
     public static final String ASSISTANT_REPORT_BEGIN = "<!-- yca:assistant-report -->";
@@ -254,6 +256,7 @@ public class ConversationTranscript {
     private long markdownVersion = -1;
     private String markdownSpinner;
     private String markdownCache;
+    private String plainMarkdownCache;
     /** Scrubbed durable head + the {@link #transcriptVersion} it was built from, see {@link #markdown}. */
     private long scrubbedHeadVersion = -1;
 
@@ -348,6 +351,9 @@ public class ConversationTranscript {
      */
     private final boolean captureSubagentEvents;
 
+    private final JsonMapper activityMapper;
+    private final ToolPresenter activityPresenter;
+
     /**
      * Source of the seam-scrub ref whitelist for live render surfaces ({@link #markdown} /
      * {@link #thinkingText}). Defaults to a dedicated instance; callers that share a real
@@ -356,13 +362,28 @@ public class ConversationTranscript {
      */
     private ContextCompression compression;
 
+    /** Creates a transcript without folding subagent-tagged events or producing subagent activity summaries. */
     public ConversationTranscript() {
         this(new ThinkTagSplitter());
     }
 
-    /** Creates a capture-only transcript folding subagent-tagged events (see {@link #captureSubagentEvents}). */
+    /** Uses a caller-owned mapper without folding subagent-tagged events into the transcript. */
+    public ConversationTranscript(final JsonMapper mapper) {
+        this(false, mapper);
+    }
+
+    /**
+     * When capturing subagent events, uses reduced tool activity summaries without parsing JSON.
+     * Prefer {@link #ConversationTranscript(boolean, JsonMapper)} to extract tool argument details,
+     * failure messages and exit codes from JSON.
+     */
     public ConversationTranscript(final boolean captureSubagentEvents) {
-        this(new ThinkTagSplitter(), captureSubagentEvents);
+        this(captureSubagentEvents, null);
+    }
+
+    /** Uses a caller-owned mapper for JSON-aware activity summaries when capturing subagent events. */
+    public ConversationTranscript(final boolean captureSubagentEvents, final JsonMapper mapper) {
+        this(new ThinkTagSplitter(), captureSubagentEvents, null, mapper);
     }
 
     protected ConversationTranscript(final ThinkTagSplitter thinkTags) {
@@ -373,15 +394,31 @@ public class ConversationTranscript {
         this(thinkTags, captureSubagentEvents, null);
     }
 
-    /** Injects a shared {@link ContextCompression} whose live refs drive the dangling-seam withhold. */
+    /**
+     * Injects a shared {@link ContextCompression} whose live refs drive the dangling-seam withhold.
+     * Subagent captures use reduced tool activity summaries without parsing JSON. Prefer
+     * {@link #ConversationTranscript(ThinkTagSplitter, boolean, ContextCompression, JsonMapper)}
+     * for JSON-aware summaries.
+     */
     public ConversationTranscript(
             final ThinkTagSplitter thinkTags,
             final boolean captureSubagentEvents,
             final ContextCompression compression) {
+        this(thinkTags, captureSubagentEvents, compression, null);
+    }
+
+    /** Combines shared context compression with a caller-owned mapper for activity summaries. */
+    public ConversationTranscript(
+            final ThinkTagSplitter thinkTags,
+            final boolean captureSubagentEvents,
+            final ContextCompression compression,
+            final JsonMapper mapper) {
         // defensive: hand-built instances (tests, generated subclasses) may pass null
         this.thinkTags = thinkTags != null ? thinkTags : new ThinkTagSplitter();
         this.inlineThink = this.thinkTags.create();
         this.captureSubagentEvents = captureSubagentEvents;
+        this.activityMapper = mapper;
+        this.activityPresenter = captureSubagentEvents ? new ToolPresenter(mapper) : null;
         this.compression = compression != null ? compression : new ContextCompression(null);
     }
 
@@ -1239,11 +1276,23 @@ public class ConversationTranscript {
     }
 
     public synchronized String markdown(final String spinner, final String fallback) {
+        final var markdown = markdownWithTurnMarkers(spinner, fallback);
+        if (!captureSubagentEvents) {
+            return markdown;
+        }
+        if (plainMarkdownCache == null) {
+            plainMarkdownCache = markdown.replace(ASSISTANT_TURN_BEGIN + '\n', "");
+        }
+        return plainMarkdownCache;
+    }
+
+    private String markdownWithTurnMarkers(final String spinner, final String fallback) {
         // hot path: nothing changed since the last build -> reuse the cached string
         // instead of re-concatenating the whole transcript on every render tick
         if (markdownCache != null && markdownVersion == contentVersion && Objects.equals(markdownSpinner, spinner)) {
             return markdownCache;
         }
+        plainMarkdownCache = null;
         // The durable transcript was already scrubbed on each write (flushPending, TurnDone,
         // flushThinking, ToolFinished, Notice... see touchTranscript() sites), so the scrub is
         // idempotent for it. The result is cached against transcriptVersion, which only bumps on
@@ -1319,9 +1368,9 @@ public class ConversationTranscript {
         return result;
     }
 
-    /** A single capture's coherent live display, including thought from the same revision when requested. */
+    /** Coherent live display with child turn boundaries and, when requested, thoughts from the same revision. */
     public synchronized String liveMarkdown(final String spinner, final String fallback, final boolean showThinking) {
-        final var markdown = markdown(spinner, fallback);
+        final var markdown = markdownWithTurnMarkers(spinner, fallback);
         final var thought = showThinking ? thinkingText().stripLeading() : "";
         if (thought.isEmpty()) {
             return markdown;
@@ -1618,16 +1667,15 @@ public class ConversationTranscript {
         }
     }
 
-    private static String activityToolCall(final String name, final String args) {
-        // Use the existing display formatter and a scoped, codec-free mapper: captures are also
-        // constructed outside DI and must not own an application mapper's lifecycle.
-        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+    private String activityToolCall(final String name, final String args) {
+        try {
             if ("bash".equals(name)) {
-                final var parsed = args == null ? null : mapper.fromString(Object.class, args);
+                final var parsed =
+                        activityMapper == null || args == null ? null : activityMapper.fromString(Object.class, args);
                 final var command = parsed instanceof Map<?, ?> map ? map.get("command") : null;
                 return "$ " + compactActivity(command instanceof String text ? text : "bash", 180);
             }
-            return compactActivity(new ToolPresenter(mapper).summarize(name, args), 180);
+            return compactActivity(activityPresenter.summarize(name, args), 180);
         } catch (final RuntimeException invalid) {
             return compactActivity((name == null ? "tool" : name) + " " + (args == null ? "" : args), 180);
         }
@@ -1640,14 +1688,14 @@ public class ConversationTranscript {
         }
     }
 
-    private static String activityFailure(final String output) {
+    private String activityFailure(final String output) {
         if (output == null || output.isBlank()) {
             return "";
         }
         var text = output;
-        if (output.stripLeading().startsWith("{")) {
-            try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
-                if (mapper.fromString(Object.class, output) instanceof Map<?, ?> map) {
+        if (activityMapper != null && output.stripLeading().startsWith("{")) {
+            try {
+                if (activityMapper.fromString(Object.class, output) instanceof Map<?, ?> map) {
                     for (final var key : List.of("stderr", "error", "stdout", "output")) {
                         if (map.get(key) instanceof String value && !value.isBlank()) {
                             text = value;
@@ -1702,22 +1750,20 @@ public class ConversationTranscript {
         return flat.length() <= limit ? flat : flat.substring(0, limit - 3) + "...";
     }
 
-    private static String activityExitStatus(final String name, final String output) {
+    private String activityExitStatus(final String name, final String output) {
         // BashTool reports successful dispatch separately from the command's exit status.
-        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
-            if (output != null && output.stripLeading().startsWith("{")) {
-                try {
-                    if (mapper.fromString(Object.class, output) instanceof Map<?, ?> map
-                            && map.get("exitCode") instanceof Number code
-                            && code.intValue() != 0) {
-                        return "exit " + code.intValue();
-                    }
-                } catch (final RuntimeException invalid) {
-                    // Fall back to the plain command diagnostic.
+        if (activityMapper != null && output != null && output.stripLeading().startsWith("{")) {
+            try {
+                if (activityMapper.fromString(Object.class, output) instanceof Map<?, ?> map
+                        && map.get("exitCode") instanceof Number code
+                        && code.intValue() != 0) {
+                    return "exit " + code.intValue();
                 }
+            } catch (final RuntimeException invalid) {
+                // Fall back to the plain command diagnostic.
             }
-            return new ToolPresenter(mapper).executionDiagnostic(name, output);
         }
+        return activityPresenter.executionDiagnostic(name, output);
     }
 
     private void clearActivity() {

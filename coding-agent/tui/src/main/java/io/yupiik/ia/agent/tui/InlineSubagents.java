@@ -20,7 +20,7 @@ import java.util.function.UnaryOperator;
 
 /** Render-thread-only tool details for registry captures. The child text stays in the registry. */
 final class InlineSubagents {
-    record Section(String id, String heading, String markdown) {}
+    record Section(String id, String name, String userMarker, String markdown) {}
 
     private record ToolKey(String childId, long ordinal) {}
 

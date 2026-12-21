@@ -14,6 +14,10 @@
   <dependencies>
     <dependency>
       <groupId>io.yupiik.ai</groupId>
+      <artifactId>sse-base</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
       <artifactId>http-server</artifactId>
       <version>${project.version}</version>
     </dependency>

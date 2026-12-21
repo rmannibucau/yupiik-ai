@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.a2a.model.StreamResponse;
+import io.yupiik.fusion.a2a.protocol.A2AProtocolModule;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.internal.framework.JsonModule;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import java.util.ArrayList;
@@ -34,10 +36,12 @@ import org.junit.jupiter.api.Test;
  * Both bindings are consumed by the same code, so the JSON-RPC envelope is unwrapped when there is one - and the lines
  * which are not an event, keep-alive comments included, must not produce one.
  */
-@FusionSupport
+@FusionSupport(
+        disableDiscovery = true,
+        modules = {A2AProtocolModule.class, JsonModule.class})
 class StreamSubscriberTest {
     @Test
-    void bothFramingsProduceTheSameEvents(@Fusion final JsonMapper jsons) {
+    void protocolCodecsDecodeBothFramings(@Fusion final JsonMapper jsons) {
         final var events = feed(
                 jsons,
                 "id: 1",
@@ -75,9 +79,28 @@ class StreamSubscriberTest {
 
     @Test
     void anEnvelopeWithoutAResultIsIgnored(@Fusion final JsonMapper jsons) {
-        // a JSON-RPC error travels with a status which is not 200, so the stream never sees one - but an envelope with
-        // nothing in it must not produce an empty event either
-        assertEquals(List.of(), feed(jsons, "data: {\"jsonrpc\":\"2.0\",\"id\":1}", ""));
+        assertEquals(
+                List.of(),
+                feed(
+                        jsons,
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":1}",
+                        "",
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32004,\"message\":\"Task not found\"}}",
+                        "",
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}",
+                        ""));
+    }
+
+    @Test
+    void jsonRpcBindingIsDetectedRegardlessOfFieldOrder(@Fusion final JsonMapper jsons) {
+        final var events = feed(
+                jsons,
+                "data: {\"result\":{\"message\":{\"role\":\"ROLE_AGENT\",\"parts\":[{\"text\":\"wrapped\"}]}},",
+                "data: \"jsonrpc\":\"2.0\",\"id\":\"opaque\"}",
+                "");
+        assertEquals(
+                List.of("wrapped"),
+                events.stream().map(it -> it.message().text()).toList());
     }
 
     @Test
@@ -115,6 +138,22 @@ class StreamSubscriberTest {
         subscriber.onComplete();
 
         assertNotNull(subscriber.prelude());
+    }
+
+    @Test
+    void preludeEndsAtTheFirstRecognizedDataLineEvenIfEmpty(@Fusion final JsonMapper jsons) {
+        final var events = new ArrayList<StreamResponse>();
+        final var subscriber = new StreamSubscriber(jsons, events::add);
+        subscriber.onSubscribe(new NoOpSubscription());
+        subscriber.onNext("\uFEFFdata: {}");
+        subscriber.onNext(": ping");
+        subscriber.onNext("event: custom");
+        subscriber.onNext("");
+        subscriber.onNext("data");
+        subscriber.onNext("");
+        subscriber.onNext("id: 42");
+        assertEquals("\uFEFFdata: {}: pingevent: custom", subscriber.prelude());
+        assertTrue(events.isEmpty());
     }
 
     @Test

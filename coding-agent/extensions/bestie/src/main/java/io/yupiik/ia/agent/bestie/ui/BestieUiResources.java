@@ -99,6 +99,9 @@ public final class BestieUiResources implements ReportHttpService.Viewer {
                 || path.startsWith("/session/")
                 || path.matches("/reports/[A-Za-z0-9_-]+")
                 || managementRoute(path, "configuration")
+                || managementRoute(path, "agents")
+                || managementRoute(path, "projects")
+                || managementRoute(path, "execution-policies")
                 || BestieManagement.PAGES.stream()
                         .anyMatch(page -> path.equals("/" + page) || managementRoute(path, page))) {
             return response(200, "text/html; charset=utf-8", request.method().equals("HEAD") ? "" : shell);

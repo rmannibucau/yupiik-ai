@@ -161,8 +161,9 @@ public class BestieForegroundProducer {
             final FileSessionStore store,
             final BestieForegroundResources resources,
             final BtwAnswerer answerer,
-            final BestieChildSessions children) {
-        return new BestieForegroundFrontend(sessions, turns, store, resources, answerer, children);
+            final BestieChildSessions children,
+            final JsonMapper mapper) {
+        return new BestieForegroundFrontend(sessions, turns, store, resources, answerer, children, mapper);
     }
 
     /** Only the private-home Owner's direct CLI input is accepted, never transcript/model metadata. */

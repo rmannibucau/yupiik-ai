@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport.statefulJwt;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -63,8 +64,9 @@ class BestieForegroundEndpointsTest {
             lookups.incrementAndGet();
             throw new IllegalStateException("Optional runtime absent; secret must not escape");
         });
-        try (final var credentials = new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"))) {
-            final var token = "Bearer " + credentials.pair(credentials.createPairing());
+        try (final var credentials = new BestieAccessCapabilities(support.clock(), Set.of("manage"))) {
+            final var issued = credentials.exchange(credentials.createPairing());
+            final var token = "Bearer " + issued.accessCapability();
             final var adapter = BestieForegroundEndpoints.embedded(chat, credentials, mapper);
             final var security = new BestieWebSecurity(
                     credentials,
@@ -126,9 +128,13 @@ class BestieForegroundEndpointsTest {
             assertEquals(0, lookups.get());
             assertEquals(0, journal.snapshot().revision());
             assertStatus(dispatcher, "POST", "send", token, INPUT, 200);
-            assertStatus(dispatcher, "POST", "send", token, INPUT, 200);
-            assertStatus(dispatcher, "POST", "receipt", token, INPUT, 200);
-            assertStatus(dispatcher, "POST", "send", token, INPUT.replace("human prompt", "changed prompt"), 409);
+            support.clock().set(support.clock().millis() + 1000);
+            final var refreshed = "Bearer "
+                    + credentials.refresh("Bearer " + issued.refreshToken()).accessCapability();
+            assertFalse(token.equals(refreshed));
+            assertStatus(dispatcher, "POST", "send", refreshed, INPUT, 200);
+            assertStatus(dispatcher, "POST", "receipt", refreshed, INPUT, 200);
+            assertStatus(dispatcher, "POST", "send", refreshed, INPUT.replace("human prompt", "changed prompt"), 409);
             assertStatus(
                     dispatcher, "POST", "resume", token, INPUT.replace("\"resume\":null", "\"resume\":\"owned\""), 409);
             assertEquals(1, lookups.get(), "A failed setup/runtime lookup is not replayed");
@@ -141,7 +147,7 @@ class BestieForegroundEndpointsTest {
         final var journal = new BestieJournal(home.resolve("state"));
         final var chat =
                 new BestieForegroundChat(new BestieForegroundReceipts(journal, mapper), () -> fail("No activation"));
-        try (final var credentials = new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"))) {
+        try (final var credentials = new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"), statefulJwt())) {
             final var token = "Bearer " + credentials.pair(credentials.createPairing());
             final var endpoint = BestieForegroundEndpoints.embedded(chat, credentials, mapper);
             final var body = new ControlledBody();
@@ -176,7 +182,7 @@ class BestieForegroundEndpointsTest {
                 new BestieForegroundReceipts(journal, mapper), () -> fail("Feedback must not resolve the runtime"));
         final var poll = "{\"requestId\":\"human-request\"}";
         final var answer = "{\"requestId\":\"human-request\",\"challengeId\":\"challenge\",\"answer\":\"Confirm\"}";
-        try (final var credentials = new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"))) {
+        try (final var credentials = new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"), statefulJwt())) {
             final var token = "Bearer " + credentials.pair(credentials.createPairing());
             final var adapter = BestieForegroundEndpoints.embedded(chat, credentials, mapper);
             final var security = new BestieWebSecurity(

@@ -6,9 +6,12 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
-import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.MAX_BYTES;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.fusion.framework.build.api.json.JsonOthers;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.cli.BestieForegroundCommand;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
@@ -171,7 +174,16 @@ public final class BestieForegroundReceipts {
     }
 
     private Result publish(final String id, final String binding, final Result result) {
-        final var bytes = mapper.toString(result.jsonValue()).getBytes(UTF_8);
+        final var bytes = mapper.toBytes(
+                result.rejectionReason() == null
+                        ? new StoredOutcome(
+                                result.requestId(), result.status(), result.sessionId(), result.assistantTexts())
+                        : new StoredRejection(
+                                result.requestId(),
+                                result.status(),
+                                result.sessionId(),
+                                result.assistantTexts(),
+                                result.rejectionReason().code));
         for (var attempt = 0; attempt < 16; attempt++) {
             try {
                 journal.commit(id, journal.snapshot().revision(), OUTCOME, binding, bytes);
@@ -196,22 +208,46 @@ public final class BestieForegroundReceipts {
         }
         requireBinding(entry, OUTCOME, binding);
         try {
-            final var value =
-                    parse(mapper, new String(journal.readBlob(entry.digests().getFirst()), UTF_8));
-            final var texts = new ArrayList<String>();
-            for (final var text : (List<?>) value.get("assistantTexts")) {
-                texts.add((String) text);
+            final var json = new String(journal.readBlob(entry.digests().getFirst()), UTF_8);
+            if (json.length() > MAX_BYTES) {
+                return uncertain(requestId);
             }
-            return new Result(
-                    requestId,
-                    (String) value.get("status"),
-                    (String) value.get("sessionId"),
-                    texts,
-                    RejectionReason.fromCode(value.get("rejectionReason")));
+            try (final var strict = mapper.as(JsonMapper.Configuring.class)
+                    .orElseThrow()
+                    .rejectDuplicateKeys(true)
+                    .rejectTrailingTokens(true)
+                    .rejectIncompatibleValues(true)
+                    .maxDepth(64)
+                    .build()) {
+                final var value = strict.fromString(ReplayOutcome.class, json);
+                // Preserve legacy validation even for ignored members, including the stored requestId.
+                // Only the claim identity is authoritative; unrecognized rejection codes are ignored.
+                freeze(value.legacyFields());
+                return new Result(
+                        requestId,
+                        value.status(),
+                        value.sessionId(),
+                        value.assistantTexts(),
+                        RejectionReason.fromCode(value.legacyFields().get("rejectionReason")));
+            }
         } catch (final RuntimeException unavailable) {
             return uncertain(requestId);
         }
     }
+
+    @JsonModel
+    record StoredOutcome(String requestId, String status, String sessionId, List<String> assistantTexts) {}
+
+    @JsonModel
+    record StoredRejection(
+            String requestId, String status, String sessionId, List<String> assistantTexts, String rejectionReason) {}
+
+    @JsonModel
+    record ReplayOutcome(
+            String status,
+            String sessionId,
+            List<String> assistantTexts,
+            @JsonOthers Map<String, Object> legacyFields) {}
 
     private BestieJournal.Entry find(final BestieJournal.Snapshot state, final String id) {
         return state.entries().stream()
@@ -256,8 +292,11 @@ public final class BestieForegroundReceipts {
         if (input.profile() != null) {
             arguments.add(input.profile());
         }
-        return hash(mapper.toString(Map.of("arguments", arguments)));
+        return hash(mapper.toString(new ClaimBinding(arguments)));
     }
+
+    @JsonModel
+    record ClaimBinding(List<String> arguments) {}
 
     private static String hash(final String input) {
         try {

@@ -1,30 +1,32 @@
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfigurationError, configurationRequest, isConfigurationDocument,
   type ConfigurationChange, type ConfigurationDocument, type ConfigurationDraft, type GuidedEdit } from './configuration';
 import { GuidedConfiguration } from './GuidedConfiguration';
 import { ConfigurationFieldReference } from './ConfigurationFieldReference';
 import { GuidedDraftFields, LearningDiagnostic, guidedDisplay, samePath } from './GuidedDraftFields';
 import { ConfigurationDefinitionCatalog, ConfigurationDefinitions, CreateConfigurationDefinition, DefinitionReview,
-  definitionLabels, inheritsAgentList, type DefinitionCatalog, type DefinitionKind } from './ConfigurationDefinitions';
+  definitionLabels, inheritsAgentList, type CatalogRouting, type DefinitionCatalog, type DefinitionKind } from './ConfigurationDefinitions';
 
 type Layer = 'base' | 'overlay';
 type Operation = 'read' | 'preview' | 'save';
 const json = (document: ConfigurationDocument) => JSON.stringify(document, null, 2);
 const definitionKinds = Object.keys(definitionLabels) as DefinitionKind[];
+export const ConfigurationTransport = createContext<typeof fetch | undefined>(undefined);
 
 export function ConfigurationPairingInstructions() {
   return <>Start local management with <code>bestie management --allow-configuration true</code> and pair with the separate,
     single-use Configuration pairing credential printed in the terminal. The ordinary pairing credential does not grant Configuration access.</>;
 }
 
-export function ConfigurationPage({ capability, onAccessLost, catalog }: {
-  capability?: string; onAccessLost: () => void; catalog?: DefinitionCatalog;
+export function ConfigurationPage({ capability, onAccessLost, catalog, catalogRouting }: {
+  capability?: string; onAccessLost: () => void; catalog?: DefinitionCatalog; catalogRouting?: CatalogRouting;
 }) {
   return <main className="bestie-page bestie-management">
     {catalog ? <header className="bestie-management-header"><div><h1>{catalog.title}</h1><p>{catalog.help}</p></div></header>
       : <><h1>Configuration</h1>
         <p>Set up AI services, agents, projects, and policies. Nothing changes on disk until you review and save.</p></>}
-    {capability ? <ConfigurationEditor key={catalog?.path} capability={capability} onAccessLost={onAccessLost} catalog={catalog} />
+    {capability ? <ConfigurationEditor key={JSON.stringify([catalog?.path, catalogRouting?.layer, catalogRouting?.id])}
+      capability={capability} onAccessLost={onAccessLost} catalog={catalog} catalogRouting={catalogRouting} />
       : <p role="status">Owner configuration access is unavailable or expired. Log out before pairing again. <ConfigurationPairingInstructions /></p>}
   </main>;
 }
@@ -43,13 +45,18 @@ export function ConfigurationPickerEditor({ capability, onAccessLost, creation }
   </section>;
 }
 
-function ConfigurationEditor({ capability, onAccessLost, creation, catalog }: {
-  capability: string; onAccessLost: () => void; creation?: Creation; catalog?: DefinitionCatalog;
+function ConfigurationEditor({ capability, onAccessLost, creation, catalog, catalogRouting }: {
+  capability: string; onAccessLost: () => void; creation?: Creation; catalog?: DefinitionCatalog; catalogRouting?: CatalogRouting;
 }) {
+  const access = useContext(ConfigurationTransport) ?? capability;
   const [draft, setDraft] = useState<ConfigurationDraft>();
   const [loadCount, setLoadCount] = useState(0);
   const [documents, setDocuments] = useState<Record<Layer, string>>({ base: '', overlay: '' });
-  const [layer, setLayer] = useState<Layer>('overlay');
+  const parsedBase = useMemo(() => parseDocument(documents.base), [documents.base]);
+  const parsedOverlay = useMemo(() => parseDocument(documents.overlay), [documents.overlay]);
+  const [localLayer, setLocalLayer] = useState<Layer>('overlay');
+  const layer = catalogRouting?.layer ?? localLayer;
+  const setLayer = catalogRouting?.onLayer ?? setLocalLayer;
   const [mode, setMode] = useState<'guided' | 'json'>('guided');
   const [edits, setEdits] = useState<GuidedEdit[]>([]);
   const [preview, setPreview] = useState<{ change: ConfigurationChange; result: ConfigurationDraft }>();
@@ -81,7 +88,7 @@ function ConfigurationEditor({ capability, onAccessLost, creation, catalog }: {
     setNotice('');
     setPreview(undefined);
     try {
-      const value = await configurationRequest(capability, operation, controller.signal, change);
+      const value = await configurationRequest(access, operation, controller.signal, change);
       if (controller.signal.aborted) { return; }
       if (operation === 'preview' && change) { setPreview({ change, result: value }); }
       else { applyDraft(value); }
@@ -92,7 +99,7 @@ function ConfigurationEditor({ capability, onAccessLost, creation, catalog }: {
     } catch (failure) {
       if (controller.signal.aborted) { return; }
       const status = failure instanceof ConfigurationError ? failure.status : undefined;
-      if (status === 401 || status === 403) { onAccessLost(); }
+      if (typeof access === 'string' && (status === 401 || status === 403)) { onAccessLost(); }
       else if (status === 409) {
         setReloadRequired(true);
         setError('Configuration changed on disk. Reload before previewing or saving again.');
@@ -112,7 +119,7 @@ function ConfigurationEditor({ capability, onAccessLost, creation, catalog }: {
   useEffect(() => {
     void send('read');
     return () => { request.current?.abort(); request.current = null; };
-  }, [capability]);
+  }, [access]);
 
   function edit(text: string) {
     setDocuments(previous => ({ ...previous, [layer]: text }));
@@ -139,23 +146,22 @@ function ConfigurationEditor({ capability, onAccessLost, creation, catalog }: {
 
   function previewDraft(definition?: ConfigurationDocument) {
     if (!draft || reloadRequired || (definition && readOnly)) { return; }
-    try {
-      const base = !draft.baseWritable ? draft.base
-        : layer === 'base' && definition ? definition : parseDocument(documents.base, 'Base');
-      const overlay = layer === 'overlay' && definition ? definition : parseDocument(documents.overlay, 'Overlay');
-      const unchanged = !definition && documents.base === json(draft.base) && documents.overlay === json(draft.overlay);
-      const ordered = [...edits.filter(edit => edit.op !== 'configure'), ...edits.filter(edit => edit.op === 'configure')];
-      void send('preview', edits.length && unchanged ? { revision: draft.revision, edits: ordered }
-        : { revision: draft.revision, base, overlay, ...(edits.length ? { edits: ordered } : {}) });
-    } catch (failure) { setError((failure as Error).message); }
+    const base = !draft.baseWritable ? draft.base : (layer === 'base' ? definition : undefined) ?? parsedBase;
+    const overlay = (layer === 'overlay' ? definition : undefined) ?? parsedOverlay;
+    if (!base || !overlay) {
+      setError(`${!base ? 'Base' : 'Overlay'} must be a valid JSON object.`);
+      return;
+    }
+    const unchanged = edits.length > 0 && !definition && documents.base === json(draft.base) && documents.overlay === json(draft.overlay);
+    const ordered = [...edits.filter(edit => edit.op !== 'configure'), ...edits.filter(edit => edit.op === 'configure')];
+    void send('preview', unchanged ? { revision: draft.revision, edits: ordered }
+      : { revision: draft.revision, base, overlay, ...(edits.length ? { edits: ordered } : {}) });
   }
 
   const readOnly = layer === 'base' && !draft?.baseWritable;
   const selectedLabel = layer === 'base' ? 'Base' : 'Overlay';
-  let selected: ConfigurationDocument | undefined;
-  let other: ConfigurationDocument | undefined;
-  try { selected = parseDocument(documents[layer], selectedLabel); } catch { /* Leave invalid JSON in the draft. */ }
-  try { other = parseDocument(documents[layer === 'base' ? 'overlay' : 'base'], 'Other'); } catch { /* Preview checks both files. */ }
+  const selected = layer === 'base' ? parsedBase : parsedOverlay;
+  const other = layer === 'base' ? parsedOverlay : parsedBase;
   const inheritsAgents = creation?.kind === 'agent' && draft && inheritsAgentList(draft.overlay, draft.base);
   const creationLayer = inheritsAgents ? 'base' : 'overlay';
   const layerLabel = layer === 'base' ? 'Shared defaults' : 'Bestie settings';
@@ -179,7 +185,7 @@ function ConfigurationEditor({ capability, onAccessLost, creation, catalog }: {
     </fieldset>}
     {draft && catalog && selected && other && <ConfigurationDefinitionCatalog key={loadCount} catalog={catalog}
       document={selected} other={other} layer={layer} baseWritable={draft.baseWritable}
-      locked={!!busy || reloadRequired || !!preview} onLayer={setLayer} onPreview={previewDraft} />}
+      locked={!!busy || reloadRequired || !!preview} onLayer={setLayer} onPreview={previewDraft} routing={catalogRouting} />}
     {draft && !creation && !catalog && <section className="bestie-management-editor" aria-label="Configuration draft">
       <fieldset disabled={!!busy}>
         <legend>Set up Bestie</legend>
@@ -314,9 +320,8 @@ function setupChange(edit: GuidedEdit) {
   return `Add ${edit.path[3]} as a learning source with the ${edit.value.dataPolicy} data-sharing rules.`;
 }
 
-function parseDocument(text: string, label: string): ConfigurationDocument {
+function parseDocument(text: string): ConfigurationDocument | undefined {
   let value: unknown;
-  try { value = JSON.parse(text); } catch { /* Use a fixed message; parser errors may echo config content. */ }
-  if (!isConfigurationDocument(value)) { throw new Error(`${label} must be a valid JSON object.`); }
-  return value;
+  try { value = JSON.parse(text); } catch { return undefined; } // Do not expose parser errors that can echo config content.
+  return isConfigurationDocument(value) ? value : undefined;
 }

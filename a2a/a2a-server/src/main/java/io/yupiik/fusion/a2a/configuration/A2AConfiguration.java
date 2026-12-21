@@ -17,6 +17,7 @@ package io.yupiik.fusion.a2a.configuration;
 
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
+import java.time.Duration;
 
 /**
  * The A2A server configuration. All the keys are prefixed with {@code fusion.a2a.} and can be set with a system
@@ -115,19 +116,19 @@ public record A2AConfiguration(
         boolean restBinding,
 
         @Property(
-                defaultValue = "\"PT5M\"",
+                defaultValue = "\"" + A2AConfiguration.DEFAULT_TASK_TIMEOUT + "\"",
                 documentation =
                         "How long a blocking SendMessage waits for the task to settle, an ISO-8601 duration such as PT0.5S, PT30S or PT5M - a bare number is seconds.")
         String taskTimeout,
 
         @Property(
-                defaultValue = "\"PT30M\"",
+                defaultValue = "\"" + A2AConfiguration.DEFAULT_TASK_RETENTION + "\"",
                 documentation =
                         "How long a settled task is kept, 0 to keep them forever, an ISO-8601 duration such as PT30S or PT30M - a bare number is seconds.")
         String taskRetention,
 
         @Property(
-                defaultValue = "\"PT30S\"",
+                defaultValue = "\"" + A2AConfiguration.DEFAULT_PUSH_TIMEOUT + "\"",
                 documentation =
                         "Timeout of a push notification webhook call, an ISO-8601 duration such as PT0.5S or PT30S - a bare number is seconds.")
         String pushTimeout,
@@ -148,4 +149,27 @@ public record A2AConfiguration(
 
         @Property(
                 documentation = "JWKS url advertised in the JWS protected header so a caller can fetch the public key.")
-        String signatureJku) {}
+        String signatureJku) {
+    private static final String DEFAULT_TASK_TIMEOUT = "PT5M";
+    private static final String DEFAULT_TASK_RETENTION = "PT30M";
+    private static final String DEFAULT_PUSH_TIMEOUT = "PT30S";
+
+    private static final Duration TASK_TIMEOUT = Duration.parse(DEFAULT_TASK_TIMEOUT);
+    private static final Duration TASK_RETENTION = Duration.parse(DEFAULT_TASK_RETENTION);
+    private static final Duration PUSH_TIMEOUT = Duration.parse(DEFAULT_PUSH_TIMEOUT);
+
+    /** Resolves the blocking task timeout, also for callers without a configuration instance. */
+    public static Duration taskTimeoutDuration(final A2AConfiguration configuration) {
+        return A2ADurations.positive(configuration == null ? null : configuration.taskTimeout(), TASK_TIMEOUT);
+    }
+
+    /** Resolves task retention; zero and negative values mean tasks are not evicted. */
+    public static Duration taskRetentionDuration(final A2AConfiguration configuration) {
+        return A2ADurations.parse(configuration == null ? null : configuration.taskRetention(), TASK_RETENTION);
+    }
+
+    /** Resolves the webhook timeout, falling back to the default for nonpositive values. */
+    public static Duration pushTimeoutDuration(final A2AConfiguration configuration) {
+        return A2ADurations.positive(configuration == null ? null : configuration.pushTimeout(), PUSH_TIMEOUT);
+    }
+}

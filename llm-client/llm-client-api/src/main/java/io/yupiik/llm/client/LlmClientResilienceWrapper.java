@@ -56,11 +56,11 @@ import java.util.regex.Pattern;
  *
  * <p>Every operation acquires a concurrency permit (after a per-minute token-bucket throttle), runs
  * against the given target dialect, and retries recoverable failures with exponential backoff and
- * jitter capped at 60s, honoring a {@code retry-after=} delay from provider rate-limit errors when
- * enabled by {@link LlmResilienceConfig#retryAfterEnabled()}. {@link DialectNotSupportedException} and
- * {@link ContextWindowExceededException}
- * flow through; the former is surfacing a missing dialect to the caller (the router decides whether
- * to fall back elsewhere), the latter only when retry is enabled by config.</p>
+ * jitter. The local backoff is capped by {@link LlmResilienceConfig#retryAfterMaxWaitMs()}; an
+ * enabled provider {@code retry-after} can raise it, with a separate five-minute cap on the
+ * provider floor. {@link DialectNotSupportedException} always flows through to the caller, which
+ * can decide whether to fall back. {@link ContextWindowExceededException} is retried only when
+ * enabled by config and within the attempt budget.</p>
  */
 public final class LlmClientResilienceWrapper {
 
@@ -262,7 +262,9 @@ public final class LlmClientResilienceWrapper {
         final var pause = listener == null ? pauseListener : listener;
         // no permit at this level: one is taken around each attempt and returned before any backoff
         // wait, so a retrying caller never parks on a slot the other callers of the budget need
-        return attempt(dialect, request, cancelled, pause, skipRetries);
+        final var result = new CompletableFuture<LlmResponse>();
+        retryChat(dialect, request, stopProbe(result, cancelled), 1, pause, skipRetries, result);
+        return result;
     }
 
     /**
@@ -294,7 +296,11 @@ public final class LlmClientResilienceWrapper {
         // caller's concern (it owns the partial content and decides whether to replay).
         // The permit of the successful attempt is handed to the publisher: a stream holds its slot
         // for its whole consumption (minutes on a thinking model), the retried attempts do not.
-        return retryStream(dialect, request, cancelled, 1, pause);
+        // Hand off a publisher directly to the caller's future, so a late publisher is
+        // torn down on cancellation instead of being lost while forwarding through futures.
+        final var result = new CompletableFuture<Flow.Publisher<LlmStreamEvent>>();
+        retryStream(dialect, request, stopProbe(result, cancelled), 1, pause, result);
+        return result;
     }
 
     /**
@@ -333,22 +339,8 @@ public final class LlmClientResilienceWrapper {
         return result;
     }
 
-    private CompletionStage<LlmResponse> attempt(
-            final Dialect dialect,
-            final LlmRequest request,
-            final BooleanSupplier cancelled,
-            final Consumer<PauseEvent> listener,
-            final boolean skipRetries) {
-        return retry(dialect, request, cancelled, 1, listener, skipRetries);
-    }
-
-    private CompletionStage<LlmResponse> retry(
-            final Dialect dialect,
-            final LlmRequest request,
-            final BooleanSupplier cancelled,
-            final int attempt,
-            final Consumer<PauseEvent> listener) {
-        return retry(dialect, request, cancelled, attempt, listener, false);
+    private static BooleanSupplier stopProbe(final CompletableFuture<?> result, final BooleanSupplier cancelled) {
+        return () -> result.isCancelled() || (cancelled != null && cancelled.getAsBoolean());
     }
 
     /**
@@ -356,15 +348,14 @@ public final class LlmClientResilienceWrapper {
      * retrying caller never keeps a slot during its backoff wait (which lasts from a few hundreds of
      * milliseconds up to several minutes for a {@code retry-after}).
      */
-    private CompletionStage<LlmResponse> retry(
+    private void retryChat(
             final Dialect dialect,
             final LlmRequest request,
-            final BooleanSupplier cancelled,
+            final BooleanSupplier stopped,
             final int attempt,
             final Consumer<PauseEvent> listener,
-            final boolean skipRetries) {
-        final var result = new CompletableFuture<LlmResponse>();
-        final BooleanSupplier stopped = () -> result.isCancelled() || (cancelled != null && cancelled.getAsBoolean());
+            final boolean skipRetries,
+            final CompletableFuture<LlmResponse> result) {
         acquire(listener, stopped).whenComplete((release, acquireError) -> {
             if (acquireError != null) {
                 result.completeExceptionally(unwrap(acquireError));
@@ -390,22 +381,14 @@ public final class LlmClientResilienceWrapper {
                 release.run(); // the slot covers the request, never the retry wait below
                 try {
                     if (error != null) {
-                        final var cause = unwrap(error);
-                        concurrencyLimitDetected(cause, listener);
-                        boolean retry = false;
-                        if (cause instanceof ContextWindowExceededException) {
-                            retry = !skipRetries
-                                    && config.retryOnContextOverflow()
-                                    && attempt < config.retriesMaxAttempts();
-                        } else if (!(cause instanceof DialectNotSupportedException)) {
-                            retry = !skipRetries && attempt < config.retriesMaxAttempts() && retryable(cause);
-                        }
-                        if (retry) {
-                            retryAfter(attempt, cause, dialect, request, stopped, listener)
-                                    .whenComplete((r, e) -> completeInto(result, r, e));
-                        } else {
-                            result.completeExceptionally(cause);
-                        }
+                        retryAfterFailure(
+                                error,
+                                attempt,
+                                skipRetries,
+                                stopped,
+                                listener,
+                                result,
+                                () -> retryChat(dialect, request, stopped, attempt + 1, listener, skipRetries, result));
                     } else if (response == null) {
                         result.completeExceptionally(new IOException("null response"));
                     } else {
@@ -416,7 +399,6 @@ public final class LlmClientResilienceWrapper {
                 }
             });
         });
-        return result;
     }
 
     /** Hard upper bound for a server-provided {@code retry-after} floor (5 minutes). */
@@ -537,20 +519,18 @@ public final class LlmClientResilienceWrapper {
 
     /**
      * Retries a failing stream setup (the {@code CompletionStage<Publisher>} itself failed before
-     * any event was delivered) with the same policy as {@link #retry(Dialect, LlmRequest,
-     * BooleanSupplier, int, Consumer)}: transient transport and 5xx/429 failures are retried with
+     * any event was delivered) with the same policy as chat: transient transport and 5xx/429 failures are retried with
      * exponential backoff, typed context/dialect failures keep their own semantics. Once the
      * publisher is produced the permit is handed to {@link ReleaseOnCompletePublisher}, and
      * mid-stream failures belong to the caller (partial content makes a blind replay unsafe).
      */
-    private CompletionStage<Flow.Publisher<LlmStreamEvent>> retryStream(
+    private void retryStream(
             final Dialect dialect,
             final LlmRequest request,
-            final BooleanSupplier cancelled,
+            final BooleanSupplier stopped,
             final int attempt,
-            final Consumer<PauseEvent> listener) {
-        final var result = new CompletableFuture<Flow.Publisher<LlmStreamEvent>>();
-        final BooleanSupplier stopped = () -> result.isCancelled() || (cancelled != null && cancelled.getAsBoolean());
+            final Consumer<PauseEvent> listener,
+            final CompletableFuture<Flow.Publisher<LlmStreamEvent>> result) {
         acquire(listener, stopped).whenComplete((release, acquireError) -> {
             if (acquireError != null) {
                 result.completeExceptionally(unwrap(acquireError));
@@ -574,20 +554,14 @@ public final class LlmClientResilienceWrapper {
                 try {
                     if (error != null) {
                         release.run(); // failed setup: the slot goes back before the backoff wait
-                        final var cause = unwrap(error);
-                        concurrencyLimitDetected(cause, listener);
-                        boolean retry = false;
-                        if (cause instanceof ContextWindowExceededException) {
-                            retry = config.retryOnContextOverflow() && attempt < config.retriesMaxAttempts();
-                        } else if (!(cause instanceof DialectNotSupportedException)) {
-                            retry = attempt < config.retriesMaxAttempts() && retryable(cause);
-                        }
-                        if (retry) {
-                            retryStreamAfter(attempt, cause, dialect, request, stopped, listener)
-                                    .whenComplete((r, e) -> completeInto(result, r, e));
-                        } else {
-                            result.completeExceptionally(cause);
-                        }
+                        retryAfterFailure(
+                                error,
+                                attempt,
+                                false,
+                                stopped,
+                                listener,
+                                result,
+                                () -> retryStream(dialect, request, stopped, attempt + 1, listener, result));
                     } else if (publisher == null) {
                         release.run();
                         result.completeExceptionally(new IOException("null stream"));
@@ -628,35 +602,54 @@ public final class LlmClientResilienceWrapper {
                 }
             });
         });
-        return result;
     }
 
-    private CompletionStage<Flow.Publisher<LlmStreamEvent>> retryStreamAfter(
+    private void retryAfterFailure(
+            final Throwable error,
             final int attempt,
-            final Throwable lastError,
-            final Dialect dialect,
-            final LlmRequest request,
-            final BooleanSupplier cancelled,
-            final Consumer<PauseEvent> listener) {
-        final var result = new CompletableFuture<Flow.Publisher<LlmStreamEvent>>();
-        final var wait = retryWait(attempt, lastError);
+            final boolean skipRetries,
+            final BooleanSupplier stopped,
+            final Consumer<PauseEvent> listener,
+            final CompletableFuture<?> result,
+            final Runnable nextAttempt) {
+        final var cause = unwrap(error);
+        // Learn from the provider even when the caller disabled retries or the budget is spent.
+        concurrencyLimitDetected(cause, listener);
+        if (skipRetries || attempt >= config.retriesMaxAttempts() || !shouldRetry(cause)) {
+            result.completeExceptionally(cause);
+            return;
+        }
+        final var wait = retryWait(attempt, cause);
         if (listener != null) {
             listener.accept(new PauseEvent(
                     attempt,
-                    lastError.getMessage() + " -> wait " + (wait.waitMs() / 1000) + "s (" + wait.reason() + ")",
+                    cause.getMessage() + " -> wait " + (wait.waitMs() / 1000) + "s (" + wait.reason() + ")",
                     wait.waitMs()));
         }
         final var waitStarted = System.nanoTime();
-        cancellableWait(wait.waitMs(), cancelled).whenComplete((elapsed, waitError) -> {
+        cancellableWait(wait.waitMs(), stopped).whenComplete((elapsed, waitError) -> {
             LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.RETRY, waitStarted);
             if (waitError != null) {
-                completeInto(result, null, waitError);
+                result.completeExceptionally(waitError);
                 return;
             }
-            retryStream(dialect, request, cancelled, attempt + 1, listener)
-                    .whenComplete((r, e) -> completeInto(result, r, e));
+            try {
+                if (stopped.getAsBoolean()) {
+                    result.completeExceptionally(new IOException("Cancelled"));
+                } else {
+                    nextAttempt.run();
+                }
+            } catch (final RuntimeException e) {
+                result.completeExceptionally(e);
+            }
         });
-        return result;
+    }
+
+    private boolean shouldRetry(final Throwable cause) {
+        if (cause instanceof ContextWindowExceededException) {
+            return config.retryOnContextOverflow();
+        }
+        return !(cause instanceof DialectNotSupportedException) && retryable(cause);
     }
 
     /** Backoff (with jitter) and {@code retry-after}/{@code concurrency-limit} honoring for one wait. */
@@ -691,37 +684,6 @@ public final class LlmClientResilienceWrapper {
 
     private record RetryWait(long waitMs, String reason) {}
 
-    private CompletionStage<LlmResponse> retryAfter(
-            final int attempt,
-            final Throwable lastError,
-            final Dialect dialect,
-            final LlmRequest request,
-            final BooleanSupplier cancelled,
-            final Consumer<PauseEvent> listener) {
-        final var result = new CompletableFuture<LlmResponse>();
-        final var wait = retryWait(attempt, lastError);
-        final var reason = lastError.getMessage() + " -> wait " + (wait.waitMs() / 1000) + "s (" + wait.reason() + ")";
-        if (listener != null) {
-            listener.accept(new PauseEvent(attempt, reason, wait.waitMs()));
-        }
-        final var waitStarted = System.nanoTime();
-        cancellableWait(wait.waitMs(), cancelled).whenComplete((elapsed, waitError) -> {
-            LlmRequestObserver.waited(listener, LlmRequestObserver.WaitKind.RETRY, waitStarted);
-            if (waitError != null) {
-                completeInto(result, null, waitError);
-                return;
-            }
-            if (cancelled != null && cancelled.getAsBoolean()) {
-                // do not restart a retry the user already cancelled
-                completeInto(result, null, new IOException("Cancelled"));
-                return;
-            }
-            retry(dialect, request, cancelled, attempt + 1, listener)
-                    .whenComplete((r, e) -> completeInto(result, r, e));
-        });
-        return result;
-    }
-
     /**
      * Parks one retry wait without ever blocking a caller thread: a stage completing (normally)
      * once {@code waitMs} elapsed, or exceptionally with {@code IOException("Cancelled")} as soon
@@ -732,10 +694,7 @@ public final class LlmClientResilienceWrapper {
     private CompletionStage<Boolean> cancellableWait(final long waitMs, final BooleanSupplier cancelled) {
         final var waitMsScaled = Math.max(1L, (long) (waitMs * config.waitScale()));
         final var done = new CompletableFuture<Boolean>();
-        // an already-cancelled turn must never pay the wait: fail synchronously before scheduling
-        // anything. Without this, an already-set cancel still parked the full retry-after delay
-        // (a retry-after=30s cost 30s) before the post-wait check in retryAfter/retryStreamAfter
-        // could see it.
+        // An already-cancelled turn must never pay the wait: fail before scheduling anything.
         if (cancelled != null && cancelled.getAsBoolean()) {
             done.completeExceptionally(new IOException("Cancelled"));
             return done;

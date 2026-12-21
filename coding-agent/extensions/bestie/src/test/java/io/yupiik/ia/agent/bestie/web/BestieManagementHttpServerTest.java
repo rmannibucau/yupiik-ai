@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.web;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport.statefulJwt;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -80,8 +81,8 @@ class BestieManagementHttpServerTest {
             }
         }));
         // Even a caller capability permitting ordinary RPC/streams must not create those endpoints.
-        try (final var capabilities =
-                        new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage", "rpc", "stream"));
+        try (final var capabilities = new BestieAccessCapabilities(
+                        Clock.systemUTC(), Set.of("manage", "rpc", "stream"), statefulJwt());
                 final var server = new BestieManagementHttpServer(
                         "127.0.0.1", 0, management, owner, capabilities, resources(), mapper);
                 final var client = HttpClient.newHttpClient()) {
@@ -193,8 +194,16 @@ class BestieManagementHttpServerTest {
             assertEquals(200, shell.statusCode());
             assertTrue(shell.body().contains("Bestie test shell"));
 
-            for (final var path :
-                    List.of("/chat", "/manage/configuration", "/manage/tasks", "/manage/secrets/nested")) {
+            for (final var path : List.of(
+                    "/chat",
+                    "/manage/configuration",
+                    "/manage/tasks",
+                    "/manage/tasks/build",
+                    "/manage/runs/run-1",
+                    "/manage/agents/helper",
+                    "/manage/projects/demo",
+                    "/manage/execution-policies/read-only",
+                    "/manage/secrets/nested")) {
                 final var direct = send(client, base, path, null, null, null);
                 final var head = client.send(
                         HttpRequest.newBuilder(URI.create(base + path))

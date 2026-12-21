@@ -394,6 +394,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     .append(escape(row.revision()))
                     .append(")\n\n");
             if (exact && page != BestieManagement.Page.DIAGNOSTICS) {
+                if (page == BestieManagement.Page.AUTOMATIONS) {
+                    appendSummary(text, page, row.fields());
+                }
                 text.append(escape(fields)).append("\n\n");
             } else {
                 appendSummary(text, page, row.fields());
@@ -446,6 +449,39 @@ public final class BestieTuiContribution implements TuiUiContribution {
         if (page == BestieManagement.Page.RUNS && "worker-failed".equals(fields.get("reason"))) {
             text.append("The worker ended without an accepted completion. Inspect diagnostics for this run, or check"
                     + " the Bestie service journal around the admission time.\n");
+        }
+        if (page == BestieManagement.Page.AUTOMATIONS && fields.get("scheduleForecast") instanceof Map<?, ?> forecast) {
+            if (fields.get("triggerDetails") instanceof Map<?, ?> trigger) {
+                final var type = String.valueOf(trigger.get("type"));
+                final var details =
+                        switch (type) {
+                            case "once" -> " at " + trigger.get("instant");
+                            case "interval" ->
+                                " every " + trigger.get("interval") + ", anchored at " + trigger.get("anchor");
+                            case "daily" ->
+                                " at " + trigger.get("time") + " " + trigger.get("timezone")
+                                        + (trigger.get("weekdays") instanceof List<?> days
+                                                ? " " + days
+                                                : " (every day)");
+                            case "cron" -> " " + trigger.get("expression") + " (" + trigger.get("timezone") + ")";
+                            default -> "";
+                        };
+                text.append("- Trigger: ").append(escape(type + details)).append('\n');
+            }
+            final var next =
+                    switch (String.valueOf(forecast.get("status"))) {
+                        case "calculated" -> forecast.get("nextInstant") + " (calculated, not a dispatch guarantee)";
+                        case "disabled" -> "Disabled";
+                        case "no-upcoming" -> "No upcoming occurrence found";
+                        default -> "Unavailable";
+                    };
+            text.append("- Next scheduled occurrence: ").append(escape(next)).append('\n');
+            if (fields.get("scheduleObservation") instanceof Map<?, ?> schedule
+                    && schedule.get("pendingOccurrence") instanceof String pending) {
+                text.append("- Recorded pending occurrence: ")
+                        .append(escape(pending))
+                        .append('\n');
+            }
         }
         text.append('\n');
     }
@@ -997,6 +1033,8 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 switch (choice.action()) {
                     case RUN -> "Admission is not execution or delivery. No audit guarantee is added by this action.";
                     case CANCEL -> "Cancellation does not prove remote effects stopped.";
+                    case ACKNOWLEDGE_UNKNOWN_EFFECTS ->
+                        "Prior effects may already have happened. A queued successor may start immediately and cause duplicate effects. This owner decision is recorded for the exact run and generation.";
                     case RESUME ->
                         "Requests continuation of this recorded run, not a new task run. It does not prove execution started.";
                     case ACKNOWLEDGE -> "Marking an item read does not resolve attention or outcomes.";
@@ -1108,6 +1146,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 case CANCEL -> "Cancel run" + target;
                 case RESUME -> "Resume run" + target;
                 case RECONCILE -> "Reconcile run" + target;
+                case ACKNOWLEDGE_UNKNOWN_EFFECTS -> "Acknowledge unknown effects for run" + target;
                 case RESET -> "Reset overrides" + target;
                 case PREVIEW -> "Preview schedule" + target;
                 case ACKNOWLEDGE -> "Mark as read" + target;

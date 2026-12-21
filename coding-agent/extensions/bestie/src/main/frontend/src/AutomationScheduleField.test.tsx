@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ManagementForm } from './ManagementForm';
 import { changeAutomationTrigger } from './AutomationScheduleField';
+import specs from '../../resources/META-INF/bestie/form-spec.json';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -32,7 +33,25 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-it.each(['daily', 'cron'])('defaults a new %s trigger to the browser timezone on selection', type => {
+it('matches the form spec choices and leaves unknown JSON drafts intact until an explicit selection', async () => {
+  const trigger = { type: 'future-trigger', timezone: 'Server/Only', extension: 7 };
+  await act(async () => root.render(<Draft trigger={trigger} />));
+  const picker = container.querySelector<HTMLSelectElement>('[aria-label="Trigger"]')!;
+  const field = specs.automations.fields.find(item => item.id === 'trigger.type')!;
+  expect([...picker.options].map(option => option.value)).toEqual(['', ...field.options!]);
+  expect(draft().definition.trigger).toEqual(trigger);
+
+  const choose = (type: string) => act(async () => {
+    picker.value = type;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await choose('daily');
+  expect(draft().definition.trigger).toEqual({ ...trigger, type: 'daily' });
+  await choose('');
+  expect(draft().definition.trigger).toEqual({ type: '', extension: 7 });
+});
+
+it.each(['daily', 'cron'] as const)('defaults a new %s trigger to the browser timezone on selection', type => {
   const resolved = Intl.DateTimeFormat().resolvedOptions();
   vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({ ...resolved, timeZone: 'Asia/Tokyo' });
   const original = { type: 'interval', anchor: '2026-07-01T22:04:59.123Z', interval: 'PT1H', extension: 7 };

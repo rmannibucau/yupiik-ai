@@ -144,10 +144,10 @@ public final class GioNotificationMenu implements AutoCloseable {
                 addAction(openName, () -> open.accept(notice), strings);
                 addAction(dismissName, () -> dismiss.accept(notice), strings);
                 final var icon =
-                        switch (notice.type()) {
-                            case "approval_required" -> "dialog-warning";
-                            case "input_required" -> "dialog-question";
-                            default -> "emblem-ok";
+                        switch (notice.noticeType()) {
+                            case APPROVAL_REQUIRED -> "dialog-warning";
+                            case INPUT_REQUIRED -> "dialog-question";
+                            case TURN_END, SESSION_ACKNOWLEDGED -> "emblem-ok";
                         };
                 append(noticesMenu, NotificationPresentation.preview(notice), openName, icon, strings);
                 append(noticesMenu, "Dismiss", dismissName, "edit-clear", strings);

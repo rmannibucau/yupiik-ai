@@ -32,4 +32,15 @@ public record CommandStartMatcherConfiguration(
                 documentation =
                         "Option patterns that reject a match. For example, `[-i]` excludes `sed -i`, and `--output` also matches "
                                 + "`--output=out.txt`. Patterns with multiple tokens must appear consecutively. Defaults to no exclusions.")
-        List<CommandOptionsConfiguration> excludeOptions) {}
+        List<CommandOptionsConfiguration> excludeOptions,
+
+        @Property(documentation = "Optional strict grammar for the arguments after the command prefix.")
+        CommandArgumentsConfiguration arguments,
+
+        @Property(defaultValue = "false", documentation = "Do not count this rule as exploration coverage.")
+        boolean ignoreCoverage) {
+    public CommandStartMatcherConfiguration(
+            final CommandOptionsConfiguration commandStart, final List<CommandOptionsConfiguration> excludeOptions) {
+        this(commandStart, excludeOptions, null, false);
+    }
+}

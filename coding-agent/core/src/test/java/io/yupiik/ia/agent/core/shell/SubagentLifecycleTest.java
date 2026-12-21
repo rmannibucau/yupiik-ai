@@ -11,9 +11,11 @@ package io.yupiik.ia.agent.core.shell;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.SubagentInvocationState;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,21 +32,46 @@ class SubagentLifecycleTest {
     private Path workdir;
 
     @Test
+    void preservesExactWireStatesAndExposesTypedStates() {
+        final var tokens =
+                List.of("running", "continuing", "budget_exhausted", "succeeded", "failed", "cancelled", "taken_over");
+        assertEquals(tokens.size(), SubagentInvocationState.values().length);
+        for (final var token : tokens) {
+            final var event = marker(token, 1, "s", "child");
+            assertEquals(token, event.state());
+            assertEquals(token, event.invocationState().wireToken());
+        }
+        assertEquals(
+                SubagentInvocationState.BUDGET_EXHAUSTED,
+                marker("budget_exhausted", 1, "s", "child").invocationState());
+        for (final var token : List.of("future_state", "RUNNING", "running ")) {
+            assertThrows(IllegalArgumentException.class, () -> marker(token, 1, "s", "child"));
+        }
+        assertThrows(NullPointerException.class, () -> marker(null, 1, "s", "child"));
+        assertThrows(IllegalArgumentException.class, () -> marker("running", 0, "s", "child"));
+    }
+
+    @Test
     void versionsAndTransitionsAreMonotonicForEachActor() {
         for (final var terminal : List.of("succeeded", "failed", "cancelled", "taken_over")) {
             final var lifecycle = new SubagentLifecycle();
             assertTrue(lifecycle.accept(marker("running", 1, "s", "child")));
+            assertTrue(lifecycle.accept(marker("continuing", 1, "s", "child")));
             assertTrue(lifecycle.accept(marker("budget_exhausted", 1, "s", "child")));
+            assertFalse(lifecycle.accept(marker("continuing", 1, "s", "child")));
             assertTrue(lifecycle.accept(marker("continuing", 2, "s", "child")));
             assertFalse(lifecycle.accept(marker("continuing", 2, "s", "child")));
             assertFalse(lifecycle.accept(marker("failed", 1, "s", "child")));
             assertFalse(lifecycle.accept(marker("running", 2, "s", "child")));
+            assertTrue(lifecycle.accept(marker("budget_exhausted", 2, "s", "child")));
             assertTrue(lifecycle.accept(marker(terminal, 2, "s", "child")));
             assertFalse(lifecycle.accept(marker(terminal, 2, "s", "child")));
+            assertFalse(lifecycle.accept(marker("failed".equals(terminal) ? "succeeded" : "failed", 2, "s", "child")));
             assertFalse(lifecycle.accept(marker("continuing", 2, "s", "child")));
             assertFalse(lifecycle.accept(
                     new AgentEvent.SubagentCompleted("legacy", false, "s", "child", "Worker", workdir)));
             assertTrue(lifecycle.accept(marker("running", 1, "other-session", "child")));
+            assertTrue(lifecycle.accept(marker("running", 3, "s", "child")));
             assertTrue(lifecycle.accept(marker("running", 1, "s", "other-child")));
         }
     }

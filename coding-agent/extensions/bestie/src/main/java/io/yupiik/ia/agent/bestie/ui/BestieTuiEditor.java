@@ -14,6 +14,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
 import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
 import io.yupiik.ia.agent.bestie.schedule.ScheduleCalculator;
+import io.yupiik.ia.agent.bestie.schedule.TriggerKind;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
@@ -63,9 +64,9 @@ public final class BestieTuiEditor {
             "boolean", fields("booleanValue", BOOLEAN));
     // Manual is deliberately NOT a trigger: a saved task is invoked only by a separate explicit RUN.
     private static final Node TRIGGER = union(
-            "once", fields("instant", TEXT),
-            "interval", fields("anchor", TEXT, "interval", TEXT),
-            "daily",
+            TriggerKind.ONCE.wireToken(), fields("instant", TEXT),
+            TriggerKind.INTERVAL.wireToken(), fields("anchor", TEXT, "interval", TEXT),
+            TriggerKind.DAILY.wireToken(),
                     fields(
                             "time",
                             TEXT,
@@ -73,7 +74,7 @@ public final class BestieTuiEditor {
                             TIMEZONE,
                             "weekdays",
                             list(choices("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"))),
-            "cron", fields("expression", TEXT, "timezone", TIMEZONE));
+            TriggerKind.CRON.wireToken(), fields("expression", TEXT, "timezone", TIMEZONE));
     private static final Node RESOURCE_RETENTION = fields("maxAge", TEXT, "maxCount", INTEGER, "maxBytes", INTEGER);
     private static final Node SETTINGS = fields(
             "schemaVersion", INTEGER,
@@ -455,9 +456,11 @@ public final class BestieTuiEditor {
             case UNION ->
                 io.pick(
                                 path + ".type (changing type discards incompatible fields)",
-                                pickOptions(
-                                        path + ".type",
-                                        List.copyOf(node.fields().keySet())))
+                                node == TRIGGER
+                                        ? List.copyOf(node.fields().keySet())
+                                        : pickOptions(
+                                                path + ".type",
+                                                List.copyOf(node.fields().keySet())))
                         .thenCompose(type -> {
                             if (type.isEmpty()) {
                                 return completedFuture(Optional.empty());

@@ -15,10 +15,11 @@
  */
 package io.yupiik.fusion.a2a.protocol;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.logging.Level.FINEST;
 import static java.util.logging.Level.SEVERE;
 
+import io.yupiik.ai.sse.SseDemand;
+import io.yupiik.ai.sse.SseFrames;
 import java.nio.ByteBuffer;
 import java.util.Deque;
 import java.util.List;
@@ -40,9 +41,6 @@ import java.util.logging.Logger;
  * microsecond loses nothing.
  */
 public class SseBus implements Flow.Publisher<ByteBuffer> {
-    private static final ByteBuffer KEEP_ALIVE =
-            ByteBuffer.wrap(": ping\n\n".getBytes(UTF_8)).asReadOnlyBuffer();
-
     private final Logger logger = Logger.getLogger(SseBus.class.getName());
 
     private final Lock lock = new ReentrantLock();
@@ -129,8 +127,7 @@ public class SseBus implements Flow.Publisher<ByteBuffer> {
                     newSubscriber.onError(new IllegalArgumentException("Invalid request: " + n));
                     return;
                 }
-                pending.updateAndGet(
-                        p -> p == Long.MAX_VALUE || n == Long.MAX_VALUE || p + n < 0 ? Long.MAX_VALUE : p + n);
+                pending.updateAndGet(p -> SseDemand.add(p, n));
                 drain();
                 if (closed.get() && frames.isEmpty()) {
                     complete(newSubscriber);
@@ -234,10 +231,10 @@ public class SseBus implements Flow.Publisher<ByteBuffer> {
 
         private ByteBuffer toBuffer() {
             if (json == null) {
-                return KEEP_ALIVE.duplicate();
+                return SseFrames.heartbeat();
             }
             // a serialized A2A event has no raw newline so a single data line is always enough
-            return ByteBuffer.wrap(("id: " + id + "\nevent: message\ndata: " + json + "\n\n").getBytes(UTF_8));
+            return SseFrames.message(id, json);
         }
     }
 }

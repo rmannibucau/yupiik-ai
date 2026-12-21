@@ -13,12 +13,75 @@ import java.math.BigInteger;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class ScheduleCalculatorTest {
     private final ScheduleCalculator calculator = new ScheduleCalculator();
     private final Instant epoch = Instant.parse("2000-01-01T00:00:00Z");
+
+    @Test
+    void previewAndEvaluateUseOverriddenValidation() {
+        final var trigger = new AutomationDefinition.Trigger(
+                "once", epoch.plusSeconds(60).toString(), null, null, null, null, null, null);
+        final var rejected = new IllegalStateException("override rejected trigger");
+        final var validating = new ScheduleCalculator() {
+            @Override
+            public void validate(final AutomationDefinition.Trigger candidate, final Instant creationTime) {
+                assertSame(trigger, candidate);
+                assertNull(creationTime);
+                throw rejected;
+            }
+        };
+        assertSame(
+                rejected,
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> validating.preview("automation", "revision", trigger, epoch, epoch, 1)));
+        assertSame(
+                rejected,
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> validating.evaluate("automation", "revision", trigger, epoch, null, epoch, null)));
+    }
+
+    @Test
+    void preservesDailyEvaluationForAnExtensionAcceptedByOverriddenValidation() {
+        final var daily = new AutomationDefinition.Trigger("daily", null, null, null, "12:00", "UTC", null, null);
+        final var extension =
+                new AutomationDefinition.Trigger("custom-daily", null, null, null, "12:00", "UTC", null, null);
+        final var validating = new ScheduleCalculator() {
+            @Override
+            public void validate(final AutomationDefinition.Trigger candidate, final Instant creationTime) {
+                super.validate(candidate == extension ? daily : candidate, creationTime);
+            }
+        };
+        assertTriggerTypeError(extension);
+        assertEquals(
+                calculator.preview("automation", "revision", daily, epoch, epoch, 2),
+                validating.preview("automation", "revision", extension, epoch, epoch, 2));
+        final var now = epoch.plusSeconds(12 * 60 * 60);
+        assertEquals(
+                calculator.evaluate("automation", "revision", daily, epoch, null, now, null),
+                validating.evaluate("automation", "revision", extension, epoch, null, now, null));
+    }
+
+    @Test
+    void rejectsMissingAndNonExactTriggerTypesWithTheSameFieldError() {
+        assertTriggerTypeError(null);
+        for (final var type : Arrays.asList(null, "", "manual", "ONCE", " cron", "daily ", "future-trigger")) {
+            assertTriggerTypeError(new AutomationDefinition.Trigger(type, null, null, null, null, null, null, null));
+        }
+    }
+
+    private void assertTriggerTypeError(final AutomationDefinition.Trigger trigger) {
+        final var error = assertThrows(
+                TaskValidationService.ValidationException.class, () -> calculator.validate(trigger, epoch));
+        assertEquals("invalid-definition", error.code());
+        assertEquals("trigger.type", error.field());
+        assertEquals("invalid-definition: trigger.type", error.getMessage());
+    }
 
     @Test
     void rejectsEveryUnsupportedCronFormAndReportsTheField() {

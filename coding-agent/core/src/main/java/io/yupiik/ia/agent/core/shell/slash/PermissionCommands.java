@@ -110,6 +110,11 @@ public class PermissionCommands implements SlashCommandSet {
         if (arg == null || arg.isBlank()) {
             return ShellOutcome.error("usage: /permission-remove <anchor...>");
         }
+        if (arg.stripLeading().startsWith("=")) {
+            final var anchor = arg.strip();
+            permissions.removeSessionGrant(anchor);
+            return ShellOutcome.status("removed: " + anchor);
+        }
         final var removed = new ArrayList<String>();
         for (final var token : WHITESPACE.split(arg.strip())) {
             if (token.isBlank()) {

@@ -40,6 +40,10 @@ public class BestieRuns {
         return records.observe();
     }
 
+    public Observation inspectRuns() {
+        return records.inspectRuns();
+    }
+
     /** Counts are last-recorded, never heartbeat/readiness evidence. No commit timestamp is available. */
     public BestieActivity.Work activity() {
         final var snapshot = snapshot();

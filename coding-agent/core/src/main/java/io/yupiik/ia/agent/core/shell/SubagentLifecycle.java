@@ -80,7 +80,7 @@ public final class SubagentLifecycle {
             return false;
         }
         if (event instanceof AgentEvent.SubagentInvocationChanged changed) {
-            final var phase = phase(changed.state());
+            final var phase = changed.invocationState().phase();
             if (previous != null
                     && (changed.invocation() < previous.invocation()
                             || (changed.invocation() == previous.invocation() && phase <= previous.phase()))) {
@@ -110,15 +110,6 @@ public final class SubagentLifecycle {
         final var created = new Session();
         sessions.put(id, created);
         return created;
-    }
-
-    private static int phase(final String state) {
-        return switch (state) {
-            case "running" -> 0;
-            case "continuing" -> 1;
-            case "budget_exhausted" -> 2;
-            default -> 3;
-        };
     }
 
     private static final class Session {

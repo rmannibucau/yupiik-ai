@@ -626,8 +626,13 @@ class MCPEndpointTest {
         assertEquals(
                 List.of("text/event-stream;charset=utf-8"), response.headers().get("content-type"));
         final var body = body(response);
-        assertTrue(body.contains("\"notifications/progress\""), body);
-        assertTrue(body.contains("\"ok\""), body);
+        final var frames = body.split("\n\n", -1);
+        assertEquals(3, frames.length, body);
+        assertTrue(frames[0].startsWith("id: 0\nevent: message\ndata: "), body);
+        assertTrue(frames[1].startsWith("id: 1\nevent: message\ndata: "), body);
+        assertEquals("", frames[2]);
+        assertTrue(frames[0].contains("\"notifications/progress\""), body);
+        assertTrue(frames[1].contains("\"ok\""), body);
     }
 
     @Test

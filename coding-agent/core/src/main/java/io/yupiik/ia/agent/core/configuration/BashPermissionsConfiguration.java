@@ -44,4 +44,88 @@ public record BashPermissionsConfiguration(
                         "Maximum number of cached rule sets that combine configured rules with session overrides. Defaults to 1,024; "
                                 + "YCA clears the combined cache when it reaches the limit and rebuilds entries as needed. The configured rules "
                                 + "do not count toward this cap.")
-        int maxCombined) {}
+        int maxCombined,
+
+        @Property(
+                defaultValue = "io.yupiik.ia.agent.core.configuration.BashPermissionsConfiguration.defaultShellRules()",
+                documentation = "Additional shell plumbing rules, applied alongside the configured command rules.")
+        List<CommandPermissionConfiguration> shellRules,
+
+        @Property(
+                defaultValue =
+                        "io.yupiik.ia.agent.core.configuration.BashPermissionsConfiguration.defaultWrapperExclusions()",
+                documentation = "Executable basenames excluded from delegation and exploration coverage.")
+        List<String> wrapperExclusions,
+
+        @Property(
+                defaultValue = "io.yupiik.ia.agent.core.configuration.CommandPermissionConfiguration.defaultRules()",
+                documentation =
+                        "Fallback rules available only inside command substitutions, in addition to effective rules. An empty list removes the fallback.")
+        List<CommandPermissionConfiguration> substitutionRules,
+
+        @Property(
+                defaultValue = "java.util.List.of(\"2>/dev/null\", \">/dev/null\", \"2>&1\")",
+                documentation = "Exact shell redirections tolerated during Bash rule evaluation.")
+        List<String> toleratedRedirects) {
+    public BashPermissionsConfiguration(
+            final List<CommandPermissionConfiguration> rules, final String readOnlyPromptHints, final int maxCombined) {
+        this(rules, readOnlyPromptHints, maxCombined, null, null, null, null);
+    }
+
+    public BashPermissionsConfiguration {
+        shellRules = shellRules == null ? defaultShellRules() : shellRules;
+        wrapperExclusions = wrapperExclusions == null ? defaultWrapperExclusions() : wrapperExclusions;
+        substitutionRules =
+                substitutionRules == null ? CommandPermissionConfiguration.defaultRules() : substitutionRules;
+        toleratedRedirects =
+                toleratedRedirects == null ? List.of("2>/dev/null", ">/dev/null", "2>&1") : toleratedRedirects;
+    }
+
+    public static List<CommandPermissionConfiguration> defaultShellRules() {
+        return List.of(
+                shellRule("cd", null),
+                shellRule(
+                        "xargs",
+                        new CommandArgumentsConfiguration(
+                                List.of(
+                                        "-0",
+                                        "--null",
+                                        "-r",
+                                        "--no-run-if-empty",
+                                        "-t",
+                                        "--verbose",
+                                        "-p",
+                                        "--interactive",
+                                        "-x",
+                                        "--exit",
+                                        "-o",
+                                        "--open-tty"),
+                                List.of(
+                                        "-d",
+                                        "--delimiter",
+                                        "-E",
+                                        "-L",
+                                        "-n",
+                                        "--max-args",
+                                        "-P",
+                                        "--max-procs",
+                                        "-s",
+                                        "--max-chars",
+                                        "-a",
+                                        "--arg-file"),
+                                true)));
+    }
+
+    public static List<String> defaultWrapperExclusions() {
+        return List.of("sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh", "env", "xargs");
+    }
+
+    private static CommandPermissionConfiguration shellRule(
+            final String name, final CommandArgumentsConfiguration arguments) {
+        return new CommandPermissionConfiguration(
+                new CommandStartMatcherConfiguration(
+                        new CommandOptionsConfiguration(List.of(name)), List.of(), arguments, true),
+                PermissionMode.YOLO,
+                null);
+    }
+}

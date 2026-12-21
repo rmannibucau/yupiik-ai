@@ -19,7 +19,6 @@ import static java.util.logging.Level.FINE;
 import static java.util.logging.Level.WARNING;
 
 import io.yupiik.fusion.a2a.configuration.A2AConfiguration;
-import io.yupiik.fusion.a2a.configuration.A2ADurations;
 import io.yupiik.fusion.a2a.model.StreamResponse;
 import io.yupiik.fusion.a2a.model.TaskPushNotificationConfig;
 import io.yupiik.fusion.a2a.protocol.A2AProtocol;
@@ -52,8 +51,6 @@ public class PushNotifier {
      * What {@code fusion.a2a.pushTimeout} means when it is unset - or set to something which is not a positive
      * duration.
      */
-    private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
-
     private final Logger logger = Logger.getLogger(PushNotifier.class.getName());
 
     private final JsonMapper jsons;
@@ -62,10 +59,7 @@ public class PushNotifier {
 
     public PushNotifier(final JsonMapper jsons, final A2AConfiguration configuration, final A2AThreads threads) {
         this.jsons = jsons;
-        // the HTTP client refuses a timeout of zero, so anything which is not positive falls back to the default
-        this.timeout = configuration == null
-                ? DEFAULT_TIMEOUT
-                : A2ADurations.positive(configuration.pushTimeout(), DEFAULT_TIMEOUT);
+        this.timeout = A2AConfiguration.pushTimeoutDuration(configuration);
         // one client for the whole application, on the shared virtual thread executor
         this.http = jsons == null
                 ? null

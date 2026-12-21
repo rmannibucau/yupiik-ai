@@ -25,7 +25,6 @@ import io.yupiik.llm.client.model.LlmResponse;
 import io.yupiik.llm.client.model.LlmStreamEvent;
 import io.yupiik.llm.client.model.LlmToolCall;
 import io.yupiik.llm.client.model.Usage;
-import io.yupiik.llm.client.model.UsageExtensions;
 import io.yupiik.llm.client.openai.model.ResponsesInput;
 import io.yupiik.llm.client.openai.model.ResponsesRequest;
 import io.yupiik.llm.client.openai.model.ResponsesTool;
@@ -826,7 +825,7 @@ public class OpenAIResponsesDialect extends AbstractDialect {
             choice = new LlmResponse.LlmChoice(
                     0, new LlmMessage("assistant", messageText.toString(), null, null, null, null), "stop");
         }
-        final var usage = usage(root.get("usage"));
+        final var usage = OpenAIResponsesUsage.normalize(root.get("usage"));
         return new LlmResponse(str(root.get("id")), str(root.get("model")), null, List.of(choice), usage, null);
     }
 
@@ -872,53 +871,6 @@ public class OpenAIResponsesDialect extends AbstractDialect {
             }
             input.add(ResponsesInput.reasoning(id, summary, encrypted, Map.of()));
         }
-    }
-
-    private static Usage usage(final Object value) {
-        if (value instanceof Map<?, ?> map) {
-            final Long cacheRead = map.get("input_tokens_details") instanceof Map<?, ?> details
-                            && details.get("cached_tokens") instanceof Number n
-                    ? n.longValue()
-                    : null;
-            final var completion = number(map.get("output_tokens"));
-            final Long reasoning = map.get("output_tokens_details") instanceof Map<?, ?> details
-                            && details.get("reasoning_tokens") instanceof Number n
-                    ? Long.valueOf(n.longValue())
-                    : map.get("reasoning_tokens") instanceof Number n ? n.longValue() : null;
-            return new Usage(
-                    number(map.get("input_tokens")),
-                    completion,
-                    number(map.get("total_tokens")),
-                    cacheRead,
-                    null,
-                    reasoning,
-                    UsageExtensions.generationTimeMs(extensions(map), completion));
-        }
-        return Usage.EMPTY;
-    }
-
-    /**
-     * The usage payload seen as a plain string keyed map, so the non standard timing fields published
-     * by some gateways can be read back. Only the entries of the usage object itself are kept.
-     *
-     * @param map the usage payload.
-     * @return the non standard fields, {@code null} when the payload is not a plain object.
-     */
-    private static Map<String, Object> extensions(final Map<?, ?> map) {
-        final var extensions = new LinkedHashMap<String, Object>(map.size());
-        map.forEach((key, value) -> {
-            if (key instanceof final String name) {
-                extensions.put(name, value);
-            }
-        });
-        return extensions;
-    }
-
-    private static long number(final Object value) {
-        if (value instanceof Number n) {
-            return n.longValue();
-        }
-        return 0L;
     }
 
     /** Whether a value stringifies to a nonblank string. */

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.mcp.api.MCPNotifier;
 import io.yupiik.fusion.mcp.client.MCPClient;
 import io.yupiik.fusion.mcp.model.LoggingLevel;
@@ -46,8 +47,10 @@ import org.junit.jupiter.api.Test;
 @FusionSupport
 class MCPTransportTest {
     @Test
-    void sessionLifecycle(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void sessionLifecycle(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var session = client.session();
 
@@ -82,10 +85,11 @@ class MCPTransportTest {
     }
 
     @Test
-    void eachInitializeGetsItsOwnSession(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http)
+    void eachInitializeGetsItsOwnSession(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
             throws Exception {
-        try (final var first = new MCPClient(mcpEndpoint, http);
-                final var second = new MCPClient(mcpEndpoint, http)) {
+        try (final var first = new MCPClient(mcpEndpoint, http, jsonMapper);
+                final var second = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             first.initialize().toCompletableFuture().join();
             second.initialize().toCompletableFuture().join();
 
@@ -154,9 +158,12 @@ class MCPTransportTest {
 
     @Test
     void logNotificationIsPushedOnSse(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier)
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             // published before the stream is opened on purpose: messages are buffered per session
@@ -178,9 +185,12 @@ class MCPTransportTest {
 
     @Test
     void logNotificationIsFilteredByLevel(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier)
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             client.notify("logging/setLevel", """
                     {"level": "error"}""").toCompletableFuture().join();
@@ -198,9 +208,12 @@ class MCPTransportTest {
 
     @Test
     void listChangedNotification(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier)
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             notifier.toolListChanged();
 
@@ -216,9 +229,12 @@ class MCPTransportTest {
 
     @Test
     void resourceUpdatedOnlyGoesToSubscribers(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier)
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             client.notify("resources/subscribe", """
@@ -261,8 +277,10 @@ class MCPTransportTest {
     }
 
     @Test
-    void emptyBatchHasNothingToAnswer(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void emptyBatchHasNothingToAnswer(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             final var res = client.post("[]").toCompletableFuture().join();
@@ -273,9 +291,10 @@ class MCPTransportTest {
     }
 
     @Test
-    void batchMixingARequestAndAClientResponse(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http)
+    void batchMixingARequestAndAClientResponse(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             // the response targets no pending request so it is ignored, the request is still answered
@@ -292,8 +311,10 @@ class MCPTransportTest {
     }
 
     @Test
-    void batchOfNotificationsOnly(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void batchOfNotificationsOnly(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             final var res = client.post("""
@@ -309,9 +330,12 @@ class MCPTransportTest {
 
     @Test
     void lastEventIdReplaysTheMissedMessages(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier)
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             notifier.log(LoggingLevel.error, "test", "first");
@@ -332,9 +356,12 @@ class MCPTransportTest {
 
     @Test
     void deleteClosesTheStream(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier)
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var stream = client.openSse().toCompletableFuture().join();
 
@@ -348,9 +375,12 @@ class MCPTransportTest {
 
     @Test
     void reconnectingKeepsDeliveringOnTheNewStream(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier)
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             client.openSse().toCompletableFuture().join();
 
@@ -375,8 +405,11 @@ class MCPTransportTest {
 
     @Test
     void anInvalidLastEventIdIsIgnored(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             notifier.log(LoggingLevel.error, "test", "hello");
 
@@ -390,8 +423,9 @@ class MCPTransportTest {
     }
 
     @Test
-    void aClientResponseWithoutANumericIdIsIgnored(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void aClientResponseWithoutANumericIdIsIgnored(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             // this server only sends numeric request ids, so there is nothing such a response could complete
@@ -406,8 +440,9 @@ class MCPTransportTest {
     }
 
     @Test
-    void aClientErrorResponseIsAcceptedToo(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void aClientErrorResponseIsAcceptedToo(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             // nothing is pending here, what matters is that the transport routes it instead of trying to execute it
@@ -419,8 +454,9 @@ class MCPTransportTest {
     }
 
     @Test
-    void aMessageWithNeitherAMethodNorAResultIsACall(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void aMessageWithNeitherAMethodNorAResultIsACall(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             // it is not a client response - no result and no error - so it goes to the JSON-RPC stack, which

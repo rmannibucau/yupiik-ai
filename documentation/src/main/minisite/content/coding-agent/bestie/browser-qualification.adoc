@@ -61,13 +61,13 @@ The harness proceeds in order and only prints `PASS` after completing a check.
 Later checks are not qualified if an earlier check fails.
 
 * Reject forged Host/Origin HTTP requests and actual browser requests from a second loopback origin, without reaching the mutation authority or consuming the owner pairing credential.
-* Pair through the real same-origin management form, verify no ordinary RPC/session/SSE endpoints even with an authenticated capability, and verify empty persistent web storage.
+* Pair through the real same-origin management form, verify no ordinary RPC/session/SSE endpoints even with an authenticated capability, and verify only the renewal credential survives reload in `localStorage`.
 * Pair the separate viewer through its real form, reject management capabilities there, publish hostile HTML through the real sanitizer, and render the resulting static content only in the real empty-sandbox `srcdoc` iframe.
 * Inspect the real Firefox child browsing context and verify parent DOM access raises `SecurityError`.
 * As an explicitly separate defense-in-depth challenge, use BiDi to replace only that existing iframe's `srcdoc` with hostile markup and a restrictive report CSP; verify inline scripts, parent reads, top navigation, forms, images and fetch cannot escape, with zero requests to the loopback sentinel.
 * Restore the actual report through production revalidation; use controlled server/browser clocks and application timers to check presence at advertised expiry minus one millisecond and removal at expiry, without waiting for wall-clock TTLs.
 * Purge a second real report through its owner-side service and advance one metadata monitor period to verify visible controlled content is removed without a focus event.
-* Verify reload loses authorization, protected reads return 401, and localStorage, sessionStorage, cookies, IndexedDB, CacheStorage and service worker registrations are empty.
+* Verify standalone report reload loses authorization, protected reads return 401, and localStorage, sessionStorage, cookies, IndexedDB, CacheStorage and service worker registrations are empty.
 
 Short rendering/event-loop timers remain native; expiry and metadata-monitor timers are controllable.
 BiDi evaluation is privileged test instrumentation, not evidence that report scripts execute.
@@ -76,6 +76,8 @@ Page-network observation does not provide packet-level coverage of Firefox backg
 This is not whole A-F, native, platform, paid execution, systemd, forensic disk/swap erasure or external saved-copy qualification.
 
 == Actual execution: 2026-11-28
+
+This historical run predates refreshable management and daemon sessions.
 
 The isolated production frontend build succeeded with Rsbuild 2.2.12 and no network package installation.
 The focused JUnit fixture actually launched Firefox 159.0.1 through WebDriver BiDi on Linux using a disposable Snap-accessible profile.

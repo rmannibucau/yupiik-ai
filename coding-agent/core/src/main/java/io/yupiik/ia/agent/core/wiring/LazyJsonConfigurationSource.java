@@ -17,13 +17,11 @@ package io.yupiik.ia.agent.core.wiring;
 
 import io.yupiik.fusion.framework.api.configuration.Configuration;
 import io.yupiik.fusion.framework.api.configuration.ConfigurationSource;
-import io.yupiik.fusion.framework.api.io.ReaderSupplier;
 import io.yupiik.fusion.json.configuration.JsonConfigurationSource;
 import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.core.configuration.ConfigurationDirectory;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.StringReader;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -76,6 +74,15 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
     };
 
     private final Configuration configuration;
+
+    private enum TrustedSetting {
+        SANDBOX,
+        OPEN_TELEMETRY,
+        CUSTOM_TOOLS,
+        MCP_OAUTH,
+        VAULT_OR_STORAGE_HOME,
+        NONE
+    }
 
     /** Resolved and built on first {@link #get(String)}; still {@code null} before that and while building. */
     private volatile ConfigurationSource inner;
@@ -142,12 +149,7 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
             if (PROJECT_PROVIDER_SETTINGS.equals(key)) {
                 return child.get(key);
             }
-            return isSandboxKey(key)
-                            || isOpenTelemetryKey(key)
-                            || isCustomToolsKey(key)
-                            || isMcpOAuthKey(key)
-                            || isVaultKey(key)
-                            || isStorageHomeKey(key)
+            return trustedSetting(key) != TrustedSetting.NONE
                     ? (parent == null ? null : parent.get(key))
                     : ordinary.get(key);
         };
@@ -184,34 +186,28 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         return Path.of(expanded, "configuration.json").toString();
     }
 
-    private static boolean isSandboxKey(final String key) {
+    private static TrustedSetting trustedSetting(final String key) {
         final var normalized = KEY_NORMALIZER.apply(key);
-        return ("." + normalized + ".").contains(".sandbox.");
+        if (("." + normalized + ".").contains(".sandbox.")) {
+            return TrustedSetting.SANDBOX;
+        }
+        if (inNamespace(normalized, "otel")) {
+            return TrustedSetting.OPEN_TELEMETRY;
+        }
+        if (inNamespace(normalized, "tools.custom")) {
+            return TrustedSetting.CUSTOM_TOOLS;
+        }
+        if (inNamespace(normalized, "mcp.oauthServers")) {
+            return TrustedSetting.MCP_OAUTH;
+        }
+        if (inNamespace(normalized, "vault") || "storageHome".equals(normalized) || "storage.home".equals(normalized)) {
+            return TrustedSetting.VAULT_OR_STORAGE_HOME;
+        }
+        return TrustedSetting.NONE;
     }
 
-    private static boolean isOpenTelemetryKey(final String key) {
-        final var normalized = KEY_NORMALIZER.apply(key);
-        return "otel".equals(normalized) || normalized.startsWith("otel.");
-    }
-
-    private static boolean isCustomToolsKey(final String key) {
-        final var normalized = KEY_NORMALIZER.apply(key);
-        return "tools.custom".equals(normalized) || normalized.startsWith("tools.custom.");
-    }
-
-    private static boolean isMcpOAuthKey(final String key) {
-        final var normalized = KEY_NORMALIZER.apply(key);
-        return "mcp.oauthServers".equals(normalized) || normalized.startsWith("mcp.oauthServers.");
-    }
-
-    private static boolean isVaultKey(final String key) {
-        final var normalized = KEY_NORMALIZER.apply(key);
-        return "vault".equals(normalized) || normalized.startsWith("vault.");
-    }
-
-    private static boolean isStorageHomeKey(final String key) {
-        final var normalized = KEY_NORMALIZER.apply(key);
-        return "storageHome".equals(normalized) || "storage.home".equals(normalized);
+    private static boolean inNamespace(final String key, final String namespace) {
+        return key.equals(namespace) || key.startsWith(namespace + ".");
     }
 
     private static void rejectProjectTrustedSettings(final Object value, final String prefix, final Path path) {
@@ -219,26 +215,22 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
             for (final var entry : map.entrySet()) {
                 final var key = KEY_NORMALIZER.apply(
                         prefix.isEmpty() ? entry.getKey().toString() : prefix + "." + entry.getKey());
-                if (isSandboxKey(key)) {
-                    throw new IllegalArgumentException("Project configuration must not override sandbox settings ('"
-                            + key + "' in " + path + "). Use trusted global configuration or --sandbox true|false.");
-                }
-                if (isOpenTelemetryKey(key)) {
-                    throw new IllegalArgumentException(
-                            "Project configuration must not override OpenTelemetry settings ('" + key + "' in " + path
-                                    + "). Use trusted global configuration instead.");
-                }
-                if (isCustomToolsKey(key)) {
-                    throw new IllegalArgumentException(
-                            "Project configuration must not override tools.custom settings. Use trusted global configuration instead.");
-                }
-                if (isMcpOAuthKey(key)) {
-                    throw new IllegalArgumentException(
-                            "Project configuration must not define MCP OAuth servers. Use trusted global configuration instead.");
-                }
-                if (isVaultKey(key) || isStorageHomeKey(key)) {
-                    throw new IllegalArgumentException(
-                            "Project configuration must not configure the credential vault or storage home. Use trusted global configuration instead.");
+                // Normalize the flattened path as a lookup key too, retaining rejection of an extra yca alias.
+                final var setting = trustedSetting(key);
+                final var action =
+                        switch (setting) {
+                            case SANDBOX -> "override sandbox settings ('" + key + "' in " + path + ")";
+                            case OPEN_TELEMETRY -> "override OpenTelemetry settings ('" + key + "' in " + path + ")";
+                            case CUSTOM_TOOLS -> "override tools.custom settings";
+                            case MCP_OAUTH -> "define MCP OAuth servers";
+                            case VAULT_OR_STORAGE_HOME -> "configure the credential vault or storage home";
+                            case NONE -> null;
+                        };
+                if (action != null) {
+                    throw new IllegalArgumentException("Project configuration must not " + action
+                            + (setting == TrustedSetting.SANDBOX
+                                    ? ". Use trusted global configuration or --sandbox true|false."
+                                    : ". Use trusted global configuration instead."));
                 }
                 rejectProjectTrustedSettings(entry.getValue(), key, path);
             }
@@ -255,7 +247,7 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                     path,
                     fragment ->
                             ConfigurationDirectory.readObject(fragment, json -> mapper.fromString(Object.class, json)));
-            return jsonSource(mapper.toString(prepareCommandEnvironment(document, "")));
+            return jsonSource(mapper, document);
         } catch (final IOException e) {
             throw new UncheckedIOException("Invalid configuration directory: '" + path + "'", e);
         }
@@ -265,22 +257,19 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
         if (!Files.isRegularFile(path)) {
             return null;
         }
-        try (final var in = Files.newInputStream(path)) {
-            // Do not inject the application mapper here: it itself depends on configuration.
-            try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
-                final var document =
-                        mapper.fromString(Object.class, new String(in.readAllBytes(), StandardCharsets.UTF_8));
-                if (project) {
-                    rejectProjectTrustedSettings(document, "", path);
-                    final var source = jsonSource(mapper.toString(prepareCommandEnvironment(document, "")));
-                    final var providerSettings = hasProjectProviderSettings(document);
-                    return key -> PROJECT_PROVIDER_SETTINGS.equals(key)
-                            ? Boolean.toString(providerSettings)
-                            : source.get(key);
-                }
-
-                return jsonSource(mapper.toString(prepareCommandEnvironment(document, "")));
+        // Do not inject the application mapper here: it itself depends on configuration.
+        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+            final var document =
+                    mapper.fromString(Object.class, new String(Files.readAllBytes(path), StandardCharsets.UTF_8));
+            if (project) {
+                rejectProjectTrustedSettings(document, "", path);
             }
+            final var source = jsonSource(mapper, document);
+            if (!project) {
+                return source;
+            }
+            final var providerSettings = Boolean.toString(hasProjectProviderSettings(document));
+            return key -> PROJECT_PROVIDER_SETTINGS.equals(key) ? providerSettings : source.get(key);
         } catch (final IOException e) {
             throw new UncheckedIOException("Invalid configuration file: '" + path + "'", e);
         }
@@ -298,11 +287,12 @@ public class LazyJsonConfigurationSource implements ConfigurationSource {
                 });
     }
 
-    private static ConfigurationSource jsonSource(final String json) {
-        final var bytes = json.getBytes(StandardCharsets.UTF_8);
-        final ReaderSupplier supplier =
-                () -> new InputStreamReader(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8);
-        return new JsonConfigurationSource(supplier, KEY_NORMALIZER);
+    private static ConfigurationSource jsonSource(final JsonMapperImpl mapper, final Object document)
+            throws IOException {
+        // Fusion exposes only reader-based flattening; keep its list, map and alias semantics.
+        try (final var reader = new StringReader(mapper.toString(prepareCommandEnvironment(document, "")))) {
+            return new JsonConfigurationSource(reader, KEY_NORMALIZER);
+        }
     }
 
     private static Object prepareCommandEnvironment(final Object value, final String prefix) throws IOException {

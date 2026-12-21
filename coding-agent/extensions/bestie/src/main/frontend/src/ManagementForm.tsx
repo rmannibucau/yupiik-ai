@@ -3,7 +3,7 @@ import { ReferencePicker, ReferenceMultiPicker, type ChoiceStatus } from './Refe
 import { read, readTaskChoices, type Page, type Row } from './management';
 import { KnowledgeForm } from './KnowledgeForm';
 import { TaskDetailFields } from './TaskDetailFields';
-import { AutomationScheduleField, changeAutomationTrigger } from './AutomationScheduleField';
+import { AutomationScheduleField, changeAutomationTrigger, isTriggerKind, TRIGGER_KINDS } from './AutomationScheduleField';
 import { AutomationActionFields, hasUnsafeAutomationNumber } from './AutomationActionFields';
 import { TimezoneChooser } from './TimezoneChooser';
 import { RunInputForm } from './RunInputForm';
@@ -13,7 +13,7 @@ import specs from '../../resources/META-INF/bestie/form-spec.json';
 enum FieldType { TEXT = 'TEXT', MULTILINE = 'MULTILINE', CHOICE = 'CHOICE', BOOLEAN = 'BOOLEAN', TEXT_LIST = 'TEXT_LIST', CHOICE_LIST = 'CHOICE_LIST', TIMEZONE = 'TIMEZONE' }
 type FieldSpec = {
   id: string; label: string; type: string;
-  options?: string[]; when?: string[]; help?: string; choiceKey?: string;
+  options?: readonly string[]; when?: string[]; help?: string; choiceKey?: string;
 };
 const taskFields: FieldSpec[] = specs.tasks.fields;
 const automationFields: FieldSpec[] = specs.automations.fields;
@@ -137,6 +137,7 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
         <div className="bestie-form-fields">{visibleTaskFields.filter(field => !taskReferenceFields.includes(field.id) && field.type !== FieldType.MULTILINE).map(taskField)}</div>
       </fieldset>
       {!recoveryWithheld && <TaskRecoveryField value={definition.recovery} change={value => update('recovery', value)} />}
+      <TaskIndependentRunsField definition={definition} protectedTask={protectedTask} change={value => update('independentRuns', value)} />
       {showBackgroundRoutes && <BackgroundRoutes modelRef={modelRef} routes={backgroundRoutes} loading={backgroundLoading}
         explicitCompaction={typeof compaction === 'string' && !!compaction.trim()} />}
       {visibleTaskFields.filter(field => field.type === FieldType.MULTILINE).map(taskField)}
@@ -151,9 +152,13 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
     {structured && definitionEditor && page === 'automations' && <fieldset><legend>{specs.automations.title}</legend>
       <div className="bestie-form-fields">
       {automationFields.filter(field => !field.id.startsWith('action.') && (!field.when || field.when.includes(String(trigger.type)))).map(field => {
+        if (field.id === 'trigger.type') {
+          return <StructuredField key={field.id} field={{ ...field, options: TRIGGER_KINDS }} value={trigger.type} change={value => {
+            if (value === '' || isTriggerKind(value)) { update('trigger', changeAutomationTrigger(trigger, value)); }
+          }} />;
+        }
         const change = (value: unknown) => {
-          if (field.id === 'trigger.type') { update('trigger', changeAutomationTrigger(trigger, String(value))); }
-          else if (field.id === 'trigger.weekdays' && Array.isArray(value) && !value.length) {
+          if (field.id === 'trigger.weekdays' && Array.isArray(value) && !value.length) {
             setText(JSON.stringify({ ...envelope, definition: writeField(definition, field.id, undefined) }, null, 2));
           }
           else { setText(JSON.stringify({ ...envelope, definition: writeField(definition, field.id, value) }, null, 2)); }
@@ -204,6 +209,52 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
 }
 
 const objectFields = (value: unknown) => isObject(value) ? value : {};
+
+const independentRunsReasons = new Map([
+  ['workspace', 'Use a Bestie-managed workspace; remove the reusable workspace.'],
+  ['continuation', 'Remove the continuation policy.'],
+  ['conflicts', 'Remove explicit conflict keys.'],
+  ['restrictions.gitGrants', 'Remove task Git grants.'],
+]);
+
+function TaskIndependentRunsField({ definition, protectedTask, change }: {
+  definition: ObjectValue; protectedTask?: ObjectValue; change: (item: boolean) => void;
+}) {
+  const value = definition.independentRuns;
+  const malformed = value !== undefined && typeof value !== 'boolean';
+  const reasons = new Set<string>();
+  const saved = protectedTask?.independentRunsIneligibilityReasons;
+  if (protectedTask) {
+    // Hidden fields cannot be evaluated from the draft. The server projects only safe reason codes.
+    if (Array.isArray(saved)) {
+      for (const reason of strings(saved)) {
+        if (reason !== 'continuation' || protectedTask.continuation === '<redacted>' || containsRedaction(protectedTask.continuation)) {
+          reasons.add(reason);
+        }
+      }
+    } else {
+      reasons.add('eligibility-unknown');
+    }
+  } else {
+    if (definition.workspace != null) { reasons.add('workspace'); }
+    if (definition.conflicts != null && (!Array.isArray(definition.conflicts) || definition.conflicts.length)) { reasons.add('conflicts'); }
+    const restrictions = definition.restrictions;
+    const grants = objectFields(restrictions).gitGrants;
+    if ((restrictions != null && !isObject(restrictions)) || (grants != null && (!Array.isArray(grants) || grants.length))) {
+      reasons.add('restrictions.gitGrants');
+    }
+  }
+  if (definition.continuation != null) { reasons.add('continuation'); }
+  return <fieldset className="bestie-task-fields"><legend>Independent runs</legend>
+    <label><input type="checkbox" checked={value === true} disabled={malformed || (value !== true && reasons.size > 0)}
+      onChange={event => change(event.target.checked)} />Allow independent future runs</label>
+    <p>After verified local closure, a later run can proceed even if earlier external effects are unknown. Those effects may already have happened and could be duplicated. This does not retry the earlier run or permit overlapping runs.</p>
+    {malformed && <p role="status">Set independentRuns to true or false (or omit it) in the task JSON.</p>}
+    {reasons.size > 0 && <div role="status"><p>This draft is not eligible for independent runs:</p><ul>{[...reasons].map(reason => <li key={reason}>
+      {independentRunsReasons.get(reason) ?? 'Eligibility could not be confirmed from this observation.'}
+    </li>)}</ul>{protectedTask && <p>Change any hidden settings in trusted local configuration.</p>}</div>}
+  </fieldset>;
+}
 
 function TaskRecoveryField({ value, change }: { value: unknown; change: (item: ObjectValue) => void }) {
   if (value !== undefined && !isObject(value)) {

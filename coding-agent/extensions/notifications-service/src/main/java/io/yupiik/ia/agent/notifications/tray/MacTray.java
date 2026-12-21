@@ -230,10 +230,10 @@ public final class MacTray implements NativeTray {
                 noticeItems.put(item.address(), notice);
                 setMenuItemImage(
                         item,
-                        switch (notice.type()) {
-                            case "approval_required" -> "NSLockLockedTemplate";
-                            case "input_required" -> "NSUserTemplate";
-                            default -> "NSInfo";
+                        switch (notice.noticeType()) {
+                            case APPROVAL_REQUIRED -> "NSLockLockedTemplate";
+                            case INPUT_REQUIRED -> "NSUserTemplate";
+                            case TURN_END, SESSION_ACKNOWLEDGED -> "NSInfo";
                         });
                 final var dismissItem = addMenuItem("Dismiss", "dismissMenuNotice:", index++);
                 noticeItems.put(dismissItem.address(), notice);

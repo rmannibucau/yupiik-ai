@@ -132,7 +132,8 @@ The advertised origin must exactly match the listener and be distinct from manag
 | Path | Behavior
 | `GET /` | Shared Bestie shell with vault account sign-in on the daemon listener.
 | `GET /reports/<id>` | Trusted empty app shell; no existence, metadata or content disclosure before authentication.
-| `/api/bestie-session` | Daemon only: POST with account credentials to sign in, GET with the session bearer to check access, or DELETE to revoke it.
+| `/api/bestie-session` | Daemon only: POST with account credentials to sign in, GET with the session bearer to check access, or DELETE to log out.
+| `/api/bestie-session/refresh` | Daemon and local management: POST with the renewal bearer to get new access and renewal credentials, or DELETE with the renewal bearer to log out.
 | `POST /api/pair` | Standalone only: explicit owner pairing; no credential URLs, cookies, CORS bridge or persisted browser storage; forced private no-store response headers.
 | `GET /api/reports` | Authenticated bounded metadata list; access-time expiry applies before physical background cleanup.
 | `GET /api/reports/<id>/content` | Header-authorized report markup, served as inert plain text on the daemon, with sandbox CSP, nosniff, no-referrer, same-origin resource policy, private no-store and `X-Bestie-Report-Expires-At` as UTC epoch milliseconds.
@@ -142,7 +143,20 @@ The advertised origin must exactly match the listener and be distinct from manag
 Every request, including shell, pairing, errors and unknown routes, receives strict effective Host/Origin checking.
 No automatic forwarding of management-origin credentials or access-control-allow-origin is provided.
 In standalone mode, navigation alone does not authenticate a new viewer-origin tab; pair it explicitly.
-Daemon browser sign-in uses a revocable bearer session kept in the current tab, not a cookie or browser-managed Basic sign-in.
+Daemon browser sign-in and local management pairing use listener-specific access JWTs held in memory.
+Only the renewal credential goes into `localStorage` under `bestie.refresh`, not a cookie or URL.
+Scripts on the same origin can read this credential, including after a browser restart.
+Tabs coordinate renewal and revocation with the Web Locks API when available.
+Unlike cookies, this storage separates different ports on the same host, but scripts running on the app origin can read it.
+The server checks the token purpose, audience and, for accounts, the current vault identity and revision.
+By default, access lasts at most one hour and is capped at the original seven-day session deadline.
+The listener retains no raw access or renewal tokens.
+By default, signed renewal JWTs carry the session ID, identity, grants and deadline without server-side session storage.
+Logout clears browser credentials but cannot invalidate copied tokens, and earlier renewal JWTs can be reused until expiry.
+Set `bestie.jwt.stateless` to `false` to keep bounded in-memory grants and opaque renewal credential digests for immediate revocation and single-use renewal.
+Only stateless sessions with a configured `bestie.jwt.privateKeyFile` can survive listener restart.
+Reloading the tab uses the renewal endpoint; renewal never repeats a submitted command.
+Standalone report pairing remains memory-only and does not support renewal.
 Explicit Basic authorization remains supported for read-only report API clients and never grants management access.
 
 The shared viewer MUST render fetched content in an opaque-origin iframe with no allow-scripts, allow-same-origin, forms, downloads or top-navigation grants.

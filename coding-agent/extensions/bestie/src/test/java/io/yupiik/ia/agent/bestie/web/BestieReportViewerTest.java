@@ -357,6 +357,8 @@ class BestieReportViewerTest {
     }
 
     private void assertManagementChatPolicy(
+            final ArtifactTestSupport support,
+            final String refresh,
             final HttpClient client,
             final URI origin,
             final String basic,
@@ -391,9 +393,23 @@ class BestieReportViewerTest {
         assertEquals(200, sent.statusCode(), sent.body());
         assertTrue(sent.body().contains("No reports found."));
         assertEquals(1, calls.get());
+        final var conversation =
+                ((Map<?, ?>) support.mapper().fromString(Object.class, sent.body())).get("conversationId");
+        support.clock().set(support.clock().millis() + 2000);
+        final var renewed = send(client, origin, "api/bestie-session/refresh", "", refresh, null);
+        assertEquals(200, renewed.statusCode());
+        final var next = (String) ((Map<?, ?>) support.mapper().fromString(Object.class, renewed.body())).get("token");
+        assertFalse(token.equals(next));
+        final var followUp = support.mapper().toString(Map.of("conversationId", conversation, "message", "And now?"));
+        final var continued = send(client, origin, path, followUp, next, null);
+        assertEquals(200, continued.statusCode(), continued.body());
+        assertEquals(
+                conversation,
+                ((Map<?, ?>) support.mapper().fromString(Object.class, continued.body())).get("conversationId"));
+        assertEquals(2, calls.get());
         policy.set(new BestieManagementChatEndpoints.Policy(false, false, route));
-        assertEquals(403, send(client, origin, path, question, token, null).statusCode());
-        assertEquals(1, calls.get());
+        assertEquals(403, send(client, origin, path, question, next, null).statusCode());
+        assertEquals(2, calls.get());
     }
 
     @Test
@@ -492,7 +508,16 @@ class BestieReportViewerTest {
                         assertEquals(allowed ? 200 : enabled ? 401 : 404, response.statusCode());
                         assertEquals(allowed, response.body().contains("Synthetic private explanation"));
                         if (enabled && login.equals("reader")) {
-                            assertManagementChatPolicy(client, origin, basic, token, policy, route, chatCalls);
+                            assertManagementChatPolicy(
+                                    support,
+                                    (String) document.get("refreshToken"),
+                                    client,
+                                    origin,
+                                    basic,
+                                    token,
+                                    policy,
+                                    route,
+                                    chatCalls);
                         }
                     }
                 }

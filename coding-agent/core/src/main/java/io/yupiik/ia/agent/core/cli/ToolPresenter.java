@@ -338,7 +338,7 @@ public final class ToolPresenter {
     }
 
     private Map<String, Object> parse(final String argsJson) {
-        if (argsJson == null || argsJson.isBlank()) {
+        if (mapper == null || argsJson == null || argsJson.isBlank()) {
             return Map.of();
         }
         try {

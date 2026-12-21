@@ -17,11 +17,13 @@ package io.yupiik.ia.agent.core.permissions;
 
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.BashPermissionsConfiguration;
+import io.yupiik.ia.agent.core.configuration.CommandArgumentsConfiguration;
 import io.yupiik.ia.agent.core.configuration.CommandOptionsConfiguration;
 import io.yupiik.ia.agent.core.configuration.CommandPermissionConfiguration;
 import io.yupiik.ia.agent.core.configuration.PermissionMode;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -33,21 +35,13 @@ import java.util.Set;
  * and newlines with a quote aware tokenizer (line continuations and pipelines spanning several lines are
  * supported). Every segment must match a rule resolving to {@code all}/{@code yolo} for the active agent
  * mode for the whole command to be auto-allowed; redirections, backticks and excluded options
- * (eg. {@code sed -i}) make the segment fall back to the normal ask/gate flow.</p>
+ * make the segment fall back to the normal ask/gate flow.</p>
  *
  * <p>Command substitutions {@code $( ... )} are verified recursively instead of being blanket-denied:
- * the substituted command is evaluated with the same engine, so a read-only substitution
- * (eg. {@code $(find . -name '*.java')}) is auto-allowed - glued into surrounding text
- * (eg. {@code echo "file: $(ls)!"}) the same as standalone - while any side effect gates the whole command.
- * The substitution gate evaluates the inner command against the <em>effective</em> rules: the built-in
- * read-only families ({@link CommandPermissionConfiguration#defaultRules()}) union the rules compiled into
- * this instance (the configured {@code yca.permissions.bash.rules} plus any session/override rules), so a
- * custom rule family the user added - even with a higher privilege - is honored inside {@code $( ... )}
- * exactly like at the top level, and the read-only baseline stays available whatever the configuration.</p>
+ * the substituted command is evaluated against effective rules plus the configured fallback.</p>
  *
  * <p>Shell control keywords ({@code for}, {@code if}, {@code while}, {@code do}, {@code done}...) are syntax,
- * not commands: they are skipped so {@code for f in $(find .); do echo $f; done} works, but every real
- * command in a loop body, condition or branch is still evaluated segment by segment.</p>
+ * not commands: they are skipped, but each real command is still evaluated segment by segment.</p>
  */
 public final class BashRules {
 
@@ -59,7 +53,7 @@ public final class BashRules {
 
     /** Why a bash segment was not auto-allowed by the rules, used to explain approval prompts and denials. */
     public enum Cause {
-        /** No configured rule matched the segment (eg. {@code git add}). */
+        /** No configured rule matched the segment. */
         NO_MATCH,
         /** A rule matched but resolves to interactive approval (ask/auto_edit) in the active mode. */
         NOT_YOLO,
@@ -72,16 +66,25 @@ public final class BashRules {
     }
 
     public static Compiled compile(final BashPermissionsConfiguration configuration) {
-        return compile(configuration == null ? null : configuration.rules());
+        return compile(configuration, List.of());
     }
 
-    /**
-     * Compiles a raw rule list (configured rules, session overrides, or a mix) into a {@link Compiled}
-     * evaluator. Built-in read-only families are not injected here: they are only added by
-     * {@link Compiled}'s substitution verifier, so the top-level gate reflects exactly the rules passed.
-     */
     public static Compiled compile(final List<CommandPermissionConfiguration> rules) {
-        return new Compiled(rules == null || rules.isEmpty() ? List.of() : Compiled.rawCompile(rules));
+        return compile(new BashPermissionsConfiguration(rules, null, 0));
+    }
+
+    static Compiled compile(
+            final BashPermissionsConfiguration configuration, final List<CommandPermissionConfiguration> overrides) {
+        final var config = configuration == null ? new BashPermissionsConfiguration(null, null, 0) : configuration;
+        final var rules = new LinkedHashSet<>(Compiled.rawCompile(config.rules()));
+        rules.addAll(Compiled.rawCompile(overrides));
+        rules.addAll(Compiled.rawCompile(config.shellRules()));
+        final var inner = new LinkedHashSet<>(Compiled.rawCompile(config.substitutionRules()));
+        inner.addAll(rules);
+        final var wrappers = Set.copyOf(config.wrapperExclusions());
+        final var redirects = Set.copyOf(config.toleratedRedirects());
+        final var substitutions = new Compiled(List.copyOf(inner), null, wrappers, redirects);
+        return new Compiled(List.copyOf(rules), substitutions, wrappers, redirects);
     }
 
     private static Excludes compileExcludes(final List<CommandOptionsConfiguration> excludeOptions) {
@@ -113,7 +116,6 @@ public final class BashRules {
     }
 
     public static final class Compiled {
-        private static final Set<String> TOLERATED_REDIRECTS = Set.of("2>/dev/null", ">/dev/null", "2>&1");
         // shell control keywords are syntax markers, not commands: they never execute anything by themselves
         private static final Set<String> STRUCTURAL_HEAD =
                 Set.of("for", "while", "until", "if", "then", "else", "elif", "do", "done", "fi", "break", "continue");
@@ -123,36 +125,19 @@ public final class BashRules {
         private static final int MAX_SUBSTITUTION_DEPTH = 32;
 
         private final List<CompiledRule> rules;
-        /**
-         * Evaluator used to verify the inner command of every {@code $( ... )} substitution: the
-         * built-in read-only families unioned with this instance's rules. Built per instance (no
-         * static compilation cache) so the substitution gate follows whatever effective rules were
-         * compiled here (configured + session overrides) on top of the read-only baseline.
-         */
         private final Compiled substitutionRules;
+        private final Set<String> wrapperExclusions;
+        private final Set<String> toleratedRedirects;
 
-        /**
-         * The built-in read-only families as compiled rules. This is a <em>config</em> cache (the default
-         * rule list never changes), not a compilation cache: the per-instance union is what gets compiled.
-         */
-        private static final List<CompiledRule> DEFAULT_RULE_LIST = defaultRuleList();
-
-        private static List<CompiledRule> defaultRuleList() {
-            // built through a plain instance so the default config itself has no substitution re-union
-            return new Compiled(rawCompile(CommandPermissionConfiguration.defaultRules()), null).rules;
-        }
-
-        private Compiled(final List<CompiledRule> rules) {
-            this(rules, unionWithDefaults(rules));
-        }
-
-        /**
-         * Plain constructor used for the union instance (and the internal default instance): the rules
-         * already include the read-only baseline, so its own substitution verifier is itself.
-         */
-        private Compiled(final List<CompiledRule> rules, final Compiled substitutionRules) {
+        private Compiled(
+                final List<CompiledRule> rules,
+                final Compiled substitutionRules,
+                final Set<String> wrapperExclusions,
+                final Set<String> toleratedRedirects) {
             this.rules = rules;
             this.substitutionRules = substitutionRules == null ? this : substitutionRules;
+            this.wrapperExclusions = wrapperExclusions;
+            this.toleratedRedirects = toleratedRedirects;
         }
 
         /** Compiles {@code CommandPermissionConfiguration}s into {@code CompiledRule}s without building a {@code Compiled}. */
@@ -171,37 +156,19 @@ public final class BashRules {
                             commandStart,
                             compileExcludes(rule.matcher().excludeOptions()),
                             rule.plan(),
-                            rule.defaultMode()));
+                            rule.defaultMode(),
+                            rule.matcher().arguments(),
+                            rule.matcher().ignoreCoverage()));
                 }
             }
             return List.copyOf(compiledRules);
         }
 
         /**
-         * Compiles the substitution verifier for the given rules: {@code defaultRules ∪ rules}, deduplicated
-         * (a configuration already using the defaults must not duplicate them). The union instance is built
-         * with the plain constructor so it never re-unions itself.
-         */
-        private static Compiled unionWithDefaults(final List<CompiledRule> rules) {
-            final var defaults = DEFAULT_RULE_LIST;
-            if (rules.isEmpty()) {
-                return new Compiled(defaults, null);
-            }
-            final var merged = new ArrayList<CompiledRule>(defaults.size() + rules.size());
-            merged.addAll(defaults);
-            for (final var rule : rules) {
-                if (!merged.contains(rule)) {
-                    merged.add(rule);
-                }
-            }
-            return new Compiled(List.copyOf(merged), null);
-        }
-
-        /**
          * @param agentMode the active agent mode, selecting the {@code plan} or {@code default} value of each rule.
          * @param command the raw bash command.
          * @return whether every segment of the command is auto-allowed by a rule resolving to {@code all}/{@code yolo},
-         * plus the arity-style command prefix (matched rule {@code commandStart}) used to key session grants.
+         * plus the arity-style command prefix (matched rule {@code commandStart}), if applicable.
          */
         public Evaluation evaluate(final AgentMode agentMode, final String command) {
             return evaluateDeep(agentMode, command, 0);
@@ -247,32 +214,28 @@ public final class BashRules {
         }
 
         /**
-         * Normalized text of a segment for reporting and allow/deny pattern matching: tolerated
-         * {@code /dev/null} redirects, shell control keywords ({@code do}, {@code done}, {@code if},
-         * {@code fi}, ...) and leading env assignments are syntax/plumbing, not command material - so
-         * a loop body {@code do rm -rf $j 2>/dev/null} is reported and matched as {@code rm -rf $j}
-         * and a deny entry like {@code bash:rm *} cannot be bypassed by a preceding {@code do}. The
-         * substitution placeholders are expanded back (eg. {@code YCA_SUB_0} -> {@code $(...)}).
+         * Render a normalized command for reporting and policy patterns, restoring substitution text.
          */
-        private static String renderSegment(final Segment segment, final MaskedCommand masked) {
-            var tokens = withoutToleratedRedirects(segment.tokens());
-            final var structural = structuralPrefixLength(tokens);
-            if (structural > 0) {
-                tokens = new ArrayList<>(tokens.subList(structural, tokens.size()));
-            }
-            var i = 0;
-            while (i < tokens.size() && isEnvAssignment(tokens.get(i).text())) {
+        private String renderSegment(final Segment segment, final MaskedCommand masked) {
+            return render(
+                    commandView(withoutToleratedRedirects(segment.tokens())).tokens(), masked);
+        }
+
+        private static String render(final List<Token> tokens, final MaskedCommand masked) {
+            return String.join(
+                    " ", tokens.stream().map(t -> expand(t.text(), masked)).toList());
+        }
+
+        private static CommandView commandView(final List<Token> tokens) {
+            final var start = structuralPrefixLength(tokens);
+            var i = start;
+            while (i < tokens.size() && tokens.get(i).assignment()) {
                 i++;
             }
-            final var sb = new StringBuilder();
-            for (; i < tokens.size(); i++) {
-                if (sb.length() > 0) {
-                    sb.append(' ');
-                }
-                sb.append(expand(tokens.get(i).text(), masked));
-            }
-            return sb.toString();
+            return new CommandView(tokens.subList(i, tokens.size()), i != start);
         }
+
+        private record CommandView(List<Token> tokens, boolean environment) {}
 
         /**
          * Command segments (quote aware, operators stripped) as normalized text, for allow/deny pattern
@@ -294,179 +257,162 @@ public final class BashRules {
             return segments;
         }
 
-        private static List<Token> withoutToleratedRedirects(final List<Token> tokens) {
+        /** Include statically visible nested commands for deny matching, never for allow matching. */
+        List<String> denySegments(final String command) {
+            final var segments = new ArrayList<String>();
+            collectDenySegments(command, segments, 0);
+            return segments;
+        }
+
+        private void collectDenySegments(final String command, final List<String> segments, final int depth) {
+            if (depth >= MAX_SUBSTITUTION_DEPTH) {
+                return;
+            }
+            final var masked = mask(command);
+            for (final var segment : tokenize(masked.text())) {
+                final var view = commandView(withoutToleratedRedirects(segment.tokens()));
+                if (!view.tokens().isEmpty()) {
+                    segments.add(render(view.tokens(), masked));
+                }
+                for (final var rule : rules) {
+                    if (rule.delegates()) {
+                        final var index = rule.match(view);
+                        if (index >= 0) {
+                            segments.add(render(
+                                    view.tokens().subList(index, view.tokens().size()), masked));
+                        }
+                    }
+                }
+            }
+            for (final var substitution : masked.substitutions()) {
+                substitutionRules.collectDenySegments(substitution, segments, depth + 1);
+            }
+        }
+
+        private List<Token> withoutToleratedRedirects(final List<Token> tokens) {
             final var effective = new ArrayList<Token>(tokens.size());
             for (final var token : tokens) {
-                if (!TOLERATED_REDIRECTS.contains(token.text())) {
+                if (!token.redirect() || !toleratedRedirects.contains(token.text())) {
                     effective.add(token);
                 }
             }
             return effective;
         }
 
-        /**
-         * Exploration-coverage keys of a bash command for the plateau detector: one key per segment,
-         * {@code <matched-rule-prefix>:<target>} where the prefix comes from the configured bash rules
-         * ({@code yca.permissions.bash.rules} {@code commandStart}, so a rule added there - eg.
-         * {@code jq} - is automatically covered instead of duplicating a hardcoded command list) and
-         * the target is the last non-flag, non-redirected path-like token of the segment. Commands
-         * with no matching rule, pure env assignments, {@code cd} and shell wrappers yield no key
-         * (they are never plateau signals). The tokenizer (quote aware, operator segmentation) is the
-         * same one used for permission evaluation. Note this reflects the rules compiled into this
-         * instance: a session/override rule (eg. an approved family) also produces coverage keys, so
-         * exploration commands approved for the session contribute to plateau detection like configured ones.
-         */
+        /** Exploration keys use the same matcher, ignoring a trailing redirection on legacy rules. */
         public List<String> coverageKeys(final String command) {
             if (command == null || command.isBlank()) {
                 return List.of();
             }
-            final var keys = new ArrayList<String>(1);
-            for (final var segment : tokenize(command)) {
-                final var effective = new ArrayList<Token>(segment.tokens().size());
-                for (final var token : segment.tokens()) {
-                    if (!TOLERATED_REDIRECTS.contains(token.text())) {
-                        effective.add(token);
-                    }
-                }
-                if (effective.isEmpty()) {
+            final var masked = mask(command);
+            final var keys = new ArrayList<String>();
+            for (final var segment : tokenize(masked.text())) {
+                final var view = commandView(withoutToleratedRedirects(segment.tokens()));
+                final var tokens = view.tokens();
+                if (tokens.isEmpty() || excludedWrapper(tokens.getFirst())) {
                     continue;
                 }
-                var i = 0;
-                while (i < effective.size() && isEnvAssignment(effective.get(i).text())) {
-                    i++;
+                var end = 0;
+                while (end < tokens.size()
+                        && !tokens.get(end).redirect()
+                        && !tokens.get(end).substitution()) {
+                    end++;
                 }
-                if (i >= effective.size()) {
+                final var candidate = new CommandView(tokens.subList(0, end), view.environment());
+                final var best = bestMatch(candidate, end == tokens.size());
+                if (best == null || best.ignoreCoverage()) {
                     continue;
                 }
-                final var head = effective.get(i).text();
-                if ("cd".equals(head)) {
-                    continue;
-                }
-                final var tokens = new ArrayList<String>(effective.size() - i);
-                var skipNext = false;
-                for (var j = i; j < effective.size(); j++) {
-                    final var token = effective.get(j);
-                    if (token.redirect() || token.substitution()) {
-                        skipNext = true; // the redirect operator AND its target are not coverage
-                        continue;
-                    }
-                    if (skipNext) {
-                        skipNext = false;
-                        continue;
-                    }
-                    tokens.add(token.text());
-                }
-                if (tokens.isEmpty()) {
-                    continue;
-                }
-                if (isShellCommand(tokens.get(0))) {
-                    continue;
-                }
-                final var prefix = coveragePrefix(tokens);
-                if (prefix == null) {
-                    continue;
-                }
-                final var last = tokens.get(tokens.size() - 1);
-                final var target = last.contains(":") ? last.substring(last.lastIndexOf(':') + 1) : last;
-                keys.add(prefix + ":" + target);
+                final var last = candidate.tokens().getLast().text();
+                keys.add(best.prefix() + ":" + last.substring(last.lastIndexOf(':') + 1));
             }
             return keys;
         }
 
-        /**
-         * Best matching configured rule prefix ({@code commandStart} joined) for the given command
-         * tokens, or null when no rule matches (the command is not a recognized read-only family, so
-         * it cannot be classified as an exploration target).
-         */
-        private String coveragePrefix(final List<String> tokens) {
-            String best = null;
-            var bestLength = 0;
-            for (final var rule : rules) {
-                if (!rule.matches(tokens)) {
-                    continue;
-                }
-                if (best == null || rule.commandStart().size() > bestLength) {
-                    best = String.join(" ", rule.commandStart());
-                    bestLength = rule.commandStart().size();
-                }
-            }
-            return best;
-        }
-
-        /**
-         * Best matching configured rule prefix for a single normalized segment text
-         * (eg. {@code docker run nginx}), or null when no rule matches. This is the
-         * anchor used to key a session grant: when the global rules recognize the
-         * command, the grant is keyed by the rule {@code commandStart}, not the first
-         * word, so {@code docker run x} grants {@code docker run} - and consequently
-         * any {@code docker run ...} command.
-         */
+        /** Best direct rule for one raw segment. Never reparse rendered arguments. */
         public String rulePrefixFor(final String segment) {
             if (segment == null || segment.isBlank()) {
                 return null;
             }
             final var masked = mask(segment);
-            final var texts = new ArrayList<String>();
-            for (final var token : tokenize(masked.text())) {
-                for (final var effective : withoutToleratedRedirects(token.tokens())) {
-                    if (!effective.redirect() && !effective.substitution()) {
-                        texts.add(effective.text());
-                    }
+            final var segments = tokenize(masked.text());
+            if (segments.size() != 1) {
+                return null;
+            }
+            final var view =
+                    commandView(withoutToleratedRedirects(segments.getFirst().tokens()));
+            if (unsafe(view.tokens())) {
+                return null;
+            }
+            final var best = bestMatch(view, true);
+            return best == null ? null : best.prefix();
+        }
+
+        record GrantSegment(List<String> tokens, String prefix) {}
+
+        /** Null indicates that only the exact original invocation may be granted. */
+        List<GrantSegment> grantSegments(final String command) {
+            final var masked = mask(command);
+            final var result = new ArrayList<GrantSegment>();
+            if (!masked.substitutions().isEmpty()) {
+                return null;
+            }
+            for (final var segment : tokenize(masked.text())) {
+                final var view = commandView(withoutToleratedRedirects(segment.tokens()));
+                final var tokens = view.tokens();
+                if (tokens.isEmpty()) {
+                    continue;
+                }
+                if (unsafe(tokens)
+                        || excludedWrapper(tokens.getFirst())
+                        || tokens.getFirst().text().startsWith("=")
+                        || rules.stream()
+                                .anyMatch(r ->
+                                        (r.arguments() != null || !r.excludes().isEmpty()) && r.startsWith(tokens))) {
+                    return null;
+                }
+                final var best = bestMatch(view, true);
+                result.add(new GrantSegment(texts(tokens), best == null ? null : best.prefix()));
+            }
+            return result;
+        }
+
+        private CompiledRule bestMatch(final CommandView view, final boolean complete) {
+            CompiledRule best = null;
+            for (final var rule : rules) {
+                if (!rule.delegates()
+                        && (complete || rule.arguments() == null)
+                        && rule.match(view) >= 0
+                        && (best == null
+                                || rule.commandStart().size()
+                                        > best.commandStart().size())) {
+                    best = rule;
                 }
             }
-            return texts.isEmpty() ? null : coveragePrefix(texts);
+            return best;
         }
 
         private record SegmentDecision(boolean allowed, String matchedStart, Cause cause) {}
 
         private SegmentDecision evaluateSegment(
                 final Segment segment, final AgentMode agentMode, final MaskedCommand masked, final int depth) {
-            var effective = new ArrayList<Token>(segment.tokens().size());
-            for (final var token : segment.tokens()) {
-                if (!TOLERATED_REDIRECTS.contains(token.text())) {
-                    effective.add(token);
-                }
+            final var effective = withoutToleratedRedirects(segment.tokens());
+            if (unsafe(effective)) {
+                return new SegmentDecision(false, null, Cause.REDIRECT_OR_SUBSTITUTION);
             }
-            // remaining redirections (>, <) and backticks are never auto-allowed; $() is masked to placeholders
-            for (final var token : effective) {
-                if (token.redirect() || token.substitution()) {
-                    return new SegmentDecision(false, null, Cause.REDIRECT_OR_SUBSTITUTION);
-                }
-            }
-            // control keywords are syntax, not commands: `for ... done` and `if ... fi` never execute the
-            // keywords themselves, and the real commands of their bodies/conditions/branches are still
-            // evaluated below segment by segment, so `for f in $(rm -rf /); do ...` stays gated
             final var structural = structuralPrefixLength(effective);
-            if (structural > 0) {
-                if (structural >= effective.size()) {
-                    return new SegmentDecision(true, null, null); // keyword-only segment (done, fi, ...)
+            if (structural > 0 && "for".equals(effective.getFirst().text())) {
+                return evaluateForSegment(effective, structural, agentMode, masked, depth);
+            }
+            final var view = commandView(effective);
+            if (!view.tokens().isEmpty()) {
+                final var decision = evaluateCommand(view, agentMode, false);
+                if (!decision.allowed()) {
+                    return decision;
                 }
-                if ("for".equals(effective.get(0).text())) {
-                    return evaluateForSegment(effective, structural, agentMode, masked, depth);
-                }
-                effective = new ArrayList<>(effective.subList(structural, effective.size()));
+                final var verified = verifyPlaceholders(effective, agentMode, masked, depth);
+                return verified.allowed() ? decision : verified;
             }
-
-            var i = 0;
-            while (i < effective.size() && isEnvAssignment(effective.get(i).text())) {
-                i++;
-            }
-            if (i >= effective.size()) {
-                // pure env assignments: their value may embed a $() that must be verified too
-                return verifyPlaceholders(effective, agentMode, masked, depth);
-            }
-
-            final var text = effective.get(i).text();
-            final var decision = "cd".equals(text)
-                    ? new SegmentDecision(true, null, null) // directory change has no repository side effect
-                    : "xargs".equals(text)
-                            ? evaluateXargs(effective, i, agentMode)
-                            : evaluateCommandTokens(toTexts(effective, i), agentMode);
-            if (!decision.allowed()) {
-                return decision;
-            }
-            // a family match (or cd/xargs/env tolerance) is not enough on its own: every $() argument
-            // must itself evaluate to a read-only command
             return verifyPlaceholders(effective, agentMode, masked, depth);
         }
 
@@ -491,17 +437,8 @@ public final class BashRules {
         }
 
         /**
-         * Fails the segment unless every $() placeholder in the tokens evaluates to an allowed command.
-         * Placeholders are verified recursively with the same engine whether they stand alone
-         * ({@code echo $(ls)}) or are glued into surrounding text ({@code echo "a $(ls) b"}): shell
-         * interpolation of a substitution output is identical in both shapes, so gluing adds no side
-         * effect beyond the inner command itself - a glued {@code echo "a $(rm -rf /) b"} still recurses
-         * into {@code rm} and stays gated. The inner command is evaluated against
-         * {@link #substitutionRules}: the built-in read-only families union the rules compiled into this
-         * instance (configured rules + session/override rules), so a custom rule family the user added is
-         * honored inside {@code $( ... )} the same way as at the top level, while the read-only baseline
-         * stays available whatever the configuration. Only unbalanced or out-of-range (malformed)
-         * placeholders fall back to the gate, since they cannot be mapped to a verifiable inner command.
+         * Verify each standalone or embedded substitution against the configured recursion policy.
+         * Malformed references or unverified inner commands fall back to the gate.
          */
         private SegmentDecision verifyPlaceholders(
                 final List<Token> tokens, final AgentMode agentMode, final MaskedCommand masked, final int depth) {
@@ -555,7 +492,7 @@ public final class BashRules {
                 if (end == at + SUBSTITUTION_PREFIX.length()) {
                     return List.of(-1); // dangling prefix, not a numeric placeholder: unverifiable
                 }
-                final var index = Integer.parseInt(token.substring(at + SUBSTITUTION_PREFIX.length(), end));
+                final var index = substitutionIndex(token.substring(at, end));
                 if (index < 0 || index >= count) {
                     return List.of(-1); // out of range: unverifiable
                 }
@@ -568,183 +505,77 @@ public final class BashRules {
         private static int structuralPrefixLength(final List<Token> tokens) {
             var count = 0;
             while (count < tokens.size()
+                    && !tokens.get(count).quoted()
                     && STRUCTURAL_HEAD.contains(tokens.get(count).text())) {
                 count++;
             }
             return count;
         }
 
-        private static List<String> toTexts(final List<Token> tokens, final int from) {
-            final var texts = new ArrayList<String>(tokens.size() - from);
-            for (var i = from; i < tokens.size(); i++) {
-                texts.add(tokens.get(i).text());
-            }
-            return texts;
+        private static List<String> texts(final List<Token> tokens) {
+            return tokens.stream().map(Token::text).toList();
         }
 
-        private SegmentDecision evaluateCommandTokens(final List<String> tokens, final AgentMode agentMode) {
+        private static boolean unsafe(final List<Token> tokens) {
+            return tokens.stream().anyMatch(t -> t.redirect() || t.substitution());
+        }
 
+        private boolean excludedWrapper(final Token head) {
+            final var value = head.text();
+            return wrapperExclusions.contains(value.substring(value.lastIndexOf('/') + 1));
+        }
+
+        private SegmentDecision evaluateCommand(
+                final CommandView view, final AgentMode agentMode, final boolean delegated) {
             var allowed = false;
-            String bestStart = null;
-            var bestLength = 0;
-
+            CompiledRule best = null;
             for (final var rule : rules) {
-                if (!rule.matches(tokens)) {
+                // The delegated process receives unseen arguments; we cannot verify constraints on its complete argv.
+                if (delegated && (rule.arguments() != null || !rule.excludes().isEmpty() || rule.ignoreCoverage())) {
                     continue;
                 }
-                if (bestStart == null || rule.commandStart().size() > bestLength) {
-                    bestStart = String.join(" ", rule.commandStart());
-                    bestLength = rule.commandStart().size();
+                final var match = rule.match(view);
+                if (match < 0) {
+                    continue;
                 }
-                if (rule.resolve(agentMode) == PermissionMode.YOLO) {
-                    allowed = true;
+                if (rule.delegates()) {
+                    final var target =
+                            view.tokens().subList(match, view.tokens().size());
+                    if (excludedWrapper(target.getFirst())
+                            || !evaluateCommand(new CommandView(target, false), agentMode, true)
+                                    .allowed()) {
+                        continue;
+                    }
                 }
+                if (best == null
+                        || rule.commandStart().size() > best.commandStart().size()) {
+                    best = rule;
+                }
+                allowed |= rule.resolve(agentMode) == PermissionMode.YOLO;
             }
-
+            final var prefix = best == null || best.ignoreCoverage() || best.delegates() ? null : best.prefix();
             return new SegmentDecision(
-                    allowed, bestStart, allowed ? null : (bestStart != null ? Cause.NOT_YOLO : Cause.NO_MATCH));
+                    allowed, prefix, allowed ? null : (best == null ? Cause.NO_MATCH : Cause.NOT_YOLO));
         }
 
-        private SegmentDecision evaluateXargs(
-                final List<Token> tokens, final int xargsIndex, final AgentMode agentMode) {
-
-            var i = xargsIndex + 1;
-
-            while (i < tokens.size()) {
-                final var option = tokens.get(i).text();
-
-                // `--` terminates xargs options.
-                if ("--".equals(option)) {
-                    i++;
-                    break;
-                }
-
-                // Not an option anymore: this is the command xargs will execute.
-                if (!option.startsWith("-") || "-".equals(option)) {
-                    break;
-                }
-
-                final var consumed = consumeXargsOption(tokens, i);
-                if (consumed < 0) {
-                    // Unknown/unsupported option or malformed option.
-                    // Fail closed rather than accidentally auto-allowing it.
-                    return new SegmentDecision(false, null, Cause.NO_MATCH);
-                }
-
-                i += consumed;
-            }
-
-            // Plain `xargs` executes `echo` by default. Don't treat that as
-            // an implicitly allowed command.
-            if (i >= tokens.size()) {
-                return new SegmentDecision(false, null, Cause.NO_MATCH);
-            }
-
-            final var command = new ArrayList<String>(tokens.size() - i);
-            for (; i < tokens.size(); i++) {
-                command.add(tokens.get(i).text());
-            }
-
-            // Do not allow xargs to hide a shell command from the evaluator.
-            if (isShellCommand(command.get(0))) {
-                return new SegmentDecision(false, null, Cause.NO_MATCH);
-            }
-
-            return evaluateCommandTokens(command, agentMode);
-        }
-
-        /**
-         * Parses one xargs option.
-         *
-         * @return the number of tokens consumed, or -1 for an unsupported/malformed option.
-         */
-        private int consumeXargsOption(final List<Token> tokens, final int index) {
-
-            final var option = tokens.get(index).text();
-
-            // Long options with separate arguments.
-            if (option.equals("--delimiter")
-                    || option.equals("--eof")
-                    || option.equals("--replace")
-                    || option.equals("--max-lines")
-                    || option.equals("--max-args")
-                    || option.equals("--max-chars")
-                    || option.equals("--max-procs")
-                    || option.equals("--arg-file")) {
-                return index + 1 < tokens.size() ? 2 : -1;
-            }
-
-            // Long options with attached arguments.
-            if (option.startsWith("--delimiter=")
-                    || option.startsWith("--eof=")
-                    || option.startsWith("--replace=")
-                    || option.startsWith("--max-lines=")
-                    || option.startsWith("--max-args=")
-                    || option.startsWith("--max-chars=")
-                    || option.startsWith("--max-procs=")
-                    || option.startsWith("--arg-file=")) {
-                return 1;
-            }
-
-            // Argument-less options.
-            if (option.equals("-0")
-                    || option.equals("--null")
-                    || option.equals("-r")
-                    || option.equals("--no-run-if-empty")
-                    || option.equals("-t")
-                    || option.equals("--verbose")
-                    || option.equals("-p")
-                    || option.equals("--interactive")
-                    || option.equals("-x")
-                    || option.equals("--exit")
-                    || option.equals("-o")
-                    || option.equals("--open-tty")) {
-                return 1;
-            }
-
-            // Short options with separate arguments.
-            if (option.equals("-d")
-                    || option.equals("-E")
-                    || option.equals("-I")
-                    || option.equals("-L")
-                    || option.equals("-n")
-                    || option.equals("-P")
-                    || option.equals("-s")
-                    || option.equals("-a")) {
-                return index + 1 < tokens.size() ? 2 : -1;
-            }
-
-            // Short options with attached arguments.
-            if (option.length() > 2) {
-                final var prefix = option.substring(0, 2);
-
-                if (prefix.equals("-d")
-                        || prefix.equals("-E")
-                        || prefix.equals("-I")
-                        || prefix.equals("-L")
-                        || prefix.equals("-n")
-                        || prefix.equals("-P")
-                        || prefix.equals("-s")) {
-                    return 1;
-                }
-            }
-
-            // Unknown xargs option -> fail closed.
-            return -1;
-        }
-
-        private boolean isShellCommand(final String command) {
-            return switch (command) {
-                case "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh" -> true;
-                default -> false;
-            };
+        private static boolean literal(final Token token) {
+            return !token.expansion()
+                    && !token.redirect()
+                    && !token.substitution()
+                    && !token.text().contains(SUBSTITUTION_PREFIX);
         }
 
         // ------------------------------------------------------------------
         // quote aware tokenizer with operator segmentation
         // ------------------------------------------------------------------
 
-        private record Token(String text, boolean redirect, boolean substitution) {}
+        private record Token(
+                String text,
+                boolean redirect,
+                boolean substitution,
+                boolean expansion,
+                boolean quoted,
+                boolean assignment) {}
 
         private record Segment(List<Token> tokens) {}
 
@@ -753,6 +584,17 @@ public final class BashRules {
             private boolean started;
             private boolean redirect;
             private boolean substitution;
+            private boolean expansion;
+            private boolean quoted;
+            private boolean assignment;
+
+            void appendUnquoted(final char c) {
+                if (c == '=' && !quoted && !expansion && !assignment) {
+                    final var name = text.toString();
+                    assignment = !name.contains(SUBSTITUTION_PREFIX) && isEnvAssignment(name + c);
+                }
+                append(c);
+            }
 
             void append(final char c) {
                 text.append(c);
@@ -775,7 +617,7 @@ public final class BashRules {
             }
 
             Token build() {
-                final var token = new Token(text.toString(), redirect, substitution);
+                final var token = new Token(text.toString(), redirect, substitution, expansion, quoted, assignment);
                 reset();
                 return token;
             }
@@ -785,6 +627,9 @@ public final class BashRules {
                 started = false;
                 redirect = false;
                 substitution = false;
+                expansion = false;
+                quoted = false;
+                assignment = false;
             }
         }
 
@@ -796,7 +641,7 @@ public final class BashRules {
             final var length = raw.length();
             for (var i = 0; i < length; i++) {
                 final var c = raw.charAt(i);
-                if (c == ' ' || c == '\t' || c == '\r') {
+                if (c == ' ' || c == '\t') {
                     if (builder.started) {
                         tokens.add(builder.build());
                     }
@@ -840,22 +685,42 @@ public final class BashRules {
                     continue;
                 }
                 if (c == '\'') { // literal until the closing quote
+                    builder.quoted = true;
+                    builder.started = true;
                     for (i = i + 1; i < length && raw.charAt(i) != '\''; i++) {
                         builder.append(raw.charAt(i));
+                    }
+                    if (i == length) {
+                        builder.markSubstitution();
                     }
                     continue;
                 }
                 if (c == '"') { // $() and backticks are live, backslash escapes
+                    builder.quoted = true;
+                    builder.started = true;
                     for (i = i + 1; i < length && raw.charAt(i) != '"'; i++) {
                         final var d = raw.charAt(i);
-                        if (d == '\\' && i + 1 < length && raw.charAt(i + 1) != '\n') {
-                            builder.append(raw.charAt(++i));
-                            continue;
+                        if (d == '\\' && i + 1 < length) {
+                            final var next = raw.charAt(i + 1);
+                            if (next == '\n') {
+                                i++;
+                                continue;
+                            }
+                            if (next == '$' || next == '`' || next == '"' || next == '\\') {
+                                builder.append(raw.charAt(++i));
+                                continue;
+                            }
                         }
                         if (d == '`' || (d == '$' && i + 1 < length && raw.charAt(i + 1) == '(')) {
                             builder.markSubstitution();
                         }
+                        if (d == '$') {
+                            builder.expansion = true;
+                        }
                         builder.append(d);
+                    }
+                    if (i == length) {
+                        builder.markSubstitution();
                     }
                     continue;
                 }
@@ -866,8 +731,11 @@ public final class BashRules {
                             i++; // consume the newline too: the line continues without a separator
                             continue;
                         }
+                        builder.quoted = true;
                         builder.append(next);
                         i++;
+                    } else {
+                        builder.markSubstitution();
                     }
                     continue;
                 }
@@ -877,6 +745,7 @@ public final class BashRules {
                     continue;
                 }
                 if (c == '$') {
+                    builder.expansion = true;
                     if (i + 1 < length && raw.charAt(i + 1) == '(') {
                         builder.markSubstitution();
                         builder.append('$');
@@ -892,7 +761,11 @@ public final class BashRules {
                     builder.append(c);
                     continue;
                 }
-                builder.append(c);
+                if (c == '*' || c == '?' || c == '[' || c == '{' || c == '~' || c == '#' || c == '(' || c == ')'
+                        || c == '}') {
+                    builder.expansion = true;
+                }
+                builder.appendUnquoted(c);
             }
             if (builder.started) {
                 tokens.add(builder.build());
@@ -904,19 +777,23 @@ public final class BashRules {
         }
 
         private static boolean isEnvAssignment(final String token) {
-            if (token.isEmpty() || !Character.isLetterOrDigit(token.charAt(0)) && token.charAt(0) != '_') {
+            if (token.isEmpty() || !identifierStart(token.charAt(0))) {
                 return false;
             }
-            for (var i = 0; i < token.length(); i++) {
+            for (var i = 1; i < token.length(); i++) {
                 final var c = token.charAt(i);
                 if (c == '=') {
-                    return i > 0 && (Character.isLetterOrDigit(token.charAt(i - 1)) || token.charAt(i - 1) == '_');
+                    return true;
                 }
-                if (!Character.isLetterOrDigit(c) && c != '_' && c != '.') {
+                if (!identifierStart(c) && (c < '0' || c > '9')) {
                     return false;
                 }
             }
             return false;
+        }
+
+        private static boolean identifierStart(final char c) {
+            return c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z';
         }
 
         // ------------------------------------------------------------------
@@ -936,7 +813,7 @@ public final class BashRules {
         /**
          * Replaces every balanced command substitution {@code $( ... )} with a {@code YCA_SUB_<n>} placeholder
          * (the captured command is stored for recursive verification) and every arithmetic expansion
-         * {@code $(( ... ))} with a harmless literal: arithmetic has no side effect. Single quoted content is
+         * {@code $(( ... ))} with an expansion marker. Single quoted content is
          * left untouched (no substitution happens there) while double quoted content is masked the same way
          * (substitutions are live inside). Unbalanced {@code $(} is left raw and fails closed in the tokenizer.
          */
@@ -1009,7 +886,7 @@ public final class BashRules {
 
         /**
          * Captures the group opened by {@code $(} at {@code openParen}: command substitutions become
-         * {@code YCA_SUB_<n>} placeholders, arithmetic {@code $(( ... ))} becomes a harmless literal.
+         * {@code YCA_SUB_<n>} placeholders, arithmetic {@code $(( ... ))} becomes an expansion marker.
          * Returns the index just past the group, or {@code openParen + 1} when unbalanced so the raw
          * {@code $(} stays in place and is rejected by the tokenizer (fail closed).
          */
@@ -1026,7 +903,11 @@ public final class BashRules {
                 return openParen + 1;
             }
             if (arithmetic) {
-                out.append('0');
+                out.append("${0}");
+                final var expression = raw.substring(openParen + 2, end);
+                if (expression.contains("$") || expression.contains("`") || expression.contains("[")) {
+                    out.append('`'); // the tokenizer gates arithmetic with potentially executable expansions
+                }
             } else {
                 substitutions.add(raw.substring(openParen + 1, end));
                 out.append(SUBSTITUTION_PREFIX).append(substitutions.size() - 1);
@@ -1115,7 +996,11 @@ public final class BashRules {
                     return -1;
                 }
             }
-            return Integer.parseInt(number);
+            try {
+                return Integer.parseInt(number);
+            } catch (final NumberFormatException ignored) {
+                return -1;
+            }
         }
 
         /**
@@ -1169,10 +1054,22 @@ public final class BashRules {
 
     private record Excludes(Set<String> exact, List<String> longOptions, List<List<String>> sequences) {
 
+        boolean isEmpty() {
+            return exact.isEmpty() && longOptions.isEmpty() && sequences.isEmpty();
+        }
+
         boolean anyMatch(final List<String> tokens) {
             for (final var token : tokens) {
                 if (exact.contains(token)) {
                     return true;
+                }
+                // Short options can be clustered or have an attached argument.
+                if (token.length() > 2 && token.startsWith("-") && !token.startsWith("--")) {
+                    for (final var option : exact) {
+                        if (option.length() == 2 && option.startsWith("-") && token.contains(option.substring(1))) {
+                            return true;
+                        }
+                    }
                 }
                 for (final var option : longOptions) {
                     if (token.equals(option) || token.startsWith(option + "=")) {
@@ -1190,7 +1087,12 @@ public final class BashRules {
     }
 
     private record CompiledRule(
-            List<String> commandStart, Excludes excludes, PermissionMode plan, PermissionMode defaultMode) {
+            List<String> commandStart,
+            Excludes excludes,
+            PermissionMode plan,
+            PermissionMode defaultMode,
+            CommandArgumentsConfiguration arguments,
+            boolean ignoreCoverage) {
 
         PermissionMode resolve(final AgentMode agentMode) {
             if (agentMode == AgentMode.PLAN) {
@@ -1199,16 +1101,83 @@ public final class BashRules {
             return defaultMode != null ? defaultMode : plan;
         }
 
-        boolean matches(final List<String> tokens) {
+        String prefix() {
+            return String.join(" ", commandStart);
+        }
+
+        boolean delegates() {
+            return arguments != null && arguments.delegate();
+        }
+
+        boolean startsWith(final List<Compiled.Token> tokens) {
             if (commandStart.size() > tokens.size()) {
                 return false;
             }
             for (var i = 0; i < commandStart.size(); i++) {
-                if (!commandStart.get(i).equals(tokens.get(i))) {
+                if (!commandStart.get(i).equals(tokens.get(i).text())) {
                     return false;
                 }
             }
-            return !excludes.anyMatch(tokens);
+            return true;
+        }
+
+        /** Returns the index of the delegated command (or end of a direct match), or -1. */
+        int match(final Compiled.CommandView view) {
+            final var tokens = view.tokens();
+            if (!startsWith(tokens) || (!excludes.isEmpty() && excludes.anyMatch(Compiled.texts(tokens)))) {
+                return -1;
+            }
+            if (arguments == null) {
+                return tokens.size();
+            }
+            if (view.environment() || !tokens.stream().allMatch(Compiled::literal)) {
+                return -1;
+            }
+            final var flags = arguments.flags();
+            final var values = arguments.valueOptions();
+            var hasValue = false;
+            for (var i = commandStart.size(); i < tokens.size(); i++) {
+                final var text = tokens.get(i).text();
+                if ("--".equals(text)) {
+                    return delegates() ? (i + 1 < tokens.size() ? i + 1 : -1) : (hasValue ? tokens.size() : -1);
+                }
+                if (!text.startsWith("-")) {
+                    if (delegates()) {
+                        return text.isEmpty() ? -1 : i;
+                    }
+                    // A single bare operand is permitted, but cannot be mixed with value options.
+                    return !hasValue
+                                    && (i + 1 == tokens.size()
+                                            || "--".equals(tokens.get(i + 1).text()))
+                            ? tokens.size()
+                            : -1;
+                }
+                if (flags.contains(text)) {
+                    continue;
+                }
+                if (values.contains(text)) {
+                    if (++i == tokens.size()) {
+                        return -1;
+                    }
+                    hasValue = true;
+                    continue;
+                }
+                if (!delegates() || !attachedValue(text, values)) {
+                    return -1;
+                }
+            }
+            return !delegates() && hasValue ? tokens.size() : -1;
+        }
+
+        private boolean attachedValue(final String token, final List<String> values) {
+            for (final var option : values) {
+                if (option.startsWith("--")
+                        ? token.startsWith(option + "=")
+                        : option.length() == 2 && token.length() > 2 && token.startsWith(option)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 

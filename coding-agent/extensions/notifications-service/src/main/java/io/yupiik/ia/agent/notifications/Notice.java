@@ -8,15 +8,12 @@ package io.yupiik.ia.agent.notifications;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import java.time.Clock;
-import java.util.Set;
 import java.util.regex.Pattern;
 
 /** Versioned, deliberately minimal local reminder. Never contains tool arguments or assistant reply excerpts. */
 @JsonModel
 public record Notice(
         int version, String session, String title, String type, String source, long timestamp, String origin) {
-    private static final Set<String> TYPES =
-            Set.of("turn_end", "input_required", "approval_required", "session_acknowledged");
     private static final Pattern CONTROLS = Pattern.compile("[\\p{Cntrl}\\s]+");
 
     public Notice {
@@ -26,13 +23,25 @@ public record Notice(
                 || session.length() > 256
                 || title == null
                 || title.length() > 256
-                || type == null
-                || !TYPES.contains(type)
-                || !("main".equals(source) || "btw".equals(source))
+                || Type.fromWire(type) == null
+                || Source.fromWire(source) == null
                 || timestamp < 0
-                || (origin != null && !Set.of("PERMISSION", "SANDBOX").contains(origin))) {
+                || (origin != null && Origin.fromWire(origin) == null)) {
             throw new IllegalArgumentException("Invalid notification envelope.");
         }
+    }
+
+    public Type noticeType() {
+        return Type.fromWire(type);
+    }
+
+    public Source noticeSource() {
+        return Source.fromWire(source);
+    }
+
+    /** Returns null when no origin was provided. */
+    public Origin noticeOrigin() {
+        return Origin.fromWire(origin);
     }
 
     public static Notice fromConfiguration(
@@ -52,5 +61,48 @@ public record Notice(
                 CONTROLS.matcher(text == null ? "" : text).replaceAll(" ").strip();
         final var end = Math.min(256, clean.length());
         return clean.substring(0, end > 0 && Character.isHighSurrogate(clean.charAt(end - 1)) ? end - 1 : end);
+    }
+
+    public enum Type {
+        TURN_END,
+        INPUT_REQUIRED,
+        APPROVAL_REQUIRED,
+        SESSION_ACKNOWLEDGED;
+
+        private static Type fromWire(final String value) {
+            return switch (value) {
+                case "turn_end" -> TURN_END;
+                case "input_required" -> INPUT_REQUIRED;
+                case "approval_required" -> APPROVAL_REQUIRED;
+                case "session_acknowledged" -> SESSION_ACKNOWLEDGED;
+                case null, default -> null;
+            };
+        }
+    }
+
+    public enum Source {
+        MAIN,
+        BTW;
+
+        private static Source fromWire(final String value) {
+            return switch (value) {
+                case "main" -> MAIN;
+                case "btw" -> BTW;
+                case null, default -> null;
+            };
+        }
+    }
+
+    public enum Origin {
+        PERMISSION,
+        SANDBOX;
+
+        private static Origin fromWire(final String value) {
+            return switch (value) {
+                case "PERMISSION" -> PERMISSION;
+                case "SANDBOX" -> SANDBOX;
+                case null, default -> null;
+            };
+        }
     }
 }

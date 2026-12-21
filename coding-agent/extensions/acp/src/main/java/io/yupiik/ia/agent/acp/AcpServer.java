@@ -1281,7 +1281,10 @@ public class AcpServer {
                                 })
                         .withSensitiveInputs(conf.elicitationSensitiveMarkers(), conf.elicitationSensitiveWords());
                 env = new ShellEnv(
-                        this, this, new ShellSession().sessionId(id).runtime(runtime), new ConversationTranscript());
+                        this,
+                        this,
+                        new ShellSession().sessionId(id).runtime(runtime),
+                        new ConversationTranscript(mapper));
                 slash = new AcpSlashCommands(
                         slashRegistry,
                         new AcpSlashCommands.Routes(

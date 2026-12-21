@@ -12,6 +12,10 @@
   <dependencies>
     <dependency>
       <groupId>io.yupiik.ai</groupId>
+      <artifactId>sse-base</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.yupiik.ai</groupId>
       <artifactId>a2a-protocol</artifactId>
     </dependency>
     <dependency>

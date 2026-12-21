@@ -18,9 +18,11 @@ package io.yupiik.ia.agent.core.permissions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import io.yupiik.ia.agent.core.configuration.AgentMode;
@@ -776,6 +778,31 @@ class PermissionServiceTest {
     }
 
     @Test
+    void gitGrepDefaultDoesNotOverrideExplicitDenyOrSandboxApproval() {
+        final var command = Map.<String, Object>of("command", "git grep -n -I -i -e needle -- src/");
+        for (final var mode : List.of(AgentMode.PLAN, AgentMode.BUILD)) {
+            final var service = service(PermissionMode.ASK, List.of(), List.of());
+            service.setMode(mode);
+            final var request = new AtomicReference<ApprovalGate.Request>();
+            service.setGate(approval -> {
+                request.set(approval);
+                return ApprovalGate.Result.DENY;
+            });
+            assertTrue(service.check("bash", ToolCategory.BASH, command).allowed());
+            assertNull(request.get(), "plain git grep must not prompt for tool approval");
+            assertEquals(ApprovalGate.Result.DENY, service.approveSandbox("Read", "Outside root", command));
+            assertEquals(ApprovalGate.Origin.SANDBOX, request.get().origin());
+
+            final var denied = service(PermissionMode.ASK, List.of(), List.of("bash:git grep *"));
+            denied.setMode(mode);
+            assertFalse(denied.check("bash", ToolCategory.BASH, command).allowed());
+            assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "git grep -e needle | git add -A"))
+                    .allowed());
+            assertTrue(request.get().detail().contains("git add -A"));
+        }
+    }
+
+    @Test
     void readOnlyCompoundCommandsAreSilentlyAllowed() {
         // the exact validation example from the design: 7 segments, all read-only
         final var command = "test -f ~/.m2/settings.xml && echo \"settings.xml exists\" || echo \"no settings.xml\""
@@ -920,6 +947,56 @@ class PermissionServiceTest {
                 .allowed());
         assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "docker run nginx && ls"))
                 .allowed());
+    }
+
+    @Test
+    void bashPolicyRoundTripRetainsExclusionsAndReadsLegacyJson(@Fusion final JsonMapper mapper) {
+        final var defaults = baseline.permissions().bash();
+        final var restored = mapper.fromString(BashPermissionsConfiguration.class, mapper.toString(defaults));
+        assertEquals(defaults, restored);
+        final var compiled = BashRules.compile(restored);
+        assertTrue(
+                compiled.evaluate(AgentMode.BUILD, "git grep -e 'a b' -- src").allowed());
+        assertFalse(
+                compiled.evaluate(AgentMode.BUILD, "git grep --textconv needle").allowed());
+        assertTrue(compiled.evaluate(AgentMode.BUILD, "xargs -0 grep needle").allowed());
+        final var legacy = mapper.fromString(BashPermissionsConfiguration.class, """
+                {"rules":[{"matcher":{"commandStart":{"options":["probe"]}},"plan":"YOLO"}],"maxCombined":12}
+                """);
+        assertTrue(BashRules.compile(legacy)
+                .evaluate(AgentMode.BUILD, "probe arbitrary options")
+                .allowed());
+        assertTrue(BashRules.compile(legacy)
+                .evaluate(AgentMode.BUILD, "cd somewhere")
+                .allowed());
+    }
+
+    @Test
+    void constrainedAndWrappedInvocationsNeverProduceFamilyGrants() {
+        final var service = service(PermissionMode.ASK, List.of(), List.of("bash:grep banned"));
+        service.setGate(request -> ApprovalGate.Result.ALLOW_SESSION);
+        final var command = Map.<String, Object>of("command", "git grep --textconv 'one\ntwo'");
+        assertTrue(service.check("bash", ToolCategory.BASH, command).allowed());
+        assertEquals(List.of("=git grep --textconv 'one\\ntwo'"), service.sessionGrantAnchors());
+        service.setGate(request -> ApprovalGate.Result.DENY);
+        assertTrue(service.check("bash", ToolCategory.BASH, command).allowed());
+        assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "git grep --textconv other"))
+                .allowed());
+        assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "git add other"))
+                .allowed());
+
+        final var wrapped = Map.<String, Object>of("command", "xargs git grep needle");
+        service.grantSession("bash", wrapped);
+        assertTrue(service.check("bash", ToolCategory.BASH, wrapped).allowed());
+        assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "xargs git grep other"))
+                .allowed());
+        assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "xargs grep banned"))
+                .allowed());
+        assertFalse(service.check("bash", ToolCategory.BASH, Map.of("command", "echo $(grep banned)"))
+                .allowed());
+        service.removeSessionGrant(
+                service.anchorsOf((String) command.get("command")).getFirst());
+        assertFalse(service.check("bash", ToolCategory.BASH, command).allowed());
     }
 
     @Test

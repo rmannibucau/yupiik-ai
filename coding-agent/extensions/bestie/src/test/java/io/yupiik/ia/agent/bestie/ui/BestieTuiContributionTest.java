@@ -58,10 +58,12 @@ class BestieTuiContributionTest {
         support.close();
     }
 
-    @Test
-    void nativePaneShowsSummaryAndKeepsExactObservationOptIn() {
+    @ParameterizedTest
+    @ValueSource(strings = {"runs", "automations"})
+    void nativePaneShowsSummaryAndKeepsExactObservationOptIn(final String pageId) {
+        final var automation = pageId.equals("automations");
         final var view = new BestieManagement.View(
-                "runs",
+                pageId,
                 "1",
                 "partial",
                 "Recorded only",
@@ -69,7 +71,25 @@ class BestieTuiContributionTest {
                         "run1",
                         "1",
                         "Run one",
-                        Map.of("status", "waiting", "extendedObservation", "exact-only"),
+                        automation
+                                ? Map.of(
+                                        "enabled",
+                                        true,
+                                        "extendedObservation",
+                                        "exact-only",
+                                        "triggerDetails",
+                                        Map.of(
+                                                "type",
+                                                "interval",
+                                                "interval",
+                                                "PT1H",
+                                                "anchor",
+                                                "2026-12-01T10:00:00Z"),
+                                        "scheduleForecast",
+                                        Map.of("status", "calculated", "nextInstant", "2026-12-01T12:00:00Z"),
+                                        "scheduleObservation",
+                                        Map.of("pendingOccurrence", "pending-id"))
+                                : Map.of("status", "waiting", "extendedObservation", "exact-only"),
                         List.of())),
                 List.of());
         final var port = new BestieManagement.Port() {
@@ -94,24 +114,34 @@ class BestieTuiContributionTest {
                 });
         final var input = new SecretsInput(false);
         final var contribution = new BestieTuiContribution(
-                new BestieManagement(Map.of("runs", port)),
+                new BestieManagement(Map.of(pageId, port)),
                 () -> new BestieManagement.Owner("owner"),
                 Runnable::run,
                 mapper,
                 (delay, action) -> fail());
         final var env = new ShellEnv(frontend, input, null, null);
         final var result = contribution.pages().stream()
-                .filter(page -> page.id().equals("runs"))
+                .filter(page -> page.id().equals(pageId))
                 .findFirst()
                 .orElseThrow()
                 .action()
                 .open(env)
                 .toCompletableFuture();
-        assertTrue(rendered.get().contains("status: waiting"));
+        if (automation) {
+            assertTrue(rendered.get().contains("Trigger: interval every PT1H"));
+            assertTrue(rendered.get()
+                    .contains("Next scheduled occurrence: " + BestieTuiContribution.escape("2026-12-01T12:00:00Z")));
+            assertTrue(rendered.get().contains("Recorded pending occurrence: pending-id"));
+        } else {
+            assertTrue(rendered.get().contains("status: waiting"));
+        }
         assertFalse(rendered.get().contains("exact-only"));
         input.line.complete(Optional.of(""));
         input.choose("Show exact management observation");
         assertTrue(rendered.get().contains("exact-only"));
+        if (automation) {
+            assertTrue(rendered.get().contains("Trigger: interval every PT1H"));
+        }
         input.line.complete(Optional.of(""));
         assertFalse(rendered.get().contains("exact-only"));
         input.line.complete(Optional.empty());

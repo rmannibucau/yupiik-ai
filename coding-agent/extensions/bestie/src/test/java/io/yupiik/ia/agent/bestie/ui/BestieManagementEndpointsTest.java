@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.ui;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport.statefulJwt;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.http.server.api.Request;
@@ -33,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -184,7 +186,7 @@ class BestieManagementEndpointsTest {
         final var baseline = """
                 {"agents":[{"name":"reader","tools":["read_file","agent_only"]}],
                  "bestie":{"executionPolicies":{"local-policy":{"tools":["read_file","policy_only"]}},
-                 "tasks":{"weekly-digest":{"name":"Digest","prompt":"Draft line one\\nDraft line two"}}}}
+                 "tasks":{"weekly-digest":{"name":"Digest","prompt":"Draft line one\\nDraft line two","independentRuns":true}}}}
                 """;
         Files.writeString(baseFile, baseline);
         try (final var support = new UiTestSupport(home);
@@ -229,6 +231,12 @@ class BestieManagementEndpointsTest {
                 final var observedTask = send(client, origin, taskPath, access, null, origin);
                 assertEquals(200, observedTask.statusCode(), observedTask.body());
                 assertFalse(observedTask.body().contains("Draft line one"));
+                final var observedFields = object(object(((List<?>) parse(support.mapper(), observedTask.body())
+                                        .get("rows"))
+                                .getFirst())
+                        .get("fields"));
+                assertEquals(true, observedFields.get("permitsIndependentRuns"));
+                assertEquals(List.of(), observedFields.get("independentRunsIneligibilityReasons"));
                 assertEquals(
                         401,
                         send(client, origin, taskPath + "/draft", null, null, origin)
@@ -244,6 +252,9 @@ class BestieManagementEndpointsTest {
                 assertEquals(
                         "Draft line one\nDraft line two",
                         object(draftInput.get("definition")).get("prompt"));
+                final var draftDefinition = object(draftInput.get("definition"));
+                assertEquals(true, draftDefinition.get("independentRuns"));
+                assertFalse(draftDefinition.containsKey("independentRunsIneligibilityReasons"));
                 assertEquals(
                         401, send(client, origin, choices, null, null, origin).statusCode());
                 assertEquals(
@@ -372,7 +383,8 @@ class BestieManagementEndpointsTest {
     @Test
     void configurationRequiresSeparatePairingAndExplicitSaveConfirmation(@TempDir final Path home) throws Exception {
         try (final var support = new UiTestSupport(home);
-                final var credentials = new BestieAccessCapabilities(support.clock(), Set.of("manage", "configure"));
+                final var credentials =
+                        new BestieAccessCapabilities(support.clock(), Set.of("manage", "configure"), statefulJwt());
                 final var client = HttpClient.newHttpClient()) {
             final var calls = new AtomicInteger();
             final var adapter = new BestieManagementEndpoints(
@@ -445,7 +457,7 @@ class BestieManagementEndpointsTest {
     void realAuthenticatedInboxTransportPreservesPresentationRevisionAndIdempotency(@TempDir final Path home)
             throws Exception {
         try (final var support = new UiTestSupport(home);
-                final var credentials = new BestieAccessCapabilities(support.clock(), Set.of("manage"));
+                final var credentials = new BestieAccessCapabilities(support.clock(), Set.of("manage"), statefulJwt());
                 final var client = HttpClient.newHttpClient()) {
             final var inbox = new InboxService(
                     support.journal(), support.mapper(), support.clock(), support.scanner(), Duration.ofDays(7));
@@ -483,6 +495,52 @@ class BestieManagementEndpointsTest {
                 assertEquals(200, runs.statusCode());
                 assertEquals("unavailable", parse(support.mapper(), runs.body()).get("status"));
                 assertEquals(List.of(), parse(support.mapper(), runs.body()).get("actions"));
+                final var acknowledgment = "/api/bestie/runs/actions/ACKNOWLEDGE_UNKNOWN_EFFECTS";
+                final var acknowledgmentCommand = Map.of(
+                        "target",
+                        "run",
+                        "expectedRevision",
+                        "1",
+                        "targetRevision",
+                        "1",
+                        "requestId",
+                        "acknowledgment",
+                        "input",
+                        Map.of());
+                final var input = new HashMap<>(acknowledgmentCommand);
+                input.put("consent", true);
+                assertEquals(
+                        401,
+                        send(
+                                        client,
+                                        base,
+                                        acknowledgment,
+                                        null,
+                                        support.mapper().toString(input),
+                                        base)
+                                .statusCode());
+                assertEquals(
+                        503,
+                        send(
+                                        client,
+                                        base,
+                                        acknowledgment,
+                                        token,
+                                        support.mapper().toString(input),
+                                        base)
+                                .statusCode(),
+                        "A read-only Runs adapter cannot acknowledge effects");
+                input.put("consent", false);
+                assertEquals(
+                        403,
+                        send(
+                                        client,
+                                        base,
+                                        acknowledgment,
+                                        token,
+                                        support.mapper().toString(input),
+                                        base)
+                                .statusCode());
                 assertEquals(
                         503,
                         send(

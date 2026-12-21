@@ -13,13 +13,13 @@ import io.yupiik.fusion.framework.build.api.configuration.RootConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
 import io.yupiik.ia.agent.core.io.Stdout;
-import java.util.Map;
+import java.util.LinkedHashMap;
 
 @DefaultScoped
 @Command(
         name = {"bestie", "runs", "reconcile"},
-        description =
-                "Inspect an exact held run or release verified claims after a completed drain. Never retries work.")
+        description = "Inspect one exact run, find claim holders, or reconcile verified failed attempts after a"
+                + " completed drain.")
 public class BestieRunsReconcileCommand implements Runnable {
     private final Conf options;
     private final BestieCoordinator coordinator;
@@ -36,17 +36,27 @@ public class BestieRunsReconcileCommand implements Runnable {
 
     @Override
     public void run() {
-        final var result = coordinator.recoverFailedRun(options.run(), options.generation(), options.apply());
-        stdout.stream()
-                .println(mapper.toString(Map.of(
-                        "runId",
-                        result.runId(),
-                        "generation",
-                        result.generation(),
-                        "status",
-                        result.status(),
-                        "blockers",
-                        result.blockers())));
+        print(coordinator.recoverFailedRun(options.run(), options.generation(), options.apply()), mapper, stdout);
+    }
+
+    static void print(final BestieCoordinator.RunRecovery result, final JsonMapper mapper, final Stdout stdout) {
+        final var output = new LinkedHashMap<String, Object>();
+        output.put("runId", result.runId());
+        output.put("generation", result.generation());
+        output.put("status", result.status());
+        output.put("runStatus", result.runStatus());
+        output.put("reason", result.reason());
+        output.put("blockedBy", result.blockedBy());
+        output.put("blockers", result.blockers());
+        output.put("guidance", result.guidance());
+        output.put("independentRuns", result.independentRuns());
+        output.put("settlement", result.settlement());
+        if ("released".equals(result.status())) {
+            output.put(
+                    "warning",
+                    "No work was replayed. A queued successor may start immediately when scheduling is" + " active.");
+        }
+        stdout.stream().println(mapper.toString(output));
     }
 
     @RootConfiguration("bestie.runs.reconcile")

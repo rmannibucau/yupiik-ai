@@ -123,6 +123,7 @@ public final class BestieManagement {
         CANCEL(false, false, false),
         RESUME(true, false, false),
         RECONCILE(false, true, false),
+        ACKNOWLEDGE_UNKNOWN_EFFECTS(false, true, false),
         ACKNOWLEDGE(false, false, false),
         PURGE(false, true, false),
         REMEMBER(false, false, true),
@@ -346,7 +347,7 @@ public final class BestieManagement {
         return switch (page) {
             case TASKS -> Set.of(Action.SAVE, Action.DELETE, Action.RESET, Action.PREVIEW, Action.RUN);
             case AUTOMATIONS -> Set.of(Action.SAVE, Action.DELETE, Action.RESET, Action.PREVIEW);
-            case RUNS -> Set.of(Action.CANCEL, Action.RESUME, Action.RECONCILE);
+            case RUNS -> Set.of(Action.CANCEL, Action.RESUME, Action.RECONCILE, Action.ACKNOWLEDGE_UNKNOWN_EFFECTS);
             case INBOX -> Set.of(Action.ACKNOWLEDGE, Action.PURGE);
             case KNOWLEDGE ->
                 Set.of(

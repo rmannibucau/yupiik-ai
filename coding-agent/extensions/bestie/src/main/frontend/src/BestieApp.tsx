@@ -1,19 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router';
 import { configureWebTransport } from '@shared/api/transport';
-import { ManagementPage, pageLabel } from './BestiePages';
-import { authenticatedTransport, logout, pages, pair, type Page } from './management';
+import { pageLabel } from './BestiePages';
+import { RoutedManagement } from './RoutedManagement';
+import { RoutedConfiguration } from './RoutedConfiguration';
+import { pages, pair, type Page } from './management';
 import { BestieConversation } from './BestieConversation';
-import { ConfigurationPage, ConfigurationPairingInstructions } from './ConfigurationPage';
+import { ConfigurationPage, ConfigurationPairingInstructions, ConfigurationTransport } from './ConfigurationPage';
 import { definitionCatalogs, type DefinitionCatalog } from './ConfigurationDefinitions';
 import bestieLogo from './bestie.svg?inline';
 import { ManagementReportPreview, ReportViewer } from './ReportViewer';
+import { bestieSession, isViewerCapability, signIn, type SessionView } from './session';
 
 function BestieBrand({ image = true }: { image?: boolean }) {
   return <span className="bestie-brand">{image && <img src={bestieLogo} width={36} height={36} alt="" />}Bestie</span>;
 }
 
-export function Pairing({ onPaired, viewer = false }: { onPaired: (token: string, configurationCapability?: string) => void; viewer?: boolean }) {
+export function Pairing(props: { viewer: true; onPaired: (token: string) => void } | { viewer?: false; onPaired: (response: unknown) => void }) {
+  const { viewer } = props;
   const [credential, setCredential] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -24,7 +28,12 @@ export function Pairing({ onPaired, viewer = false }: { onPaired: (token: string
       event.preventDefault(); if (busy) { return; }
       setBusy(true); setError('');
       const selected = credential; setCredential('');
-      pair(selected).then(({ accessCapability, configurationCapability }) => onPaired(accessCapability, viewer ? undefined : configurationCapability))
+      pair(selected).then(value => {
+        if (!props.viewer) { props.onPaired(value); return; }
+        const token = (value as { accessCapability?: unknown } | null)?.accessCapability;
+        if (!isViewerCapability(token)) { throw new Error('Invalid viewer pairing'); }
+        props.onPaired(token);
+      })
         .catch(() => setError('Pairing denied, expired or unavailable.')).finally(() => setBusy(false));
     }}><label>Pairing credential<input aria-label="Pairing credential" autoComplete="off" type="password" value={credential} onChange={event => setCredential(event.target.value)} /></label>
       <button disabled={busy || !credential}>Pair explicitly</button></form>{error && <p role="alert">{error}</p>}
@@ -33,65 +42,42 @@ export function Pairing({ onPaired, viewer = false }: { onPaired: (token: string
 
 export function BestieApp() {
   const mode = document.documentElement.dataset.bestieReportAuth;
-  if (mode === 'session') { return <VaultSignIn />; }
   if (mode === 'basic' || mode === 'paired') { return <ReportViewer />; }
-  return <PairedManagement />;
+  const daemon = mode === 'session';
+  return <ManagedSession key={daemon ? 'daemon' : 'management'} daemon={daemon} />;
 }
 
-const sessionKey = 'bestie.session';
-const sessionPath = '/api/bestie-session';
-const sessionFetch = (options?: RequestInit) => fetch(sessionPath, {
-  // CORS mode preserves the exact Origin on writes even under the shell's no-referrer policy.
-  ...options, credentials: 'omit', cache: 'no-store', mode: 'cors', redirect: 'error',
-});
-
-function VaultSignIn() {
-  const [session, setSession] = useState<{ token: string; management: boolean; transport: typeof fetch }>();
+function ManagedSession({ daemon }: { daemon: boolean }) {
+  const [session, setSession] = useState<SessionView>();
   const [checking, setChecking] = useState(true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const activeToken = useRef<string>(undefined);
-  const remember = (token?: string) => {
-    try { if (token) { sessionStorage.setItem(sessionKey, token); } else { sessionStorage.removeItem(sessionKey); } }
-    catch { /* No persistent storage fallback; an in-memory session still works. */ }
-  };
-  const forget = (token: string) => {
-    if (activeToken.current !== token) { return; }
-    activeToken.current = undefined; remember(); configureWebTransport(); setSession(undefined);
-  };
-  const authorize = (token: string, management: boolean) => {
-    activeToken.current = token;
-    const transport = authenticatedTransport(token, () => forget(token));
-    configureWebTransport(transport); remember(token); setSession({ token, management, transport });
-  };
+  const controller = useRef<ReturnType<typeof bestieSession>>(undefined);
   useEffect(() => {
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        const token = sessionStorage.getItem(sessionKey);
-        if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) { return; }
-        const response = await sessionFetch({ signal: controller.signal, headers: { authorization: `Bearer ${token}` } });
-        if (response.ok) {
-          const value = await response.json();
-          if (!controller.signal.aborted) { authorize(token, value.management === true); }
-        } else if (response.status === 401) { remember(); }
-      } catch { /* Sign-in is still available when storage is disabled. */ }
-      finally { if (!controller.signal.aborted) { setChecking(false); } }
-    })();
-    return () => { controller.abort(); configureWebTransport(); };
-  }, []);
+    const active = bestieSession(daemon, view => {
+      configureWebTransport(view ? active.accessTransport : undefined);
+      setSession(view);
+    });
+    controller.current = active;
+    void active.restore().finally(() => { if (!active.signal.aborted) { setChecking(false); } });
+    return () => { active.dispose(); configureWebTransport(); };
+  }, [daemon]);
   if (checking) { return <p role="status">Checking Bestie session…</p>; }
+  const active = controller.current!;
   if (session) {
-    return <BestieShell account={session} configurationCapability={session.management ? session.token : undefined}
-      onConfigurationLost={() => forget(session.token)} onLogout={() => {
-        if (pending) { return; }
-        setPending(true); setError('');
-        void sessionFetch({ method: 'DELETE', headers: { authorization: `Bearer ${session.token}` } })
-          .then(response => { if (!response.ok) { throw new Error(); } forget(session.token); })
-          .catch(() => setError('Could not sign out. Try again when Bestie is available.'))
-          .finally(() => setPending(false));
-      }} sessionError={error} />;
+    return <ConfigurationTransport.Provider value={active.configurationTransport}>
+      <BestieShell account={daemon ? { management: session.management, transport: active.accessTransport } : undefined}
+        identity={session.identity} configurationCapability={session.configuration ? 'session-configuration' : undefined}
+        onConfigurationLost={active.dropConfiguration} onLogout={() => {
+          if (pending) { return; }
+          setPending(true); setError('');
+          void active.logout()
+            .catch(() => setError('Could not sign out. Try again when Bestie is available.'))
+            .finally(() => setPending(false));
+        }} sessionError={error} logoutPending={pending} />
+    </ConfigurationTransport.Provider>;
   }
+  if (!daemon) { return <Pairing onPaired={active.authorize} />; }
   return <main className="bestie-page bestie-pairing"><BestieBrand /><h1>Sign in to Bestie</h1>
     <p>Use your Bestie account. Ask the local Bestie owner if you need an account.</p>
     <form className="bestie-card" onSubmit={event => {
@@ -102,12 +88,8 @@ function VaultSignIn() {
       const bytes = new TextEncoder().encode(`${fields.get('username')}:${fields.get('password')}`);
       const authorization = `Basic ${btoa(String.fromCharCode(...bytes))}`;
       bytes.fill(0);
-      void sessionFetch({ method: 'POST', headers: { authorization } }).then(async response => {
-        if (!response.ok) { throw new Error(); }
-        const value = await response.json();
-        if (typeof value.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.token)) { throw new Error(); }
-        authorize(value.token, value.management === true);
-      }).catch(() => setError('Sign-in failed. Check your username and password, or try again later.'))
+      void signIn(authorization, active.signal).then(active.authorize)
+        .catch(() => setError('Sign-in failed. Check your username and password, or try again later.'))
         .finally(() => setPending(false));
     }}>
       <label>Username<input name="username" autoComplete="username" required maxLength={128} /></label>
@@ -117,39 +99,28 @@ function VaultSignIn() {
   </main>;
 }
 
-function PairedManagement() {
-  const [paired, setPaired] = useState(false);
-  const [configurationCapability, setConfigurationCapability] = useState<string>();
-  const forget = () => { configureWebTransport(); setConfigurationCapability(undefined); setPaired(false); };
-  useEffect(() => () => configureWebTransport(), []);
-  if (!paired) { return <Pairing onPaired={(token, configuration) => {
-    configureWebTransport(authenticatedTransport(token, forget)); setConfigurationCapability(configuration); setPaired(true);
-  }} />; }
-  return <BestieShell configurationCapability={configurationCapability} onConfigurationLost={() => setConfigurationCapability(undefined)}
-    onLogout={() => { setConfigurationCapability(undefined); void logout().finally(forget); }} />;
-}
-
 const groups = [
   { label: 'Workspace', pages: ['conversation', 'activity', 'inbox'] },
   { label: 'Operations', pages: ['tasks', 'automations', 'runs', 'reports', 'diagnostics'] },
   { label: 'Configuration', pages: ['configuration', ...definitionCatalogs, 'knowledge', 'custom-tools', 'secrets', 'report-users', 'settings'] },
 ] as const satisfies readonly { label: string; pages: readonly (Page | 'conversation' | DefinitionCatalog)[] }[];
 
-function BestieShell({ configurationCapability, onConfigurationLost, onLogout, account, sessionError }: {
+function BestieShell({ configurationCapability, onConfigurationLost, onLogout, account, sessionError, identity, logoutPending }: {
   configurationCapability?: string; onConfigurationLost: () => void; onLogout: () => void;
   account?: { management: boolean; transport: typeof fetch }; sessionError?: string;
+  identity: SessionView['identity']; logoutPending: boolean;
 }) {
-  const { key, pathname } = useLocation();
+  const { pathname } = useLocation();
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLButtonElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const lastLocation = useRef(key);
+  const lastLocation = useRef(pathname);
   useEffect(() => {
-    if (lastLocation.current === key) { return; }
-    lastLocation.current = key;
+    if (lastLocation.current === pathname) { return; }
+    lastLocation.current = pathname;
     setOpen(false);
     content.current?.focus();
-  }, [key]);
+  }, [pathname]);
   return <div className="bestie-shell" data-reports-only={account ? !account.management : undefined} onKeyDown={event => {
     if (event.key === 'Escape' && open && menu.current?.getClientRects().length) {
       setOpen(false); menu.current.focus();
@@ -160,8 +131,10 @@ function BestieShell({ configurationCapability, onConfigurationLost, onLogout, a
       {(!account || account.management) && <NavLink to="/manage/activity" end>{account ? 'Management' : 'Home'}</NavLink>}
       {account && <NavLink to="/reports">Reports</NavLink>}
       {account && !account.management && <NavLink to="/chat" end>Conversation</NavLink>}
+      <span className="bestie-identity"><strong>{identity.sub}</strong>{identity.roles.length > 0 && ` (${identity.roles.join(', ')})`}
+        {' - '}{[!account || account.management ? 'Management' : 'Reports and conversation', configurationCapability && 'Configuration'].filter(Boolean).join(', ')}</span>
       {sessionError && <p role="alert">{sessionError}</p>}
-      <button className="bestie-logout" aria-label="Log out and discard in-memory access" onClick={onLogout}>Log out</button>
+      <button className="bestie-logout" disabled={logoutPending} onClick={onLogout}>Log out</button>
       {(!account || account.management) && <button ref={menu} className="bestie-menu" aria-controls="bestie-navigation" aria-expanded={open} onClick={() => setOpen(previous => !previous)}>Menu</button>}
     </header>
     {(!account || account.management) && <aside className="bestie-sidebar" data-open={open}>
@@ -181,7 +154,7 @@ function BestieShell({ configurationCapability, onConfigurationLost, onLogout, a
       <Route path="/chat" element={<BestieConversation canUseProject={!account || account.management} />} />
       {(!account || account.management) && <>
       {definitionCatalogs.map(catalog => <Route key={catalog.path} path={`/manage/${catalog.path}/*`}
-        element={<ConfigurationPage catalog={catalog} capability={configurationCapability} onAccessLost={onConfigurationLost} />} />)}
+        element={<RoutedConfiguration catalog={catalog} capability={configurationCapability} onAccessLost={onConfigurationLost} />} />)}
       {pages.map(page =>
         <Route key={page} path={`/manage/${page}/*`} element={page === 'configuration'
           ? <ConfigurationPage capability={configurationCapability} onAccessLost={onConfigurationLost} />
@@ -196,15 +169,4 @@ function PairedReportPreview() {
   const navigate = useNavigate();
   if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) { return <Navigate to="/manage/reports" replace />; }
   return <ManagementReportPreview key={id} id={id} close={() => { void navigate('/chat'); }} />;
-}
-
-function RoutedManagement({ page, configurationCapability, onConfigurationLost }: {
-  page: Page; configurationCapability?: string; onConfigurationLost: () => void;
-}) {
-  const navigate = useNavigate();
-  const { state } = useLocation();
-  const target = typeof state?.target === 'string' ? state.target : '';
-  return <ManagementPage page={page} initialTarget={target} configurationAccess={{ capability: configurationCapability, onAccessLost: onConfigurationLost }} onNavigate={(next, target = '') => {
-    void navigate(`/manage/${next}`, { state: { target } });
-  }} />;
 }

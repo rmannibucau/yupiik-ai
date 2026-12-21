@@ -44,13 +44,15 @@ public final class NotificationPresentation {
     }
 
     private static String kind(final Notice notice) {
-        return switch (notice.type()) {
-            case "approval_required" ->
-                "SANDBOX".equals(notice.origin())
-                        ? "Sandbox approval requested"
-                        : "PERMISSION".equals(notice.origin()) ? "Tool permission requested" : "Approval requested";
-            case "input_required" -> "Input requested";
-            default -> "Turn ended";
+        return switch (notice.noticeType()) {
+            case APPROVAL_REQUIRED ->
+                switch (notice.noticeOrigin()) {
+                    case SANDBOX -> "Sandbox approval requested";
+                    case PERMISSION -> "Tool permission requested";
+                    case null -> "Approval requested";
+                };
+            case INPUT_REQUIRED -> "Input requested";
+            case TURN_END, SESSION_ACKNOWLEDGED -> "Turn ended";
         };
     }
 }

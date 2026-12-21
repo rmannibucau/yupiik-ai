@@ -19,6 +19,7 @@ import static java.util.stream.Collectors.joining;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.lifecycle.Destroy;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.llm.Message;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
@@ -45,6 +46,7 @@ public class SubagentRegistry implements AutoCloseable {
 
     private final CodingAgentConfiguration configuration;
     private final ProviderManager providerManager;
+    private final JsonMapper mapper;
     private final Map<String, SubagentState> subagents = new ConcurrentHashMap<>();
     private final ReentrantLock admissionLock = new ReentrantLock();
     private final java.util.concurrent.locks.Condition completion = admissionLock.newCondition();
@@ -94,27 +96,45 @@ public class SubagentRegistry implements AutoCloseable {
 
     private final SpeakerLabels speakerLabels;
 
+    /**
+     * Creates a registry whose subagent transcripts use reduced tool activity summaries without parsing JSON.
+     * Prefer {@link #SubagentRegistry(CodingAgentConfiguration, ProviderManager, SpeakerLabels, JsonMapper)}
+     * for JSON-aware summaries.
+     */
     public SubagentRegistry(final CodingAgentConfiguration configuration, final ProviderManager providerManager) {
         this(configuration, providerManager, null);
     }
 
+    /**
+     * Uses the supplied speaker labels, but subagent transcripts still use reduced tool activity summaries
+     * without parsing JSON. Prefer
+     * {@link #SubagentRegistry(CodingAgentConfiguration, ProviderManager, SpeakerLabels, JsonMapper)}
+     * for JSON-aware summaries.
+     */
     public SubagentRegistry(
             final CodingAgentConfiguration configuration,
             final ProviderManager providerManager,
             final SpeakerLabels speakerLabels) {
+        this(configuration, providerManager, speakerLabels, null);
+    }
+
+    /** Uses a caller-owned mapper for JSON-aware tool activity summaries in subagent transcripts. */
+    public SubagentRegistry(
+            final CodingAgentConfiguration configuration,
+            final ProviderManager providerManager,
+            final SpeakerLabels speakerLabels,
+            final JsonMapper mapper) {
         this.configuration = configuration;
         this.providerManager = providerManager;
         this.speakerLabels = speakerLabels;
+        this.mapper = mapper;
         this.sessionMaxConcurrent = configuration != null && configuration.subagents() != null
                 ? Math.max(0, configuration.subagents().maxConcurrent())
                 : 4;
     }
 
     protected SubagentRegistry() {
-        this.configuration = null;
-        this.providerManager = null;
-        this.speakerLabels = null;
-        this.sessionMaxConcurrent = 4;
+        this(null, null, null, null);
     }
 
     /**
@@ -720,7 +740,7 @@ public class SubagentRegistry implements AutoCloseable {
      */
     public ConversationTranscript transcriptOf(final String subagentId) {
         return subagentTranscripts.computeIfAbsent(subagentId, id -> {
-            final var t = new ConversationTranscript(true);
+            final var t = new ConversationTranscript(true, mapper);
             if (speakerLabels != null) {
                 final var ctx = transcriptContext(id, null, null);
                 t.setLabels(speakerLabels.userLabel(ctx), speakerLabels.assistantLabel(ctx));

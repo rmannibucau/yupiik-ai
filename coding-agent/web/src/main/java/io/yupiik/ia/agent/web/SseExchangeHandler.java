@@ -17,13 +17,13 @@ package io.yupiik.ia.agent.web;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
+import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.fusion.http.server.api.Request;
 import io.yupiik.fusion.http.server.api.Response;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
@@ -105,6 +105,14 @@ public class SseExchangeHandler implements Endpoint {
                 .body(body)
                 .build());
     }
+
+    private sealed interface SnapshotPayload permits Snapshot, FailedSnapshot {}
+
+    @JsonModel
+    record Snapshot(List<WebEventDto> events, int total) implements SnapshotPayload {}
+
+    @JsonModel
+    record FailedSnapshot(List<WebEventDto> events, int total, String snapshotError) implements SnapshotPayload {}
 
     /** Reactive body bridging one SSE connection to the broker; unsubscribes on disconnect/completion. */
     private final class SseBody implements Flow.Publisher<ByteBuffer> {
@@ -262,7 +270,7 @@ public class SseExchangeHandler implements Endpoint {
         }
 
         /** Builds the tail-first snapshot payload: the last {@code windowBlocks} events plus a cursor hint. */
-        private Map<String, Object> snapshotPayload(final String sessionId) {
+        private SnapshotPayload snapshotPayload(final String sessionId) {
             final List<WebEventDto> events;
             try {
                 events = snapshotSource.apply(sessionId);
@@ -272,16 +280,13 @@ public class SseExchangeHandler implements Endpoint {
                 // tell the browser a (empty) snapshot arrived - so its loader clears and chat unlocks -
                 // and tag the payload so the frontend can render an explicit error notice if it wants.
                 LOGGER.log(Level.SEVERE, "snapshot generation failed for session " + sessionId, e);
-                return Map.of("events", List.<WebEventDto>of(), "total", 0, "snapshotError", String.valueOf(e));
+                return new FailedSnapshot(List.of(), 0, String.valueOf(e));
             }
             final var size = events.size();
             final var from = Math.max(0, size - windowBlocks);
             final var tail = events.subList(from, size);
-            return Map.of(
-                    "events", tail,
-                    // total replayed event count so the client knows how much older history remains and
-                    // can call session.loadEarlier with the right cursor.
-                    "total", size);
+            // Total replayed event count lets the client call session.loadEarlier with the right cursor.
+            return new Snapshot(tail, size);
         }
 
         private void teardown() {

@@ -229,6 +229,138 @@ class BestieCoordinatorTest {
         attempt.qualifiedExit(1, false);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"tick", "restart", "stop-and-restart", "disabled-at-admission", "missing-closure"})
+    void scheduledSuccessorWaitsForPinnedSettlement(final String mode) throws Exception {
+        final var firstWorkers = new CoordinatorReceiptWorker(root);
+        final var optedIn = !mode.equals("disabled-at-admission");
+        final var mayRelease = optedIn && !mode.equals("missing-closure");
+        try (final var h = new Harness(root, "drain-exit-unknown", 2, false, 3, firstWorkers)) {
+            h.clock.freeze();
+            final var activation = h.clock.instant();
+            final var schedule =
+                    h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"interval","anchor":"%s","interval":"PT5M"},
+                     "action":{"type":"agent-task","task":"audit"}}
+                    """.formatted(activation.plusSeconds(60)));
+            final var initial = h.definitions.get();
+            final var taskJson = h.mapper.toString(initial.tasks().get("audit").definition());
+            final var on = h.mapper.fromString(TaskDefinition.class, taskJson);
+            final var off = h.mapper.fromString(
+                    TaskDefinition.class, taskJson.replace("\"independentRuns\":true", "\"independentRuns\":false"));
+            assertFalse(off.permitsIndependentRuns());
+            final var automations = Map.of(
+                    "audit-schedule", new CoordinatorModels.Automation("schedule-v1", activation.toString(), schedule));
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    "config-v1",
+                    Map.of("audit", new CoordinatorModels.Task("task-v1", optedIn ? on : off)),
+                    automations));
+            h.coordinator.tick();
+            h.clock.advance(60);
+            h.coordinator.tick();
+            final var occurrence = h.coordinator.list().getFirst();
+            assertEquals("scheduled", occurrence.source());
+            assertEquals(optedIn, occurrence.independentRuns());
+            final var attempt = firstWorkers.attempts().getFirst();
+            assertTrue(attempt.send(
+                            WorkerProtocol.Operation.REGISTER,
+                            h.journal.snapshot().revision(),
+                            null,
+                            null)
+                    .allowed());
+            final var outcome = new TaskOutcome(
+                    TaskOutcome.Status.COMPLETED, "Scheduled result", List.of(), List.of(), null, null, null);
+            assertTrue(attempt.send(
+                            WorkerProtocol.Operation.COMPLETE,
+                            h.journal.snapshot().revision(),
+                            new WorkerProtocol.Completion(outcome, Map.of(), true, !optedIn),
+                            null)
+                    .allowed());
+            final var charged = h.ledger.state(occurrence.id());
+            assertEquals(1, charged.invocations());
+            // Reverse the setting in the catalog before the second occurrence is admitted.
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    "config-v2",
+                    Map.of("audit", new CoordinatorModels.Task("task-v2", optedIn ? off : on)),
+                    automations));
+            h.clock.advance(300);
+            h.coordinator.tick();
+            assertEquals(1, firstWorkers.attempts().size(), "An accepted result alone cannot release claims");
+            final var successor = h.coordinator.list().stream()
+                    .filter(run -> !occurrence.id().equals(run.id()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("scheduled", successor.source());
+            assertEquals("task-v2", successor.taskRevision());
+            assertEquals(!optedIn, successor.independentRuns());
+            assertEquals(RunStatus.QUEUED, successor.status());
+            assertEquals(
+                    occurrence.id(),
+                    h.coordinator
+                            .recoverFailedRun(successor.id(), 0, false)
+                            .blockedBy()
+                            .getFirst()
+                            .runId());
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var recorded = records.inspect();
+            assertNull(
+                    recorded.state().schedules().get("audit-schedule").pendingOccurrence(),
+                    "An admitted queued successor is not a pending occurrence");
+            final var blocking = records.scheduledBlockers(recorded).get("audit-schedule");
+            assertEquals(1, blocking.size());
+            assertEquals(occurrence.id(), blocking.getFirst().runId());
+            assertEquals(1, blocking.getFirst().generation());
+            assertNull(h.ledger.state(successor.id()));
+            if (mode.equals("stop-and-restart")) {
+                h.coordinator.close();
+                assertEquals(
+                        RunStatus.FINISHING, h.coordinator.task(occurrence.id()).status());
+            }
+            if (!mode.equals("missing-closure")) {
+                attempt.qualifiedExit(0, false);
+            }
+            if (mode.equals("tick")) {
+                assertScheduledSettlement(h.coordinator, occurrence.id(), successor.id(), true);
+                assertEquals(
+                        List.of(occurrence.id(), successor.id()),
+                        firstWorkers.attempts().stream()
+                                .map(CoordinatorReceiptWorker.Attempt::runId)
+                                .toList());
+            } else {
+                final var nextWorkers = new CoordinatorReceiptWorker(root);
+                try (final var restarted = h.service(nextWorkers)) {
+                    assertScheduledSettlement(restarted, occurrence.id(), successor.id(), mayRelease);
+                    assertEquals(
+                            mayRelease ? List.of(successor.id()) : List.of(),
+                            nextWorkers.attempts().stream()
+                                    .map(CoordinatorReceiptWorker.Attempt::runId)
+                                    .toList());
+                }
+                assertEquals(1, firstWorkers.attempts().size());
+            }
+            assertEquals(charged, h.ledger.state(occurrence.id()));
+            assertEquals(outcome, h.coordinator.outcome(occurrence.id()));
+        }
+    }
+
+    private static void assertScheduledSettlement(
+            final BestieCoordinator coordinator,
+            final String original,
+            final String successor,
+            final boolean released) {
+        coordinator.tick();
+        coordinator.tick();
+        assertEquals(2, coordinator.list().size(), "No duplicate occurrence admission");
+        final var previous = coordinator.task(original);
+        assertEquals(released ? RunStatus.SUCCEEDED : RunStatus.FINISHING, previous.status());
+        assertEquals(released ? "released-effects-unconfirmed" : "checking-closure", previous.settlement());
+        assertEquals(!released, previous.claimsHeld());
+        assertEquals(1, previous.generation());
+        assertEquals(
+                released ? RunStatus.PREPARING : RunStatus.QUEUED,
+                coordinator.task(successor).status());
+    }
+
     @Test
     void qualifiedExitWithUnsettledRequestRetainsClaimsWithoutRetrying() throws Exception {
         try (final var h = new Harness(root, "drain-exit-unsettled")) {
@@ -247,12 +379,41 @@ class BestieCoordinatorTest {
             final var held = h.coordinator.recoverFailedRun(run.id(), run.generation(), true);
             assertEquals("held", held.status());
             assertEquals(List.of("request-accounting-unsettled"), held.blockers());
+            assertEquals(before, h.journal.snapshot().revision());
+            assertEquals(
+                    List.of("request-accounting-unsettled"),
+                    h.coordinator
+                            .acknowledgeUnknownEffects("owner", "cannot-ignore-accounting", run.id(), run.generation())
+                            .blockers());
+            assertEquals(before, h.journal.snapshot().revision());
             final var page = new BestieCoordinatorPages(h.coordinator, h.mapper).runs();
             final var owner = new BestieManagement.Owner("owner");
             final var view = page.read(owner, run.id()).toCompletableFuture().join();
             assertEquals(
-                    List.of(BestieManagement.Action.RECONCILE),
+                    List.of(
+                            BestieManagement.Action.RECONCILE,
+                            BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS,
+                            BestieManagement.Action.CANCEL),
                     view.rows().getFirst().actions());
+            assertEquals(
+                    "reconciliation-required", view.rows().getFirst().fields().get("status"));
+            final var successor = h.coordinator.runNow("owner", "after-held", "audit", "task-v1", Map.of());
+            final var routed = h.coordinator.recoverFailedRun(successor.id(), successor.generation(), true);
+            assertEquals("blocked-by-claims", routed.status());
+            assertEquals(run.id(), routed.blockedBy().getFirst().runId());
+            assertEquals(run.generation(), routed.blockedBy().getFirst().generation());
+            final var successorView =
+                    page.read(owner, successor.id()).toCompletableFuture().join();
+            assertEquals(
+                    run.id(),
+                    ((Map<?, ?>) ((List<?>) successorView
+                                            .rows()
+                                            .getFirst()
+                                            .fields()
+                                            .get("blockedBy"))
+                                    .getFirst())
+                            .get("runId"));
+            final var withSuccessor = h.journal.snapshot().revision();
             final var command = new BestieManagement.Command(
                     "runs",
                     BestieManagement.Action.RECONCILE,
@@ -265,7 +426,7 @@ class BestieCoordinatorTest {
             assertEquals(
                     "held",
                     page.mutate(owner, command).toCompletableFuture().join().status());
-            assertEquals(before, h.journal.snapshot().revision());
+            assertEquals(withSuccessor, h.journal.snapshot().revision());
             assertEquals(
                     "stale-revision",
                     assertThrows(
@@ -827,19 +988,24 @@ class BestieCoordinatorTest {
                     .actions()
                     .isEmpty());
             assertFalse(Files.exists(h.root.resolve("control")));
-            assertThrows(
-                    BestieJournal.JournalException.class,
-                    () -> page.mutate(
-                            owner,
-                            new BestieManagement.Command(
-                                    "runs",
-                                    BestieManagement.Action.RECONCILE,
-                                    run.id(),
-                                    view.revision(),
-                                    "0",
-                                    "ui-reconcile",
-                                    true,
-                                    Map.of())));
+            final var before = h.journal.snapshot().revision();
+            assertEquals(
+                    "unchanged",
+                    page.mutate(
+                                    owner,
+                                    new BestieManagement.Command(
+                                            "runs",
+                                            BestieManagement.Action.RECONCILE,
+                                            run.id(),
+                                            view.revision(),
+                                            "0",
+                                            "ui-reconcile",
+                                            true,
+                                            Map.of()))
+                            .toCompletableFuture()
+                            .join()
+                            .status());
+            assertEquals(before, h.journal.snapshot().revision());
         }
     }
 
@@ -2295,13 +2461,17 @@ class BestieCoordinatorTest {
         }
 
         private BestieCoordinator service() {
+            return service(WorkerLauncher.create(root.resolve("control"), mapper, command, TestBestieEmitter.DISCARD));
+        }
+
+        private BestieCoordinator service(final WorkerLauncher launcher) {
             return new BestieCoordinator(
                     journal,
                     mapper,
                     clock,
                     definitions::get,
                     authority,
-                    WorkerLauncher.create(root.resolve("control"), mapper, command, TestBestieEmitter.DISCARD),
+                    launcher,
                     new ResultSanitizer(
                             new PersistentContentSecrets(new SecretRegistry(null, List.of(), null, List.of()))),
                     2,

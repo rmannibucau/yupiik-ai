@@ -111,6 +111,7 @@ public class CliCommand implements Runnable {
     private final SlashRegistry slashRegistry;
     private final ShellRegistry shellRegistry;
     private final ConversationCoordinator coordinator;
+    private final JsonMapper mapper;
     private final ModelStyleService modelStyleService;
     private final Clock clock;
     private final InterruptCoordinator interruptor;
@@ -268,6 +269,7 @@ public class CliCommand implements Runnable {
         this.slashRegistry = slashRegistry.with(new OpendiffCommands(configuration, mapper, sessionStore));
         this.shellRegistry = shellRegistry;
         this.coordinator = coordinator;
+        this.mapper = mapper;
         this.modelStyleService = modelStyleService;
         this.promptTemplate = promptTemplate;
         this.prompt = prompt;
@@ -1216,7 +1218,7 @@ public class CliCommand implements Runnable {
                 .showToolOutput(session.showToolOutput())
                 .diffViewMode(session.diffViewMode())
                 .metrics(session.metrics());
-        final var transcript = new ConversationTranscript();
+        final var transcript = new ConversationTranscript(mapper);
         refreshLabels(session, transcript);
         try {
             final var outcome = slashRegistry

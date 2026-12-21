@@ -34,12 +34,14 @@ export class ConfigurationError extends Error {
 }
 
 /** Fixed same-origin endpoints, isolated from the shared management/RPC transport. */
-export async function configurationRequest(capability: string, operation: 'read' | 'preview' | 'save',
+export async function configurationRequest(access: string | typeof fetch, operation: 'read' | 'preview' | 'save',
     signal: AbortSignal, change?: ConfigurationChange): Promise<ConfigurationDraft> {
   const url = new URL(`/api/bestie/configuration${operation === 'read' ? '' : `/${operation}`}`, window.location.origin);
-  const headers = new Headers({ authorization: `Bearer ${capability}` });
+  const headers = new Headers();
+  if (typeof access === 'string') { headers.set('authorization', `Bearer ${access}`); }
   if (change) { headers.set('content-type', 'application/json'); }
-  const response = await fetch(url, {
+  const transport = typeof access === 'string' ? fetch : access;
+  const response = await transport(url, {
     method: operation === 'read' ? 'GET' : 'POST', headers, signal,
     credentials: 'omit', cache: 'no-store', redirect: 'error',
     body: change && JSON.stringify(operation === 'save' ? { ...change, confirm: true } : change),

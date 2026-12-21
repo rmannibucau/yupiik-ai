@@ -197,11 +197,11 @@ if (!message.id) {
   const predicate = pageClean;
   const clean = async (extra = []) => {
     const values = [config.password, config.longValue, config.shortValue, config.pairing, ...(reopened ? [reopened.pairing] : [])];
-    require(await evaluate('(' + predicate.toString() + ')(' + JSON.stringify(values) + ',' + JSON.stringify(extra) + ',' + JSON.stringify(binding) + ')') === true);
+    require(await evaluate('(' + predicate.toString() + ')(' + JSON.stringify(values) + ',' + JSON.stringify(extra) + ',' + JSON.stringify(binding) + ',false,true)') === true);
   };
   const bodyClean = async (extra) => {
     const values = [config.password, config.longValue, config.shortValue, config.pairing, ...(reopened ? [reopened.pairing] : [])];
-    require(await evaluate('(' + predicate.toString() + ')(' + JSON.stringify(values) + ',' + JSON.stringify(extra) + ',' + JSON.stringify(binding) + ',true)') === true);
+    require(await evaluate('(' + predicate.toString() + ')(' + JSON.stringify(values) + ',' + JSON.stringify(extra) + ',' + JSON.stringify(binding) + ',true,true)') === true);
   };
   const historyClean = async (extra = []) => {
     // Browser-exposed artifacts only; never export their content or inspect profile files.

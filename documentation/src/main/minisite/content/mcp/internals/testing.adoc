@@ -20,8 +20,8 @@ Configure an ephemeral port explicitly in the test's configuration source; `Fusi
 @FusionSupport
 class MyToolsTest {
     @Test
-    void call(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void call(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join(); <1>
 
             final var response = client.call(2, "tools/call", """
@@ -112,7 +112,10 @@ try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) { // @Fusi
 }
 ----
 
-NOTE: passing an object without a mapper fails immediately with an explicit message, it never sends a broken body.
+Pass the configured mapper to the three-argument `MCPClient` constructor for either `initialize` overload, `discover()`, typed `result()` reads, and non-string bodies.
+Even with raw JSON capabilities, initialization must parse and validate the server response, so it throws `IllegalStateException` before sending a request if no mapper was supplied.
+The client borrows the mapper and never closes it.
+The two-argument constructor still supports raw transport operations, such as posting a JSON string or forcing a session ID, without a mapper.
 
 == Asserting the descriptors
 
@@ -121,8 +124,8 @@ The most valuable test of a MCP server is often the descriptor one: it locks wha
 [source,java]
 ----
 @Test
-void listTools(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-    try (final var client = new MCPClient(mcpEndpoint, http)) {
+void listTools(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+    try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
         client.initialize().toCompletableFuture().join();
         assertJsonEquals("""
                 {
@@ -164,8 +167,9 @@ fine and makes the test deterministic:
 [source,java]
 ----
 @Test
-void logging(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier) {
-    try (final var client = new MCPClient(mcpEndpoint, http)) {
+void logging(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http,
+             @Fusion final JsonMapper jsonMapper, @Fusion final MCPNotifier notifier) {
+    try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
         client.initialize().toCompletableFuture().join();
         notifier.log(LoggingLevel.warning, "test", "hello sse!");
 
@@ -188,8 +192,9 @@ sent - which is exactly what the asynchronous API expresses:
 [source,java]
 ----
 @Test
-void sampling(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-    try (final var client = new MCPClient(mcpEndpoint, http)) {
+void sampling(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+        throws Exception {
+    try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
         client.initialize("""
                 {"sampling": {}}""").toCompletableFuture().join(); <1>
 

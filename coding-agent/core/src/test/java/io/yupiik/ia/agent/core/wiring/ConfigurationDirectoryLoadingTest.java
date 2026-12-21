@@ -15,10 +15,12 @@ import io.yupiik.fusion.framework.api.configuration.impl.MapConfigSource;
 import io.yupiik.fusion.framework.api.container.configuration.ConfigurationImpl;
 import io.yupiik.ia.agent.core.configuration.ConfigurationDirectory;
 import java.io.IOException;
+import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -85,6 +87,50 @@ class ConfigurationDirectoryLoadingTest {
         assertEquals("true", source(directory).get("yca.sandbox.enabled"));
         write("project/.yca/configuration.json", "{\"$inherit\":true}");
         assertEquals("fragment", source(directory).get("yca.ordinary"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesFusionFlatteningForFilesAndDirectories(final boolean directorySource) throws IOException {
+        final var base = write("configuration.json", """
+                {"yca":{"primitive-list":["one",null,2,true],"empty":[],
+                  "objects":[null,{"entry-name":"kept"}],
+                  "properties":{"$asList":true,"literal.key":"line\\nnext=\u00e9","ignored":null},
+                  "map":{"$asList":true,"entry":{"name":"nested"}}}}
+                """);
+        final var source = source(directorySource ? directory : base);
+        assertEquals("one, 2, true", source.get("yca.primitive-list"));
+        assertEquals("0", source.get("empty.length"));
+        assertEquals("2", source.get("objects.length"));
+        assertNull(source.get("objects.0"));
+        assertEquals("kept", source.get("objects.1.entry.name"));
+        assertEquals("1", source.get("map.length"));
+        assertEquals("entry", source.get("map.0.key"));
+        assertEquals("nested", source.get("map.0.value.name"));
+        final var properties = new Properties();
+        properties.load(new StringReader(source.get("properties")));
+        assertEquals(Map.of("literal.key", "line\nnext=\u00e9"), properties);
+    }
+
+    @Test
+    void projectProviderMarkerIsComputedFromTheProjectOnly() throws IOException {
+        final var base = write("configuration.json", """
+                {"provider":{"model":"global"},"configuration.project.providerSettings":true}
+                """);
+        Files.createDirectories(directory.resolve("project/.yca"));
+        write("project/.yca/configuration.json", """
+                {"$inherit":true,"configuration-project-providerSettings":true}
+                """);
+        final var inherited = source(base);
+        assertEquals("global", inherited.get("yca.provider.model"));
+        assertEquals("false", inherited.get(LazyJsonConfigurationSource.PROJECT_PROVIDER_SETTINGS));
+
+        write("project/.yca/configuration.json", """
+                {"configuration.project.providerSettings":false,"yca":{"httpClient-timeout":10}}
+                """);
+        final var local = source(base);
+        assertNull(local.get("yca.provider.model"));
+        assertEquals("true", local.get(LazyJsonConfigurationSource.PROJECT_PROVIDER_SETTINGS));
     }
 
     @ParameterizedTest

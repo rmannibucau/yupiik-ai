@@ -21,7 +21,6 @@ import static java.util.logging.Level.WARNING;
 import io.yupiik.fusion.a2a.api.A2AExecutor;
 import io.yupiik.fusion.a2a.api.AgentRequest;
 import io.yupiik.fusion.a2a.configuration.A2AConfiguration;
-import io.yupiik.fusion.a2a.configuration.A2ADurations;
 import io.yupiik.fusion.a2a.model.A2ATimestamps;
 import io.yupiik.fusion.a2a.model.AgentCard;
 import io.yupiik.fusion.a2a.model.ListTaskPushNotificationConfigsResponse;
@@ -83,8 +82,6 @@ public class A2AService {
      * What {@code fusion.a2a.taskTimeout} means when it is unset - or set to something which is not a positive
      * duration.
      */
-    private static final Duration DEFAULT_TASK_TIMEOUT = Duration.ofSeconds(300);
-
     private final Logger logger = Logger.getLogger(A2AService.class.getName());
 
     private final A2ATasks tasks;
@@ -105,10 +102,7 @@ public class A2AService {
         this.executors = executors == null ? List.of() : executors;
         this.streamingEnabled = configuration == null || configuration.streaming();
         this.pushEnabled = configuration == null || configuration.pushNotifications();
-        // a timeout of zero would answer before the executor even ran, and orTimeout refuses one outright
-        this.taskTimeout = configuration == null
-                ? DEFAULT_TASK_TIMEOUT
-                : A2ADurations.positive(configuration.taskTimeout(), DEFAULT_TASK_TIMEOUT);
+        this.taskTimeout = A2AConfiguration.taskTimeoutDuration(configuration);
     }
 
     private A2AService(final A2AService source, final String caller) {

@@ -15,6 +15,8 @@
  */
 package io.yupiik.fusion.a2a.client;
 
+import io.yupiik.ai.sse.SseLineParser;
+import io.yupiik.fusion.a2a.model.JsonRpcStreamMessage;
 import io.yupiik.fusion.a2a.model.StreamResponse;
 import io.yupiik.fusion.json.JsonMapper;
 import java.util.Map;
@@ -32,15 +34,12 @@ import java.util.function.Consumer;
  * there is one so a consumer sees the same events whatever the binding.
  */
 class StreamSubscriber implements Flow.Subscriber<String> {
-    private static final String DATA_PREFIX = "data:";
-
     private final JsonMapper jsons;
     private final Consumer<StreamResponse> onEvent;
     private final StringBuilder prelude = new StringBuilder();
-    private final StringBuilder data = new StringBuilder();
+    private final SseLineParser parser = SseLineParser.dataOnly();
 
     private Flow.Subscription subscription;
-    private volatile boolean started;
 
     StreamSubscriber(final JsonMapper jsons, final Consumer<StreamResponse> onEvent) {
         this.jsons = jsons;
@@ -64,19 +63,10 @@ class StreamSubscriber implements Flow.Subscriber<String> {
     @Override
     public void onNext(final String line) {
         try {
-            if (line.isEmpty()) {
-                if (!data.isEmpty()) {
-                    final var payload = data.substring(0, data.length() - 1);
-                    data.setLength(0);
-                    if (!payload.isEmpty()) {
-                        onData(payload);
-                    }
-                }
-            } else if (line.startsWith(DATA_PREFIX) || line.equals("data")) {
-                started = true;
-                final var value = line.equals("data") ? "" : line.substring(DATA_PREFIX.length());
-                data.append(value.startsWith(" ") ? value.substring(1) : value).append('\n');
-            } else if (!started) {
+            final var event = parser.accept(line);
+            if (event != null && !event.data().isEmpty()) {
+                onData(event.data());
+            } else if (!line.isEmpty() && !parser.hasSeenData()) {
                 // an error answer is a plain JSON body, keep it so the caller can report it
                 prelude.append(line);
             }
@@ -100,10 +90,15 @@ class StreamSubscriber implements Flow.Subscriber<String> {
         if (!(payload instanceof Map<?, ?> map)) {
             return;
         }
-        // the JSON-RPC binding wraps every event in the envelope of the originating request
-        final var event = map.containsKey("jsonrpc") ? map.get("result") : map;
+        // Pick the binding by member presence, regardless of key order. Decode the event from the wire, not a
+        // reserialized map. As before, only a non-null result is dispatched for JSON-RPC.
+        final var event = map.containsKey("jsonrpc")
+                ? (map.get("result") == null
+                        ? null
+                        : jsons.fromString(JsonRpcStreamMessage.class, json).result())
+                : jsons.fromString(StreamResponse.class, json);
         if (event != null) {
-            onEvent.accept(jsons.fromString(StreamResponse.class, jsons.toString(event)));
+            onEvent.accept(event);
         }
     }
 }

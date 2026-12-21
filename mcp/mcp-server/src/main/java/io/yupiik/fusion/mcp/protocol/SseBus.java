@@ -15,10 +15,11 @@
  */
 package io.yupiik.fusion.mcp.protocol;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.logging.Level.FINE;
 import static java.util.logging.Level.FINEST;
 
+import io.yupiik.ai.sse.SseDemand;
+import io.yupiik.ai.sse.SseFrames;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -46,9 +47,6 @@ public class SseBus implements Flow.Publisher<ByteBuffer> {
      * How many frames are kept for a {@code Last-Event-ID} resumption.
      */
     private static final int REPLAY_BUFFER_SIZE = 128;
-
-    private static final ByteBuffer KEEP_ALIVE =
-            ByteBuffer.wrap(": ping\n\n".getBytes(UTF_8)).asReadOnlyBuffer();
 
     /**
      * Sentinel of {@link #replayFrom}: no {@code Last-Event-ID} was requested.
@@ -185,8 +183,7 @@ public class SseBus implements Flow.Publisher<ByteBuffer> {
                     newSubscriber.onError(new IllegalArgumentException("Invalid request: " + n));
                     return;
                 }
-                pending.updateAndGet(
-                        p -> p == Long.MAX_VALUE || n == Long.MAX_VALUE || p + n < 0 ? Long.MAX_VALUE : p + n);
+                pending.updateAndGet(p -> SseDemand.add(p, n));
                 drain();
             }
 
@@ -321,10 +318,10 @@ public class SseBus implements Flow.Publisher<ByteBuffer> {
 
         private ByteBuffer toBuffer() {
             if (json == null) {
-                return KEEP_ALIVE.duplicate();
+                return SseFrames.heartbeat();
             }
             // a serialized JSON-RPC message has no raw newline so a single data line is always enough
-            return ByteBuffer.wrap(("id: " + id + "\nevent: message\ndata: " + json + "\n\n").getBytes(UTF_8));
+            return SseFrames.message(id, json);
         }
     }
 }

@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.fusion.mcp.api.MCPNotifier;
 import io.yupiik.fusion.mcp.model.LoggingLevel;
 import io.yupiik.fusion.mcp.model.MetadataParameters;
@@ -34,10 +35,13 @@ import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -46,8 +50,9 @@ import org.junit.jupiter.api.Test;
 @FusionSupport
 class MCPClientTest {
     @Test
-    void handshakeKeepsTheSession(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void handshakeKeepsTheSession(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             assertNull(client.session(), "no session before the handshake");
 
             final var response = client.initialize().toCompletableFuture().join();
@@ -62,8 +67,35 @@ class MCPClientTest {
     }
 
     @Test
-    void stringBodyIsSentAsIs(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void handshakeUsesTheBorrowedMapper(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
+        final var parsed = new AtomicBoolean();
+        final var closed = new AtomicBoolean();
+        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty()) {
+            @Override
+            public <A> A fromString(final Class<A> type, final String input) {
+                parsed.set(true);
+                return super.fromString(type, input);
+            }
+
+            @Override
+            public void close() {
+                closed.set(true);
+                super.close();
+            }
+        }) {
+            try (final var client = new MCPClient(mcpEndpoint, http, mapper)) {
+                assertEquals(
+                        200, client.initialize().toCompletableFuture().join().statusCode());
+            }
+            assertTrue(parsed.get());
+            assertFalse(closed.get());
+        }
+    }
+
+    @Test
+    void stringBodyIsSentAsIs(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             final var response = client.post("""
@@ -118,8 +150,23 @@ class MCPClientTest {
     }
 
     @Test
-    void notificationAndResponseAreAccepted(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
+    void initializeRequiresAMapperEvenWithRawCapabilities(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
         try (final var client = new MCPClient(mcpEndpoint, http)) {
+            final var defaultError = assertThrows(IllegalStateException.class, client::initialize);
+            final var rawError =
+                    assertThrows(IllegalStateException.class, () -> client.initialize("{\"sampling\":{}}"));
+            assertTrue(defaultError.getMessage().contains("No JsonMapper set"), defaultError.getMessage());
+            assertTrue(defaultError.getMessage().contains("pass one to the constructor"), defaultError.getMessage());
+            assertEquals(defaultError.getMessage(), rawError.getMessage());
+            assertNull(client.session());
+        }
+    }
+
+    @Test
+    void notificationAndResponseAreAccepted(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             final var notification = client.notify("notifications/roots/list_changed", null)
@@ -137,8 +184,11 @@ class MCPClientTest {
 
     @Test
     void readTheSseChannel(
-            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final MCPNotifier notifier) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+            @Fusion final URI mcpEndpoint,
+            @Fusion final HttpClient http,
+            @Fusion final JsonMapper jsonMapper,
+            @Fusion final MCPNotifier notifier) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             notifier.log(LoggingLevel.warning, "test", "hello sse!");
 
@@ -179,8 +229,9 @@ class MCPClientTest {
     }
 
     @Test
-    void readingAnEndedStreamFails(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void readingAnEndedStreamFails(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var stream = client.openSse().toCompletableFuture().join();
             client.terminate().toCompletableFuture().join(); // the server completes the stream
@@ -195,8 +246,8 @@ class MCPClientTest {
     }
 
     @Test
-    void terminate(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void terminate(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             assertEquals(204, client.terminate().toCompletableFuture().join().statusCode());

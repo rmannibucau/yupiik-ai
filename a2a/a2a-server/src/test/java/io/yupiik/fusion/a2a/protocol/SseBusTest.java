@@ -16,6 +16,7 @@
 package io.yupiik.fusion.a2a.protocol;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -96,6 +97,33 @@ class SseBusTest {
         subscriber.subscription.request(Long.MAX_VALUE);
         assertTrue(subscriber.text().contains("COMPLETED"), subscriber::text);
         assertTrue(subscriber.completed.get(), "and then it completes");
+    }
+
+    @Test
+    void heartbeatBuffersHaveIndependentPositionsAndMessagesAreUtf8() {
+        final var bus = new SseBus(() -> {});
+        final var frames = new ArrayList<ByteBuffer>();
+        bus.subscribe(new CollectingSubscriber() {
+            @Override
+            public void onNext(final ByteBuffer buffer) {
+                frames.add(buffer);
+                subscription.request(1);
+            }
+        });
+        assertTrue(frames.isEmpty(), "A2A does not greet on subscribe");
+        bus.keepAlive();
+        bus.keepAlive();
+        bus.publish("{\"text\":\"caf\u00e9\"}");
+        assertEquals(3, frames.size());
+        for (int i = 0; i < 2; i++) {
+            assertTrue(frames.get(i).isReadOnly());
+            final var bytes = new byte[frames.get(i).remaining()];
+            frames.get(i).get(bytes);
+            assertArrayEquals(": ping\n\n".getBytes(UTF_8), bytes);
+        }
+        final var bytes = new byte[frames.get(2).remaining()];
+        frames.get(2).get(bytes);
+        assertArrayEquals("id: 1\nevent: message\ndata: {\"text\":\"caf\u00e9\"}\n\n".getBytes(UTF_8), bytes);
     }
 
     @Test

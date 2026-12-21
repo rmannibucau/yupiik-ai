@@ -29,6 +29,7 @@ import java.util.function.BiPredicate;
 
 /** Installed only by the Bestie distribution; the shared dispatcher supplies exact Host/Origin checks. */
 public final class BestieWebSecurity implements WebServerCustomization {
+    static final String REFRESH_PATH = "/api/bestie-session/refresh";
     private final BestieAccessCapabilities capabilities;
     private final JsonMapper mapper;
     private final List<Endpoint> endpoints;
@@ -41,7 +42,8 @@ public final class BestieWebSecurity implements WebServerCustomization {
         this.capabilities = capabilities;
         endpoints = java.util.stream.Stream.concat(
                         java.util.stream.Stream.of(
-                                Endpoint.of(request -> "/api/pair".equals(request.path()), this::pair)),
+                                Endpoint.of(request -> "/api/pair".equals(request.path()), this::pair),
+                                Endpoint.of(request -> REFRESH_PATH.equals(request.path()), this::refresh)),
                         managementEndpoints.stream())
                 .toList();
     }
@@ -78,6 +80,12 @@ public final class BestieWebSecurity implements WebServerCustomization {
         }
         if ("null".equals(request.header("origin"))) {
             return response(403, "forbidden");
+        }
+        if (allowPairing && REFRESH_PATH.equals(path)) {
+            if (request.query() != null && !request.query().isEmpty()) {
+                return response(400, "credentials-must-not-be-in-urls");
+            }
+            return Set.of("POST", "DELETE").contains(request.method()) ? null : response(405, "method-not-allowed");
         }
         // Neither pairing nor bearer credentials are accepted from URL parameters.
         if (request.query() != null
@@ -143,21 +151,7 @@ public final class BestieWebSecurity implements WebServerCustomization {
                         || !(document.get("credential") instanceof String credential)) {
                     return response(400, "invalid-pairing-request");
                 }
-                final var paired = capabilities.exchange(credential);
-                final var result = new java.util.LinkedHashMap<String, Object>();
-                result.put("accessCapability", paired.accessCapability());
-                result.put("expiresInSeconds", 28800);
-                if (paired.configurationCapability() != null) {
-                    result.put("configurationCapability", paired.configurationCapability());
-                }
-                return Response.of()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .header("cache-control", "no-store")
-                        .header("pragma", "no-cache")
-                        .header("x-content-type-options", "nosniff")
-                        .body(mapper.toString(result))
-                        .build();
+                return paired(capabilities.exchange(credential));
             } catch (final SecurityException deniedCredential) {
                 return response(401, "invalid-or-expired-pairing");
             } catch (final IllegalArgumentException invalid) {
@@ -214,6 +208,48 @@ public final class BestieWebSecurity implements WebServerCustomization {
             }
         });
         return result;
+    }
+
+    private java.util.concurrent.CompletionStage<Response> refresh(final Request request) {
+        final var denied = reject(request);
+        if (denied != null) {
+            return completedFuture(denied);
+        }
+        final var authorization = request.header("authorization");
+        if ("DELETE".equals(request.method())) {
+            return completedFuture(
+                    capabilities.revokeRefresh(authorization)
+                            ? sessionResponse(Map.of("status", "revoked"))
+                            : response(401, "invalid-or-expired-refresh"));
+        }
+        final var issued = capabilities.refresh(authorization);
+        return completedFuture(issued == null ? response(401, "invalid-or-expired-refresh") : paired(issued));
+    }
+
+    private Response paired(final BestieAccessCapabilities.Paired paired) {
+        final var result = new java.util.LinkedHashMap<String, Object>();
+        result.put("accessCapability", paired.accessCapability());
+        if (paired.refreshToken() == null) {
+            // Standalone report viewer keeps its separate, non-renewable pairing response.
+            result.put("expiresInSeconds", capabilities.accessLifetime().toSeconds());
+        } else {
+            result.put("refreshToken", paired.refreshToken());
+        }
+        if (paired.configurationCapability() != null) {
+            result.put("configurationCapability", paired.configurationCapability());
+        }
+        return sessionResponse(result);
+    }
+
+    private Response sessionResponse(final Map<String, ?> result) {
+        return Response.of()
+                .status(200)
+                .header("content-type", "application/json")
+                .header("cache-control", "no-store")
+                .header("pragma", "no-cache")
+                .header("x-content-type-options", "nosniff")
+                .body(mapper.toString(result))
+                .build();
     }
 
     private Response response(final int status, final String code) {

@@ -18,6 +18,7 @@ import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BiPredicate;
 import org.junit.jupiter.api.Test;
@@ -45,6 +46,18 @@ class TaskJsonModelsTest {
         try (final var container = ConfiguringContainer.of().register(codecs).start();
                 final var handle = container.lookup(JsonMapper.class)) {
             final var mapper = handle.instance();
+            final var omitted = mapper.fromString(TaskDefinition.class, "{}");
+            assertNull(omitted.independentRuns());
+            assertFalse(omitted.withDefaultLimits().permitsIndependentRuns());
+            assertFalse(mapper.toString(omitted).contains("independentRuns"));
+            for (final var value : List.of(true, false)) {
+                final var definition = mapper.fromString(TaskDefinition.class, "{\"independentRuns\":" + value + "}");
+                assertEquals(value, definition.permitsIndependentRuns());
+                assertEquals(
+                        value,
+                        mapper.fromString(TaskDefinition.class, mapper.toString(definition))
+                                .independentRuns());
+            }
             assertEquals(
                     TaskDefinition.UnconfirmedEffects.ALLOW_NEXT_RUN,
                     mapper.fromString(TaskDefinition.class, "{}")

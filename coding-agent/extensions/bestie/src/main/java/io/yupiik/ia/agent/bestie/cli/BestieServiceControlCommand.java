@@ -36,12 +36,20 @@ public class BestieServiceControlCommand implements Runnable {
     public void run() {
         try {
             final var action = options.action();
+            if (options.machine() && (action != Operation.status || options.apply())) {
+                throw new IllegalArgumentException("--machine is only supported for read-only status");
+            }
             if (action == Operation.inspect) {
                 stdout.stream().println(lifecycle.inspect());
                 return;
             }
             if (action == Operation.status) {
-                stdout.stream().println(lifecycle.status());
+                final var status = lifecycle.status();
+                if (options.machine()) {
+                    stdout.stream().println(machineStatus(status));
+                } else {
+                    stdout.stream().println(status);
+                }
                 return;
             }
             if (action == null) {
@@ -68,6 +76,13 @@ public class BestieServiceControlCommand implements Runnable {
         }
     }
 
+    private static String machineStatus(final ServiceLifecycle.Inspection status) {
+        return "bestie-service-status-v1 installed=" + status.installed() + " enabled=" + status.enabled()
+                + " active=" + status.active() + " ready="
+                + status.coordinator().ready() + " degraded="
+                + status.coordinator().degraded();
+    }
+
     @io.yupiik.fusion.framework.build.api.json.JsonModel
     public enum Operation {
         inspect,
@@ -88,5 +103,14 @@ public class BestieServiceControlCommand implements Runnable {
             Operation action,
 
             @Property(defaultValue = "false", documentation = "Explicitly authorize a named mutating action.")
-            boolean apply) {}
+            boolean apply,
+
+            @Property(
+                    defaultValue = "false",
+                    documentation = "For read-only status, emit one versioned machine record.")
+            boolean machine) {
+        public Conf(final Operation action, final boolean apply) {
+            this(action, apply, false);
+        }
+    }
 }

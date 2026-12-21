@@ -1,4 +1,4 @@
-import { webFetch, configureWebTransport } from '@shared/api/transport';
+import { webFetch } from '@shared/api/transport';
 
 export const pages = ['tasks', 'automations', 'runs', 'inbox', 'knowledge', 'settings', 'configuration', 'reports', 'diagnostics', 'activity', 'custom-tools', 'secrets', 'report-users'] as const;
 export type Page = typeof pages[number];
@@ -19,19 +19,33 @@ function isTaskChoiceQuery(url: URL, method: string) {
   return keys.size > 0;
 }
 
-/** One in-memory capability for the management origin only. Never sends it to viewer URLs or URL parameters. */
-export function authenticatedTransport(token: string, lost: () => void, transport: typeof fetch = fetch): typeof fetch {
+type AccessCredential = { token: string; generation: number };
+type RenewableAccess = {
+  credential: () => Promise<AccessCredential>;
+  renewAfterDenial: (generation: number) => Promise<boolean>;
+  forbidden?: (generation: number) => void;
+};
+
+/** Same-origin access only. A sent write is never replayed, even after successful renewal. */
+export function authenticatedTransport(access: string | RenewableAccess, lost: () => void, transport: typeof fetch = fetch): typeof fetch {
   return async (input, init) => {
     const request = input instanceof Request ? new Request(input, init)
       : new Request(new URL(String(input), window.location.origin), init);
     const url = new URL(request.url);
     if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/') || url.hash
+        || url.pathname === '/api/pair' || url.pathname.startsWith('/api/bestie-session')
         || (url.search && !isTaskChoiceQuery(url, request.method))) {
       throw new Error('Cross-origin or URL-credential transport refused');
     }
-    const headers = new Headers(request.headers);
-    headers.set('authorization', `Bearer ${token}`);
-    const response = await transport(new Request(request, { headers }), { credentials: 'omit', cache: 'no-store', redirect: 'error' });
+    const send = (token: string) => {
+      request.signal.throwIfAborted();
+      const headers = new Headers(request.headers);
+      headers.set('authorization', `Bearer ${token}`);
+      return transport(new Request(request, { headers }), { credentials: 'omit', cache: 'no-store', mode: 'cors', redirect: 'error' });
+    };
+    request.signal.throwIfAborted();
+    const credential = typeof access === 'string' ? { token: access, generation: 0 } : await access.credential();
+    const response = await send(credential.token);
     if (response.status === 401 || response.status === 403) {
       const chatRoute = url.pathname === managementChatPath || url.pathname === `${managementChatPath}/confirm`;
       // These chat denials describe policy/route availability, not whether the bearer is still valid.
@@ -39,23 +53,31 @@ export function authenticatedTransport(token: string, lost: () => void, transpor
       const chatDenial = response.status === 403 && reason === 'management-chat-unavailable'
         || response.status === 401 && request.method === 'GET' && url.pathname === managementChatPath
           && reason === 'management-authentication-required'; // Older vault listeners gate the absent route as admin-only.
-      if (!chatDenial) { lost(); }
+      if (!chatDenial) {
+        if (typeof access === 'string') { lost(); }
+        else if (response.status === 403) { access.forbidden?.(credential.generation); }
+        else {
+          const renewed = access.renewAfterDenial(credential.generation);
+          if (request.method === 'GET' && await renewed) {
+            const retryCredential = await access.credential();
+            const retry = await send(retryCredential.token);
+            if (retry.status === 403) { access.forbidden?.(retryCredential.generation); }
+            return retry;
+          }
+        }
+      }
     }
     return response;
   };
 }
 
-export async function pair(credential: string): Promise<{ accessCapability: string; configurationCapability?: string }> {
+export async function pair(credential: string): Promise<unknown> {
   const response = await fetch('/api/pair', {
     method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential }),
   });
   if (!response.ok) { throw new Error('Pairing unavailable, denied or expired'); }
-  const { accessCapability, configurationCapability } = await response.json() as Record<string, unknown>;
-  const valid = (token: unknown): token is string => typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token);
-  if (!valid(accessCapability)) { throw new Error('Invalid pairing response'); }
-  return { accessCapability, configurationCapability: valid(configurationCapability) && configurationCapability !== accessCapability
-    ? configurationCapability : undefined };
+  return response.json();
 }
 
 async function checked<T>(path: string, init?: RequestInit): Promise<T> {
@@ -114,11 +136,6 @@ export function mutate(page: Page, action: Action, command: Command, runInputJso
     method: 'POST', headers: { 'content-type': 'application/json' }, body,
   });
 }
-export async function logout() {
-  try { await checked('logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); }
-  finally { configureWebTransport(); }
-}
-
 /** Link metadata is untrusted. Only an exact literal-loopback report navigation is supported; no credentials. */
 export function reportLink(value: unknown): string | undefined {
   if (typeof value !== 'string') { return undefined; }

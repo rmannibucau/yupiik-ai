@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.task;
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -92,7 +93,7 @@ public record TaskDefinition(
 
         @Property(
                 documentation =
-                        "Permit independent future runs after verified local closure even if remote effects remain unknown. Requires a managed workspace and no continuation, Git grants or explicit conflict keys.")
+                        "Permit independent future runs after verified local closure even if remote effects remain unknown. Defaults to false. Requires a managed workspace and no continuation, Git grants or explicit conflict keys.")
         Boolean independentRuns,
 
         @Property(documentation = "Recovery policy pinned at admission for interrupted custom commands.")
@@ -340,12 +341,27 @@ public record TaskDefinition(
 
     public boolean permitsIndependentRuns() {
         return Boolean.TRUE.equals(independentRuns)
-                && workspace == null
-                && continuation == null
-                && (conflicts == null || conflicts.isEmpty())
-                && (restrictions == null
-                        || restrictions.gitGrants() == null
-                        || restrictions.gitGrants().isEmpty());
+                && independentRunsIneligibilityReasons().isEmpty();
+    }
+
+    /** Field paths that make the opt-in ineligible, regardless of its current setting. */
+    public List<String> independentRunsIneligibilityReasons() {
+        final var reasons = new ArrayList<String>(4);
+        if (workspace != null) {
+            reasons.add("workspace");
+        }
+        if (continuation != null) {
+            reasons.add("continuation");
+        }
+        if (restrictions != null
+                && restrictions.gitGrants() != null
+                && !restrictions.gitGrants().isEmpty()) {
+            reasons.add("restrictions.gitGrants");
+        }
+        if (conflicts != null && !conflicts.isEmpty()) {
+            reasons.add("conflicts");
+        }
+        return List.copyOf(reasons);
     }
 
     @JsonModel

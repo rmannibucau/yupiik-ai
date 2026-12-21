@@ -53,9 +53,10 @@ public class ScheduleCalculator {
     private final Map<String, CronExpression> cache = new LinkedHashMap<>(128, 0.75f, true);
 
     public void validate(final AutomationDefinition.Trigger trigger, final Instant creationTime) {
-        require(trigger != null && trigger.type() != null, "trigger.type");
-        switch (trigger.type()) {
-            case "once" -> {
+        require(trigger != null, "trigger.type");
+        final var kind = TriggerKind.fromWireToken(trigger.type());
+        switch (kind) {
+            case ONCE -> {
                 require(
                         trigger.anchor() == null
                                 && trigger.interval() == null
@@ -67,7 +68,7 @@ public class ScheduleCalculator {
                 final var instant = utc(trigger.instant(), "instant");
                 require(creationTime == null || instant.isAfter(creationTime), "past one-shot; use explicit run-now");
             }
-            case "interval" -> {
+            case INTERVAL -> {
                 require(
                         trigger.instant() == null
                                 && trigger.time() == null
@@ -78,7 +79,7 @@ public class ScheduleCalculator {
                 utc(trigger.anchor(), "anchor");
                 TaskValidationService.duration(trigger.interval(), "interval");
             }
-            case "daily" -> {
+            case DAILY -> {
                 require(
                         trigger.instant() == null
                                 && trigger.anchor() == null
@@ -97,7 +98,7 @@ public class ScheduleCalculator {
                             "weekdays");
                 }
             }
-            case "cron" -> {
+            case CRON -> {
                 require(
                         trigger.instant() == null
                                 && trigger.anchor() == null
@@ -108,7 +109,6 @@ public class ScheduleCalculator {
                 zone(trigger.timezone());
                 cron(trigger.expression());
             }
-            default -> throw invalid("trigger.type");
         }
     }
 
@@ -123,10 +123,11 @@ public class ScheduleCalculator {
         identity(automationId, revision);
         validate(trigger, null);
         require(activatedAt != null && after != null && count > 0 && count <= 100, "preview bounds");
+        final var kind = evaluationKind(trigger);
         final var result = new ArrayList<Occurrence>(count);
         var cursor = after;
         for (int i = 0; i < count; i++) {
-            final var candidate = find(trigger, cursor, true, activatedAt);
+            final var candidate = find(kind, trigger, cursor, true, activatedAt);
             if (candidate == null) {
                 break;
             }
@@ -156,7 +157,8 @@ public class ScheduleCalculator {
         if (evaluatedThrough != null && now.isBefore(evaluatedThrough)) {
             return new Evaluation(evaluatedThrough.toString(), null, null, false, true);
         }
-        final var latest = find(trigger, now, false, activatedAt);
+        final var kind = evaluationKind(trigger);
+        final var latest = find(kind, trigger, now, false, activatedAt);
         if (latest == null || (evaluatedThrough != null && !latest.instant().isAfter(evaluatedThrough))) {
             return new Evaluation(now.toString(), null, null, false, false);
         }
@@ -169,11 +171,11 @@ public class ScheduleCalculator {
         if (latest.instant().isBefore(cutoff)) {
             return new Evaluation(now.toString(), null, occurrence(automationId, revision, latest), false, false);
         }
-        final var previous = find(trigger, previousInstant(latest.instant()), false, activatedAt);
+        final var previous = find(kind, trigger, previousInstant(latest.instant()), false, activatedAt);
         final var coalesced = previous != null
                 && !previous.instant().isBefore(cutoff)
                 && (evaluatedThrough == null || previous.instant().isAfter(evaluatedThrough));
-        final var expired = find(trigger, previousInstant(cutoff), false, activatedAt);
+        final var expired = find(kind, trigger, previousInstant(cutoff), false, activatedAt);
         return new Evaluation(
                 now.toString(),
                 occurrence(automationId, revision, latest),
@@ -186,21 +188,29 @@ public class ScheduleCalculator {
                 false);
     }
 
+    private TriggerKind evaluationKind(final AutomationDefinition.Trigger trigger) {
+        require(trigger != null && trigger.type() != null, "trigger.type");
+        final var kind = TriggerKind.findWireToken(trigger.type());
+        // Stock validation rejects unknown tokens. Keep the prior daily behavior if an override accepts one.
+        return kind == null ? TriggerKind.DAILY : kind;
+    }
+
     private Candidate find(
+            final TriggerKind kind,
             final AutomationDefinition.Trigger trigger,
             final Instant boundary,
             final boolean forward,
             final Instant activatedAt) {
         try {
-            return switch (trigger.type()) {
-                case "once" -> {
+            return switch (kind) {
+                case ONCE -> {
                     final var instant = utc(trigger.instant(), "instant");
                     yield eligible(instant, boundary, forward, activatedAt)
                             ? new Candidate(instant, null, ZoneOffset.UTC, "UTC", "none", null)
                             : null;
                 }
-                case "interval" -> interval(trigger, boundary, forward, activatedAt);
-                default -> calendar(trigger, boundary, forward, activatedAt);
+                case INTERVAL -> interval(trigger, boundary, forward, activatedAt);
+                case DAILY, CRON -> calendar(kind, trigger, boundary, forward, activatedAt);
             };
         } catch (final DateTimeException | ArithmeticException ex) {
             throw invalid("schedule evaluation range");
@@ -238,12 +248,13 @@ public class ScheduleCalculator {
     }
 
     private Candidate calendar(
+            final TriggerKind kind,
             final AutomationDefinition.Trigger trigger,
             final Instant boundary,
             final boolean forward,
             final Instant activatedAt) {
         final var zone = zone(trigger.timezone());
-        final var expression = "cron".equals(trigger.type()) ? cron(trigger.expression()) : null;
+        final var expression = kind == TriggerKind.CRON ? cron(trigger.expression()) : null;
         final var times = expression == null ? List.of(localTime(trigger.time())) : expression.times();
         final var start = forward && boundary.isBefore(activatedAt) ? activatedAt : boundary;
         // A skipped civil day (e.g. Pacific/Apia) can resolve on the following date.

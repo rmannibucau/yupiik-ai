@@ -6,16 +6,16 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.security.SecureRandom;
+import static io.yupiik.ia.agent.bestie.web.BestieJwtSessions.digest;
+import static io.yupiik.ia.agent.bestie.web.BestieJwtSessions.secret;
+import static io.yupiik.ia.agent.bestie.web.BestieJwtSessions.validSecret;
+import static java.util.stream.Collectors.toUnmodifiableSet;
+
+import io.yupiik.ia.agent.bestie.configuration.BestieJwtConfiguration;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Base64;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -24,32 +24,58 @@ import java.util.concurrent.locks.ReentrantLock;
 /** Instance-local web capabilities. Secrets are not persisted, serialized, or exposed by snapshots. */
 public final class BestieAccessCapabilities implements AutoCloseable {
     public static final Duration PAIRING_LIFETIME = Duration.ofMinutes(5);
-    public static final Duration ACCESS_LIFETIME = Duration.ofHours(8);
+    public static final Duration ACCESS_LIFETIME = BestieJwtConfiguration.DEFAULT_ACCESS_LIFETIME;
     private static final int MAX_PAIRINGS = 32;
     private static final int MAX_ACCESS = 32;
-    private final SecureRandom random = new SecureRandom();
+    private static final String SUBJECT = "local-owner";
     private final ReentrantLock lock = new ReentrantLock();
     private final Map<String, Grant> pairings = new HashMap<>();
-    private final Map<String, Grant> access = new HashMap<>();
+    private final BestieJwtSessions<String> sessions;
     private final Clock clock;
+    private final Duration accessLifetime;
     private final Set<String> ceiling;
     private boolean closed;
-    private Instant observed;
 
     public BestieAccessCapabilities(final Clock clock, final Set<String> ceiling) {
+        this(clock, ceiling, true);
+    }
+
+    public BestieAccessCapabilities(final Clock clock, final Set<String> ceiling, final BestieJwtConfiguration jwt) {
+        this(clock, ceiling, true, jwt);
+    }
+
+    BestieAccessCapabilities(final Clock clock, final Set<String> ceiling, final boolean refreshable) {
+        this(clock, ceiling, refreshable, new BestieJwtConfiguration());
+    }
+
+    BestieAccessCapabilities(
+            final Clock clock, final Set<String> ceiling, final boolean refreshable, final BestieJwtConfiguration jwt) {
         this.clock = Objects.requireNonNull(clock);
         this.ceiling = Set.copyOf(ceiling);
-        observed = clock.instant();
+        accessLifetime = jwt.accessLifetime();
+        sessions = new BestieJwtSessions<>(
+                clock,
+                refreshable ? "bestie-management" : "bestie-standalone-reports",
+                MAX_ACCESS,
+                refreshable,
+                it -> true,
+                it -> Map.of(),
+                token -> token.claim("sub", String.class).orElseThrow(),
+                jwt);
+    }
+
+    Duration accessLifetime() {
+        return accessLifetime;
     }
 
     /** Called only from the authenticated local instance-control operation, not a public HTTP GET. */
     public String createPairing() {
         return createPairing(ceiling.stream()
                 .filter(operation -> !"configure".equals(operation))
-                .collect(java.util.stream.Collectors.toUnmodifiableSet()));
+                .collect(toUnmodifiableSet()));
     }
 
-    /** Explicit local owner opt-in; this credential grants configuration access only. */
+    /** Explicit local owner opt-in for a separate, configuration-only capability. */
     public String createConfigurationPairing() {
         if (!ceiling.containsAll(Set.of("manage", "configure"))) {
             throw new SecurityException("Configuration pairing scope unavailable");
@@ -58,18 +84,16 @@ public final class BestieAccessCapabilities implements AutoCloseable {
     }
 
     private String createPairing(final Set<String> operations) {
-        if (!ceiling.containsAll(operations)) {
-            throw new SecurityException("Pairing scope unavailable");
-        }
         lock.lock();
         try {
             requireOpen();
-            expire();
+            final var at = clock.instant();
+            expire(at);
             if (pairings.size() >= MAX_PAIRINGS) {
                 throw new IllegalStateException("Pairing capacity exhausted");
             }
             final var secret = secret();
-            pairings.put(digest(secret), new Grant(now().plus(PAIRING_LIFETIME), operations));
+            pairings.put(digest(secret), new Grant(at.plus(PAIRING_LIFETIME), operations));
             return secret;
         } finally {
             lock.unlock();
@@ -81,13 +105,13 @@ public final class BestieAccessCapabilities implements AutoCloseable {
         return exchange(credential).accessCapability();
     }
 
-    public record Paired(String accessCapability, String configurationCapability) {}
+    public record Paired(String accessCapability, String configurationCapability, String refreshToken) {}
 
     public Paired exchange(final String credential) {
         lock.lock();
         try {
             requireOpen();
-            expire();
+            expire(clock.instant());
             if (!validSecret(credential)) {
                 throw denied();
             }
@@ -95,57 +119,44 @@ public final class BestieAccessCapabilities implements AutoCloseable {
             if (grant == null) {
                 throw denied();
             }
-            final var elevated = grant.operations().contains("configure");
-            if (access.size() + (elevated ? 2 : 1) > MAX_ACCESS) {
-                throw new IllegalStateException("Access capability capacity exhausted");
-            }
-            final var secret = secret();
-            final var expiry = now().plus(ACCESS_LIFETIME);
-            final var configuration = elevated ? secret() : null;
-            final var operations = new java.util.HashSet<>(grant.operations());
-            operations.remove("configure");
-            access.put(
-                    digest(secret),
-                    new Grant(expiry, Set.copyOf(operations), configuration == null ? null : digest(configuration)));
-            if (configuration != null) {
-                access.put(digest(configuration), new Grant(expiry, Set.of("configure"), null));
-            }
-            return new Paired(secret, configuration);
+            final var operations = grant.operations().stream()
+                    .filter(operation -> !"configure".equals(operation))
+                    .collect(toUnmodifiableSet());
+            return paired(sessions.issue(
+                    SUBJECT,
+                    SUBJECT,
+                    operations,
+                    grant.operations().contains("configure") ? Set.of("configure") : Set.of()));
         } finally {
             lock.unlock();
         }
     }
 
     public boolean permits(final String authorization, final String operation) {
-        lock.lock();
-        try {
-            if (closed || authorization == null || !authorization.startsWith("Bearer ")) {
-                return false;
-            }
-            expire();
-            final var secret = authorization.substring(7);
-            if (!validSecret(secret)) {
-                return false;
-            }
-            final var grant = access.get(digest(secret));
-            return grant != null && grant.operations().contains(operation);
-        } finally {
-            lock.unlock();
-        }
+        final var access = sessions.access(authorization);
+        return ceiling.contains(operation) && access != null && access.roles().contains(operation);
+    }
+
+    public String sessionId(final String authorization) {
+        final var access = sessions.access(authorization);
+        return access == null ? null : access.sid();
+    }
+
+    Paired refresh(final String authorization) {
+        final var issued = sessions.refresh(authorization);
+        return issued == null ? null : paired(issued);
+    }
+
+    boolean revokeRefresh(final String authorization) {
+        return sessions.revokeRefresh(authorization);
+    }
+
+    private Paired paired(final BestieJwtSessions.Issued<String> issued) {
+        return new Paired(issued.access(), issued.elevatedAccess(), issued.refresh());
     }
 
     public void revoke(final String authorization) {
-        lock.lock();
-        try {
-            if (authorization != null && authorization.startsWith("Bearer ")) {
-                final var removed = access.remove(digest(authorization.substring(7)));
-                if (removed != null && removed.linkedAccess() != null) {
-                    access.remove(removed.linkedAccess());
-                }
-            }
-        } finally {
-            lock.unlock();
-        }
+        sessions.revokeAccess(authorization);
     }
 
     @Override
@@ -154,24 +165,14 @@ public final class BestieAccessCapabilities implements AutoCloseable {
         try {
             closed = true;
             pairings.clear();
-            access.clear();
+            sessions.close();
         } finally {
             lock.unlock();
         }
     }
 
-    private void expire() {
-        final var at = now();
+    private void expire(final Instant at) {
         pairings.values().removeIf(grant -> !at.isBefore(grant.expires()));
-        access.values().removeIf(grant -> !at.isBefore(grant.expires()));
-    }
-
-    private Instant now() {
-        final var at = clock.instant();
-        if (at.isAfter(observed)) {
-            observed = at;
-        }
-        return observed; // wall-clock rollback must not revive an expired credential
     }
 
     private void requireOpen() {
@@ -180,41 +181,9 @@ public final class BestieAccessCapabilities implements AutoCloseable {
         }
     }
 
-    private String secret() {
-        final var bytes = new byte[32];
-        random.nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    }
-
-    private boolean validSecret(final String value) {
-        if (value == null || value.length() != 43) {
-            return false;
-        }
-        for (var i = 0; i < value.length(); i++) {
-            final var c = value.charAt(i);
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private String digest(final String value) {
-        try {
-            return HexFormat.of()
-                    .formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (final NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException(impossible);
-        }
-    }
-
     private SecurityException denied() {
         return new SecurityException("Invalid or expired pairing credential");
     }
 
-    private record Grant(Instant expires, Set<String> operations, String linkedAccess) {
-        private Grant(final Instant expires, final Set<String> operations) {
-            this(expires, operations, null);
-        }
-    }
+    private record Grant(Instant expires, Set<String> operations) {}
 }

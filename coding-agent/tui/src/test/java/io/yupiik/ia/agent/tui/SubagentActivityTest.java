@@ -19,10 +19,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -163,20 +165,22 @@ class SubagentActivityTest {
 
     @Test
     void liveToolCommandAppearsWithoutRawOutputAndDoesNotMutateTheCapture() {
-        final var capture = new ConversationTranscript(true);
-        final var workdir = Path.of(".").toAbsolutePath().normalize();
-        capture.onEvent(new AgentEvent.ToolStarted(
-                "bash", "{\"command\":\"mvn test\"}", 1L, "session", "child", "worker", workdir));
-        capture.onEvent(
-                new AgentEvent.ToolStream("bash", "actual tool output\u0007", "session", "child", "worker", workdir));
-        final var before = capture.markdown("", "");
-        assertEquals(List.of("$ mvn test"), SubagentActivity.recentOutput(capture, false));
-        assertEquals(before, capture.markdown("", ""));
-        capture.clearConversation();
-        assertTrue(SubagentActivity.recentOutput(capture, true).isEmpty());
-        output(capture, "fresh output");
-        capture.reset();
-        assertTrue(SubagentActivity.recentOutput(capture, false).isEmpty());
+        try (final var mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty())) {
+            final var capture = new ConversationTranscript(true, mapper);
+            final var workdir = Path.of(".").toAbsolutePath().normalize();
+            capture.onEvent(new AgentEvent.ToolStarted(
+                    "bash", "{\"command\":\"mvn test\"}", 1L, "session", "child", "worker", workdir));
+            capture.onEvent(new AgentEvent.ToolStream(
+                    "bash", "actual tool output\u0007", "session", "child", "worker", workdir));
+            final var before = capture.markdown("", "");
+            assertEquals(List.of("$ mvn test"), SubagentActivity.recentOutput(capture, false));
+            assertEquals(before, capture.markdown("", ""));
+            capture.clearConversation();
+            assertTrue(SubagentActivity.recentOutput(capture, true).isEmpty());
+            output(capture, "fresh output");
+            capture.reset();
+            assertTrue(SubagentActivity.recentOutput(capture, false).isEmpty());
+        }
     }
 
     private static void output(final ConversationTranscript capture, final String text) {

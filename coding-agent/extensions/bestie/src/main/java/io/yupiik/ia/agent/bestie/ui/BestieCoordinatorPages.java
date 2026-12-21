@@ -11,6 +11,8 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.cli.BestieControllerCommand;
 import io.yupiik.ia.agent.bestie.coordinator.BestieCoordinator;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunView;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -109,13 +111,25 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                                 run.id(),
                                 Long.toString(run.generation()),
                                 run.taskId() == null ? run.id() : run.taskId(),
-                                BestieServicePages.withFailure(data(run), run.failure()),
+                                BestieServicePages.withFailure(runData(run), run.failure()),
                                 switch (run.status()) {
                                     case WAITING, BLOCKED ->
                                         List.of(BestieManagement.Action.CANCEL, BestieManagement.Action.RESUME);
                                     case QUEUED, PREPARING, RUNNING, FINISHING ->
                                         List.of(BestieManagement.Action.CANCEL);
-                                    case RECONCILIATION_REQUIRED -> List.of(BestieManagement.Action.RECONCILE);
+                                    case RECONCILIATION_REQUIRED ->
+                                        run.claimsHeld()
+                                                ? run.cancelRequested()
+                                                        ? List.of(
+                                                                BestieManagement.Action.RECONCILE,
+                                                                BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS)
+                                                        : List.of(
+                                                                BestieManagement.Action.RECONCILE,
+                                                                BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS,
+                                                                BestieManagement.Action.CANCEL)
+                                                : List.of();
+                                    case CANCELLATION_PENDING ->
+                                        run.cancelRequested() ? List.of() : List.of(BestieManagement.Action.CANCEL);
                                     default -> List.of();
                                 }))
                         .toList();
@@ -123,7 +137,7 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                         "runs",
                         Long.toString(snapshot.revision()),
                         "observed",
-                        "Reconcile run checks the exact attempt against controller evidence. It never retries the run.",
+                        "For a queued run, open the run holding its claims. Cancel active work or review held recovery on that exact run.",
                         rows,
                         List.of()));
             }
@@ -138,15 +152,31 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                 if (generation < 0) {
                     throw new IllegalArgumentException("Invalid run generation");
                 }
-                if (command.action() == BestieManagement.Action.RECONCILE) {
-                    final var recovery = coordinator.recoverFailedRun(command.target(), generation, true);
-                    final var released = "released".equals(recovery.status());
+                if (command.action() == BestieManagement.Action.RECONCILE
+                        || command.action() == BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS) {
+                    final var recovery = command.action() == BestieManagement.Action.RECONCILE
+                            ? coordinator.recoverFailedRun(command.target(), generation, true)
+                            : coordinator.acknowledgeUnknownEffects(
+                                    owner.id(), command.requestId(), command.target(), generation);
+                    final var message =
+                            switch (recovery.status()) {
+                                case "released" ->
+                                    "Run closed as failed; claims released without replay. A queued successor may start immediately.";
+                                case "held" -> "Claims retained: " + String.join(", ", recovery.blockers());
+                                default -> "No change. " + String.join(" ", recovery.guidance());
+                            };
+                    final var fields = new LinkedHashMap<String, Object>();
+                    fields.put("runId", recovery.runId());
+                    fields.put("generation", recovery.generation());
+                    fields.put("runStatus", recovery.runStatus());
+                    fields.put("reason", recovery.reason());
+                    fields.put("independentRuns", recovery.independentRuns());
+                    fields.put("settlement", recovery.settlement());
+                    fields.put("blockers", recovery.blockers());
+                    fields.put("guidance", recovery.guidance());
+                    fields.put("blockedBy", claimHolderData(recovery.blockedBy()));
                     return completedFuture(new BestieManagement.Result(
-                            released ? "recorded" : "held",
-                            released
-                                    ? "Run closed as failed; claims released without replay."
-                                    : "Claims retained: " + String.join(", ", recovery.blockers()),
-                            Map.of("generation", recovery.generation(), "blockers", recovery.blockers())));
+                            "released".equals(recovery.status()) ? "recorded" : recovery.status(), message, fields));
                 }
                 final var run =
                         switch (command.action()) {
@@ -157,7 +187,28 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                             default -> throw new BestieManagement.UnavailableException();
                         };
                 return completedFuture(new BestieManagement.Result(
-                        "recorded", "Control request recorded; cancellation is not termination proof.", data(run)));
+                        "recorded", "Control request recorded; cancellation is not termination proof.", runData(run)));
+            }
+
+            private Map<String, Object> runData(final RunView run) {
+                final var fields = new LinkedHashMap<>(data(run));
+                fields.put("status", run.status().toJsonString());
+                fields.put("blockedBy", claimHolderData(run.blockedBy()));
+                return fields;
+            }
+
+            private List<Map<String, Object>> claimHolderData(
+                    final List<io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.ClaimHolder> holders) {
+                return holders.stream()
+                        .<Map<String, Object>>map(holder -> {
+                            final var fields = new LinkedHashMap<String, Object>();
+                            fields.put("runId", holder.runId());
+                            fields.put("generation", holder.generation());
+                            fields.put("status", holder.status().toJsonString());
+                            fields.put("reason", holder.reason());
+                            return fields;
+                        })
+                        .toList();
             }
         };
     }

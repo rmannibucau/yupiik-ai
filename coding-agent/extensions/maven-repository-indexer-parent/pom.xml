@@ -15,4 +15,28 @@
     <module>maven-repository-knowledge</module>
     <module>maven-repository-knowledge-mcp</module>
   </modules>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>build-helper-maven-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution>
+            <id>shared-knowledge-test-fixtures</id>
+            <goals>
+              <goal>add-test-source</goal>
+            </goals>
+            <configuration>
+              <!-- Inherited by both suites; their test resources stay module-local. -->
+              <skipAddTestSourceIfMissing>true</skipAddTestSourceIfMissing>
+              <sources>
+                <source>${project.basedir}/../src/test/java</source>
+              </sources>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>

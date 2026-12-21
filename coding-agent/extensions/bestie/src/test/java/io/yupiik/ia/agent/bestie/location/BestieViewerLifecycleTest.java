@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieInvocationPolicy;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieVaultService;
+import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
@@ -39,7 +40,6 @@ import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -48,6 +48,9 @@ class BestieViewerLifecycleTest {
     void daemonSessionsRevokeOnLogoutAndRoleChangesEvenWithManagementDisabled() throws Exception {
         try (final var h = new Harness("{\"enabled\":true,\"port\":0}", true);
                 final var client = HttpClient.newHttpClient()) {
+            Files.writeString(directory.resolve("overlay.json"), """
+                    {"bestie":{"jwt":{"stateless":false}}}
+                    """);
             h.viewer.startDaemon();
             final var origin = h.viewer.origin();
             final var vault = h.vaults.vault();
@@ -56,7 +59,25 @@ class BestieViewerLifecycleTest {
                     + Base64.getEncoder().encodeToString("Owner:synthetic-password".getBytes(StandardCharsets.UTF_8));
             final var login = request(client, origin, "POST", "/api/bestie-session", basic);
             assertEquals(200, login.statusCode());
-            final var first = "Bearer " + sessionToken(login.body());
+            final var loginBody = BestieConfigurationDocument.parse(h.support.mapper(), login.body());
+            final var first = "Bearer " + loginBody.get("token");
+            final var refresh = "Bearer " + loginBody.get("refreshToken");
+            final var refreshPath = "/api/bestie-session/refresh";
+            assertEquals(Boolean.FALSE, loginBody.get("management"));
+            assertEquals(
+                    401, request(client, origin, "POST", refreshPath, first).statusCode());
+            assertEquals(
+                    401, request(client, origin, "GET", "/api/reports", refresh).statusCode());
+            final var rotated = request(client, origin, "POST", refreshPath, refresh);
+            assertEquals(200, rotated.statusCode());
+            final var rotatedBody = BestieConfigurationDocument.parse(h.support.mapper(), rotated.body());
+            assertEquals(loginBody.keySet(), rotatedBody.keySet());
+            final var rotatedAccess = "Bearer " + rotatedBody.get("token");
+            final var rotatedRefresh = "Bearer " + rotatedBody.get("refreshToken");
+            assertNotEquals(first, rotatedAccess);
+            assertNotEquals(refresh, rotatedRefresh);
+            assertEquals(
+                    401, request(client, origin, "POST", refreshPath, refresh).statusCode());
             assertEquals(
                     200, request(client, origin, "GET", "/api/reports", first).statusCode());
             assertEquals(
@@ -65,28 +86,44 @@ class BestieViewerLifecycleTest {
                             .statusCode());
             assertEquals(
                     200,
-                    request(client, origin, "DELETE", "/api/bestie-session", first)
+                    request(client, origin, "DELETE", refreshPath, rotatedRefresh)
                             .statusCode());
             assertEquals(
                     401, request(client, origin, "GET", "/api/reports", first).statusCode());
 
-            final var second = "Bearer "
-                    + sessionToken(request(client, origin, "POST", "/api/bestie-session", basic)
+            assertEquals(
+                    401,
+                    request(client, origin, "GET", "/api/reports", rotatedAccess)
+                            .statusCode());
+
+            final var secondLogin = BestieConfigurationDocument.parse(
+                    h.support.mapper(),
+                    request(client, origin, "POST", "/api/bestie-session", basic)
+                            .body());
+            assertEquals(
+                    200,
+                    request(client, origin, "DELETE", "/api/bestie-session", "Bearer " + secondLogin.get("token"))
+                            .statusCode());
+            assertEquals(
+                    401,
+                    request(client, origin, "POST", refreshPath, "Bearer " + secondLogin.get("refreshToken"))
+                            .statusCode());
+
+            final var thirdLogin = BestieConfigurationDocument.parse(
+                    h.support.mapper(),
+                    request(client, origin, "POST", "/api/bestie-session", basic)
                             .body());
             final var identity = vault.reportIdentities().getFirst();
             vault.changeReportUserRole("Owner", Pkcs12Vault.ReportRole.VIEWER, identity.revision());
             assertEquals(
                     401,
-                    request(client, origin, "GET", "/api/bestie-session", second)
+                    request(client, origin, "POST", refreshPath, "Bearer " + thirdLogin.get("refreshToken"))
+                            .statusCode());
+            assertEquals(
+                    401,
+                    request(client, origin, "GET", "/api/bestie-session", "Bearer " + thirdLogin.get("token"))
                             .statusCode());
         }
-    }
-
-    private static String sessionToken(final String body) {
-        final var token =
-                Pattern.compile("\"token\"\\s*:\\s*\"([A-Za-z0-9_-]{43})\"").matcher(body);
-        assertTrue(token.find());
-        return token.group(1);
     }
 
     private static HttpResponse<String> request(

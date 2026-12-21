@@ -7,12 +7,16 @@
 package io.yupiik.ia.agent.notifications;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.yupiik.fusion.framework.api.ConfiguringContainer;
+import io.yupiik.fusion.json.JsonMapper;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class NoticeTest {
@@ -55,6 +59,45 @@ class NoticeTest {
         assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", "approve", "main", 1, null));
         assertThrows(IllegalArgumentException.class, () -> new Notice(1, "", "", "turn_end", "main", 1, null));
         assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", "turn_end", "elsewhere", 1, null));
+    }
+
+    @Test
+    void acceptsOnlyExactWireValuesAndAllowsMissingOrigin() {
+        assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", null, "main", 1, null));
+        assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", "TURN_END", "main", 1, null));
+        assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", "turn_end", null, 1, null));
+        assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", "turn_end", "MAIN", 1, null));
+        assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", "turn_end", "main", 1, "sandbox"));
+        assertThrows(IllegalArgumentException.class, () -> new Notice(1, "s", "", "turn_end", "main", 1, ""));
+        assertNull(new Notice(1, "s", "", "turn_end", "main", 1, null).noticeOrigin());
+    }
+
+    @Test
+    void typedAccessorsPreserveVersionOneJson() {
+        try (final var container = ConfiguringContainer.of().start();
+                final var mapper = container.lookup(JsonMapper.class)) {
+            final var json = mapper.instance();
+            final var approvalWire = """
+                    {"version":1,"session":"s","title":"Title","type":"approval_required","source":"btw",
+                     "timestamp":2,"origin":"SANDBOX"}
+                    """;
+            final var approval = json.fromString(Notice.class, approvalWire);
+            assertEquals(Notice.Type.APPROVAL_REQUIRED, approval.noticeType());
+            assertEquals(Notice.Source.BTW, approval.noticeSource());
+            assertEquals(Notice.Origin.SANDBOX, approval.noticeOrigin());
+            assertEquals(json.fromString(Map.class, approvalWire), json.fromString(Map.class, json.toString(approval)));
+
+            final var acknowledgementWire = """
+                    {"version":1,"session":"s","title":"","type":"session_acknowledged","source":"main","timestamp":2}
+                    """;
+            final var acknowledgement = json.fromString(Notice.class, acknowledgementWire);
+            assertEquals(Notice.Type.SESSION_ACKNOWLEDGED, acknowledgement.noticeType());
+            assertEquals(Notice.Source.MAIN, acknowledgement.noticeSource());
+            assertNull(acknowledgement.noticeOrigin());
+            assertEquals(
+                    json.fromString(Map.class, acknowledgementWire),
+                    json.fromString(Map.class, json.toString(acknowledgement)));
+        }
     }
 
     @Test

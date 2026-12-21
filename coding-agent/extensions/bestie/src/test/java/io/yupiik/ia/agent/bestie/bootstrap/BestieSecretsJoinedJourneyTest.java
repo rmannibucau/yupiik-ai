@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.bootstrap;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport.statefulJwt;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.framework.api.ConfiguringContainer;
@@ -283,7 +284,7 @@ class BestieSecretsJoinedJourneyTest {
         private final BestieVaultPrompts prompts;
         private final JsonMapper mapper;
         private final BestieAccessCapabilities capabilities =
-                new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"));
+                new BestieAccessCapabilities(Clock.systemUTC(), Set.of("manage"), statefulJwt());
         private final BestieManagementHttpServer server;
         private final HttpClient client =
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();

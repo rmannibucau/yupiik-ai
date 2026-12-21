@@ -123,6 +123,11 @@ bestie service control --action status
 ----
 
 Check for `active=active` and authenticated `ready=true`; if readiness is still unknown immediately after start, check `status` again without starting another process.
+For automation, `bestie service control --action status --machine true` emits one newline-terminated record, for example `bestie-service-status-v1 installed=true enabled=enabled active=active ready=true degraded=false`.
+`installed`, `ready`, and `degraded` are booleans; `enabled` is `enabled`, `disabled`, or `unknown`; `active` is `active`, `inactive`, or `unknown`.
+An absent owned installation reports `installed=false enabled=unknown active=unknown ready=false degraded=true`; an unreachable coordinator does not make an active unit inactive or ready.
+Machine mode is read-only and omits diagnostic text; plain `status` retains the human output.
+The repository rebuild script also accepts the prior human record from older binaries that ignore the flag, but refuses unexpected, inconsistent, or failed status responses.
 Enablement does not start the service or arrange for the user manager to survive logout.
 This example installs the service without authorizing any model calls.
 Before admitting work, review the inherited settings and configure your workload using xref:onboarding.adoc[model-free onboarding].

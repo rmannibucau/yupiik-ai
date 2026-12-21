@@ -8,6 +8,18 @@ package io.yupiik.ia.agent.bestie.coordinator;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.yupiik.fusion.cli.CliAwaiter;
+import io.yupiik.fusion.cli.internal.CliCommand;
+import io.yupiik.fusion.framework.api.ConfiguringContainer;
+import io.yupiik.fusion.framework.api.RuntimeContainer;
+import io.yupiik.fusion.framework.api.configuration.Configuration;
+import io.yupiik.fusion.framework.api.container.FusionBean;
+import io.yupiik.fusion.framework.api.container.FusionListener;
+import io.yupiik.fusion.framework.api.container.FusionModule;
+import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
+import io.yupiik.fusion.framework.api.main.Args;
+import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfiguration;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
@@ -21,10 +33,13 @@ import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
+import io.yupiik.ia.agent.bestie.ui.BestieCoordinatorPages;
+import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
+import io.yupiik.ia.agent.core.io.Stdout;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.tools.ToolContext;
@@ -32,7 +47,10 @@ import io.yupiik.ia.agent.core.tools.ToolResult;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolCatalog;
 import io.yupiik.ia.agent.core.tools.custom.CustomToolExecutor;
 import io.yupiik.maven.knowledge.process.ProcessService;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,16 +61,19 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -101,10 +122,14 @@ class CoordinatorCustomToolsTest {
                 "effects-interrupted-manual",
                 "effects-interrupted-launched",
                 "effects-interrupted-strict-launched",
-                "effects-interrupted-purged-launch",
-                "effects-interrupted-legacy")) {
+                "effects-interrupted-purged-launch")) {
             run(directory.resolve(mode), mode);
         }
+    }
+
+    @Test
+    void recoveryCliInspectsClaimHoldersAndRequiresExplicitConsentForTheExactAttempt() throws Exception {
+        run(directory.resolve("effects-interrupted-legacy"), "effects-interrupted-legacy");
     }
 
     @Test
@@ -903,6 +928,16 @@ class CoordinatorCustomToolsTest {
         assertEquals(completed, coordinator.task(run.id()), mode);
         assertEquals(1, workers.attempts().size(), mode);
         if (interrupted) {
+            final var legacy = mode.endsWith("-legacy");
+            if (legacy) {
+                assertTrue(coordinator
+                        .cancel("owner", "cancel-legacy", run.id(), run.generation())
+                        .cancelRequested());
+                assertTrue(coordinator
+                        .acknowledgeUnknownEffects("owner", "before-exit", run.id(), run.generation())
+                        .blockers()
+                        .contains("nonzero-worker-exit-unverified"));
+            }
             assertEquals(
                     "held",
                     coordinator
@@ -916,6 +951,13 @@ class CoordinatorCustomToolsTest {
             final var inspection = coordinator.recoverFailedRun(run.id(), run.generation(), false);
             assertEquals(safe ? "ready" : "held", inspection.status(), mode);
             assertEquals(before, journal.snapshot().revision(), "Dry-run cannot write acceptance or release claims");
+            if (mode.endsWith("-purged-launch")) {
+                assertTrue(coordinator
+                        .acknowledgeUnknownEffects("owner", "invalid-launch", run.id(), run.generation())
+                        .blockers()
+                        .contains("custom-effect-history-unverified"));
+                assertEquals(before, journal.snapshot().revision());
+            }
             if (mode.endsWith("-manual") || !safe) {
                 assertEquals(
                         safe ? "released" : "held",
@@ -936,6 +978,139 @@ class CoordinatorCustomToolsTest {
                             .filter(entry -> entry.kind().equals("custom-effect-acceptance"))
                             .count(),
                     "The other invocation stays the only acceptance");
+            if (legacy) {
+                final var next = coordinator.runNow("owner", "next-legacy", "audit", "v1", Map.of());
+                final var owner = new BestieManagement.Owner("owner");
+                final var page = new BestieCoordinatorPages(coordinator, mapper).runs();
+                final var heldRevision = journal.snapshot().revision();
+                final var queued = recoveryCli(
+                        coordinator, owner, mapper, List.of("reconcile", "--run", next.id(), "--generation", "0"));
+                assertEquals(next.id(), queued.get("runId"));
+                assertEquals("blocked-by-claims", queued.get("status"));
+                assertEquals("queued", queued.get("runStatus"));
+                assertEquals(List.of("inspect-claim-holders"), queued.get("blockers"));
+                assertFalse(((List<?>) queued.get("guidance")).isEmpty());
+                final var holders = assertInstanceOf(List.class, queued.get("blockedBy"));
+                assertEquals(1, holders.size());
+                final var holder = assertInstanceOf(Map.class, holders.getFirst());
+                assertEquals(run.id(), holder.get("runId"));
+                assertEquals(run.generation(), ((Number) holder.get("generation")).longValue());
+                assertEquals("reconciliation-required", holder.get("status"));
+                assertEquals(after.reason(), holder.get("reason"));
+
+                final var generation = Long.toString(run.generation());
+                final var held = recoveryCli(
+                        coordinator,
+                        owner,
+                        mapper,
+                        List.of("reconcile", "--run", run.id(), "--generation", generation));
+                assertEquals("held", held.get("status"));
+                assertTrue(((List<?>) held.get("blockers")).contains("custom-effects-acknowledgment-required"));
+                assertFalse(((List<?>) held.get("guidance")).isEmpty());
+
+                final var ack = new ArrayList<>(List.of(
+                        "acknowledge-effects",
+                        "--run",
+                        run.id(),
+                        "--generation",
+                        generation,
+                        "--request-id",
+                        "legacy-release"));
+                final var noConsent = assertThrows(
+                        IllegalArgumentException.class, () -> recoveryCli(coordinator, owner, mapper, ack));
+                assertTrue(noConsent.getMessage().contains("--accept-duplicate-effects true"));
+                ack.addAll(List.of("--accept-duplicate-effects", "false"));
+                final var refused = assertThrows(
+                        IllegalArgumentException.class, () -> recoveryCli(coordinator, owner, mapper, ack));
+                assertEquals(noConsent.getMessage(), refused.getMessage());
+                assertThrows(
+                        SecurityException.class,
+                        () -> new BestieManagement.Command(
+                                "runs",
+                                BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS,
+                                run.id(),
+                                "observed",
+                                Long.toString(run.generation()),
+                                "legacy-release",
+                                false,
+                                Map.of()));
+                assertEquals(
+                        "stale-revision",
+                        assertThrows(
+                                        BestieJournal.JournalException.class,
+                                        () -> recoveryCli(
+                                                coordinator,
+                                                owner,
+                                                mapper,
+                                                List.of(
+                                                        "acknowledge-effects",
+                                                        "--run",
+                                                        run.id(),
+                                                        "--generation",
+                                                        Long.toString(run.generation() + 1),
+                                                        "--request-id",
+                                                        "legacy-release",
+                                                        "--accept-duplicate-effects",
+                                                        "true")))
+                                .code());
+                assertEquals(heldRevision, journal.snapshot().revision());
+                assertTrue(coordinator.task(run.id()).claimsHeld());
+                ack.set(ack.size() - 1, "true");
+                final var released = recoveryCli(coordinator, owner, mapper, ack);
+                assertEquals(run.id(), released.get("runId"));
+                assertEquals(run.generation(), ((Number) released.get("generation")).longValue());
+                assertEquals("released", released.get("status"));
+                assertEquals("failed", released.get("runStatus"));
+                assertEquals("unknown-effects-acknowledged", released.get("reason"));
+                assertEquals(List.of(), released.get("blockers"));
+                assertTrue(((String) released.get("warning")).contains("No work was replayed"));
+                final var releasedRevision = journal.snapshot().revision();
+                assertEquals(released, recoveryCli(coordinator, owner, mapper, ack));
+                final var command = new BestieManagement.Command(
+                        "runs",
+                        BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS,
+                        run.id(),
+                        "observed",
+                        Long.toString(run.generation()),
+                        "legacy-release",
+                        true,
+                        Map.of());
+                assertEquals(
+                        "recorded",
+                        page.mutate(owner, command).toCompletableFuture().join().status());
+                final var reopenedRecords = new CoordinatorRecords(new BestieJournal(root.resolve("journal")), mapper);
+                final var state = reopenedRecords.read().state();
+                final var receipt = state.receipts().values().stream()
+                        .filter(r -> r.effectsAcknowledgment() != null)
+                        .findFirst()
+                        .orElseThrow();
+                assertEquals(run.id(), receipt.runId());
+                assertEquals(run.generation(), receipt.effectsAcknowledgment().generation());
+                assertEquals(owner.id(), receipt.effectsAcknowledgment().owner());
+                assertTrue(receipt.effectsAcknowledgment().unknownEffects().contains("custom-effects-unknown"));
+                assertEquals(RunStatus.FAILED, state.runs().get(run.id()).status());
+                assertFalse(state.runs().get(run.id()).claimsHeld());
+                assertEquals(
+                        "unknown-effects-acknowledged",
+                        state.runs().get(run.id()).reason());
+                assertEquals(
+                        "unchanged",
+                        coordinator
+                                .acknowledgeUnknownEffects("owner", "different-request", run.id(), run.generation())
+                                .status());
+                assertEquals(
+                        "invalid-definition",
+                        assertThrows(
+                                        BestieJournal.JournalException.class,
+                                        () -> coordinator.acknowledgeUnknownEffects(
+                                                "owner", "legacy-release", next.id(), 0))
+                                .code());
+                assertEquals(releasedRevision, journal.snapshot().revision());
+                assertEquals(1, workers.attempts().size(), "Acknowledgment cannot dispatch or replay");
+                coordinator.tick();
+                assertEquals(next.id(), workers.attempts().getLast().runId());
+                workers.attempts().getLast().qualifiedExit(1, true);
+            }
             if (allowNext || mode.endsWith("-strict-launched")) {
                 final var next = coordinator.runNow("owner", "next", "audit", "v1", Map.of());
                 coordinator.tick();
@@ -964,6 +1139,47 @@ class CoordinatorCustomToolsTest {
             assertEquals(independent.id(), workers.attempts().getLast().runId());
             workers.attempts().getLast().qualifiedExit(1, true);
         }
+    }
+
+    private static Map<?, ?> recoveryCli(
+            final BestieCoordinator coordinator,
+            final BestieManagement.Owner owner,
+            final JsonMapper mapper,
+            final List<String> options) {
+        final var args = new ArrayList<>(List.of("bestie", "runs"));
+        args.addAll(options);
+        final var output = new ByteArrayOutputStream();
+        try (final var out = new PrintStream(output, false, StandardCharsets.UTF_8);
+                final var container = ConfiguringContainer.of()
+                        .register(new FusionModule() {
+                            @Override
+                            public BiPredicate<RuntimeContainer, FusionBean<?>> beanFilter() {
+                                // Discover the generated commands, but never start real application services.
+                                return (runtime, bean) -> bean instanceof ProvidedInstanceBean<?>
+                                        || bean.type() == CliAwaiter.class
+                                        || bean.type() instanceof ParameterizedType type
+                                                && type.getRawType() == CliCommand.class;
+                            }
+
+                            @Override
+                            public BiPredicate<RuntimeContainer, FusionListener<?>> listenerFilter() {
+                                return (runtime, listener) -> false;
+                            }
+                        })
+                        .register(new ProvidedInstanceBean<>(DefaultScoped.class, Args.class, () -> new Args(args)))
+                        .register(new ProvidedInstanceBean<>(
+                                DefaultScoped.class, Configuration.class, () -> key -> Optional.empty()))
+                        .register(new ProvidedInstanceBean<>(
+                                DefaultScoped.class, BestieCoordinator.class, () -> coordinator))
+                        .register(new ProvidedInstanceBean<>(
+                                DefaultScoped.class, BestieManagement.Owner.class, () -> owner))
+                        .register(new ProvidedInstanceBean<>(DefaultScoped.class, JsonMapper.class, () -> mapper))
+                        .register(new ProvidedInstanceBean<>(DefaultScoped.class, Stdout.class, () -> new Stdout(out)))
+                        .start();
+                final var awaiter = container.lookup(CliAwaiter.class)) {
+            awaiter.instance().await();
+        }
+        return mapper.fromString(Map.class, output.toString(StandardCharsets.UTF_8));
     }
 
     private static void awaitFile(final Path root, final String name) throws Exception {

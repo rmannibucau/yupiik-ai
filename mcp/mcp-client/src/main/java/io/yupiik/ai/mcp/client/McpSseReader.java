@@ -16,6 +16,8 @@
 package io.yupiik.ai.mcp.client;
 
 import io.yupiik.ai.mcp.client.io.LimitedLineReader;
+import io.yupiik.ai.sse.SseLineParser;
+import io.yupiik.ai.sse.SseLineParser.Event;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -25,60 +27,27 @@ import java.nio.charset.StandardCharsets;
 /** SSE framing only; all JSON payloads are decoded by JsonMapper. */
 final class McpSseReader {
     private final BufferedReader reader;
-    private final int maximumSize;
-    private boolean first = true;
+    private final SseLineParser parser;
 
     McpSseReader(final InputStream input, final int maximumSize) {
-        if (maximumSize <= 0) {
-            throw new IllegalArgumentException("SSE maximum size must be positive");
-        }
-        this.maximumSize = maximumSize;
+        parser = SseLineParser.withEventTypesAndBom(maximumSize);
         reader = new LimitedLineReader(new InputStreamReader(input, StandardCharsets.UTF_8), maximumSize);
     }
 
     Event next() throws IOException {
-        String type = "message";
-        final var data = new StringBuilder();
-        boolean hasData = false;
-        String line;
-        while ((line = reader.readLine()) != null) {
-            if (first) {
-                first = false;
-                if (line.startsWith("\uFEFF")) {
-                    line = line.substring(1);
+        try {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                final var event = parser.accept(line);
+                if (event != null) {
+                    return event;
                 }
             }
-            if (line.isEmpty()) {
-                if (hasData) {
-                    return new Event(type.isEmpty() ? "message" : type, data.toString());
-                }
-                type = "message";
-                continue;
-            }
-            if (line.charAt(0) == ':') {
-                continue;
-            }
-            final var colon = line.indexOf(':');
-            final var field = colon < 0 ? line : line.substring(0, colon);
-            var value = colon < 0 ? "" : line.substring(colon + 1);
-            if (value.startsWith(" ")) {
-                value = value.substring(1);
-            }
-            if ("event".equals(field)) {
-                type = value;
-            } else if ("data".equals(field)) {
-                if ((long) data.length() + value.length() + (hasData ? 1 : 0) > maximumSize) {
-                    throw new IOException("MCP SSE event exceeds maximum size");
-                }
-                if (hasData) {
-                    data.append('\n');
-                }
-                data.append(value);
-                hasData = true;
-            }
+            return null; // An incomplete event is not dispatched.
+        } catch (final SseLineParser.EventTooLargeException overflow) {
+            throw new IOException("MCP SSE event exceeds maximum size", overflow);
+        } finally {
+            parser.discardPartialEvent();
         }
-        return null; // An incomplete event is not dispatched.
     }
-
-    record Event(String type, String data) {}
 }

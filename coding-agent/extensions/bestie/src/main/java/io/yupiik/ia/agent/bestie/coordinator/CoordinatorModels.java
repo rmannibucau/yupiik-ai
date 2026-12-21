@@ -80,7 +80,24 @@ public final class CoordinatorModels {
             boolean coalesced) {}
 
     @JsonModel
-    public record Receipt(String binding, String runId) {}
+    public record Receipt(String binding, String runId, EffectsAcknowledgment effectsAcknowledgment) {
+        public Receipt(final String binding, final String runId) {
+            this(binding, runId, null);
+        }
+    }
+
+    /** Owner decision, not an acceptance receipt or evidence of effects. Stored with the release. */
+    @JsonModel
+    public record EffectsAcknowledgment(
+            String owner,
+            long generation,
+            String attempt,
+            String acknowledgedAt,
+            String priorReason,
+            List<String> unknownEffects) {}
+
+    @JsonModel
+    public record ClaimHolder(String runId, long generation, RunStatus status, String reason) {}
 
     @JsonModel
     public record State(Map<String, Run> runs, Map<String, Schedule> schedules, Map<String, Receipt> receipts) {
@@ -117,7 +134,7 @@ public final class CoordinatorModels {
     @JsonModel
     public record BudgetDenial(String code, String detail, Long used, Long cap) {}
 
-    /** Read projection deliberately excludes prompts, pinned policy/content, credentials and worker tokens. */
+    /** Read projection excludes prompts, authority grants, credentials and worker tokens. */
     @JsonModel
     public record RunView(
             String id,
@@ -138,7 +155,10 @@ public final class CoordinatorModels {
             WorkerOutcome workerOutcome,
             String reportPublicationStatus,
             BudgetDenial budgetDenial,
-            List<io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory.Receipt> budgetDenials) {
+            List<io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory.Receipt> budgetDenials,
+            List<ClaimHolder> blockedBy,
+            boolean independentRuns,
+            String settlement) {
         public RunView(
                 final String id,
                 final String taskId,
@@ -172,12 +192,33 @@ public final class CoordinatorModels {
                     null,
                     null,
                     null,
+                    null,
+                    null,
+                    false,
                     null);
         }
 
         public RunView {
             Objects.requireNonNull(status, "Run status is required");
+            blockedBy = blockedBy == null ? List.of() : List.copyOf(blockedBy);
         }
+    }
+
+    static String settlement(final Run run) {
+        if (run.status() == RunStatus.RECONCILIATION_REQUIRED) {
+            return "held";
+        }
+        if (run.status() == RunStatus.FINISHING) {
+            return "checking-closure";
+        }
+        if (!run.status().terminal() || run.claimsHeld()) {
+            return null;
+        }
+        return switch (Objects.toString(run.reason(), "")) {
+            case "effects-unconfirmed" -> "released-effects-unconfirmed";
+            case "unknown-effects-acknowledged" -> "released-effects-acknowledged";
+            default -> "closed";
+        };
     }
 
     @JsonModel

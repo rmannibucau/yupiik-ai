@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
+import io.yupiik.ia.agent.bestie.schedule.TriggerKind;
 import io.yupiik.ia.agent.core.permissions.ApprovalGate;
 import io.yupiik.ia.agent.core.question.FeedbackGate;
 import io.yupiik.ia.agent.core.shell.ShellEnv;
@@ -286,6 +287,16 @@ class BestieTuiEditorTest {
                     .field("text", "Literal reminder")
                     .add(DONE, DONE);
             final var outcome = fixture.open("automations", script);
+            final var spec = BestieFormSpec.load(fixture.configuration.mapper())
+                    .get(BestieManagement.Page.AUTOMATIONS)
+                    .fields()
+                    .get("trigger.type");
+            assertEquals(spec.options(), script.triggerChoices);
+            assertEquals(
+                    spec.options(),
+                    Arrays.stream(TriggerKind.values())
+                            .map(TriggerKind::wireToken)
+                            .toList());
             assertTrue(fixture.commands.isEmpty());
             assertTrue(fixture.pane.contains("Prospective next occurrences"));
             assertTrue(fixture.pane.contains("not activation"));
@@ -1008,6 +1019,9 @@ class BestieTuiEditorTest {
         @Override
         public CompletionStage<Optional<String>> pick(final String title, final List<String> choices) {
             assertFalse(title.contains("\u001b"));
+            if (title.startsWith("automations.trigger.type ")) {
+                triggerChoices = List.copyOf(choices);
+            }
             if (title.endsWith("? Explicit confirmation required.")) {
                 assertEquals("Cancel - no changes", choices.getFirst());
                 return configConfirm.thenApply(value -> Optional.of(choices.get(value ? 1 : 0)));
@@ -1036,6 +1050,7 @@ class BestieTuiEditorTest {
 
         private final CompletableFuture<Boolean> nestedTaskConfirm = new CompletableFuture<>();
         private List<String> savedTasks;
+        private List<String> triggerChoices;
 
         @Override
         public CompletionStage<Optional<String>> pick(

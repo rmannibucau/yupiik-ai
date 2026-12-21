@@ -19,6 +19,7 @@ import io.yupiik.ia.agent.core.shell.SessionRuntimeFactory;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -85,7 +86,7 @@ class WebInvocationHistoryTest {
                 store,
                 Clock.systemUTC());
         assertInvocation(manager.snapshotFor(session), 1, "budget_exhausted");
-        assertInvocation(events(rpc.loadEarlier(session, 0).get("events")), 1, "budget_exhausted");
+        assertInvocation(rpc.loadEarlier(session, 0).events(), 1, "budget_exhausted");
         observer.onInvocation(
                 new AgentEvent.SubagentInvocationChanged(
                         "continuing", 2, false, null, session, "child", "Worker", workdir),
@@ -93,7 +94,17 @@ class WebInvocationHistoryTest {
                 Clock.systemUTC());
         assertEquals(1, store.count(session));
         assertInvocation(manager.snapshotFor(session), 2, "continuing");
-        assertInvocation(events(rpc.loadEarlier(session, 0).get("events")), 2, "continuing");
+        final var latest = rpc.loadEarlier(session, 0);
+        assertInvocation(latest.events(), 2, "continuing");
+        final var total = latest.events().size();
+        final var earlier = rpc.loadEarlier(session, 1);
+        assertEquals(latest.events().subList(0, total - 1), earlier.events());
+        assertEquals(
+                mapper.fromString(Object.class, mapper.toString(Map.of("events", earlier.events(), "loaded", total))),
+                mapper.fromString(Object.class, mapper.toString(earlier)));
+        assertEquals(
+                mapper.fromString(Object.class, mapper.toString(Map.of("events", List.of(), "loaded", total))),
+                mapper.fromString(Object.class, mapper.toString(rpc.loadEarlier(session, total))));
         observer.onInvocation(
                 new AgentEvent.SubagentInvocationChanged(
                         "failed", 1, false, "late", session, "child", "Worker", workdir),
@@ -101,11 +112,6 @@ class WebInvocationHistoryTest {
                 Clock.systemUTC());
         assertInvocation(manager.replay(session, store.load(session)), 2, "continuing");
         assertEquals("question", store.tail(session, 1).getFirst().content());
-    }
-
-    @SuppressWarnings("unchecked")
-    private List<WebEventDto> events(final Object events) {
-        return (List<WebEventDto>) events;
     }
 
     private void assertInvocation(final List<WebEventDto> events, final long invocation, final String state) {

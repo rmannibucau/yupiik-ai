@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -40,10 +41,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.regex.Pattern;
 
 public class PermissionService {
-    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private final CodingAgentConfiguration configuration;
     private final Emitter emitter;
     private final BashRulesRegistry bashRulesRegistry;
@@ -186,16 +185,15 @@ public class PermissionService {
     }
 
     public void grantSession(final String toolName, final Map<String, Object> args) {
-        final var key = grantKey(toolName, args);
-        if (key.indexOf('\n') >= 0) {
-            for (final var line : key.split("\n")) {
-                if (!line.isBlank()) {
-                    sessionGrants.add(line);
-                }
+        final var prefix = projectDir() + "|" + toolName + ":";
+        if (args.get("command") instanceof final String command && !command.isBlank()) {
+            final var anchors = anchorsOf(command);
+            if (!anchors.isEmpty()) {
+                anchors.forEach(anchor -> sessionGrants.add(prefix + anchor));
+                return;
             }
-        } else {
-            sessionGrants.add(key);
         }
+        sessionGrants.add(prefix + prefixOf(args));
     }
 
     /** Current session-scoped grants as human readable entries (project|tool:prefix), for the /permissions show command. */
@@ -417,7 +415,7 @@ public class PermissionService {
                 return Decision.deny("tool " + toolName + " is denied by configuration");
             }
             if (command != null) {
-                for (final var segment : compiledBashRules().segments(command)) {
+                for (final var segment : compiledBashRules().denySegments(command)) {
                     if (permissions.isDenied(segment) || permissions.isDenied(toolName + ':' + segment)) {
                         return Decision.deny("command is denied by configuration: " + segment);
                     }
@@ -610,26 +608,6 @@ public class PermissionService {
         return "segment '" + asked.deniedSegment() + "' " + when;
     }
 
-    private String grantKey(final String toolName, final Map<String, Object> args) {
-        if (args.get("command") instanceof final String command && !command.isBlank()) {
-            // bash: one grant entry per segment anchor, so a compound command
-            // needs every segment approved (allow-all-or-reject-all)
-            final var anchors = anchorsOf(command);
-            if (anchors.isEmpty()) {
-                return projectDir() + "|" + toolName + ":" + prefixOf(args);
-            }
-            final var sb = new StringBuilder();
-            anchors.forEach(a -> sb.append(projectDir())
-                    .append('|')
-                    .append(toolName)
-                    .append(':')
-                    .append(a)
-                    .append('\n'));
-            return sb.substring(0, sb.length() - 1);
-        }
-        return projectDir() + "|" + toolName + ":" + prefixOf(args);
-    }
-
     private record RulesCache(BashPermissionsConfiguration source, BashRules.Compiled compiled) {}
 
     /** Lazily compiled {@code yca.permissions.bash.rules}, refreshed if the underlying configuration changes. */
@@ -640,7 +618,7 @@ public class PermissionService {
             // plus a bounded combined cache keyed by this session's dynamic overrides snapshot
             return registry.compiled(dynamicRules);
         }
-        final var permissions = configuration.permissions();
+        final var permissions = configuration == null ? null : configuration.permissions();
         final var bash = permissions != null ? permissions.bash() : null;
         final var cache = rulesCache;
         if (cache != null && cache.source() == bash) {
@@ -710,7 +688,7 @@ public class PermissionService {
      * grants the global config does not already provide. Session dynamic rules are ignored.
      */
     public boolean coveredByGlobalRules(final String anchor) {
-        if (anchor == null || anchor.isBlank() || anchor.equals("*")) {
+        if (anchor == null || anchor.isBlank() || anchor.equals("*") || anchor.startsWith("=")) {
             return false;
         }
         final var compiled = bashRulesRegistry != null ? bashRulesRegistry.base() : null;
@@ -726,26 +704,27 @@ public class PermissionService {
      * the matched global bash-rule {@code commandStart} (so a {@code docker run} rule keys
      * {@code docker run}), else the first {@link PermissionGrantingMatcherService} returning a
      * non-empty result (eg. the built-in well-known command matcher anchoring {@code git commit}),
-     * else the command name (first token). A segment with no anchor (keyword-only, blank) is skipped.
+     * else the command name (first token). If any segment requires exact approval, the entire
+     * original invocation is anchored instead (shown with a leading {@code =}).
      */
     public List<String> anchorsOf(final String command) {
         if (command == null || command.isBlank()) {
             return List.of();
         }
-        final var segments = compiledBashRules().segments(command);
-        if (segments.isEmpty()) {
-            return List.of();
+        final var segments = compiledBashRules().grantSegments(command);
+        if (segments == null) {
+            return List.of(exactAnchor(command));
         }
         final var out = new ArrayList<String>(segments.size());
         for (final var segment : segments) {
-            final var rulePrefix = compiledBashRules().rulePrefixFor(segment);
+            final var rulePrefix = segment.prefix();
             if (rulePrefix != null) {
                 if (!out.contains(rulePrefix)) {
                     out.add(rulePrefix);
                 }
                 continue;
             }
-            final var tokens = segmentTokens(segment);
+            final var tokens = segment.tokens();
             final var spied = grantingMatchers.stream()
                     .map(m -> m.grantedPermissions(tokens))
                     .filter(o -> o.isPresent() && !o.get().isEmpty())
@@ -754,6 +733,9 @@ public class PermissionService {
                     .orElse(null);
             if (spied != null) {
                 final var anchor = String.join(" ", spied);
+                if (anchor.isBlank() || anchor.equals("*") || anchor.startsWith("=")) {
+                    return List.of(exactAnchor(command));
+                }
                 if (!out.contains(anchor)) {
                     out.add(anchor);
                 }
@@ -761,6 +743,9 @@ public class PermissionService {
             }
             if (!tokens.isEmpty()) {
                 final var anchor = tokens.get(0);
+                if (anchor.isBlank() || anchor.equals("*")) {
+                    return List.of(exactAnchor(command));
+                }
                 if (!out.contains(anchor)) {
                     out.add(anchor);
                 }
@@ -769,15 +754,14 @@ public class PermissionService {
         return out;
     }
 
-    private static List<String> segmentTokens(final String segment) {
-        final var trimmed = segment == null ? "" : segment.strip();
-        if (trimmed.isEmpty()) {
-            return List.of();
+    private static String exactAnchor(final String command) {
+        final var body = command.stripTrailing();
+        final var anchor = new StringBuilder("=")
+                .append(body.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r"));
+        for (var i = body.length(); i < command.length(); i++) {
+            anchor.append("\\u").append(HexFormat.of().toHexDigits(command.charAt(i)));
         }
-        // quote-aware-ish split: bash segment tokens are space separated; embedded quotes are rare
-        // in command names and the rule/SPI fallbacks tolerate them (the first token is preserved)
-        final var parts = WHITESPACE.split(trimmed);
-        return List.of(parts);
+        return anchor.toString();
     }
 
     private static String prefixOf(final Map<String, Object> args) {

@@ -23,6 +23,7 @@ import io.yupiik.fusion.framework.api.container.FusionBean;
 import io.yupiik.fusion.framework.api.container.FusionModule;
 import io.yupiik.fusion.framework.api.container.bean.ProvidedInstanceBean;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.mcp.client.MCPClient;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
@@ -78,8 +79,9 @@ class MCPStrictSessionTest {
     }
 
     @Test
-    void aSessionMakesItWorkAgain(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void aSessionMakesItWorkAgain(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             assertEquals(

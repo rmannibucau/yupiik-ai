@@ -23,11 +23,11 @@ package io.yupiik.llm.client;
  * @param rateLimitRequestsPerMinute token-bucket cap per minute, 0 disables throttling.
  * @param maxConcurrent max in-flight requests (default 4).
  * @param retryOnContextOverflow whether a {@link ContextWindowExceededException} retry is attempted.
- * @param retryAfterEnabled whether a {@code retry-after=} delay found on a provider rate-limit error
- *     is honored (raised to from the computed backoff, capped at {@code retryAfterMaxWaitMs}, with a
- *     10s default wait on concurrency-limit errors that carry no header); default on.
- * @param retryAfterMaxWaitMs upper bound honored for a provider {@code retry-after} or
- *     concurrency-limit cooldown (default 5 minutes).
+ * @param retryAfterEnabled whether to raise the local backoff to a provider {@code retry-after}
+ *     floor (independently capped at 5 minutes), or to a jittered 10s cooldown on concurrency-limit
+ *     errors with no usable header; default on.
+ * @param retryAfterMaxWaitMs cap on the local jittered backoff and the headerless concurrency-limit
+ *     cooldown (default 5 minutes). A provider {@code retry-after} floor can exceed this cap.
  * @param waitScale multiplier applied to the effective scheduling delay only; the reported reason
  *     keeps the logical wait (default 1.0).
  * @param concurrencyAdaptationMs cooldown before relaxing a concurrency limit adapted from a
@@ -61,7 +61,7 @@ public record LlmResilienceConfig(
      * The default configuration.
      *
      * @return 3 attempts, 500 ms base delay, throttling off, 4 concurrent, context overflow retry on,
-     *     retry-after honoring on capped at 5 minutes, 15 minutes concurrency adaptation cooldown,
+     *     retry-after honoring on, 5 minutes local backoff cap, 15 minutes concurrency adaptation cooldown,
      *     1 hour usage-limit window threshold, 5 minutes concurrency-slot wait.
      */
     public static LlmResilienceConfig defaults() {

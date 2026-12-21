@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.ui;
 
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport.statefulJwt;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.httpserver.jre.JreHttpServer;
@@ -54,7 +55,8 @@ class BestieReportUsersEndpointsTest {
             }
         };
         try (final var support = new UiTestSupport(home);
-                final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage"));
+                final var capabilities =
+                        new BestieAccessCapabilities(support.clock(), Set.of("manage"), statefulJwt());
                 final var client = HttpClient.newHttpClient()) {
             final var adapter = new BestieManagementEndpoints(
                     new BestieManagement(Map.of("report-users", users)), capabilities, owner, support.mapper());

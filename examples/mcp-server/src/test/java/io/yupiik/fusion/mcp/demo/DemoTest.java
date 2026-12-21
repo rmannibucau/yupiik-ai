@@ -40,8 +40,9 @@ import org.junit.jupiter.api.Test;
 @FusionSupport
 class DemoTest {
     @Test
-    void initialize(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void initialize(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             final var res = client.initialize().toCompletableFuture().join();
 
             assertEquals(200, res.statusCode());
@@ -92,8 +93,9 @@ class DemoTest {
     }
 
     @Test
-    void listToolNames(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void listToolNames(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/list", "{}").toCompletableFuture().join();
@@ -115,7 +117,7 @@ class DemoTest {
 
     @Test
     void toolDescriptor(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsons) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsons)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/list", "{}").toCompletableFuture().join();
@@ -161,7 +163,7 @@ class DemoTest {
 
     @Test
     void richInputSchema(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsons) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsons)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/list", "{}").toCompletableFuture().join();
@@ -236,8 +238,9 @@ class DemoTest {
     }
 
     @Test
-    void callToolWithRichArguments(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void callToolWithRichArguments(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             final var res =
@@ -264,8 +267,9 @@ class DemoTest {
     }
 
     @Test
-    void callTool(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void callTool(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/call", """
@@ -288,8 +292,10 @@ class DemoTest {
     }
 
     @Test
-    void callToolWithArguments(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void callToolWithArguments(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/call", """
@@ -312,8 +318,10 @@ class DemoTest {
     }
 
     @Test
-    void toolFailureIsAResultNotAnError(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void toolFailureIsAResultNotAnError(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/call", """
@@ -335,9 +343,10 @@ class DemoTest {
     }
 
     @Test
-    void invalidToolArgumentsIsAProtocolError(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http)
+    void invalidToolArgumentsIsAProtocolError(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
             throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/call", """
@@ -355,8 +364,9 @@ class DemoTest {
     }
 
     @Test
-    void listPrompts(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void listPrompts(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "prompts/list", "{}").toCompletableFuture().join();
@@ -387,8 +397,9 @@ class DemoTest {
     }
 
     @Test
-    void getPrompt(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void getPrompt(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "prompts/get", """
@@ -412,8 +423,10 @@ class DemoTest {
     }
 
     @Test
-    void getUnknownPrompt(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void getUnknownPrompt(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "prompts/get", """
@@ -425,8 +438,10 @@ class DemoTest {
     }
 
     @Test
-    void listResources(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void listResources(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             assertJsonEquals(
@@ -475,8 +490,9 @@ class DemoTest {
     }
 
     @Test
-    void readResource(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void readResource(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             assertJsonEquals(
@@ -515,8 +531,9 @@ class DemoTest {
     }
 
     @Test
-    void complete(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void complete(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res = client.call(2, "completion/complete", """
                     {
@@ -538,8 +555,9 @@ class DemoTest {
     }
 
     @Test
-    void logOverSse(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void logOverSse(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             assertEquals(
                     200,
@@ -565,8 +583,9 @@ class DemoTest {
      * channel and the client posts its response back on the same endpoint.
      */
     @Test
-    void sampling(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void sampling(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize("""
                     {"sampling": {}}""").toCompletableFuture().join();
 
@@ -608,8 +627,10 @@ class DemoTest {
     }
 
     @Test
-    void samplingWithoutTheCapability(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void samplingWithoutTheCapability(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join(); // no sampling capability
             final var res =
                     client.call(2, "tools/call", """
@@ -623,8 +644,9 @@ class DemoTest {
      * The elicitation round trip: the tool asks the user, the client answers on the same endpoint.
      */
     @Test
-    void elicitation(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void elicitation(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize("""
                     {"elicitation": {}}""").toCompletableFuture().join();
 
@@ -652,8 +674,10 @@ class DemoTest {
     }
 
     @Test
-    void elicitationCanBeDeclined(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void elicitationCanBeDeclined(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize("""
                     {"elicitation": {}}""").toCompletableFuture().join();
 
@@ -676,8 +700,9 @@ class DemoTest {
      * The roots round trip: the tool asks what the client gives access to.
      */
     @Test
-    void roots(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void roots(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize("""
                     {"roots": {"listChanged": true}}""").toCompletableFuture().join();
 
@@ -708,8 +733,9 @@ class DemoTest {
     }
 
     @Test
-    void serverRequestsNeedTheirCapability(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void serverRequestsNeedTheirCapability(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper) {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join(); // no capability at all
 
             assertTrue(client.call(2, "tools/call", """

@@ -17,6 +17,7 @@ package io.yupiik.ia.agent.core.shell;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import java.util.function.Consumer;
 
@@ -31,10 +32,18 @@ import java.util.function.Consumer;
  */
 @ApplicationScoped
 public class ConversationCoordinator {
-    private final ConversationTranscript transcript = new ConversationTranscript();
+    private final ConversationTranscript transcript;
     private final TurnStats stats = new TurnStats();
     private ShellEnv owner;
     private Consumer<AgentEvent> sink;
+
+    public ConversationCoordinator() {
+        this(null);
+    }
+
+    public ConversationCoordinator(final JsonMapper mapper) {
+        this.transcript = new ConversationTranscript(mapper);
+    }
 
     public synchronized void onEvent(@OnEvent final AgentEvent event) {
         if (owner == null || !owner.session().sessionId().equals(event.sessionId())) {

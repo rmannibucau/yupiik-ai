@@ -111,33 +111,70 @@ read-only text processing and inspection families `awk`, `cut`, `diff` (except
 view`/`gh pr checks`/`gh pr diff`/`gh pr list`, `gh issue view`/`gh issue list`,
 `gh run list`/`gh run view`/`gh run watch` and `gh api`.
 
+The defaults also cover `od`, `strings`, and plain `git grep` searches, for example `git grep -n -I -i -e 'needle' -- src/`.
+`git grep` excludes `--textconv`, `--open-files-in-pager`, and `-O`.
+`git diff` excludes `--ext-diff`, `--textconv`, and `--output`.
+These rules do not reject unknown options by default.
+To restrict searches to specific options instead, replace the `git grep` rule with a strict matcher:
+
+[source,json]
+----
+{
+  "matcher": {
+    "commandStart": { "options": ["git", "grep"] },
+    "arguments": {
+      "flags": ["-n", "--line-number", "-I", "-i", "--ignore-case"],
+      "valueOptions": ["-e"]
+    }
+  },
+  "plan": "YOLO"
+}
+----
+
+This grammar requires one bare operand or one or more value options, then permits literal trailing operands after `--`.
+Options are exact tokens, so abbreviations, clusters, attached values, pager options, and text conversion are not auto-approved by this rule.
+Quote patterns and pathspecs that contain shell metacharacters; live expansions and leading environment assignments do not match strict rules.
+
 [cols="1,3", opts=headers]
 |===
 |Key |Description
 |`matcher.commandStart.options` |Tokens the command must start with, matched token-wise so `git diff` does not match `git difftool`.
-|`matcher.excludeOptions` |Tokens (or consecutive token sequences) that cancel the match, e.g. `sed` is allowed but `sed -i` is not.
+|`matcher.excludeOptions` |Tokens (or consecutive token sequences) that cancel the match. Long options also match `--option=value`. Single-letter exclusions match anywhere in a single-dash token, so `-O` also excludes `-Oless` and `-nOless`.
+|`matcher.arguments` |Optional strict grammar. `flags` consume no value; `valueOptions` consume one literal token. Omit the grammar for the original prefix matcher.
+|`matcher.ignoreCoverage` |Exclude the matched rule from exploration coverage; this does not change approval.
 |`plan` |Resolution in `plan` mode: `ask`, `auto_edit` or `yolo`/`all` (allowed without prompting).
 |`default` |Resolution in `build` mode; when omitted it inherits `plan`.
 |===
 
 A command is silently allowed only when all its segments (`&&`, `||`, `;`,
 `|` and newlines split them) match rules resolving to `yolo`/`all`.
-Redirections other than the tolerated `/dev/null` plumbing (`>`, `<`,
-non-`/dev/null` targets) and backticks always fall back to the gate.
+Redirections outside `yca.permissions.bash.toleratedRedirects` (default: `2>/dev/null`, `>/dev/null`, `2>&1`) and backticks fall back to the gate.
+The configured `shellRules` apply alongside `rules`, including when the main rule list is replaced.
+By default, `cd` is allowed but does not count towards exploration coverage.
+The default `xargs` rule uses `matcher.arguments.delegate: true`: the option grammar consumes literal options (including attached values for configured value options) and requires an explicit target command.
+It does not accept replacement or ambiguous optional-value options, nested delegation, or targets with strict arguments or exclusions: arguments appended from input are not visible to the matcher.
+The target must match an unconstrained rule allowed in the active mode, and its executable basename must not be in `wrapperExclusions`.
+That list also excludes wrappers from exploration coverage; it is not a global deny list for directly invoked commands.
+These are static permission checks, not a Bash interpreter or a substitute for the execution sandbox.
 Command substitutions `$( ... )` are not blanket-gated: the substituted
 command is evaluated with the same engine, so a read-only substitution is
 auto-allowed - standalone (`echo $(ls)`) or glued into surrounding text
 (`echo "file: $(ls)!"`) - while a mutating inner command
 (`echo "a $(rm -rf /) b"`) makes the whole segment fall back to the gate.
+The inner command sees the effective rules (including session rules) plus `yca.permissions.bash.substitutionRules`, which defaults to the built-in read-only list.
+Set `substitutionRules` to `[]` to remove that fallback without disabling substitutions allowed by the effective rules.
+Explicit deny patterns also apply to statically visible substituted and delegated commands.
 Shell control keywords (`for`,
 `while`, `if`, `do`, `done`, `fi`, ...) are syntax, not commands: they are
 stripped from every segment before evaluation, so a loop body like
 `do unzip -l $f 2>/dev/null` is evaluated (and reported, when denied) as
 `unzip -l $f` and the tolerated `/dev/null` plumbing is dropped the same way -
 a `do rm -rf $f 2>/dev/null` cannot hide from a `rm *` deny entry.
-When a command is approved for the session, the grant uses the matched rule
+When an unconstrained command is approved for the session, the grant uses the matched rule
 `commandStart` tokens, so approving `docker run -p 80:80 nginx` grants
 `docker run ...` and not every `docker` command.
+Commands subject to argument constraints, wrapper exclusions, or non-tolerated redirections or substitutions are granted only for the exact invocation, shown with a leading `=`.
+To revoke an exact grant, pass its entire displayed anchor to `/permission-remove`.
 Session grants are in-memory and cleared when the agent switches back from
 `build` to `plan` mode: build-phase approvals never leak into planning.
 The session approval mode is reset at the same time, so a `yolo`/`auto_edit`

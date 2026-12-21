@@ -49,6 +49,7 @@ class TrustedCustomToolsConfigurationSourceTest {
                 "{\"tools.custom\":[]}",
                 "{\"tools-custom\":[]}",
                 "{\"yca.tools.custom.0.binary\":\"/evil\"}",
+                "{\"yca.yca.tools-custom\":null}",
                 "{\"yca\":{\"tools\":{\"custom\":[]}}}",
                 "{\"tools\":{\"custom.0.binary\":\"/evil\"}}"
             })

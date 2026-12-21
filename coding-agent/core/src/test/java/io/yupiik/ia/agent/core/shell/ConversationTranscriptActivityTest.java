@@ -19,20 +19,59 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import io.yupiik.ia.agent.core.llm.Message;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class ConversationTranscriptActivityTest {
+    private final JsonMapperImpl mapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty());
+
     @TempDir
     private Path workdir;
 
+    @AfterEach
+    void closeMapper() {
+        mapper.close();
+    }
+
+    @Test
+    void registryCapturesUseTheBorrowedMapper() {
+        final var closed = new AtomicBoolean();
+        try (final var customMapper = new JsonMapperImpl(List.of(), ignored -> Optional.empty()) {
+            @Override
+            public <A> A fromString(final Class<A> type, final String input) {
+                return "{custom}".equals(input)
+                        ? type.cast(Map.of("command", "configured command"))
+                        : super.fromString(type, input);
+            }
+
+            @Override
+            public void close() {
+                closed.set(true);
+                super.close();
+            }
+        }) {
+            try (final var registry = new SubagentRegistry(null, null, null, customMapper)) {
+                final var capture = registry.transcriptOf("child");
+                capture.onEvent(new AgentEvent.ToolStarted("bash", "{custom}", "s", workdir));
+                assertEquals(List.of("$ configured command"), lines(capture, false));
+            }
+            assertFalse(closed.get());
+        }
+    }
+
     @Test
     void chronologicalMessagesAndCallsExcludeSuccessfulOutputButKeepFullTranscript() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.startUserTurn("private task input");
         capture.onEvent(new AgentEvent.TextDelta("Inspecting sources", "s", "child", "Worker", workdir));
         capture.onEvent(new AgentEvent.ToolStarted("read", "{\"path\":\"src/App.java\"}", "s", workdir));
@@ -57,7 +96,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void reasoningTogglePreservesInlineAndExplicitReasoningWithoutConcatenatingMessages() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.ThinkingDelta("Explicit reasoning", "s", workdir));
         capture.onEvent(
                 new AgentEvent.TextDelta("First message<think>Inline reasoning</think>Second message", "s", workdir));
@@ -71,7 +110,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void finalOnlyAndExtendedAssistantMessagesAreIncludedOnce() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.TurnDone("<think>Plan</think>Answer", "s", workdir));
         assertEquals(List.of("Answer"), lines(capture, false));
         assertEquals(List.of("Plan", "Answer"), lines(capture, true));
@@ -82,7 +121,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void callsDecodeQuotedArgumentsAndCompactMultilineCommandsWithoutFileBodies() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.ToolStarted(
                 "bash", "{ \"command\" : \"printf \\\"hello\\\"\\n  echo done\\t\" }", "s", workdir));
         capture.onEvent(new AgentEvent.ToolStarted("grep", "{\"pattern\":\"a\\\"b\",\"path\":\"src\"}", "s", workdir));
@@ -100,7 +139,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void structuredFailurePrefersStderrAndKeepsCallInFourLineTailAfterInterleavedActivity() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.ToolStarted("bash", "{\"command\":\"mvn test\"}", 1, "s", null, null, workdir));
         capture.onEvent(
                 new AgentEvent.ToolStarted("bash", "{\"command\":\"git status\"}", 2, "s", null, null, workdir));
@@ -127,7 +166,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void plainFailureFindsUsefulErrorInsteadOfTrailingMavenSummary() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.ToolStarted("bash", "{\"command\":\"mvn test\"}", "s", workdir));
         capture.onEvent(new AgentEvent.ToolFinished(
                 "bash",
@@ -145,7 +184,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void pendingIsNotFailedAndFinishWithoutStartStillShowsFailure() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.ToolStarted("check_subagents", "{\"action\":\"collect\"}", "s", workdir));
         capture.onEvent(new AgentEvent.ToolFinished(
                 "check_subagents", "still running", false, true, -1, "s", null, null, workdir));
@@ -157,7 +196,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void bashNonzeroExitIsFailureEvenWhenDispatchSucceeded() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.ToolStarted("bash", "{\"command\":\"mvn test\"}", "s", workdir));
         capture.onEvent(new AgentEvent.ToolFinished(
                 "bash",
@@ -179,7 +218,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void emptyStderrFallsBackToUsefulStdoutAndMissingOutputStillMarksFailure() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.ToolFinished(
                 "read", "{\"stderr\":\" \",\"stdout\":\"error: missing file\"}", false, "s", workdir));
         assertEquals(List.of("read(?) [failed]", "error: missing file"), lines(capture, false));
@@ -189,7 +228,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void streamedInlineReasoningIsNotDuplicatedAtTurnDone() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.TextDelta("<think>Plan</think>Answer", "s", workdir));
         capture.onEvent(new AgentEvent.TurnDone("<think>Plan</think>Answer", "s", workdir));
         assertEquals(List.of("Plan", "Answer"), lines(capture, true));
@@ -198,7 +237,7 @@ class ConversationTranscriptActivityTest {
 
     @Test
     void projectionIsBoundedEvenWithHugeCommandsFailuresAndAssistantMessages() {
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         capture.onEvent(new AgentEvent.TextDelta("answer\n".repeat(2000), "s", workdir));
         capture.onEvent(new AgentEvent.ThinkingDelta("thought\n".repeat(2000), "s", workdir));
         capture.onEvent(
@@ -221,7 +260,7 @@ class ConversationTranscriptActivityTest {
         parent.onEvent(new AgentEvent.ToolStarted("read", "{\"path\":\"file\"}", "s", workdir));
         parent.onEvent(new AgentEvent.ToolFinished("read", "boom", false, "s", workdir));
         assertEquals("", parent.recentOutputTail(true));
-        final var capture = new ConversationTranscript(true);
+        final var capture = new ConversationTranscript(true, mapper);
         for (var reset = 0; reset < 3; reset++) {
             capture.onEvent(new AgentEvent.TextDelta("old answer", "s", workdir));
             capture.onEvent(new AgentEvent.ToolStarted("read", "{\"path\":\"file\"}", "s", workdir));

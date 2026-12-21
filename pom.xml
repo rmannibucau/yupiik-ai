@@ -25,6 +25,7 @@
     <module>bom</module>
     <module>testing</module>
     <module>http-server</module>
+    <module>sse-base</module>
     <module>llm-client</module>
     <module>a2a</module>
     <module>mcp</module>
@@ -84,6 +85,11 @@
       <dependency>
         <groupId>io.yupiik.ai</groupId>
         <artifactId>http-server</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.yupiik.ai</groupId>
+        <artifactId>sse-base</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

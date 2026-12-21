@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.mcp.client.MCPClient;
 import io.yupiik.fusion.mcp.protocol.MCPProtocol;
 import io.yupiik.fusion.testing.Fusion;
@@ -39,8 +40,9 @@ import org.junit.jupiter.api.Test;
 @FusionSupport
 class MCPJSONRPCProtocolTest {
     @Test
-    void initialize(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void initialize(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             final var res = client.initialize("""
                     {"roots": {"listChanged": true}, "sampling": {}, "elicitation": {}}""").toCompletableFuture().join();
 
@@ -104,8 +106,9 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void ping(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void ping(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res = client.call(2, "ping", "{}").toCompletableFuture().join();
 
@@ -116,8 +119,10 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void notificationIsAccepted(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void notificationIsAccepted(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res = client.post("""
                     {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5, "reason": "user"}}""").toCompletableFuture().join();
@@ -129,8 +134,10 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void emptyListings(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void emptyListings(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             assertJsonEquals(
@@ -173,8 +180,10 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void callUnknownTool(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void callUnknownTool(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "tools/call", """
@@ -196,8 +205,10 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void unknownMethod(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void unknownMethod(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "does/notExist", "{}").toCompletableFuture().join();
@@ -213,8 +224,10 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void setLoggingLevel(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void setLoggingLevel(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
 
             // MCP defines it as a request, so it answers an empty result - a client awaiting it must not hang
@@ -246,8 +259,10 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void readUnknownResource(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void readUnknownResource(
+            @Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res =
                     client.call(2, "resources/read", """
@@ -267,8 +282,9 @@ class MCPJSONRPCProtocolTest {
     }
 
     @Test
-    void batch(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http) throws Exception {
-        try (final var client = new MCPClient(mcpEndpoint, http)) {
+    void batch(@Fusion final URI mcpEndpoint, @Fusion final HttpClient http, @Fusion final JsonMapper jsonMapper)
+            throws Exception {
+        try (final var client = new MCPClient(mcpEndpoint, http, jsonMapper)) {
             client.initialize().toCompletableFuture().join();
             final var res = client.post("""
                     [

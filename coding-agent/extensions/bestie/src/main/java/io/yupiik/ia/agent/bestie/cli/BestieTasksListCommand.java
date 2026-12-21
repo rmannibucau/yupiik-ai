@@ -16,7 +16,7 @@ import io.yupiik.ia.agent.core.io.Stdout;
 @DefaultScoped
 @Command(
         name = {"bestie", "tasks", "list"},
-        description = "List bounded task and automation definitions without dispatch or model calls.")
+        description = "List bounded task and automation definitions and task execution policies without" + " dispatch.")
 public class BestieTasksListCommand implements Runnable {
     private final Stdout stdout;
     private final BestieDefinitions definitions;

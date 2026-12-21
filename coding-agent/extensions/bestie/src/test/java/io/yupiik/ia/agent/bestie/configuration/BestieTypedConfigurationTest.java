@@ -135,6 +135,13 @@ class BestieTypedConfigurationTest {
                 Map.of("retained", List.of("", "  ")),
                 object(resolved.effective().get("memory")).get("futureCoreField"));
         assertEquals(true, object(resolved.effective().get("skills")).get("futureFlag"));
+        final var typedFields = object(
+                support.mapper().fromString(Object.class, support.mapper().toString(resolved.runtimeConfiguration())));
+        for (final var section : List.of("memory", "skills")) {
+            object(typedFields.get(section))
+                    .forEach((key, value) -> assertEquals(
+                            value, object(resolved.effective().get(section)).get(key), section + '.' + key));
+        }
         final var futureCoreRoot = object(resolved.effective().get("futureCoreRoot"));
         assertEquals(Map.of("value", 42).keySet(), futureCoreRoot.keySet());
         assertEquals(

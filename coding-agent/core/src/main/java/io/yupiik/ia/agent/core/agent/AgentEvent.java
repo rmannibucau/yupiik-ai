@@ -843,14 +843,15 @@ public sealed interface AgentEvent {
             if (!workdir.isAbsolute() || !workdir.equals(workdir.normalize())) {
                 throw new IllegalArgumentException("workdir must be absolute and normalized: " + workdir);
             }
-            Objects.requireNonNull(state, "state");
-            switch (state) {
-                case "running", "continuing", "budget_exhausted", "succeeded", "failed", "cancelled", "taken_over" -> {}
-                default -> throw new IllegalArgumentException("Unknown subagent invocation state: " + state);
-            }
+            SubagentInvocationState.fromWireToken(state);
             if (invocation < 1) {
                 throw new IllegalArgumentException("invocation must be positive");
             }
+        }
+
+        /** The typed counterpart of the unchanged {@link #state()} wire value. */
+        public SubagentInvocationState invocationState() {
+            return SubagentInvocationState.fromWireToken(state);
         }
     }
 

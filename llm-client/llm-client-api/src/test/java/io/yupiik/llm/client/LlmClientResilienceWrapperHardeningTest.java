@@ -46,6 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Hardening coverage: permit acquire/release pairing, retry-after floor, legacy retryable classification. */
 @Timeout(20)
@@ -264,6 +266,57 @@ class LlmClientResilienceWrapperHardeningTest {
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("expected a retry-after pause, got: " + pauses));
         assertEquals(2_000L, pause.waitMs(), "the server retry-after must be a floor (2s), got: " + pause);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void retryAfterHasItsOwnCapAndObservesTheWait(final boolean streaming) {
+        final var explicit = new LlmHttpFailureException(429, "rate limited", "600");
+        final var headerless = new LlmHttpFailureException(429, "concurrency_limit_exceeded", null);
+        for (final var failure : List.of(explicit, headerless)) {
+            final var dialect = new ScriptedDialect(failure, failure) {
+                @Override
+                public CompletionStage<Flow.Publisher<LlmStreamEvent>> stream(
+                        final LlmRequest request, final BooleanSupplier cancelled) {
+                    return failed(failure);
+                }
+            };
+            final var cfg = new LlmResilienceConfig(2, 0, 0, 1, false, true, 250, 0, 0, 3_600_000, 1000);
+            final var wrapper = new LlmClientResilienceWrapper(cfg, null);
+            final var observed = new CopyOnWriteArrayList<>();
+            final var observer = new LlmRequestObserver() {
+                @Override
+                public void onAttempt() {
+                    observed.add("attempt");
+                }
+
+                @Override
+                public void accept(final PauseEvent pause) {
+                    observed.add(pause.waitMs());
+                }
+
+                @Override
+                public void onWait(final WaitKind kind, final long durationNanos) {
+                    observed.add(kind);
+                }
+            };
+            final CompletionStage<?> call = streaming
+                    ? wrapper.stream(dialect, null, null, observer)
+                    : wrapper.chat(dialect, null, null, observer);
+            assertSame(
+                    failure,
+                    assertThrows(
+                                    CompletionException.class,
+                                    () -> call.toCompletableFuture().join())
+                            .getCause());
+            assertEquals(
+                    List.of(
+                            "attempt",
+                            failure == explicit ? 300_000L : 250L,
+                            LlmRequestObserver.WaitKind.RETRY,
+                            "attempt"),
+                    observed);
+        }
     }
 
     @Test

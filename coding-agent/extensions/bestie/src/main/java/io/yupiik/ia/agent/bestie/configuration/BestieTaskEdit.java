@@ -25,7 +25,8 @@ public final class BestieTaskEdit {
     private static final Pattern DURATION = Pattern.compile(
             "P(?:[0-9]{1,14}D)?(?:T(?:[0-9]{1,14}H)?(?:[0-9]{1,14}M)?(?:[0-9]{1,14}(?:\\.[0-9]{1,9})?S)?)?");
     private static final Set<String> MODES = Set.of("PLAN", "BUILD");
-    private static final Set<String> EDITABLE = Set.of("mode", "agent", "project", "executionPolicy", "enabled");
+    private static final Set<String> EDITABLE =
+            Set.of("mode", "agent", "project", "executionPolicy", "enabled", "independentRuns");
     private static final Set<String> DRAFT_TEXT = Set.of("name", "prompt");
     private static final Set<String> DURATIONS =
             Set.of("maxDuration", "maxInvocationDuration", "minDelay", "defaultDelay", "retention");
@@ -70,7 +71,7 @@ public final class BestieTaskEdit {
                 case "mode" -> result.put(key, value instanceof String mode && MODES.contains(mode) ? mode : HIDDEN);
                 case "agent", "project", "executionPolicy" ->
                     result.put(key, knownReference(effective, bestie, key, value) ? value : HIDDEN);
-                case "enabled" -> result.put(key, value instanceof Boolean ? value : HIDDEN);
+                case "enabled", "independentRuns" -> result.put(key, value instanceof Boolean ? value : HIDDEN);
                 default -> {
                     if (CONTROLS.containsKey(key)) {
                         result.put(key, projectControls(CONTROLS.get(key), value));
@@ -126,6 +127,9 @@ public final class BestieTaskEdit {
                 throw withheld();
             }
             if (!CONTROLS.containsKey(key)) {
+                if ("independentRuns".equals(key) && !(value instanceof Boolean)) {
+                    throw new IllegalArgumentException("Expected boolean independentRuns");
+                }
                 result.put(key, value);
             }
         });

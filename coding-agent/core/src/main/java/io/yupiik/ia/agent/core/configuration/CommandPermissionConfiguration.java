@@ -50,7 +50,6 @@ public record CommandPermissionConfiguration(
                         "Permission mode for matching commands in build mode: `ask`, `auto_edit`, or `yolo` (`all` is an alias for "
                                 + "`yolo`). If omitted, use the rule's plan mode.")
         PermissionMode defaultMode) {
-
     /**
      * Built-in read-only command families: recognized and allowed without prompting in both plan and build modes.
      *
@@ -64,8 +63,9 @@ public record CommandPermissionConfiguration(
                 // Git: inspection / read-only operations
                 // -----------------------------------------------------------------
                 command("git status"),
-                command("git diff"),
+                command("git diff", "--ext-diff", "--textconv", "--output"),
                 command("git log"),
+                command("git grep", "--textconv", "--open-files-in-pager", "-O"),
                 command("git show"),
                 command("git blame"),
                 command("git rev-parse"),
@@ -314,7 +314,6 @@ public record CommandPermissionConfiguration(
     }
 
     private static CommandPermissionConfiguration command(final String commandStart, final String... excludedOptions) {
-
         final var excludes = Arrays.stream(excludedOptions)
                 .map(option -> new CommandOptionsConfiguration(List.of(option)))
                 .toList();

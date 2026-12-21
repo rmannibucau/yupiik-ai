@@ -20,6 +20,7 @@ import dev.tamboui.tui.TuiRunner;
 import dev.tamboui.widgets.input.TextAreaState;
 import dev.tamboui.widgets.spinner.SpinnerState;
 import dev.tamboui.widgets.spinner.SpinnerStyle;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.shell.InterruptCoordinator;
 import io.yupiik.ia.agent.core.shell.SessionRuntime;
@@ -376,14 +377,15 @@ final class UiState {
     }
 
     UiState(final ThinkTagSplitter thinkTags, final Clock clock) {
-        this(thinkTags, clock, null);
+        this(thinkTags, clock, null, null);
     }
 
     UiState(
             final ThinkTagSplitter thinkTags,
             final Clock clock,
-            final TuiConfiguration.ToolOutputConfiguration toolOutput) {
-        this.model = new TuiTranscriptModel(thinkTags);
+            final TuiConfiguration.ToolOutputConfiguration toolOutput,
+            final JsonMapper mapper) {
+        this.model = new TuiTranscriptModel(thinkTags, mapper);
         this.clock = clock;
         this.session = new ShellSession();
         final var limits =

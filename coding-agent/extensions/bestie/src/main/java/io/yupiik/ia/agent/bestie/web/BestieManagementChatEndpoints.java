@@ -6,7 +6,6 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
-import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
 import static io.yupiik.ia.agent.bestie.web.BestieForegroundEndpoints.boundedBody;
 import static java.util.concurrent.CompletableFuture.completedFuture;
@@ -17,7 +16,6 @@ import io.yupiik.fusion.http.server.api.Response;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
-import io.yupiik.ia.agent.bestie.configuration.BestieManagementChatConfiguration;
 import io.yupiik.ia.agent.bestie.management.BestieChatTools;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
@@ -37,7 +35,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
-import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -54,12 +51,12 @@ public final class BestieManagementChatEndpoints {
     private final JsonMapper mapper;
     private final BestieWebSecurity security;
     private final BestieManagementChat chat;
-    private final BiPredicate<String, String> permits;
+    private final BestieSessionAuthority permits;
     private final Supplier<Policy> policy;
 
     public static Endpoint forListener(
             final JsonMapper mapper,
-            final BiPredicate<String, String> permits,
+            final BestieSessionAuthority permits,
             final BestieConfigurationService configuration,
             final RuntimeContainer container,
             final BestieManagement management,
@@ -192,8 +189,7 @@ public final class BestieManagementChatEndpoints {
             }
         });
         return new BestieManagementChatEndpoints(mapper, chat, permits, () -> {
-                    final var settings = BestieManagementChatConfiguration.from(
-                            object(configuration.resolve().effective().get("bestie")));
+                    final var settings = configuration.resolve().managementChat();
                     final var modelRef = settings.modelRef();
                     final var separator = modelRef == null ? -1 : modelRef.indexOf('/');
                     return new Policy(
@@ -213,7 +209,7 @@ public final class BestieManagementChatEndpoints {
     BestieManagementChatEndpoints(
             final JsonMapper mapper,
             final BestieManagementChat chat,
-            final BiPredicate<String, String> permits,
+            final BestieSessionAuthority permits,
             final Supplier<Policy> policy) {
         this.mapper = mapper;
         this.chat = chat;
@@ -323,8 +319,12 @@ public final class BestieManagementChatEndpoints {
         if (selected == null || !selected.allows(admin)) {
             return null;
         }
+        final var session = permits.sessionId().apply(token);
+        if (session == null) {
+            return null;
+        }
         return new BestieManagementChat.Access(
-                binding(token),
+                binding(session),
                 admin,
                 selected.route(),
                 () -> permits.test(token, "reports.read")

@@ -15,6 +15,7 @@
  */
 package io.yupiik.ai.mcp.client;
 
+import io.yupiik.ai.sse.SseLineParser.Event;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.mcp.model.ResultType;
@@ -142,7 +143,7 @@ public class HttpMcpClient extends RemoteMcpClient {
                     .toLowerCase(Locale.ROOT);
             if ("text/event-stream".equals(contentType)) {
                 final var reader = new McpSseReader(response.body(), MAX_RESPONSE_SIZE);
-                McpSseReader.Event event;
+                Event event;
                 while ((event = reader.next()) != null) {
                     op.check();
                     if (!"message".equals(event.type())) {

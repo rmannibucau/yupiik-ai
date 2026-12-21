@@ -19,9 +19,7 @@ import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningSettings;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import io.yupiik.ia.agent.core.configuration.MemoryConfiguration;
-import io.yupiik.ia.agent.core.configuration.MemoryMode;
-import io.yupiik.ia.agent.core.configuration.SkillsConfiguration;
+import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
@@ -79,7 +77,25 @@ public class BestieConfigurationService {
             Map<String, Object> overlay,
             Snapshot snapshot,
             BestieRuntimeConfiguration runtimeConfiguration,
-            BestieConfiguration settings) {
+            BestieConfiguration settings,
+            BestieJwtConfiguration jwt,
+            BestieManagementChatConfiguration managementChat) {
+        public Resolved(
+                final Map<String, Object> effective,
+                final Map<String, Object> overlay,
+                final Snapshot snapshot,
+                final BestieRuntimeConfiguration runtimeConfiguration,
+                final BestieConfiguration settings) {
+            this(
+                    effective,
+                    overlay,
+                    snapshot,
+                    runtimeConfiguration,
+                    settings,
+                    BestieWebConfiguration.jwt(object(effective.getOrDefault("bestie", Map.of()))),
+                    BestieWebConfiguration.chat(object(effective.getOrDefault("bestie", Map.of()))));
+        }
+
         public Resolved {
             effective = object(freeze(effective));
             overlay = object(freeze(overlay));
@@ -334,7 +350,6 @@ public class BestieConfigurationService {
                         edit.requireEffective(merged);
                         edit.preserveDefault(previous, merged);
                     }
-                    fields = BestieGuidedConfiguration.fields(editedBase, editedOverlay, merged);
                 }
                 if (edit.configuresRequestPolicy()) {
                     if (policyEdit != null) {
@@ -370,6 +385,8 @@ public class BestieConfigurationService {
                         }
                     }
                     merged = merger.merge(effectiveBase, editedOverlay);
+                }
+                if (hasSetup) {
                     fields = BestieGuidedConfiguration.fields(editedBase, editedOverlay, merged);
                 }
             }
@@ -525,52 +542,30 @@ public class BestieConfigurationService {
 
     private RuntimeProjection projectRuntime(final Map<String, Object> document) {
         // Apply isolation to immutable typed values, never to the live Configuration.
-        final var input = mapper.fromString(BestieRuntimeOverrides.class, mapper.toString(document));
-        final var constrained = applyRuntimeOverrides(input);
+        final var overrides = new LinkedHashMap<String, Object>();
+        for (final var key : List.of("storageHome", "memory", "skills")) {
+            if (document.containsKey(key)) {
+                overrides.put(key, document.get(key));
+            }
+        }
+        final var input = mapper.fromString(BestieRuntimeOverrides.class, mapper.toString(overrides));
+        final var constrained = runtime.constrain(profile.home(), input.memory(), input.skills());
         final var settings = mapper.fromString(
                 BestieConfiguration.class, mapper.toString(document.getOrDefault("bestie", Map.of())));
         new BestieSettingsValidation().validate(settings);
-        final var serialized = object(mapper.fromString(Object.class, mapper.toString(constrained)));
-        return new RuntimeProjection(constrained, settings, merger.projectRuntime(document, serialized));
-    }
-
-    private BestieRuntimeConfiguration applyRuntimeOverrides(final BestieRuntimeOverrides input) {
-        final var values = input.memory();
-        final var memory = runtime.memory();
-        final var skills = input.skills();
-        return new BestieRuntimeConfiguration(
-                        profile.home().toString(),
-                        values == null
-                                ? memory
-                                : new MemoryConfiguration(
-                                        false,
-                                        values.mode() == null ? memory.mode() : MemoryMode.valueOf(values.mode()),
-                                        fallback(values.maxChars(), memory.maxChars()),
-                                        fallback(values.maxRatio(), memory.maxRatio()),
-                                        false,
-                                        fallback(values.extractMinChars(), memory.extractMinChars()),
-                                        fallback(values.maxLines(), memory.maxLines()),
-                                        fallback(values.maxKeepLines(), memory.maxKeepLines()),
-                                        fallback(values.defaultPriority(), memory.defaultPriority()),
-                                        fallback(values.extractEveryTurns(), memory.extractEveryTurns()),
-                                        fallback(values.extractOnTodosDone(), memory.extractOnTodosDone()),
-                                        false,
-                                        profile.home()
-                                                .resolve("memory/projects")
-                                                .toString()),
-                        new SkillsConfiguration(
-                                skills == null
-                                        ? runtime.skills().enabled()
-                                        : fallback(
-                                                skills.enabled(),
-                                                runtime.skills().enabled()),
-                                true,
-                                List.of(profile.home().resolve("skills").toString())))
-                .constrain(profile.home());
-    }
-
-    private <T> T fallback(final T value, final T inherited) {
-        return value == null ? inherited : value;
+        object(object(document.getOrDefault("bestie", Map.of())).getOrDefault("tasks", Map.of()))
+                .values()
+                .forEach(value -> {
+                    if (Boolean.TRUE.equals(object(value).get("independentRuns"))) {
+                        final var task = mapper.fromString(TaskDefinition.class, mapper.toString(value));
+                        final var reasons = task.independentRunsIneligibilityReasons();
+                        if (!reasons.isEmpty()) {
+                            throw new IllegalArgumentException(
+                                    "independentRuns is incompatible with " + String.join(", ", reasons));
+                        }
+                    }
+                });
+        return new RuntimeProjection(constrained, settings, merger.projectRuntime(document, constrained.document()));
     }
 
     /** Revision-checked import of a complete partial overlay; never writes the inherited base. */
@@ -616,6 +611,25 @@ public class BestieConfigurationService {
                         : managementRedact(definition, "", true));
     }
 
+    /** Change only the selected task policy under the existing configuration CAS. */
+    public Snapshot setTaskIndependentRuns(
+            final String requestId, final String expectedRevision, final String taskId, final boolean independentRuns) {
+        return mutateOverlay(
+                requestId,
+                expectedRevision,
+                "taskIndependentRuns",
+                hash(mapper.toString(Map.of("task", taskId, "independentRuns", independentRuns))),
+                current -> {
+                    final var overlay = parseOrEmpty(current.overlay());
+                    final var effective = merger.merge(current.effectiveBase(documents), overlay);
+                    // Task definitions replace as a unit, including inherited tasks. Copy the raw
+                    // effective definition so hidden and future fields survive the one-field edit.
+                    final var task = new LinkedHashMap<>(managementDefinition(effective, "tasks", taskId));
+                    task.put("independentRuns", independentRuns);
+                    return overlayWithDefinition(overlay, "tasks", taskId, task);
+                });
+    }
+
     /** Replace only the projected fields of an existing task, leaving its hidden fields in place. */
     public Snapshot editTask(
             final String requestId,
@@ -624,16 +638,12 @@ public class BestieConfigurationService {
             final Map<String, Object> draft) {
         final var requestHash = hash(mapper.toString(Map.of("task", taskId, "definition", draft)));
         return mutateOverlay(requestId, expectedRevision, "taskEdit", requestHash, current -> {
-            final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
+            final var overlay = parseOrEmpty(current.overlay());
             final var effective = projectRuntime(merger.merge(current.effectiveBase(documents), overlay))
                     .document();
             final var task = managementDefinition(effective, "tasks", taskId);
-            final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
-            final var tasks = new LinkedHashMap<>(object(bestie.getOrDefault("tasks", Map.of())));
-            tasks.put(taskId, BestieTaskEdit.replaceVisible(effective, task, draft));
-            bestie.put("tasks", tasks);
-            overlay.put("bestie", bestie);
-            return configurationText(overlay);
+            return overlayWithDefinition(
+                    overlay, "tasks", taskId, BestieTaskEdit.replaceVisible(effective, task, draft));
         });
     }
 
@@ -645,7 +655,7 @@ public class BestieConfigurationService {
             final Map<String, Object> draft) {
         final var fingerprint = hash(mapper.toString(Map.of("page", page, "target", target, "draft", draft)));
         return mutateOverlay(requestId, revision, "managementDraft", fingerprint, current -> {
-            final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
+            final var overlay = parseOrEmpty(current.overlay());
             if ("settings".equals(page)) {
                 return configurationText(object(restore(draft, overlay, managementRedact(overlay, "", false))));
             }
@@ -655,31 +665,33 @@ public class BestieConfigurationService {
             final var effective = projectRuntime(merger.merge(current.effectiveBase(documents), overlay))
                     .document();
             final var original = managementDefinition(effective, page, target);
-            final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
-            final var definitions = new LinkedHashMap<>(object(bestie.getOrDefault(page, Map.of())));
-            definitions.put(target, restore(draft, original, managementRedact(original, "", true)));
-            bestie.put(page, definitions);
-            overlay.put("bestie", bestie);
-            return configurationText(overlay);
+            return overlayWithDefinition(
+                    overlay, page, target, restore(draft, original, managementRedact(original, "", true)));
         });
     }
 
     /** Disable one existing automation under configuration CAS, without accepting a replacement definition. */
     public Snapshot pauseAutomation(final String requestId, final String revision, final String target) {
         return mutateOverlay(requestId, revision, "automationPause", hash(target), current -> {
-            final var overlay = new LinkedHashMap<>(parseOrEmpty(current.overlay()));
+            final var overlay = parseOrEmpty(current.overlay());
             final var effective = merger.merge(current.effectiveBase(documents), overlay);
             final var definition = new LinkedHashMap<>(managementDefinition(effective, "automations", target));
             if (!Boolean.TRUE.equals(definition.replace("enabled", false))) {
                 throw new IllegalArgumentException("Automation is not enabled");
             }
-            final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
-            final var automations = new LinkedHashMap<>(object(bestie.getOrDefault("automations", Map.of())));
-            automations.put(target, definition);
-            bestie.put("automations", automations);
-            overlay.put("bestie", bestie);
-            return configurationText(overlay);
+            return overlayWithDefinition(overlay, "automations", target, definition);
         });
+    }
+
+    private String overlayWithDefinition(
+            final Map<String, Object> overlay, final String section, final String id, final Object definition) {
+        final var updated = new LinkedHashMap<>(overlay);
+        final var bestie = new LinkedHashMap<>(object(overlay.getOrDefault("bestie", Map.of())));
+        final var definitions = new LinkedHashMap<>(object(bestie.getOrDefault(section, Map.of())));
+        definitions.put(id, definition);
+        bestie.put(section, definitions);
+        updated.put("bestie", bestie);
+        return configurationText(updated);
     }
 
     private static Map<String, Object> managementDefinition(

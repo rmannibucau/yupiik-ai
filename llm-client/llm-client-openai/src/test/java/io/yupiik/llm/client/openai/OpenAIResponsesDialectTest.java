@@ -26,10 +26,12 @@ import com.sun.net.httpserver.HttpServer;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmMessage;
 import io.yupiik.llm.client.model.LlmRequest;
+import io.yupiik.llm.client.model.LlmStreamEvent;
+import io.yupiik.llm.client.model.Usage;
 import io.yupiik.llm.client.spi.ProviderSpec;
-import io.yupiik.llm.client.test.TestJsonMapper;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
@@ -176,6 +178,42 @@ class OpenAIResponsesDialectTest {
         exchange.sendResponseHeaders(status, bytes.length);
         exchange.getResponseBody().write(bytes);
         exchange.close();
+    }
+
+    @Test
+    void chatAndTerminalEventsNormalizeTheSameUsage(final JsonMapper mapper) throws Exception {
+        final var response = """
+                {"usage":{"input_tokens":20,"output_tokens":10,"total_tokens":30,
+                "input_tokens_details":{"cached_tokens":5},"output_tokens_details":{"reasoning_tokens":3},
+                "reasoning_tokens":8,"tokens_per_second":20}}
+                """;
+        server.createContext("/v1/responses", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, 200, response);
+        });
+        server.start();
+        final var url = "http://localhost:" + server.getAddress().getPort() + "/v1/responses";
+        final var dialect = new OpenAIResponsesDialect(mapper, client, ProviderSpec.of(url, "key"));
+        final var chat = dialect.chat(request(Map.of()), () -> false)
+                .toCompletableFuture()
+                .get(5, TimeUnit.SECONDS);
+        final var expected = new Usage(20L, 10L, 30L, 5L, null, 3L, 500L);
+        assertEquals(expected, chat.usage());
+
+        final Map<String, Object> payload =
+                Map.of("usage", Map.of("input_tokens", 99), "response", mapper.fromString(Map.class, response));
+        final var nested = new OpenAIResponsesStreamDecoder(mapper).decode("response.completed", payload);
+        assertEquals(
+                expected,
+                assertInstanceOf(LlmStreamEvent.End.class, nested.getLast()).usage());
+
+        final var fallback = new OpenAIResponsesStreamDecoder(mapper)
+                .decode(
+                        "response.incomplete",
+                        Map.of("response", Map.of("usage", "invalid"), "usage", Map.of("reasoning_tokens", 8)));
+        assertEquals(
+                new Usage(0L, 0L, 0L, null, null, 8L, null),
+                assertInstanceOf(LlmStreamEvent.End.class, fallback.getLast()).usage());
     }
 
     @Test

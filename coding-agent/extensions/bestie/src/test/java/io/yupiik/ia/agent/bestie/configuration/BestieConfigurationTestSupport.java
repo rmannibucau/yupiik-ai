@@ -32,6 +32,17 @@ public final class BestieConfigurationTestSupport implements AutoCloseable {
     private final Instance<JsonMapper> mapper;
     private final BestieRuntimeConfiguration runtime;
 
+    public static BestieJwtConfiguration statefulJwt() {
+        final var defaults = new BestieJwtConfiguration();
+        return new BestieJwtConfiguration(
+                defaults.issuer(),
+                defaults.algorithm(),
+                defaults.accessLifetime(),
+                defaults.refreshLifetime(),
+                false,
+                "");
+    }
+
     public BestieConfigurationTestSupport() {
         this(Map.of());
     }

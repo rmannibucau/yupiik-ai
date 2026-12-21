@@ -9,8 +9,10 @@ package io.yupiik.ia.agent.bestie.management;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
+import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition.Trigger;
 import io.yupiik.ia.agent.bestie.schedule.ScheduleCalculator;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskValidationService.ValidationException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -46,7 +48,10 @@ public class BestieDefinitions {
                             task.executionPolicy(),
                             task.mode(),
                             task.modelRef(),
-                            task.limits());
+                            task.limits(),
+                            Boolean.TRUE.equals(task.independentRuns()),
+                            task.permitsIndependentRuns(),
+                            task.independentRunsIneligibilityReasons());
                 })
                 .toList();
         final var automations = current.automations().entrySet().stream()
@@ -66,7 +71,8 @@ public class BestieDefinitions {
                                     : automation.action().type(),
                             automation.action() == null
                                     ? null
-                                    : automation.action().task());
+                                    : automation.action().task(),
+                            validatedTrigger(automation.trigger(), schedules));
                 })
                 .toList();
         return new Snapshot(
@@ -124,10 +130,30 @@ public class BestieDefinitions {
             String executionPolicy,
             String mode,
             String modelRef,
-            TaskDefinition.Limits limits) {}
+            TaskDefinition.Limits limits,
+            boolean independentRuns,
+            boolean permitsIndependentRuns,
+            List<String> independentRunsIneligibilityReasons) {}
 
     @JsonModel
-    public record Automation(String id, String revision, boolean enabled, String trigger, String action, String task) {}
+    public record Automation(
+            String id,
+            String revision,
+            boolean enabled,
+            String trigger,
+            String action,
+            String task,
+            Trigger triggerDetails) {}
+
+    /** Legacy definitions may be inspectable even when their schedule fields fail current validation. */
+    public static Trigger validatedTrigger(final Trigger trigger, final ScheduleCalculator calculator) {
+        try {
+            calculator.validate(trigger, null);
+            return trigger;
+        } catch (final ValidationException invalid) {
+            return null;
+        }
+    }
 
     @JsonModel
     public record Preview(

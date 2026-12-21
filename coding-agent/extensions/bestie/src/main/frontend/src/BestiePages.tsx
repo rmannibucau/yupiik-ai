@@ -7,19 +7,39 @@ import { ReportUsersPage } from './ReportUsersPage';
 import { ManagementReportPreview } from './ReportViewer';
 import { knowledgeDraft } from './KnowledgeForm';
 import { LocalTimestamp } from './LocalTimestamp';
+import { managementIdentity as boundedIdentity } from './manageLocation';
 import './BestieOperations.css';
 
 type Pending = { action: Action; command: Command; runInputJson?: string; rowId?: string; lockedTarget?: boolean; original?: Record<string, unknown> };
+type RecoveryReceipt = { actionId: string; command: Command; result: Result };
 type Picker = { kind: PickerKind; select: (id: string) => void; savedId?: string };
 type ConfigurationAccess = { capability?: string; onAccessLost: () => void };
+export type ManagementFilters = { query: string; unreadOnly: boolean; attentionOnly: boolean; preview: boolean };
+type ManagementRouting = { filters: ManagementFilters; updateFilters: (change: Partial<ManagementFilters>, replace?: boolean) => void };
 
 const isDefinitionPage = (page: Page): page is 'tasks' | 'automations' => page === 'tasks' || page === 'automations';
 const isOperationalPage = (page: Page) => page === 'activity' || page === 'runs' || page === 'inbox' || page === 'reports' || page === 'diagnostics';
-const boundedIdentity = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const object = (item: unknown): Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : {};
 const identity = (item: unknown) => typeof item === 'string' && boundedIdentity.test(item) ? item : undefined;
+const runStatus = (status: unknown) => typeof status === 'string' ? status.toLowerCase().replace(/_/g, '-') : '';
 const heldForRecovery = (fields: Record<string, unknown>) => fields.claimsHeld === true
-  && typeof fields.status === 'string' && fields.status.toUpperCase() === 'RECONCILIATION_REQUIRED';
+  && runStatus(fields.status) === 'reconciliation-required';
+const RECONCILE = 'RECONCILE';
+const ACKNOWLEDGE_EFFECTS = 'ACKNOWLEDGE_UNKNOWN_EFFECTS';
+const acknowledgmentBlocker = 'custom-effects-acknowledgment-required';
+const recoveryAction = (id: string) => id === RECONCILE || id === ACKNOWLEDGE_EFFECTS;
+const runGeneration = (value: unknown) => typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value)
+  && (value.length < 19 || value <= '9223372036854775807');
+
+function eligibleAcknowledgment(row: Row, review: RecoveryReceipt | undefined) {
+  if (review?.actionId !== RECONCILE || review.result.status !== 'held'
+    || review.command.target !== row.id || review.command.targetRevision !== row.revision) { return false; }
+  const { runId, generation, blockers } = review.result.data ?? {};
+  // The controller returns a JSON long; an unsafe number cannot prove an exact match.
+  return runId === row.id && typeof generation === 'number' && Number.isSafeInteger(generation)
+    && String(generation) === row.revision && Array.isArray(blockers) && blockers.length > 0
+    && blockers.every(code => code === acknowledgmentBlocker);
+}
 const editInputKey = (page: Page) => page === 'settings' ? 'overlay' : 'definition';
 const isEditInput = (input: unknown, key: string): input is Record<string, unknown> => {
   const envelope = object(input);
@@ -30,6 +50,20 @@ const preservesHidden = (page: Page, request: Pending) => request.action.id === 
   && (page === 'settings' || (isDefinitionPage(page) && request.lockedTarget));
 const saveInput = (page: Page, request: Pending, data: Record<string, unknown>) =>
   preservesHidden(page, request) ? { ...data, preserveHidden: true } : data;
+const definitionFromRow = (page: Page, fields: Record<string, unknown>) => {
+  const definition = { ...fields };
+  if (page === 'tasks') {
+    delete definition.permitsIndependentRuns;
+    delete definition.independentRunsIneligibilityReasons;
+  }
+  if (page === 'automations') {
+    delete definition.scheduleObservation;
+    delete definition.scheduleForecast;
+    delete definition.triggerDetails;
+    delete definition.taskPermitsIndependentRuns;
+  }
+  return definition;
+};
 const descriptions: Partial<Record<Page, string>> = {
   tasks: 'Manage reusable task definitions. Saving a task does not run it.',
   automations: 'Manage schedules for existing tasks. Saving a definition does not activate a schedule.',
@@ -50,33 +84,41 @@ function inboxAttention(fields: Record<string, unknown>): boolean | undefined {
 
 export const pageLabel = (page: Page) => page === 'custom-tools' ? 'Custom tools' : page === 'report-users' ? 'Report users' : page[0].toUpperCase() + page.slice(1);
 
-export function ManagementPage({ page, initialTarget = '', onNavigate, configurationAccess }: { page: Page; initialTarget?: string; onNavigate?: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess }) {
-  return <ManagementDestination key={`${page}/${initialTarget}`} page={page} initialTarget={initialTarget} onNavigate={onNavigate} configurationAccess={configurationAccess} />;
+type ManagementPageProps = { page: Page; initialTarget?: string; onNavigate?: (page: Page, target?: string) => void;
+  configurationAccess?: ConfigurationAccess; routing?: ManagementRouting };
+
+export function ManagementPage({ initialTarget = '', ...props }: ManagementPageProps) {
+  return <ManagementDestination key={`${props.page}/${initialTarget}`} {...props} initialTarget={initialTarget} />;
 }
 
-function ManagementDestination({ page, initialTarget, onNavigate, configurationAccess }: { page: Page; initialTarget: string; onNavigate?: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess }) {
+function ManagementDestination({ page, initialTarget, onNavigate, configurationAccess, routing }: ManagementPageProps & { initialTarget: string }) {
   const [destination, setDestination] = useState({ page, target: initialTarget });
   const navigate = onNavigate ?? ((next: Page, target = '') => setDestination({ page: next, target }));
   if (destination.page === 'secrets') { return <SecretsPage navigate={navigate} />; }
   if (destination.page === 'report-users') { return <ReportUsersPage navigate={navigate} />; }
   return <ManagementDetail key={`${destination.page}/${destination.target}`} page={destination.page} initialTarget={destination.target}
-    navigate={navigate} configurationAccess={configurationAccess} />;
+    navigate={navigate} configurationAccess={configurationAccess} routing={routing} />;
 }
 
-function ManagementDetail({ page, initialTarget, navigate, configurationAccess, taskCreation }: {
+function ManagementDetail({ page, initialTarget, navigate, configurationAccess, taskCreation, routing }: {
   page: Page; initialTarget: string; navigate: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess;
-  taskCreation?: { onSaved: (id: string) => void; onCancel: () => void };
+  taskCreation?: { onSaved: (id: string) => void; onCancel: () => void }; routing?: ManagementRouting;
 }) {
   const [view, setView] = useState<View>();
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [target, setTarget] = useState(initialTarget);
   const [diagnosticRun, setDiagnosticRun] = useState(initialTarget);
-  const [query, setQuery] = useState('');
-  const [unreadOnly, setUnreadOnly] = useState(false);
-  const [attentionOnly, setAttentionOnly] = useState(false);
+  const [policyDraft, setPolicyDraft] = useState(initialTarget);
+  const [localFilters, setLocalFilters] = useState<ManagementFilters>({ query: '', unreadOnly: false, attentionOnly: false, preview: false });
+  const { query, unreadOnly, attentionOnly, preview } = routing?.filters ?? localFilters;
+  const updateFilters = (change: Partial<ManagementFilters>, replace?: boolean) => {
+    if (routing) { routing.updateFilters(change, replace); }
+    else { setLocalFilters(value => ({ ...value, ...change })); }
+  };
+  const setQuery = (query: string) => updateFilters({ query }, true);
   const [receipt, setReceipt] = useState<Record<string, unknown>>();
-  const [recoveryResult, setRecoveryResult] = useState<{ command: Command; result: Result }>();
+  const [recoveryResult, setRecoveryResult] = useState<RecoveryReceipt>();
   const [savedTask, setSavedTask] = useState<{ id: string; name: string }>();
   const [uncertain, setUncertain] = useState<Pending>();
   const [pending, setPending] = useState<Pending>();
@@ -139,8 +181,20 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   useEffect(() => { if (picker) { pickerHeading.current?.focus(); } }, [picker?.kind, picker?.savedId]);
   useEffect(() => { if (operational && initialTarget) { pageHeading.current?.focus(); } }, [initialTarget, operational]);
 
+  const recoveryActionsFor = (row: Row) => {
+    if (page !== 'runs' || !view || !['available', 'observed'].includes(view.status)
+      || (target && target !== row.id) || !identity(row.id) || !runGeneration(row.revision)
+      || !heldForRecovery(row.fields)) { return []; }
+    const review = row.actions.find(action => action.id === RECONCILE && !action.paid && !action.input);
+    if (!review) { return []; }
+    const acknowledgment = eligibleAcknowledgment(row, recoveryResult)
+      && row.actions.find(action => action.id === ACKNOWLEDGE_EFFECTS && !action.paid && !action.input);
+    return acknowledgment ? [review, acknowledgment] : [review];
+  };
+
   const select = async (action: Action, row?: Row, duplicate = false) => {
     if (!view || pending || draftRequest.current || busy || uncertain) { return; }
+    if (recoveryAction(action.id) && (!row || !recoveryActionsFor(row).includes(action))) { return; }
     setError(''); setMessage(''); setFormError(''); setConsent(false);
     const editable = action.id === 'SAVE' && isDefinitionPage(page);
     // The exact request remains stable on a failed/uncertain submission. Never auto-retry or mint a retry identity.
@@ -172,12 +226,19 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     }
     // Duplicates use only the ordinary observation, never the private edit draft.
     setInput(JSON.stringify(page === 'knowledge' ? knowledgeDraft(action.id) : editable
-      ? { definition: duplicate && row && !containsRedaction(row.fields) ? row.fields : {} }
+      ? { definition: duplicate && row && !containsRedaction(row.fields) ? definitionFromRow(page, row.fields) : {} }
       : action.id === 'RUN' ? { values: {} } : {}, null, 2));
     setPending(request);
   };
   const submit = async () => {
     if (!pending || picker || submitting.current || !consent) { return; }
+    if (recoveryAction(pending.action.id)) {
+      const { target: runId, targetRevision, expectedRevision } = pending.command;
+      const row = view?.rows.find(item => item.id === runId && item.revision === targetRevision);
+      if (!row || view?.revision !== expectedRevision || !recoveryActionsFor(row).includes(pending.action)) {
+        setFormError('This recovery action is no longer available for the exact run. Cancel and refresh the observation.'); return;
+      }
+    }
     if ([...(editorRef.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select') ?? [])].some(field => !field.checkValidity())) { setFormError('Correct invalid form sections before applying.'); return; }
     if (page !== 'settings' && !boundedIdentity.test(pending.command.target)) { setFormError('A bounded target identity is required.'); return; }
     if (isDefinitionPage(page) && pending.action.id === 'SAVE' && !pending.lockedTarget && view?.rows.some(row => row.id === pending.command.target)) {
@@ -205,19 +266,22 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     actionTrigger.current = null;
     submitting.current = true; setBusy(true); setError('');
     setRecoveryResult(undefined);
-    const reconciliation = page === 'runs' && request.action.id === 'RECONCILE';
+    const reconciliation = page === 'runs' && recoveryAction(request.action.id);
     try {
       const result = await mutate(page, request.action, request.command, request.runInputJson);
-      if (reconciliation && !['held', 'recorded'].includes(result.status)) { throw new Error('Run recovery outcome could not be verified.'); }
+      if (reconciliation && !['held', 'recorded', 'unchanged', 'active', 'blocked-by-claims'].includes(result.status)) { throw new Error('Run recovery outcome could not be verified.'); }
       setReceipt({ requestId: request.command.requestId, ...result });
-      if (reconciliation) { setRecoveryResult({ command: request.command, result }); }
+      if (reconciliation) {
+        // Wait for a fresh advertisement before offering any follow-up action.
+        setView(undefined);
+        setRecoveryResult({ actionId: request.action.id, command: request.command, result });
+      }
       if (page === 'tasks' && request.action.id === 'SAVE' && result.status === 'applied') {
         const definition = request.command.input.definition as Record<string, unknown> | undefined;
         const id = request.command.target;
         if (taskCreation) { taskCreation.onSaved(id); return; }
         setSavedTask({ id, name: typeof definition?.name === 'string' ? definition.name : id });
-        setQuery('');
-        setTarget('');
+        if (!routing) { setQuery(''); setTarget(''); }
       }
       setMessage(reconciliation ? '' : `${result.status}: ${result.message}`); setPending(undefined); setUncertain(undefined); setRefresh(value => value + 1);
     } catch (failure) {
@@ -302,15 +366,18 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   const rows = view?.rows.filter(row => (!search || JSON.stringify(row).toLowerCase().includes(search))
     && (page !== 'inbox' || ((!unreadOnly || row.fields.unread === true) && (!attentionOnly || inboxAttention(row.fields) === true)))) ?? [];
   const inspect = (id: string) => {
+    if (routing && id !== target) { navigate(page, id); return; }
+    if (id !== target) { setRecoveryResult(undefined); }
     setQuery(''); setTarget(id);
     if (page === 'diagnostics') { setDiagnosticRun(id); }
     if (operational) { pageHeading.current?.focus(); }
   };
   const actionButton = (action: Action, row?: Row) => <button key={action.id} disabled={disabled}
-    className={action.id === 'SAVE' ? 'bestie-primary' : action.destructive ? 'bestie-danger' : undefined}
+    className={action.id === 'SAVE' || action.id === RECONCILE ? 'bestie-primary' : action.destructive ? 'bestie-danger' : undefined}
     onClick={event => { actionTrigger.current = event.currentTarget; void select(action, row); }}>{actionLabel(page, action, !!row)}{action.paid ? ' (paid)' : ''}</button>;
   const inline = pending?.action.id === 'SAVE' && (isDefinitionPage(page) || page === 'settings');
   const reviewingRecovery = page === 'runs' && pending?.action.id === 'RECONCILE';
+  const acknowledgingEffects = page === 'runs' && pending?.action.id === 'ACKNOWLEDGE_UNKNOWN_EFFECTS';
   const heading = pending && (inline && pending.rowId && !pending.lockedTarget ? 'Duplicate with new identity' : actionLabel(page, pending.action, !!pending.rowId));
   const editor = pending && <section hidden={!!picker} ref={editorRef} tabIndex={-1}
       className="bestie-management-editor" aria-label={heading}>
@@ -332,6 +399,11 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         <p>Run generation: <strong>{pending.command.targetRevision}</strong>.</p>
         <p>The controller checks its own evidence for this exact attempt. If the checks pass, the run is closed as failed and its claims are released. Otherwise, the claims stay held.</p>
         <p>This does not retry, resume, or start a run, and does not undo or verify external effects.</p>
+        <p>A queued successor may start immediately after release.</p>
+      </> : acknowledgingEffects ? <>
+        <p>Run generation: <strong>{pending.command.targetRevision}</strong>.</p>
+        <p>Use this only after checking the external system and reviewing ordinary recovery. Prior effects may already have happened. A queued successor may start immediately and cause duplicate effects.</p>
+        <p>If all other safeguards pass, Bestie records your owner acknowledgment and closes this exact run as failed without replay. Acknowledgment neither verifies nor undoes effects.</p>
       </> : pending.action.destructive && !inline && <p>Changes or deletes controlled data.</p>}
       {actionConsequences[pending.action.id] && <p>{actionConsequences[pending.action.id]}</p>}
       {page !== 'settings' && <label>{inline && !pending.lockedTarget ? 'New identity' : 'Target identity'}<input aria-label="Target identity" disabled={busy || pending.lockedTarget} value={pending.command.target}
@@ -349,6 +421,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       {formError && <p role="alert">{formError}</p>}
       <label><input type="checkbox" checked={consent} disabled={busy} onChange={event => setConsent(event.target.checked)} />{reviewingRecovery
         ? 'I authorize releasing this run’s claims only if the controller verifies the failed exit and cleanup.'
+        : acknowledgingEffects ? 'I accept possible duplicate effects and immediate successor execution for this exact run and generation.'
         : 'I authorize this exact action and its displayed cost/data consequences.'}</label>
       <div className="bestie-actions">
         <button className={pending.action.destructive && !inline ? 'bestie-danger' : 'bestie-primary'} disabled={!consent || busy} onClick={() => { void submit(); }}>{submitLabel(page, pending.action)}</button>
@@ -382,9 +455,9 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     <header className="bestie-management-header">
       <div><h1 ref={pageHeading} tabIndex={operational ? -1 : undefined}>{pageLabel(page)}</h1><p>{descriptions[page]}</p></div>
       <div className="bestie-actions" aria-label="Page actions">
-        {view?.actions.filter(action => (page !== 'runs' || action.id !== 'RECONCILE')
+        {view?.actions.filter(action => !recoveryAction(action.id)
           && (!target || !isDefinitionPage(page) || action.id !== 'SAVE')).map(action => actionButton(action))}
-        <button disabled={filteringDisabled} onClick={() => setRefresh(value => value + 1)}>Refresh</button>
+        <button disabled={filteringDisabled} onClick={() => { setRecoveryResult(undefined); setRefresh(value => value + 1); }}>Refresh</button>
       </div>
     </header>
     {target && <div className={operational ? 'bestie-operation-scope' : undefined}>
@@ -397,8 +470,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       <p>Saved task definition: <strong>{savedTask.name}</strong> ({savedTask.id}). This did not run the task.</p>
       <button disabled={filteringDisabled} onClick={() => inspect(savedTask.id)}>Open saved task</button>
     </section>}
-    {recoveryResult && (!target || recoveryResult.command.target === target) && <RunRecoveryResult {...recoveryResult} />}
-    {uncertain?.action.id === 'RECONCILE' ? <section className="bestie-card" role="alert">
+    {recoveryResult && (!target || recoveryResult.command.target === target) && <RunRecoveryResult {...recoveryResult} inspect={inspect} disabled={disabled} />}
+    {uncertain && page === 'runs' && recoveryAction(uncertain.action.id) ? <section className="bestie-card" role="alert">
       <p>Run recovery outcome is unknown. Refresh the run observation before taking another action. Do not retry the run or submit replacement work based on this response.</p>
       <button disabled={busy} onClick={() => { setUncertain(undefined); inspect(uncertain.command.target); setRefresh(value => value + 1); }}>Refresh run observation</button>
     </section> : uncertain && <section className="bestie-card" role="alert"><p>Action status is uncertain. Inspect current observations. Recovering a receipt resends only the exact original command; it does not authorize replacement work.</p>
@@ -413,11 +486,18 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     <div className="bestie-management-filters">
       {view && page !== 'settings' && page !== 'activity' && page !== 'diagnostics' && <label>Search this bounded projection<input aria-label="Search this bounded projection" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>}
       {page === 'inbox' && <fieldset disabled={filteringDisabled}><legend>Filter this bounded inbox projection</legend>
-        <label><input type="checkbox" checked={unreadOnly} onChange={event => setUnreadOnly(event.target.checked)} />Unread only</label>
-        <label><input type="checkbox" checked={attentionOnly} onChange={event => setAttentionOnly(event.target.checked)} />Needs attention only</label>
+        <label><input type="checkbox" checked={unreadOnly} onChange={event => updateFilters({ unreadOnly: event.target.checked })} />Unread only</label>
+        <label><input type="checkbox" checked={attentionOnly} onChange={event => updateFilters({ attentionOnly: event.target.checked })} />Needs attention only</label>
         <p>Filters select observed true values only. Unknown markers remain unknown; acknowledgment does not resolve attention.</p>
       </fieldset>}
-      {page === 'custom-tools' && <label>Execution policy identity<input aria-label="Execution policy identity" disabled={filteringDisabled} value={target} onChange={event => inspect(event.target.value)} /></label>}
+      {page === 'custom-tools' && (routing ? <form onSubmit={event => {
+        event.preventDefault();
+        const id = identity(policyDraft.trim());
+        if (id && !filteringDisabled) { inspect(id); }
+      }}>
+        <label>Execution policy identity<input disabled={filteringDisabled} value={policyDraft} onChange={event => setPolicyDraft(event.target.value)} /></label>
+        <button type="submit" disabled={filteringDisabled || !identity(policyDraft.trim()) || target === policyDraft.trim()}>Load policy tools</button>
+      </form> : <label>Execution policy identity<input aria-label="Execution policy identity" disabled={filteringDisabled} value={target} onChange={event => inspect(event.target.value)} /></label>)}
       {page === 'diagnostics' && <>
         <p id="bestie-diagnostic-run-help">Enter an exact run ID, or browse recorded runs and choose “Inspect run diagnostics”.</p>
         <form className="bestie-diagnostic-lookup" onSubmit={event => {
@@ -454,31 +534,55 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         const taskId = identity(row.fields.taskId ?? object(row.fields.context).taskId);
         const name = row.fields.name;
         const taskTitle = typeof name === 'string' && name.trim() && !containsRedaction(name.trim()) ? name : row.id;
+        const held = page === 'runs' && heldForRecovery(row.fields);
+        const [review, acknowledgment] = held ? recoveryActionsFor(row) : [];
+        const diagnostics = <button disabled={disabled} onClick={() => navigate('diagnostics', row.id)}>Inspect run diagnostics</button>;
+        const recoveryEditor = pending?.rowId === row.id && recoveryAction(pending.action.id);
         return <article key={row.id}>
           <Title>{page === 'tasks' ? taskTitle : row.title}</Title>
           <p className="bestie-muted">{row.id} <small> / revision {row.revision}</small></p>
+          {page === 'tasks' && row.fields.permitsIndependentRuns === true && <p><span className="bestie-policy-badge">Independent runs</span></p>}
+          {held && <section className="bestie-run-recovery" aria-label="Recovery required">
+            <h3>Recovery required</h3>
+            <p>This run still holds claims. Other runs that need the same claims are blocked until they are released.</p>
+            <p>Do not retry this run or submit a replacement while its claims are held.</p>
+            <p>Editing the task does not change this run's pinned policy or release its claims.</p>
+            {row.fields.independentRuns === true && <p>Independent runs still require verified local closure. This hold does not establish what happened externally.</p>}
+            {review ? <p>Review recovery to check whether Bestie can release the claims without retrying this run.</p>
+              : <p>Recovery is not offered in this observation. Refresh or ask the service operator to review the hold.</p>}
+            <div className="bestie-actions">{review && actionButton(review, row)}{identity(row.id) && diagnostics}</div>
+            {acknowledgment && <div>
+              <p>Ordinary recovery found only unknown custom effects blocking release. Inspect the external system before deciding whether to accept the risk of duplicate effects.</p>
+              {actionButton(acknowledgment, row)}
+            </div>}
+            {recoveryEditor && editor}
+          </section>}
           <RowSummary page={page} row={row} detail={!!target} />
+          {page === 'runs' && <ClaimHolders value={row.fields.blockedBy} inspect={inspect} disabled={disabled} />}
+          {page === 'automations' && row.fields.taskPermitsIndependentRuns === true && <p><span className="bestie-policy-badge">Independent runs (current task)</span></p>}
+          {page === 'automations' && <ScheduleObservation fields={object(row.fields.scheduleObservation)}
+            inspect={id => navigate('runs', id)} disabled={disabled} />}
           {page === 'activity' && <ActivitySummary fields={row.fields} navigate={navigate} />}
-{page === 'reports' && <ReportNavigation row={row} preview={!grouped && !!target} />}
+          {page === 'reports' && <ReportNavigation row={row} preview={!grouped && target === row.id}
+            routedPreview={routing && { open: preview, setOpen: open => updateFilters({ preview: open }) }} />}
           <div className="bestie-actions">
             {grouped && <button disabled={disabled} onClick={() => inspect(row.id)}>Inspect report {row.title}</button>}
             {!target && (isDefinitionPage(page) || page === 'knowledge') && <button disabled={disabled} onClick={() => inspect(row.id)}>{page === 'knowledge' ? 'Inspect knowledge details' : `Inspect ${page === 'tasks' ? 'task' : 'automation'}`}</button>}
             {page === 'runs' && <>
               {!target && <button disabled={disabled} onClick={() => inspect(row.id)}>Inspect run</button>}
-              <button disabled={disabled} onClick={() => navigate('diagnostics', row.id)}>Inspect run diagnostics</button>
+              {!held && diagnostics}
             </>}
             {!grouped && runId && <button disabled={disabled} onClick={() => navigate('runs', runId)}>Inspect referenced run</button>}
             {!grouped && taskId && <button disabled={disabled} onClick={() => navigate('tasks', taskId)}>Inspect referenced task</button>}
             {save && actionButton(save, row)}
-            {row.actions.filter(action => action !== save && !secondary.includes(action)
-              && (page !== 'runs' || action.id !== 'RECONCILE' || (identity(row.id) && heldForRecovery(row.fields))))
+            {row.actions.filter(action => action !== save && !secondary.includes(action) && !recoveryAction(action.id))
               .map(action => actionButton(action, row))}
           </div>
           {(secondary.length > 0 || canDuplicate) && <details><summary>More definition actions</summary><div className="bestie-actions">
             {canDuplicate && <button disabled={disabled} onClick={event => { actionTrigger.current = event.currentTarget; void select(save, row, true); }}>Duplicate with new identity</button>}
             {secondary.map(action => actionButton(action, row))}
           </div></details>}
-          {pending?.rowId === row.id && <>{editor}{pickerEditor}</>}
+          {pending?.rowId === row.id && !recoveryEditor && <>{editor}{pickerEditor}</>}
           {page === 'settings' && <><p>Effective settings, origins and constraints are read-only observations, not an editable overlay.</p>
             {(['effective', 'origins', 'constraints'] as const).map(key => Object.hasOwn(row.fields, key) && <details key={key}>
               <summary>{key === 'effective' ? 'Effective settings (redacted)' : key === 'origins' ? 'Setting origins' : 'Setting constraints'}</summary><pre>{JSON.stringify(row.fields[key], null, 2)}</pre>
@@ -646,12 +750,85 @@ const recoveryBlockerGuidance: Record<string, string> = {
   'nonzero-worker-exit-unverified': 'The controller has no verified nonzero exit for this attempt. Ask the service operator to check the worker exit record; a cancellation request or missing worker is not evidence.',
   'resources-not-drained': 'Managed resources are not confirmed drained. Ask the service operator to check custom tool, HTTPS, and Git activity for this attempt.',
   'mediated-effects-unsettled': 'Managed tool or Git effects are still unsettled. Inspect run diagnostics and ask the service operator to investigate the recorded effects.',
+  [acknowledgmentBlocker]: 'Custom effects could not be verified. Inspect the external system before considering any further action; duplicate effects are possible.',
+  'custom-effect-history-unverified': 'Custom effect records are invalid or unavailable. Ask the operator to investigate; acknowledgment cannot override these records.',
+  'git-effects-unsettled': 'Use verified Git reconciliation and check run diagnostics. Acknowledgment cannot override Git obligations.',
+  'no-unknown-effects-to-acknowledge': 'Use ordinary verified reconciliation instead; no eligible unknown effects were found.',
   'outcome-present': 'An outcome already exists. Review the run and Inbox outcome instead of using failed-run recovery.',
   'request-accounting-unsettled': 'Request accounting is still unsettled. Ask the service operator to review the request records for this attempt.',
   'report-staging-cleanup-unverified': 'The controller cannot verify report staging cleanup. Ask the service operator to check managed report staging for this attempt.',
 };
 
-function RunRecoveryResult({ command, result }: { command: Command; result: Result }) {
+function ClaimHolders({ value, inspect, disabled }: { value: unknown; inspect: (id: string) => void; disabled: boolean }) {
+  const holders = Array.isArray(value) ? value.map(object).filter(item => identity(item.runId)) : [];
+  if (!holders.length) { return null; }
+  return <section aria-label="Blocking runs">
+    <p>Waiting on claims held by another run. Open the blocking run to cancel active work or review held recovery.</p>
+    <ul>{holders.map(holder => <li key={String(holder.runId)}>
+      <button disabled={disabled} onClick={() => inspect(String(holder.runId))}>Open blocking run {String(holder.runId)}</button>
+      {' '}({runStatus(holder.status)}, generation {String(holder.generation)}{typeof holder.reason === 'string' && `, ${holder.reason}`})
+    </li>)}</ul>
+  </section>;
+}
+
+function ScheduleObservation({ fields, inspect, disabled }: {
+  fields: Record<string, unknown>; inspect: (id: string) => void; disabled: boolean;
+}) {
+  const pending = typeof fields.pendingOccurrence === 'string' && fields.pendingOccurrence;
+  return <section aria-label="Recorded schedule state">
+    <h3>Recorded schedule state</h3>
+    {fields.status === 'last-recorded' ? <>
+      <Facts entries={[
+        ['Pending occurrence', pending || 'None recorded'],
+        ...(pending ? [['Pending since', fields.pendingInstant, 'timestamp'] as [string, unknown, 'timestamp']] : []),
+        ['Last expired occurrence', fields.expiredOccurrence],
+        ['Coalesced', fields.coalesced],
+        ['Evaluated through', fields.evaluatedThrough, 'timestamp'],
+      ]} />
+<ClaimHolders value={fields.blockedBy} inspect={inspect} disabled={disabled} />
+      <p>Last committed observation for this definition, not proof of activation or dispatch.</p>
+    </> : <p>{fields.status === 'revision-mismatch' ? 'The last recorded schedule belongs to a different definition revision.'
+      : 'No schedule state is available for this definition.'}</p>}
+  </section>;
+}
+
+function AutomationSummary({ fields }: { fields: Record<string, unknown> }) {
+  if (fields.status === 'removed-by-overlay') {
+    return <Facts entries={[[ 'Status', fields.status ]]} />;
+  }
+  const trigger = object(fields.triggerDetails);
+  const forecast = object(fields.scheduleForecast);
+  const details: [string, unknown, 'timestamp'?][] = [];
+  switch (trigger.type) {
+    case 'once': details.push(['At', trigger.instant, 'timestamp']); break;
+    case 'interval': details.push(['Every', trigger.interval], ['Anchor', trigger.anchor, 'timestamp']); break;
+    case 'daily': details.push(['Local time', trigger.time], ['Time zone', trigger.timezone],
+      ['Days', Array.isArray(trigger.weekdays) ? trigger.weekdays.join(', ') : 'Every day']); break;
+    case 'cron': details.push(['Expression', trigger.expression], ['Time zone', trigger.timezone]); break;
+  }
+  const next: [string, unknown, 'timestamp'?] = ['Next scheduled occurrence', 'Unavailable'];
+  if (forecast.status === 'calculated') {
+    next[1] = forecast.nextInstant;
+    next[2] = 'timestamp';
+  } else if (forecast.status === 'disabled') {
+    next[1] = 'Disabled';
+  } else if (forecast.status === 'no-upcoming') {
+    next[1] = 'No upcoming occurrence found';
+  }
+  const task = fields.task ?? object(fields.action).task;
+  return <section aria-label="Automation schedule summary">
+    <Facts entries={[
+      ['Schedule', fields.enabled === true ? 'Enabled in definition' : 'Disabled in definition'],
+      ['Trigger', trigger.type ?? (typeof fields.trigger === 'string' ? fields.trigger : object(fields.trigger).type)],
+      ...details,
+      ...(typeof task === 'string' ? [['Task', task] as [string, unknown]] : []),
+      next,
+    ]} />
+    {forecast.status === 'calculated' && <p>Calculated from the last committed schedule, not a dispatch guarantee.</p>}
+  </section>;
+}
+
+function RunRecoveryResult({ command, result, inspect, disabled }: { command: Command; result: Result; inspect: (id: string) => void; disabled: boolean }) {
   const rawBlockers = result.data?.blockers;
   const blockers = Array.isArray(rawBlockers) ? [...new Set(rawBlockers.map((code: unknown) =>
     typeof code === 'string' && /^[a-z0-9][a-z0-9-]{0,127}$/.test(code) ? code : ''))] : [];
@@ -659,14 +836,35 @@ function RunRecoveryResult({ command, result }: { command: Command; result: Resu
   return <section className="bestie-card" aria-label="Run recovery result">
     <h2>Run recovery result</h2>
     <p role="status">Run <strong>{command.target}</strong>, generation <strong>{command.targetRevision}</strong>: {result.status === 'held'
-      ? 'Claims retained' : 'Run closed as failed; claims released without replay'}.</p>
+      ? 'Claims retained' : result.status === 'recorded' ? 'Run closed as failed; claims released without replay' : 'No change'}.</p>
+    <ClaimHolders value={result.data?.blockedBy} inspect={inspect} disabled={disabled} />
+    <RunSettlement fields={result.data ?? {}} />
     {result.status === 'held' ? <>
       {blockers.length > 0 ? <ul>{blockers.map(code => <li key={code}>
         {code && <><code>{code}</code>: </>}{(Object.hasOwn(recoveryBlockerGuidance, code) && recoveryBlockerGuidance[code]) || fallback}
       </li>)}</ul> : <p>No blocker details were returned. {fallback}</p>}
       <p>Do not retry this run or submit a replacement while its claims are held.</p>
-    </> : <p>No run was retried. Claim release does not establish what happened externally.</p>}
+    </> : result.status === 'recorded' ? <p>No run was retried. Claim release does not establish what happened externally. A queued successor may start immediately.</p>
+      : <p>{result.message}</p>}
   </section>;
+}
+
+const settlements = new Map([
+  ['checking-closure', 'Checking local closure'],
+  ['held', 'Claims held; reconciliation required'],
+  ['closed', 'Closed; claims released'],
+  ['released-effects-unconfirmed', 'Claims released; external effects remain unconfirmed'],
+  ['released-effects-acknowledged', 'Claims released after owner acknowledgment; external effects were not verified'],
+]);
+
+function RunSettlement({ fields }: { fields: Record<string, unknown> }) {
+  if (typeof fields.independentRuns !== 'boolean' && typeof fields.settlement !== 'string') { return null; }
+  const settlement = typeof fields.settlement === 'string' ? settlements.get(fields.settlement) : undefined;
+  return <Facts entries={[
+    ['Run policy (pinned at admission)', typeof fields.independentRuns === 'boolean'
+      ? fields.independentRuns ? 'Independent runs enabled' : 'Independent runs not enabled' : undefined],
+    ['Settlement', settlement ?? (fields.settlement == null ? 'Not recorded' : undefined)],
+  ]} />;
 }
 
 function Facts({ entries }: { entries: [string, unknown, 'timestamp'?][] }) {
@@ -681,21 +879,26 @@ function reportTimestamp(value: unknown): unknown {
   return value === 0 ? undefined : value;
 }
 
-function ReportNavigation({ row, preview }: { row: Row; preview: boolean }) {
+function ReportNavigation({ row, preview, routedPreview }: {
+  row: Row; preview: boolean; routedPreview?: { open: boolean; setOpen: (open: boolean) => void };
+}) {
   const [now, setNow] = useState(Date.now);
-  const [previewOpen, setPreviewOpen] = useState(false);
+  const [localPreview, setLocalPreview] = useState(false);
+  const previewOpen = routedPreview?.open ?? localPreview;
+  const setPreviewOpen = routedPreview?.setOpen ?? setLocalPreview;
+  const expiresAt = typeof row.fields.expiresAt === 'number' && Number.isFinite(row.fields.expiresAt) ? row.fields.expiresAt : undefined;
+  const expired = expiresAt !== undefined && expiresAt <= now;
+  const canPreview = preview && !expired && row.fields.status === 'published';
   const previewDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (previewOpen) { previewDialog.current?.showModal(); }
-  }, [previewOpen]);
-  const expiresAt = typeof row.fields.expiresAt === 'number' && Number.isFinite(row.fields.expiresAt) ? row.fields.expiresAt : undefined;
+    if (canPreview && previewOpen) { previewDialog.current?.showModal(); }
+  }, [canPreview, previewOpen]);
   useEffect(() => {
     if (expiresAt === undefined || expiresAt <= Date.now()) { return; }
     const timer = window.setTimeout(() => setNow(Date.now()), Math.min(2147483647, expiresAt - Date.now()));
     return () => window.clearTimeout(timer);
   }, [expiresAt, now]);
   const location = object(row.fields.location);
-  const expired = expiresAt !== undefined && expiresAt <= now;
   const candidate = reportLink(location.viewerUrl);
   const href = expiresAt !== undefined && !expired && row.fields.status === 'published'
     && location.servingStatus === 'ready' && candidate && new URL(candidate).pathname === `/reports/${row.id}` ? candidate : undefined;
@@ -707,10 +910,10 @@ function ReportNavigation({ row, preview }: { row: Row; preview: boolean }) {
     <p>Unverified task output. {href
       ? <a href={href} target="_blank" rel="noopener noreferrer">Open separately paired report viewer</a>
       : 'No ready serving URL. Start and pair the separate report viewer explicitly; this page never starts a listener.'}</p>
-    {preview && !expired && row.fields.status === 'published' && <>
+    {canPreview && <>
       <button type="button" onClick={() => setPreviewOpen(true)}>Preview report</button>
       {previewOpen && <dialog ref={previewDialog} className="bestie-report-dialog" aria-label="Report preview"
-        onCancel={() => setPreviewOpen(false)}>
+        onCancel={event => { event.preventDefault(); setPreviewOpen(false); }}>
         <ManagementReportPreview id={row.id} close={() => setPreviewOpen(false)} />
       </dialog>}
     </>}
@@ -835,15 +1038,15 @@ function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boole
         ['Claims held', fields.claimsHeld], ['Cancellation requested', fields.cancelRequested],
       ]} />
       <RunResumeTime fields={fields} />
+      <RunSettlement fields={fields} />
       <FailureCause fields={fields} />
       {fields.reason === 'invalid-completion' && !hasFailure && <p>Bestie recorded a completion failure but did not retain the exact cause for this run.</p>}
       {fields.reason === 'worker-failed' && <p>The worker ended without an accepted completion. Open run diagnostics for any retained events.</p>}
       {fields.reason === 'expired' && <p>The run or its requested continuation exceeded the admitted execution window.</p>}
-      {fields.status === 'failed' && !hasFailure && !fields.reason && <p>No controller-classified cause was retained. Check the Inbox and run diagnostics for the recorded outcome and events.</p>}
+      {runStatus(fields.status) === 'failed' && !hasFailure && !fields.reason && <p>No controller-classified cause was retained. Check the Inbox and run diagnostics for the recorded outcome and events.</p>}
       {fields.reason === 'effects-unconfirmed' && <p>External effects could not be confirmed.</p>}
-      {heldForRecovery(fields) && <p>Do not retry this run or submit a replacement while its claims are held. Inspect run diagnostics for retained errors.
-        {row.actions.some(action => action.id === 'RECONCILE') ? ' Use Review run recovery to check whether the controller can release the claims.'
-          : ' Recovery is not offered in this observation. Refresh or ask the service operator to review the hold.'}</p>}
+      {fields.reason === 'unknown-effects-acknowledged' && <p>The owner acknowledged unknown effects. This run closed as failed without replay or verification of external effects.</p>}
+      {fields.cancelRequested === true && !['failed', 'cancelled', 'succeeded'].includes(runStatus(fields.status)) && <p>Cancellation requested. Wait for the owning controller to observe worker exit and cleanup, then refresh.</p>}
     </>;
   }
   if (page === 'diagnostics') {
@@ -856,11 +1059,8 @@ function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boole
       <FailureCause fields={fields} />
     </>;
   }
-  const trigger = fields.trigger as { type?: unknown } | undefined;
-  const action = fields.action as { task?: unknown } | undefined;
+  if (page === 'automations') { return <AutomationSummary fields={fields} />; }
   const facts: [string, unknown][] = page === 'tasks' ? [['Status', fields.status], ['Mode', fields.mode], ['Agent', fields.agent], ['Policy', fields.executionPolicy]]
-    : page === 'automations' ? [['Status', fields.status], ['Schedule', typeof fields.enabled === 'boolean' ? fields.enabled ? 'Enabled in definition' : 'Disabled in definition' : undefined],
-      ['Trigger', typeof fields.trigger === 'string' ? fields.trigger : trigger?.type], ['Task', fields.task ?? action?.task]]
     : page === 'knowledge' ? [['Kind', fields.kind], ['Scope', fields.scope], ['Status', fields.status]]
     : page === 'custom-tools' ? [['Description', fields.description], ['Availability', typeof fields.enabled === 'boolean' ? fields.enabled ? 'Enabled' : 'Disabled' : undefined],
       ['Declared access', typeof fields.readonly === 'boolean' ? fields.readonly ? 'Read-only' : 'May write' : undefined]] : [];
@@ -872,6 +1072,7 @@ function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boole
 
 const actionLabels: Record<string, string> = {
   RUN: 'Run task', CANCEL: 'Cancel run', RESUME: 'Resume run', RECONCILE: 'Review run recovery',
+  ACKNOWLEDGE_UNKNOWN_EFFECTS: 'Acknowledge unknown effects',
   ACKNOWLEDGE: 'Mark as read', PURGE: 'Purge controlled content', PREVIEW: 'Preview saved definition',
   DELETE: 'Remove definition', RESET: 'Reset to inherited definition', REMEMBER: 'Remember knowledge', IMPORT: 'Import knowledge',
   ACCEPT: 'Accept proposal', REJECT: 'Reject proposal', FORGET: 'Forget item', REVOKE_SOURCE: 'Revoke source',
@@ -893,6 +1094,7 @@ function submitLabel(page: Page, action: Action): string {
   if (action.id === 'SAVE') { return page === 'settings' ? 'Save settings overlay' : page === 'tasks' ? 'Save task' : 'Save automation'; }
   if (action.id === 'RUN') { return 'Request task run'; }
   if (page === 'runs' && action.id === 'RECONCILE') { return 'Check and release claims if verified'; }
+  if (page === 'runs' && action.id === 'ACKNOWLEDGE_UNKNOWN_EFFECTS') { return 'Acknowledge and release if safe'; }
   if (page === 'reports' && action.id === 'PURGE') { return 'Confirm privacy purge'; }
   return `Confirm: ${actionLabel(page, action, true)}`;
 }

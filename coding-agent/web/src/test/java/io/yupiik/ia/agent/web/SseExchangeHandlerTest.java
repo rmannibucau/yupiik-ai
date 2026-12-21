@@ -222,43 +222,41 @@ class SseExchangeHandlerTest {
         });
         final var frames = stream(url(s, "/api/stream?session=s1"));
 
-        await(() -> framesPeek(frames).contains("event: snapshot"), 3, TimeUnit.SECONDS);
-        final var data = framesPeek(frames).stream()
-                .filter(l -> l.startsWith("data:"))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no snapshot data line, got: " + framesPeek(frames)));
-        assertTrue(data.contains("\"events\""), "empty snapshot must still carry an events array, got: " + data);
-        assertTrue(data.contains("\"snapshotError\""), "failure must be tagged for the frontend, got: " + data);
+        assertEquals(mapper.fromString(Object.class, """
+                        {"events":[],"total":0,"snapshotError":"java.lang.IllegalStateException: boom: cannot replay s1"}
+                        """), snapshotData(mapper, frames));
     }
 
     @Test
     void snapshotIsTailSlicedAndCarriesTheTotal(final JsonMapper mapper) throws Exception {
-        final var broker = new SseBroker(mapper);
-        // a 5-event history with a 2-event window must seed only the last 2 events but report total=5 so
-        // the client knows session.loadEarlier can fetch the rest (tail-first pagination).
-        final var s = start(
-                broker,
-                2,
-                id -> List.of(
-                        new WebEventDto("user", id, null, null, "m1", Map.of()),
-                        new WebEventDto("text-delta", id, null, null, "m2", Map.of()),
-                        new WebEventDto("user", id, null, null, "m3", Map.of()),
-                        new WebEventDto("text-delta", id, null, null, "m4", Map.of()),
-                        new WebEventDto("text-delta", id, null, null, "m5", Map.of())));
-        final var frames = stream(url(s, "/api/stream?session=s1"));
+        try (final var nulls = mapper.as(JsonMapper.Configuring.class)
+                .orElseThrow()
+                .serializeNulls()
+                .build()) {
+            // Even when nulls are normally serialized, successful snapshots must omit snapshotError.
+            final var history = List.of(
+                    new WebEventDto("user", "s1", null, null, "m1", Map.of()),
+                    new WebEventDto("text-delta", "s1", null, null, "m2", Map.of()),
+                    new WebEventDto("user", "s1", null, null, "m3", Map.of()),
+                    new WebEventDto("text-delta", "s1", null, null, "m4", Map.of()),
+                    new WebEventDto("text-delta", "s1", null, null, "m5", Map.of()));
+            final var s = start(new SseBroker(nulls), 2, id -> history);
+            final var frames = stream(url(s, "/api/stream?session=s1"));
+            assertEquals(
+                    mapper.fromString(
+                            Object.class, nulls.toString(Map.of("events", history.subList(3, 5), "total", 5))),
+                    snapshotData(mapper, frames));
+        }
+    }
 
-        await(
-                () -> framesPeek(frames).stream().anyMatch(l -> l.startsWith("data:") && l.contains("\"total\"")),
-                3,
-                TimeUnit.SECONDS);
-        // the snapshot carries exactly the tail window and the authoritative total
-        final var data = framesPeek(frames).stream()
+    private Object snapshotData(final JsonMapper mapper, final Queue<String> frames) throws Exception {
+        await(() -> framesPeek(frames).stream().anyMatch(l -> l.startsWith("data: ")), 3, TimeUnit.SECONDS);
+        assertEquals("event: snapshot", firstEvent(frames));
+        return framesPeek(frames).stream()
                 .filter(l -> l.startsWith("data:"))
                 .findFirst()
+                .map(l -> mapper.fromString(Object.class, l.substring("data: ".length())))
                 .orElseThrow();
-        assertTrue(data.contains("\"total\":5"), "expected the total count in the snapshot, got: " + data);
-        assertFalse(data.contains("m1"), "tail-first snapshot must not ship m1, got: " + data);
-        assertTrue(data.contains("m4") && data.contains("m5"), "snapshot should carry the tail m4/m5, got: " + data);
     }
 
     @Test

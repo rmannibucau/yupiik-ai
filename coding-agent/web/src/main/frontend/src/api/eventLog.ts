@@ -63,19 +63,34 @@ export type Block = { id?: string; startedAt?: number; speakerLabel?: string } &
 
 const EMPTY_TOOL_STACK: number[] = [];
 
-export function subagentInvocation(event: WebEvent): { state: SubagentInvocationState; invocation: number } | undefined {
+const SUBAGENT_INVOCATION_PHASE = {
+  running: 0,
+  continuing: 1,
+  budget_exhausted: 2,
+  succeeded: 3,
+  failed: 3,
+  cancelled: 3,
+  taken_over: 3,
+} as const satisfies Record<SubagentInvocationState, number>;
+
+type InvocationMarker = { state: SubagentInvocationState; invocation: number };
+
+function isSubagentInvocationState(state: unknown): state is SubagentInvocationState {
+  return typeof state === 'string' && Object.hasOwn(SUBAGENT_INVOCATION_PHASE, state);
+}
+
+export function subagentInvocation(event: WebEvent): InvocationMarker | undefined {
   const { state, invocation } = event.data ?? {};
-  if (state && ['running', 'continuing', 'budget_exhausted', 'succeeded', 'failed', 'cancelled', 'taken_over'].includes(state)
+  if (isSubagentInvocationState(state)
       && typeof invocation === 'number' && Number.isSafeInteger(invocation) && invocation >= 1) {
     return { state, invocation };
   }
   return undefined;
 }
 
-export function advancesInvocation(next: { state: string; invocation: number }, previous?: { state: string; invocation: number }): boolean {
-  const phase = (value: string) => value === 'running' ? 0 : value === 'continuing' ? 1 : value === 'budget_exhausted' ? 2 : 3;
+export function advancesInvocation(next: InvocationMarker, previous?: InvocationMarker): boolean {
   return !previous || next.invocation > previous.invocation
-    || (next.invocation === previous.invocation && phase(next.state) > phase(previous.state));
+    || (next.invocation === previous.invocation && SUBAGENT_INVOCATION_PHASE[next.state] > SUBAGENT_INVOCATION_PHASE[previous.state]);
 }
 
 /**
@@ -402,7 +417,8 @@ export function eventsToBlocks(events: WebEvent[], idFor?: (event: WebEvent, kin
       const id = ev.subagentId ?? '';
       const existing = blocks.findLast((b) => b.kind === 'subagent' && b.subagentId === id);
       const card = existing?.kind === 'subagent' ? existing : undefined;
-      if (card?.invocation !== undefined && !advancesInvocation(marker, { state: card.state, invocation: card.invocation })) {
+      if (card?.invocation !== undefined && card.state !== 'done'
+          && !advancesInvocation(marker, { state: card.state, invocation: card.invocation })) {
         continue;
       }
       settle();

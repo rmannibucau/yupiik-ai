@@ -22,7 +22,6 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import io.yupiik.ai.mcp.client.io.LimitedLineReader;
 import io.yupiik.fusion.json.JsonMapper;
-import io.yupiik.fusion.json.internal.JsonMapperImpl;
 import io.yupiik.fusion.mcp.model.MCPResult;
 import io.yupiik.fusion.mcp.model.ServerDiscoverResponse;
 import io.yupiik.fusion.mcp.protocol.MCPProtocol;
@@ -39,10 +38,8 @@ import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -113,8 +110,13 @@ public class MCPClient implements AutoCloseable {
     private volatile String statelessProtocolVersion;
 
     /**
+     * Creates a client for raw transport operations, such as {@link #post(Object)} with a JSON string.
+     * Neither {@link #initialize()} nor {@link #initialize(Object)} can run without a mapper, even with raw JSON
+     * capabilities, because the handshake must parse and validate the server response.
+     *
      * @param endpoint the MCP endpoint, {@code http://localhost:8080/mcp} for example.
      * @param http     the client to use, it is not closed by this class.
+     * @see #MCPClient(URI, HttpClient, JsonMapper)
      */
     public MCPClient(final URI endpoint, final HttpClient http) {
         this(endpoint, http, null);
@@ -123,8 +125,8 @@ public class MCPClient implements AutoCloseable {
     /**
      * @param endpoint   the MCP endpoint, {@code http://localhost:8080/mcp} for example.
      * @param http       the client to use, it is not closed by this class.
-     * @param jsonMapper the mapper used to serialize the bodies which are not a {@link CharSequence}, it can be
-     *                   {@code null} when only strings are sent.
+     * @param jsonMapper the caller-owned mapper used for initialization, discovery, typed results and non-string bodies;
+     *                   it is not closed by this class. May be {@code null} for raw transport operations only.
      */
     public MCPClient(final URI endpoint, final HttpClient http, final JsonMapper jsonMapper) {
         this.endpoint = endpoint;
@@ -152,12 +154,15 @@ public class MCPClient implements AutoCloseable {
 
     /**
      * Runs the initialization handshake - {@code initialize} then {@code notifications/initialized} - and keeps the
-     * returned session identifier for the next calls.
+     * returned session identifier for the next calls. A {@link JsonMapper} must be supplied to the constructor to
+     * parse and validate the server response, even if capabilities are supplied as a JSON string.
      *
      * @param clientCapabilities what the client supports, a JSON string ({@code {}} for nothing) or any object.
      * @return the {@code initialize} response, once the handshake is complete.
+     * @throws IllegalStateException if no mapper was supplied, before any request is sent.
      */
     public CompletionStage<HttpResponse<String>> initialize(final Object clientCapabilities) {
+        requireMapper("initialize the MCP session");
         return post("""
                 {
                   "jsonrpc": "2.0",
@@ -173,8 +178,8 @@ public class MCPClient implements AutoCloseable {
                     if (response.statusCode() != 200) {
                         throw new IllegalStateException("MCP initialization failed: HTTP " + response.statusCode());
                     }
-                    try (final var wire = new JsonMapperImpl(List.of(), key -> Optional.empty())) {
-                        final var decoded = wire.fromString(Object.class, response.body());
+                    try {
+                        final var decoded = jsonMapper.fromString(Object.class, response.body());
                         if (!(decoded instanceof Map<?, ?> message)
                                 || !"2.0".equals(message.get("jsonrpc"))
                                 || !(message.get("id") instanceof Number id)
@@ -200,7 +205,10 @@ public class MCPClient implements AutoCloseable {
     }
 
     /**
-     * Same as {@link #initialize(Object)} without any client capability.
+     * Same as {@link #initialize(Object)} with empty capabilities. Still requires a mapper to read the response.
+     *
+     * @return the {@code initialize} response, once the handshake is complete.
+     * @throws IllegalStateException if no mapper was supplied, before any request is sent.
      */
     public CompletionStage<HttpResponse<String>> initialize() {
         return initialize("{}");
@@ -223,6 +231,7 @@ public class MCPClient implements AutoCloseable {
      * @return the {@code server/discover} result, {@link ServerDiscoverResponse}.
      */
     public CompletionStage<ServerDiscoverResponse> discover(final String protocolVersion) {
+        requireMapper("discover the MCP server");
         return postWithProtocol("""
                 {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}""", protocolVersion).thenApply(response -> {
             statelessProtocolVersion = protocolVersion;
@@ -262,7 +271,14 @@ public class MCPClient implements AutoCloseable {
      * @return the typed result.
      */
     public MCPResult result(final String jsonRpcBody) {
+        requireMapper("read a typed MCP result");
         return jsonMapper.fromString(MCPResult.class, resultOf(jsonRpcBody));
+    }
+
+    private void requireMapper(final String operation) {
+        if (jsonMapper == null) {
+            throw new IllegalStateException("No JsonMapper set, pass one to the constructor to " + operation);
+        }
     }
 
     private String resultOf(final String body) {

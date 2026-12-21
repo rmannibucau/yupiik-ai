@@ -15,6 +15,7 @@ import io.yupiik.ia.agent.core.io.Stdout;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -104,6 +105,57 @@ class ServiceLifecycleTest {
         assertTrue(fixture.commands.isEmpty());
         assertEquals(0, fixture.drains);
         assertFalse(Files.exists(fixture.units));
+    }
+
+    @Test
+    void serviceStatusKeepsHumanDefaultAndOffersOneMachineRecord() throws IOException {
+        final var f = fixture();
+        final var bytes = new ByteArrayOutputStream();
+        try (final var stream = new PrintStream(bytes)) {
+            final var out = new Stdout(stream);
+            final var status = BestieServiceControlCommand.Operation.status;
+            final var machine = new BestieServiceControlCommand(
+                    new BestieServiceControlCommand.Conf(status, false, true), f.api, out);
+            machine.run();
+            assertEquals(
+                    "bestie-service-status-v1 installed=false enabled=unknown active=unknown ready=false degraded=true"
+                            + System.lineSeparator(),
+                    bytes.toString());
+            assertTrue(f.commands.isEmpty());
+
+            f.api.install(f.request, false);
+            f.commands.clear();
+            bytes.reset();
+            new BestieServiceControlCommand(new BestieServiceControlCommand.Conf(status, false), f.api, out).run();
+            assertEquals(
+                    "Inspection[installed=true, enabled=enabled, active=active, coordinator=Health[ready=true, "
+                            + "degraded=false, detail=live authenticated owner probe]]" + System.lineSeparator(),
+                    bytes.toString());
+            bytes.reset();
+            machine.run();
+            assertEquals(
+                    "bestie-service-status-v1 installed=true enabled=enabled active=active ready=true degraded=false"
+                            + System.lineSeparator(),
+                    bytes.toString());
+            assertEquals(
+                    List.of("is-enabled", "is-active", "is-enabled", "is-active"),
+                    f.commands.stream().map(argv -> argv.get(2)).toList());
+
+            bytes.reset();
+            f.throwCommand = "is-active";
+            assertThrows(UncheckedIOException.class, machine::run);
+            assertEquals(0, bytes.size());
+            f.commands.clear();
+            for (final var action : BestieServiceControlCommand.Operation.values()) {
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> new BestieServiceControlCommand(
+                                        new BestieServiceControlCommand.Conf(action, true, true), f.api, out)
+                                .run());
+            }
+            assertTrue(f.commands.isEmpty());
+            assertEquals(0, f.drains);
+        }
     }
 
     @Test

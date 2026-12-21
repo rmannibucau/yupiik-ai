@@ -10,6 +10,7 @@ import io.yupiik.fusion.http.server.api.Request;
 import io.yupiik.fusion.http.server.api.Response;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.configuration.BestieJwtConfiguration;
 import io.yupiik.ia.agent.bestie.location.ViewerLocationAuthority;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
@@ -30,6 +31,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /** Explicit owner-controlled separate viewer. It owns no run, report store or management capability. */
 public final class BestieReportViewer implements AutoCloseable {
@@ -58,7 +60,19 @@ public final class BestieReportViewer implements AutoCloseable {
             final BestieUiResources resources,
             final Clock clock,
             final BiPredicate<String, String> verifier) {
-        this(configuration, reports, mapper, owner, resources, clock, verifier, null, false, null, null);
+        this(
+                configuration,
+                reports,
+                mapper,
+                owner,
+                resources,
+                clock,
+                verifier,
+                null,
+                false,
+                null,
+                null,
+                new BestieJwtConfiguration());
     }
 
     public BestieReportViewer(
@@ -70,7 +84,7 @@ public final class BestieReportViewer implements AutoCloseable {
             final Clock clock,
             final Pkcs12Vault vault,
             final boolean managementEnabled,
-            final BiFunction<BiPredicate<String, String>, Consumer<String>, List<Endpoint>> management) {
+            final BiFunction<BestieSessionAuthority, Consumer<String>, List<Endpoint>> management) {
         this(configuration, reports, mapper, owner, resources, clock, vault, managementEnabled, management, null);
     }
 
@@ -83,8 +97,34 @@ public final class BestieReportViewer implements AutoCloseable {
             final Clock clock,
             final Pkcs12Vault vault,
             final boolean managementEnabled,
-            final BiFunction<BiPredicate<String, String>, Consumer<String>, List<Endpoint>> management,
-            final java.util.function.Function<BiPredicate<String, String>, Endpoint> managementChat) {
+            final BiFunction<BestieSessionAuthority, Consumer<String>, List<Endpoint>> management,
+            final Function<BestieSessionAuthority, Endpoint> managementChat) {
+        this(
+                configuration,
+                reports,
+                mapper,
+                owner,
+                resources,
+                clock,
+                vault,
+                managementEnabled,
+                management,
+                managementChat,
+                new BestieJwtConfiguration());
+    }
+
+    public BestieReportViewer(
+            final ReportHttpService.Configuration configuration,
+            final ReportService reports,
+            final JsonMapper mapper,
+            final BestieManagement.Owner owner,
+            final BestieUiResources resources,
+            final Clock clock,
+            final Pkcs12Vault vault,
+            final boolean managementEnabled,
+            final BiFunction<BestieSessionAuthority, Consumer<String>, List<Endpoint>> management,
+            final Function<BestieSessionAuthority, Endpoint> managementChat,
+            final BestieJwtConfiguration jwt) {
         this(
                 configuration,
                 reports,
@@ -96,7 +136,8 @@ public final class BestieReportViewer implements AutoCloseable {
                 vault,
                 managementEnabled,
                 management,
-                managementChat);
+                managementChat,
+                jwt);
     }
 
     private BestieReportViewer(
@@ -109,19 +150,21 @@ public final class BestieReportViewer implements AutoCloseable {
             final BiPredicate<String, String> verifier,
             final Pkcs12Vault vault,
             final boolean managementEnabled,
-            final BiFunction<BiPredicate<String, String>, Consumer<String>, List<Endpoint>> management,
-            final java.util.function.Function<BiPredicate<String, String>, Endpoint> managementChat) {
+            final BiFunction<BestieSessionAuthority, Consumer<String>, List<Endpoint>> management,
+            final Function<BestieSessionAuthority, Endpoint> managementChat,
+            final BestieJwtConfiguration jwt) {
         Objects.requireNonNull(owner, "Trusted private-home owner required");
         if (configuration.localhostBrowser() != (verifier != null)) {
             throw new IllegalArgumentException("Daemon report viewer requires report accounts");
         }
-        capabilities = verifier == null ? new BestieAccessCapabilities(clock, Set.of("reports.read")) : null;
-        sessions = vault == null ? null : new BestieVaultSessions(clock, vault, managementEnabled);
+        capabilities =
+                verifier == null ? new BestieAccessCapabilities(clock, Set.of("reports.read"), false, jwt) : null;
+        sessions = vault == null ? null : new BestieVaultSessions(clock, vault, managementEnabled, jwt);
         final var basic = verifier == null ? null : new BasicAccess(verifier, clock, configuration);
-        final var routes =
-                managementEnabled ? management.apply(sessions::permits, sessions::revoke) : List.<Endpoint>of();
-        final var chatRoute =
-                managementEnabled && managementChat != null ? managementChat.apply(sessions::permits) : null;
+        final var authority =
+                managementEnabled ? new BestieSessionAuthority(sessions::permits, sessions::sessionId) : null;
+        final var routes = managementEnabled ? management.apply(authority, sessions::revoke) : List.<Endpoint>of();
+        final var chatRoute = managementEnabled && managementChat != null ? managementChat.apply(authority) : null;
         http = new ReportHttpService(
                 configuration,
                 reports,
@@ -176,6 +219,9 @@ public final class BestieReportViewer implements AutoCloseable {
                         if (request.path().equals("/api/bestie-session")) {
                             return session(request, basic, vault, mapper);
                         }
+                        if (BestieWebSecurity.REFRESH_PATH.equals(request.path())) {
+                            return refresh(request, mapper);
+                        }
                         if (request.path().startsWith("/api/bestie/")) {
                             if (!managementEnabled) {
                                 return denial(404, "management-disabled");
@@ -222,13 +268,7 @@ public final class BestieReportViewer implements AutoCloseable {
                 final var checked = basic.check(authorization, vault::authenticateReportUser);
                 yield checked.rejection() != null
                         ? checked.rejection()
-                        : sessionResponse(
-                                mapper,
-                                java.util.Map.of(
-                                        "token",
-                                        sessions.issue(checked.identity()),
-                                        "management",
-                                        sessions.canManage(checked.identity())));
+                        : sessionResponse(mapper, sessions.issue(checked.identity()));
             }
             case "GET" -> {
                 final var identity = sessions.current(authorization);
@@ -242,6 +282,34 @@ public final class BestieReportViewer implements AutoCloseable {
             }
             default -> denial(405, "method-not-allowed");
         };
+    }
+
+    private Response refresh(final Request request, final JsonMapper mapper) {
+        if (request.query() != null && !request.query().isEmpty()) {
+            return denial(400, "query-not-supported");
+        }
+        final var authorization = request.header("authorization");
+        return switch (request.method()) {
+            case "POST" -> {
+                final var issued = sessions.refresh(authorization);
+                yield issued == null ? denial(401, "invalid-or-expired-refresh") : sessionResponse(mapper, issued);
+            }
+            case "DELETE" ->
+                sessions.revokeRefresh(authorization)
+                        ? sessionResponse(mapper, java.util.Map.of("status", "revoked"))
+                        : denial(401, "invalid-or-expired-refresh");
+            default -> denial(405, "method-not-allowed");
+        };
+    }
+
+    private Response sessionResponse(
+            final JsonMapper mapper, final BestieJwtSessions.Issued<Pkcs12Vault.ReportIdentity> issued) {
+        return sessionResponse(
+                mapper,
+                java.util.Map.of(
+                        "token", issued.access(),
+                        "management", sessions.canManage(issued.identity()),
+                        "refreshToken", issued.refresh()));
     }
 
     private Response sessionResponse(final JsonMapper mapper, final java.util.Map<String, ?> body) {

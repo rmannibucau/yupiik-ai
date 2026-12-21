@@ -15,6 +15,7 @@
  */
 package io.yupiik.ia.agent.tui;
 
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.ThinkTagSplitter;
@@ -39,7 +40,11 @@ public class TuiTranscriptModel extends ConversationTranscript {
 
     /** The splitter is injected by Fusion and shared; each transcript gets its own stream parser. */
     public TuiTranscriptModel(final ThinkTagSplitter thinkTags) {
-        super(thinkTags);
+        this(thinkTags, null);
+    }
+
+    public TuiTranscriptModel(final ThinkTagSplitter thinkTags, final JsonMapper mapper) {
+        super(thinkTags, false, null, mapper);
     }
 
     private volatile boolean userScrolled;
@@ -179,7 +184,9 @@ public class TuiTranscriptModel extends ConversationTranscript {
         for (var i = 0; i < lines.length; i++) {
             final var speaker = lines[i].strip();
             final var report = i > 0
-                    && ConversationTranscript.ASSISTANT_REPORT_BEGIN.equals(lines[i - 1].strip())
+                    && (ConversationTranscript.ASSISTANT_REPORT_BEGIN.equals(lines[i - 1].strip())
+                            || (assistantMarker == null
+                                    && ConversationTranscript.ASSISTANT_TURN_BEGIN.equals(lines[i - 1].strip())))
                     && speaker.startsWith("**")
                     && speaker.endsWith("**");
             final var isUser = !report && markerMatches(speaker, userMarker);

@@ -82,7 +82,7 @@ No project file is evaluated during background/bootstrap inspection.
 Relative scratch paths resolve against the defining file; other runtime path integrations still need their schema-specific consumers to use the origin-aware resolver.
 
 A bare launch, `help`, `--help`, and `bestie --help` use Fusion's standard usage behavior with the model-free command catalog.
-`bestie configuration`, `bestie activity`, `bestie config export`, `bestie config import`, `bestie tasks list`, `bestie automation preview`, `bestie inbox list`, `bestie inbox acknowledge`, and `bestie runs list` are the implemented product commands here.
+Product commands include `bestie configuration`, `bestie activity`, `bestie config export`, `bestie config import`, `bestie tasks list`, `bestie tasks execution-policy`, `bestie automation preview`, `bestie inbox list`, `bestie inbox acknowledge`, and `bestie runs list`.
 `bestie configuration` prints validated redacted configuration and explicitly reports that the runtime is not integrated.
 `bestie activity` reads bounded storage/JVM telemetry; unavailable coordinator counts are unknown, not fabricated zeros.
 The same read-only activity service is available through `bestie tui` with `/management activity`.
@@ -112,6 +112,7 @@ Cooperating configuration writes and final tool/provider admissions share the pr
 
 `bestie tasks list` reads bounded, deterministically sorted task/automation summaries from the current resolved configuration through the shared `BestieDefinitions` service.
 It excludes prompts, workspace paths, input values and credential bindings and identifies the output as definitions, not admission or execution status.
+Use `bestie tasks execution-policy --task <id>` to inspect the task's eligibility and saved opt-in, or follow xref:coordinator.adoc#independent-runs[the independent runs guide] to preview and apply a revision-bound change.
 `bestie automation preview --id <id> [--after <ISO-8601 instant>] [--count <1-100>]` uses the existing pure calendar calculator, defaults to five occurrences after the current instant, and also supports disabled definitions.
 Its output is explicitly hypothetical: it does not persist an activation anchor, evaluate missed work, acquire a coordinator lock, or activate a schedule.
 Both commands refresh the configuration revision on every read without constructing a worker or model client.
@@ -196,7 +197,18 @@ Existing report accounts become Viewers: they see only published, unexpired repo
 Set `yca.bestie.reports.http.managementEnabled=true` and restart the daemon to let Admins manage Bestie on 6062; Admins land in Management and can switch to Reports.
 The setting is off by default; turn it off and restart to make 6062 reports-only again without changing local pairing or recovery on 6061.
 Account changes use a newer vault catalog format; keep a secure pre-upgrade vault backup if you plan to roll back to an older Bestie binary.
-Reloading the same tab keeps the account session for up to eight hours; use *Log out* to revoke it.
+You can bookmark an inspection page such as `/manage/tasks/build` or `/manage/runs/run-1` and reopen it after signing in.
+The link identifies what to read, not who can read it; it does not include credentials, draft edits or commands.
+Treat identifiers in browser history and shared links as visible to anyone who can read the URL.
+
+Both local management pairing and daemon account sign-in issue a signed access token and a renewal credential.
+By default, access lasts up to one hour and the session ends seven days after the original pairing or sign-in, even if you keep using it.
+Bestie keeps access tokens in memory and stores only the renewal credential in `localStorage` so new tabs and browser restarts can restore access on the same origin.
+Use *Log out* to sign out across tabs, especially on shared computers.
+Closing the browser does not sign you out unless it clears site data.
+By default, the server stores no browser sessions, so copies of tokens remain valid after logout or renewal until they expire, the signing key changes or the account is revoked.
+Set `stateless` to `false` for immediate server-side logout and single-use renewal credentials.
+The name and roles in the header identify the account or local pairing; they do not enable management or configuration if the listener or pairing disallows it.
 Removing or changing the role of an account invalidates its active sessions, and recreating the same username does not restore them.
 An unavailable vault or listener keeps report access closed without stopping the coordinator.
 For slow report loads, check the page request and its API requests separately in the browser's Network tab.
@@ -210,6 +222,37 @@ Its controlled clocks and web-storage observations do not qualify other browsers
 The visible viewer polls availability metadata serially every two seconds without redownloading HTML and discards its controlled copy on deletion, authorization loss or a five-second unavailable poll.
 These component tests do not establish browser-wide deletion of copies already saved outside the application.
 The report listener closes with its owning process; the standalone command does not start a coordinator, learner or worker.
+
+To change the browser session policy, edit `bestie.jwt` in the global configuration and restart Bestie.
+The following example shows the defaults:
+
+[source,json]
+----
+{
+  "bestie": {
+    "jwt": {
+      "issuer": "bestie",
+      "algorithm": "RS256",
+      "stateless": true,
+      "privateKeyFile": "",
+      "accessLifetime": "PT1H",
+      "refreshLifetime": "P7D"
+    }
+  }
+}
+----
+
+`issuer` is the name Bestie puts in the signed token and checks on every request.
+Choose `RS256`, `RS384` or `RS512`; each listener checks its own audience.
+When `privateKeyFile` is empty, each listener logs a warning and generates a temporary RSA key pair, so restarting ends its sessions.
+To keep stateless sessions across restarts, set `privateKeyFile` to the absolute path of an unencrypted RSA private key in PEM format.
+Restrict the file to the Bestie service user and use a separate key for each independent installation.
+An unreadable or invalid configured key prevents startup rather than silently switching keys.
+Stateful sessions always end on restart.
+Use positive ISO-8601 durations in whole seconds, for example `PT15M` for fifteen minutes.
+`accessLifetime` limits an individual token, while `refreshLifetime` limits the entire renewable session from sign-in or pairing.
+Renewal cannot extend that deadline, even when `accessLifetime` is longer.
+Standalone report pairing uses only `accessLifetime`.
 
 The packaged UI and viewer use their own `META-INF/bestie/ui` classpath prefix.
 The frontend build writes only `target/bestie-ui`, which Maven includes before shading; `-Dskip.frontend=true` skips frontend generation, not inclusion of already generated files.

@@ -20,11 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.testing.TestJsonMapper;
 import io.yupiik.llm.client.model.LlmMessage;
 import io.yupiik.llm.client.model.LlmRequest;
 import io.yupiik.llm.client.model.LlmToolCall;
 import io.yupiik.llm.client.spi.ProviderSpec;
-import io.yupiik.llm.client.test.TestJsonMapper;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;

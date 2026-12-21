@@ -12,17 +12,55 @@ import static io.yupiik.ia.agent.bestie.configuration.BestieManagementChatConfig
 import static io.yupiik.ia.agent.bestie.configuration.BestieManagementChatConfiguration.Enabled.ENABLED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import io.yupiik.fusion.json.internal.JsonMapperImpl;
+import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class BestieManagementChatConfigurationTest {
+    @Test
+    void resolvesLivePolicyWithoutMutatingPriorSnapshots(@TempDir final Path directory) throws Exception {
+        try (final var support = new BestieConfigurationTestSupport()) {
+            final var home = directory.resolve("bestie");
+            final var overlay = home.resolve("configuration.json");
+            final var service = support.service(
+                    new BestieProductProfile(directory, directory.resolve("configuration.json"), home, overlay));
+            final var initial = service.resolve();
+            assertEquals(AUTO, initial.managementChat().enabled());
+            assertNull(initial.managementChat().modelRef());
+            assertFalse(initial.effective().containsKey("bestie"));
+
+            service.importOverlay(initial.snapshot().revision(), """
+                    {"bestie":{"management":{"chat":{"enabled":true,"modelRef":"$local/model"}}}}
+                    """);
+            final var enabled = service.resolve();
+            assertEquals(new BestieManagementChatConfiguration(ENABLED, "$local/model"), enabled.managementChat());
+
+            Files.writeString(overlay, """
+                    {"bestie":{"management":{"chat":{"enabled":"false"}}}}
+                    """);
+            assertThrows(IllegalArgumentException.class, service::resolve);
+            Files.writeString(overlay, """
+                    {"bestie":{"management":{"chat":{"enabled":false}}}}
+                    """);
+            assertEquals(
+                    new BestieManagementChatConfiguration(DISABLED, null),
+                    service.resolve().managementChat());
+            assertEquals(ENABLED, enabled.managementChat().enabled());
+            assertEquals(AUTO, initial.managementChat().enabled());
+        }
+    }
+
     @Test
     void mergesExplicitBooleansAndExactRouteByPresence() {
         final var base = document("{\"enabled\":true,\"modelRef\":\"$Local.V2/team/Model:Tag\"}");
@@ -31,7 +69,7 @@ class BestieManagementChatConfigurationTest {
         final var bestie = object(off.get("bestie"));
         assertEquals(
                 new BestieManagementChatConfiguration(DISABLED, "$Local.V2/team/Model:Tag"),
-                BestieManagementChatConfiguration.from(bestie));
+                BestieWebConfiguration.chat(bestie));
         assertEquals(false, object(object(bestie.get("management")).get("chat")).get("enabled"));
         assertEquals(ENABLED, chat(merger.merge(base, document("{}"))).enabled());
         assertEquals(
@@ -41,7 +79,7 @@ class BestieManagementChatConfigurationTest {
                 "$other/new-model",
                 chat(merger.merge(base, document("{\"modelRef\":\"$other/new-model\"}")))
                         .modelRef());
-        assertEquals(AUTO, BestieManagementChatConfiguration.from(Map.of()).enabled());
+        assertEquals(AUTO, BestieWebConfiguration.chat(Map.of()).enabled());
     }
 
     @Test
@@ -71,6 +109,9 @@ class BestieManagementChatConfigurationTest {
                 "null",
                 "{\"enabled\":\"true\"}",
                 "{\"enabled\":\"auto\"}",
+                "{\"enabled\":\"ENABLED\"}",
+                "{\"enabled\":\"DISABLED\"}",
+                "{\"enabled\":1}",
                 "{\"enabled\":null}",
                 "{\"provider\":\"local\",\"model\":\"model\"}",
                 "{\"modelRef\":false}",
@@ -88,6 +129,9 @@ class BestieManagementChatConfigurationTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> merger.merge(Map.of(), Map.of("bestie", Map.of("management", false))));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> merger.merge(document("{\"enabled\":\"false\"}"), document("{\"enabled\":true}")));
     }
 
     private Map<String, Object> document(final String chat) {
@@ -97,6 +141,6 @@ class BestieManagementChatConfigurationTest {
     }
 
     private BestieManagementChatConfiguration chat(final Map<String, Object> document) {
-        return BestieManagementChatConfiguration.from(object(document.get("bestie")));
+        return BestieWebConfiguration.chat(object(document.get("bestie")));
     }
 }

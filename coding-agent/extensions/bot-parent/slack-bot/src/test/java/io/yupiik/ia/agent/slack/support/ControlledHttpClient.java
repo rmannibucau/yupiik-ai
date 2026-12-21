@@ -33,20 +33,38 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
 
-/** Single in-memory exchange, with explicit control at the HTTP future returned to SlackWebApi. */
+/** In-memory HTTP transport with manually controlled or scripted exchanges. */
 public final class ControlledHttpClient extends HttpClient {
     public final CountDownLatch invoked = new CountDownLatch(1);
     public final CountDownLatch cancelled = new CountDownLatch(1);
     private final boolean cancellable;
+    private final Function<HttpRequest, Reply> script;
+    private final Predicate<HttpRequest> allowsBlocking;
     private CompletableFuture<?> exchange;
     private HttpResponse.BodySubscriber<?> subscriber;
 
     public ControlledHttpClient(final boolean cancellable) {
         this.cancellable = cancellable;
+        this.script = null;
+        this.allowsBlocking = request -> false;
+    }
+
+    private ControlledHttpClient(
+            final Function<HttpRequest, Reply> script, final Predicate<HttpRequest> allowsBlocking) {
+        this.cancellable = false;
+        this.script = script;
+        this.allowsBlocking = allowsBlocking;
+    }
+
+    public static HttpClient scripted(
+            final Function<HttpRequest, Reply> script, final Predicate<HttpRequest> allowsBlocking) {
+        return new ControlledHttpClient(script, allowsBlocking);
     }
 
     public CompletableFuture<?> exchange() {
@@ -54,13 +72,34 @@ public final class ControlledHttpClient extends HttpClient {
     }
 
     public void completeBody(final String body) {
-        subscriber.onNext(List.of(ByteBuffer.wrap(body.getBytes(StandardCharsets.UTF_8))));
-        subscriber.onComplete();
+        completeBody(subscriber, body);
     }
 
     @Override
     public <T> CompletableFuture<HttpResponse<T>> sendAsync(
             final HttpRequest request, final HttpResponse.BodyHandler<T> handler) {
+        if (script != null) {
+            final var reply = script.apply(request);
+            final var headers = headers(reply.contentType());
+            final var body = subscriber(handler, headers);
+            body.onSubscribe(new Flow.Subscription() {
+                private boolean sent;
+
+                @Override
+                public void request(final long count) {
+                    if (!sent && count > 0) {
+                        sent = true;
+                        completeBody(body, reply.content());
+                    }
+                }
+
+                @Override
+                public void cancel() {
+                    sent = true;
+                }
+            });
+            return body.getBody().toCompletableFuture().thenApply(value -> new Response<>(request, headers, value));
+        }
         final var result = new CompletableFuture<HttpResponse<T>>() {
             @Override
             public boolean cancel(final boolean interrupt) {
@@ -69,23 +108,8 @@ public final class ControlledHttpClient extends HttpClient {
                 return accepted;
             }
         };
-        final var headers = HttpHeaders.of(Map.of("Content-Type", List.of("application/json")), (key, value) -> true);
-        final var body = handler.apply(new HttpResponse.ResponseInfo() {
-            @Override
-            public int statusCode() {
-                return 200;
-            }
-
-            @Override
-            public HttpHeaders headers() {
-                return headers;
-            }
-
-            @Override
-            public Version version() {
-                return Version.HTTP_1_1;
-            }
-        });
+        final var headers = headers("application/json");
+        final var body = subscriber(handler, headers);
         body.onSubscribe(new Flow.Subscription() {
             @Override
             public void request(final long count) {}
@@ -106,6 +130,35 @@ public final class ControlledHttpClient extends HttpClient {
         return result;
     }
 
+    private static void completeBody(final HttpResponse.BodySubscriber<?> body, final String content) {
+        body.onNext(List.of(ByteBuffer.wrap(content.getBytes(StandardCharsets.UTF_8))));
+        body.onComplete();
+    }
+
+    private static HttpHeaders headers(final String contentType) {
+        return HttpHeaders.of(Map.of("Content-Type", List.of(contentType)), (key, value) -> true);
+    }
+
+    private static <T> HttpResponse.BodySubscriber<T> subscriber(
+            final HttpResponse.BodyHandler<T> handler, final HttpHeaders headers) {
+        return handler.apply(new HttpResponse.ResponseInfo() {
+            @Override
+            public int statusCode() {
+                return 200;
+            }
+
+            @Override
+            public HttpHeaders headers() {
+                return headers;
+            }
+
+            @Override
+            public Version version() {
+                return Version.HTTP_1_1;
+            }
+        });
+    }
+
     @Override
     public <T> CompletableFuture<HttpResponse<T>> sendAsync(
             final HttpRequest request,
@@ -116,7 +169,10 @@ public final class ControlledHttpClient extends HttpClient {
 
     @Override
     public <T> HttpResponse<T> send(final HttpRequest request, final HttpResponse.BodyHandler<T> handler) {
-        throw new AssertionError("No blocking HTTP expected");
+        if (!allowsBlocking.test(request)) {
+            throw new AssertionError("Unexpected blocking HTTP: " + request.uri());
+        }
+        return sendAsync(request, handler).join();
     }
 
     @Override
@@ -163,6 +219,8 @@ public final class ControlledHttpClient extends HttpClient {
     public Optional<Executor> executor() {
         return Optional.empty();
     }
+
+    public record Reply(String contentType, String content) {}
 
     private record Response<T>(HttpRequest request, HttpHeaders headers, T body) implements HttpResponse<T> {
         @Override

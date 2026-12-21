@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.IntStream;
@@ -881,13 +882,26 @@ public final class CoordinatorRecords {
     }
 
     public Observation observe() {
-        final var loaded = read();
+        return observe(read());
+    }
+
+    public Observation inspectRuns() {
+        return observe(inspect());
+    }
+
+    /** A non-repairing read for definition inspection and previews. */
+    public Loaded inspect() {
+        return journal.inspect(inspection -> read(inspection.snapshot(), inspection::readBlob));
+    }
+
+    private Observation observe(final Loaded loaded) {
+        final var claims = heldClaims(loaded.state().runs());
         return new Observation(
                 loaded.revision(),
                 loaded.recorded(),
                 loaded.state().runs().values().stream()
                         .sorted(Comparator.comparing(Run::id))
-                        .map(this::view)
+                        .map(run -> view(run, false, null, claimHolders(claims, run)))
                         .toList(),
                 loaded.state().schedules().values().stream()
                         .sorted(Comparator.comparing(Schedule::id))
@@ -927,6 +941,7 @@ public final class CoordinatorRecords {
             return new Observation(revision, false, List.of(), List.of());
         }
         final var fenced = privacy(view.snapshot());
+        final var claims = heldClaims(state.runs());
         if (!target.isEmpty()) {
             final var run = state.runs().get(target);
             final var privacyFenced = fenced.contains(target);
@@ -935,7 +950,11 @@ public final class CoordinatorRecords {
                     true,
                     run == null || !target.equals(run.id())
                             ? List.of()
-                            : List.of(view(run, privacyFenced, privacyFenced ? null : detail(state, run, revision))),
+                            : List.of(view(
+                                    run,
+                                    privacyFenced,
+                                    privacyFenced ? null : detail(state, run, revision),
+                                    claimHolders(claims, run))),
                     List.of());
         }
         final var order = Comparator.comparing(RunOrder::admittedAt, Comparator.nullsLast(Comparator.reverseOrder()))
@@ -958,7 +977,8 @@ public final class CoordinatorRecords {
                 true,
                 newest.stream()
                         .sorted(order)
-                        .map(item -> view(item.run(), fenced.contains(item.run().id())))
+                        .map(item -> view(
+                                item.run(), fenced.contains(item.run().id()), null, claimHolders(claims, item.run())))
                         .toList(),
                 List.of());
     }
@@ -1092,11 +1112,68 @@ public final class CoordinatorRecords {
         return view(run, false);
     }
 
+    /** Claim holders for admitted, queued occurrences, from the same commit as the schedule watermark. */
+    public Map<String, List<CoordinatorModels.ClaimHolder>> scheduledBlockers(final Loaded loaded) {
+        final var state = loaded.state();
+        final var claims = heldClaims(state.runs());
+        final var holders = new HashMap<String, Map<String, CoordinatorModels.ClaimHolder>>();
+        for (final var run : state.runs().values()) {
+            if (run.status() != RunStatus.QUEUED || !"scheduled".equals(run.source())) {
+                continue;
+            }
+            final var id = run.spec().pins().get("bestie.automation.id");
+            final var schedule = id == null ? null : state.schedules().get(id);
+            if (schedule == null
+                    || !schedule.revision().equals(run.spec().pins().get("bestie.automation.revision"))) {
+                continue;
+            }
+            for (final var holder : claimHolders(claims, run)) {
+                holders.computeIfAbsent(id, ignored -> new TreeMap<>()).put(holder.runId(), holder);
+            }
+        }
+        final var result = new HashMap<String, List<CoordinatorModels.ClaimHolder>>();
+        holders.forEach((id, block) -> result.put(id, List.copyOf(block.values())));
+        return Map.copyOf(result);
+    }
+
     private RunView view(final Run run, final boolean privacyFenced) {
         return view(run, privacyFenced, null);
     }
 
     private RunView view(final Run run, final boolean privacyFenced, final RunDetail detail) {
+        return view(run, privacyFenced, detail, List.of());
+    }
+
+    static Map<String, List<Run>> heldClaims(final Map<String, Run> runs) {
+        final var claims = new HashMap<String, List<Run>>();
+        runs.values().stream()
+                .filter(Run::claimsHeld)
+                .forEach(holder -> holder.spec()
+                        .claims()
+                        .forEach(claim -> claims.computeIfAbsent(claim, ignored -> new ArrayList<>())
+                                .add(holder)));
+        return claims;
+    }
+
+    static List<CoordinatorModels.ClaimHolder> claimHolders(final Map<String, List<Run>> claims, final Run run) {
+        if (run.status() != RunStatus.QUEUED) {
+            return List.of();
+        }
+        return run.spec().claims().stream()
+                .flatMap(claim -> claims.getOrDefault(claim, List.of()).stream())
+                .filter(holder -> !holder.id().equals(run.id()))
+                .map(holder -> new CoordinatorModels.ClaimHolder(
+                        holder.id(), holder.generation(), holder.status(), holder.reason()))
+                .distinct()
+                .sorted(Comparator.comparing(CoordinatorModels.ClaimHolder::runId))
+                .toList();
+    }
+
+    private RunView view(
+            final Run run,
+            final boolean privacyFenced,
+            final RunDetail detail,
+            final List<CoordinatorModels.ClaimHolder> blockedBy) {
         final var denial = ControllerBudgetDenial.fromCode(run.reason());
         final var invocationLimit = denial == ControllerBudgetDenial.INVOCATION_LIMIT;
         return new RunView(
@@ -1124,7 +1201,10 @@ public final class CoordinatorRecords {
                                 denial.detail(),
                                 invocationLimit ? (long) run.invocation() : null,
                                 invocationLimit ? (long) run.spec().budget().maxInvocations() : null),
-                detail == null ? null : detail.budgetDenials());
+                detail == null ? null : detail.budgetDenials(),
+                blockedBy,
+                run.spec().task() != null && run.spec().task().permitsIndependentRuns(),
+                CoordinatorModels.settlement(run));
     }
 
     /** Operation-local inputs to publication, never a cache or a substitute for journal CAS. */

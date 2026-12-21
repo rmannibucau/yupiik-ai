@@ -6,49 +6,65 @@
  */
 package io.yupiik.ia.agent.bestie.web;
 
+import io.yupiik.ia.agent.bestie.configuration.BestieJwtConfiguration;
 import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
-import java.security.SecureRandom;
 import java.time.Clock;
-import java.time.Duration;
-import java.util.Base64;
-import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
-/** An in-memory grant for this listener only. No account password is retained. */
+/** Listener-local sessions bound to the current vault account revision. No password is retained. */
 final class BestieVaultSessions {
-    private static final long LIFETIME = Duration.ofHours(8).toMillis();
     private static final int MAX_SESSIONS = 1024;
-    private final Map<String, Session> sessions = new HashMap<>();
-    private final SecureRandom random = new SecureRandom();
-    private final Clock clock;
-    private final Pkcs12Vault vault;
+    private final BestieJwtSessions<Pkcs12Vault.ReportIdentity> sessions;
     private final boolean managementEnabled;
 
-    BestieVaultSessions(final Clock clock, final Pkcs12Vault vault, final boolean managementEnabled) {
-        this.clock = clock;
-        this.vault = vault;
+    BestieVaultSessions(
+            final Clock clock,
+            final Pkcs12Vault vault,
+            final boolean managementEnabled,
+            final BestieJwtConfiguration jwt) {
         this.managementEnabled = managementEnabled;
+        sessions = new BestieJwtSessions<>(
+                clock,
+                "bestie-daemon",
+                MAX_SESSIONS,
+                true,
+                vault::currentReportIdentity,
+                identity -> Map.of(
+                        "role",
+                        identity.role().name(),
+                        "revision",
+                        identity.revision().toString()),
+                token -> new Pkcs12Vault.ReportIdentity(
+                        token.claim("sub", String.class).orElseThrow(),
+                        Pkcs12Vault.ReportRole.valueOf(
+                                token.claim("role", String.class).orElseThrow()),
+                        UUID.fromString(token.claim("revision", String.class).orElseThrow())),
+                jwt);
     }
 
-    synchronized String issue(final Pkcs12Vault.ReportIdentity identity) {
-        final var now = clock.millis();
-        sessions.values().removeIf(session -> session.expiresAt <= now);
-        if (sessions.size() >= MAX_SESSIONS) {
-            throw new IllegalStateException("Bestie session limit reached");
-        }
-        final var bytes = new byte[32];
-        random.nextBytes(bytes);
-        final var token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        sessions.put("Bearer " + token, new Session(identity, now + LIFETIME));
-        return token;
+    BestieJwtSessions.Issued<Pkcs12Vault.ReportIdentity> issue(final Pkcs12Vault.ReportIdentity identity) {
+        return sessions.issue(
+                identity,
+                identity.username(),
+                canManage(identity) ? Set.of("reports.read", "manage", "configure") : Set.of("reports.read"),
+                Set.of());
+    }
+
+    BestieJwtSessions.Issued<Pkcs12Vault.ReportIdentity> refresh(final String authorization) {
+        return sessions.refresh(authorization);
+    }
+
+    boolean revokeRefresh(final String authorization) {
+        return sessions.revokeRefresh(authorization);
     }
 
     boolean permits(final String authorization, final String operation) {
-        return switch (operation) {
-            case "reports.read" -> current(authorization) != null;
-            case "manage", "configure" -> managementEnabled && canManage(current(authorization));
-            default -> false;
-        };
+        final var access = sessions.access(authorization);
+        return access != null
+                && access.roles().contains(operation)
+                && ("reports.read".equals(operation) || canManage(access.identity()));
     }
 
     boolean canManage(final Pkcs12Vault.ReportIdentity identity) {
@@ -56,35 +72,20 @@ final class BestieVaultSessions {
     }
 
     Pkcs12Vault.ReportIdentity current(final String authorization) {
-        if (authorization == null || authorization.length() != 50 || !authorization.startsWith("Bearer ")) {
-            return null;
-        }
-        final Session session;
-        synchronized (this) {
-            session = sessions.get(authorization);
-        }
-        if (session == null) {
-            return null;
-        }
-        final var valid = session.expiresAt > clock.millis() && vault.currentReportIdentity(session.identity);
-        synchronized (this) {
-            if (!valid) {
-                sessions.remove(authorization, session);
-                return null;
-            }
-            return sessions.get(authorization) == session && session.expiresAt > clock.millis()
-                    ? session.identity
-                    : null;
-        }
+        final var access = sessions.access(authorization);
+        return access == null ? null : access.identity();
     }
 
-    synchronized void revoke(final String authorization) {
-        sessions.remove(authorization);
+    public String sessionId(final String authorization) {
+        final var access = sessions.access(authorization);
+        return access == null ? null : access.sid();
     }
 
-    synchronized void clear() {
-        sessions.clear();
+    void revoke(final String authorization) {
+        sessions.revokeAccess(authorization);
     }
 
-    private record Session(Pkcs12Vault.ReportIdentity identity, long expiresAt) {}
+    void clear() {
+        sessions.close();
+    }
 }

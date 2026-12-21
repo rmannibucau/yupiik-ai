@@ -84,7 +84,8 @@ public class BestieViewerLifecycle implements AutoCloseable {
             }
             started = true;
             try {
-                final var settings = configuration.resolve().settings().reports();
+                final var resolved = configuration.resolve();
+                final var settings = resolved.settings().reports();
                 final var http = settings == null ? null : settings.http();
                 if (http == null || !Boolean.TRUE.equals(http.enabled())) {
                     if (daemon) {
@@ -151,7 +152,8 @@ public class BestieViewerLifecycle implements AutoCloseable {
                                         reports,
                                         locations::location);
                             }
-                        });
+                        },
+                        resolved.jwt());
                 viewer.start(locations);
             } catch (final RuntimeException failure) {
                 close();

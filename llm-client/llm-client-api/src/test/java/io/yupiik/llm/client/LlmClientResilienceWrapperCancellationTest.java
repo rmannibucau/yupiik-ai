@@ -46,6 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Covers the two defects the gate refactor fixes: a slot must never be held during a retry wait, and
@@ -178,20 +180,28 @@ class LlmClientResilienceWrapperCancellationTest {
         assertEquals(1, dial.calls.get());
     }
 
-    @Test
-    void cancelledStreamSetupCancelsLatePublisherBeforeReturningSlot() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelledStreamSetupCancelsLatePublisherBeforeReturningSlot(final boolean retry) throws Exception {
         final var gate = new InMemoryGate(1);
         final var setup = new CompletableFuture<Flow.Publisher<LlmStreamEvent>>();
+        final var calls = new AtomicInteger();
+        final var setupStarted = new CountDownLatch(1);
         final var upstreamCancelled = new AtomicBoolean();
         final var dial = new FailingOnceDialect(null) {
             @Override
             public CompletionStage<Flow.Publisher<LlmStreamEvent>> stream(
                     final LlmRequest request, final BooleanSupplier cancelled) {
+                if (calls.incrementAndGet() == 1 && retry) {
+                    return CompletableFuture.failedFuture(new LlmHttpFailureException(503, "retry", null));
+                }
+                setupStarted.countDown();
                 return setup;
             }
         };
         final var wrapper = new LlmClientResilienceWrapper(config(3, 0, 1), null, null, null, null, cap -> gate);
         final var result = wrapper.stream(dial, null, null).toCompletableFuture();
+        assertTrue(setupStarted.await(5, TimeUnit.SECONDS));
         assertTrue(result.cancel(false));
         assertNull(gate.tryAcquire(), "setup still owns the slot until upstream is torn down");
         setup.complete(subscriber -> subscriber.onSubscribe(new Flow.Subscription() {
@@ -204,8 +214,9 @@ class LlmClientResilienceWrapperCancellationTest {
                 upstreamCancelled.set(true);
             }
         }));
-        assertTrue(upstreamCancelled.get());
         gate.acquire(1000, null).join().run();
+        assertTrue(upstreamCancelled.get());
+        assertEquals(retry ? 2 : 1, calls.get());
     }
 
     private static LlmResilienceConfig config(final int attempts, final long baseDelayMs, final int maxConcurrent) {

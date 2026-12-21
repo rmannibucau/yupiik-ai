@@ -15,6 +15,7 @@
  */
 package io.yupiik.ai.mcp.client;
 
+import io.yupiik.ai.sse.SseLineParser.Event;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.json.JsonMapper;
 import java.io.IOException;
@@ -105,7 +106,7 @@ public class SseMcpClient extends RemoteMcpClient {
                 throw new IOException("MCP " + name + ": expected SSE content type");
             }
             final var reader = new McpSseReader(response.body(), MAX_RESPONSE_SIZE);
-            McpSseReader.Event event;
+            Event event;
             while ((event = reader.next()) != null) {
                 connection.check();
                 if ("endpoint".equals(event.type())) {

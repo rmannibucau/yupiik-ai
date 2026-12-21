@@ -45,9 +45,9 @@ class SseBusTest {
         final var subscriber = SseSubscriber.strict(1);
         final var bus = new SseBus();
         bus.subscribe(subscriber);
-        bus.publish("{\"jsonrpc\":\"2.0\"}");
+        bus.publish("{\"text\":\"caf\u00e9\"}");
 
-        assertEquals(List.of("id: 1\nevent: message\ndata: {\"jsonrpc\":\"2.0\"}\n\n"), subscriber.messages());
+        assertEquals(List.of("id: 1\nevent: message\ndata: {\"text\":\"caf\u00e9\"}\n\n"), subscriber.messages());
     }
 
     @Test

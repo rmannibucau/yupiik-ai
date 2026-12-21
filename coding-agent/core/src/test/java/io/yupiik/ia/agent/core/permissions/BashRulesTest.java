@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.yupiik.ia.agent.core.configuration.AgentMode;
 import io.yupiik.ia.agent.core.configuration.BashPermissionsConfiguration;
+import io.yupiik.ia.agent.core.configuration.CommandArgumentsConfiguration;
 import io.yupiik.ia.agent.core.configuration.CommandOptionsConfiguration;
 import io.yupiik.ia.agent.core.configuration.CommandPermissionConfiguration;
 import io.yupiik.ia.agent.core.configuration.CommandStartMatcherConfiguration;
@@ -30,6 +31,123 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class BashRulesTest {
+    @Test
+    void inspectionPipelinesPreserveQuotedPipesAndNewlines() {
+        final var compiled = compile(CommandPermissionConfiguration.defaultRules());
+        final var od = "od -Ax -tx1z -N 96 hangar.flatpak";
+        final var strings = "strings -n 8 hangar.flatpak";
+        final var grep = "grep -iE 'flatpak|hangar\nneedle|bundle'";
+        final var gitGrep = "git grep -n -I -i -e 'flatpak|hangar\nneedle|bundle'";
+        for (final var mode : List.of(AgentMode.PLAN, AgentMode.BUILD)) {
+            for (final var separator : List.of(" ", "\n")) {
+                final var first = od + separator + strings + " | " + grep;
+                final var second = strings + " | " + grep + separator + gitGrep;
+                assertTrue(compiled.evaluate(mode, first).allowed(), first);
+                assertTrue(compiled.evaluate(mode, second).allowed(), second);
+                assertEquals(
+                        " ".equals(separator)
+                                ? List.of(od + " " + strings, grep.replace("'", ""))
+                                : List.of(od, strings, grep.replace("'", "")),
+                        compiled.segments(first));
+                assertEquals(
+                        " ".equals(separator)
+                                ? List.of(strings, (grep + " " + gitGrep).replace("'", ""))
+                                : List.of(strings, grep.replace("'", ""), gitGrep.replace("'", "")),
+                        compiled.segments(second));
+            }
+        }
+    }
+
+    @Test
+    void builtInGitGrepAndDiffUseOptionExclusions() {
+        final var compiled = compile(CommandPermissionConfiguration.defaultRules());
+        for (final var mode : List.of(AgentMode.PLAN, AgentMode.BUILD)) {
+            for (final var command : List.of(
+                    "git grep needle",
+                    "git grep -n -I -i -e needle -e 'other.*' -- src/",
+                    "git grep --unknown -e needle",
+                    "git grep -f patterns.txt",
+                    "git grep -nEi needle HEAD",
+                    "git diff --cached --stat",
+                    "git diff --no-ext-diff --no-textconv")) {
+                assertTrue(compiled.evaluate(mode, command).allowed(), command);
+            }
+            for (final var command : List.of(
+                    "git diff --ext-diff",
+                    "git diff --textconv",
+                    "git diff --output patch",
+                    "git diff --output=patch",
+                    "git grep -e needle --textconv",
+                    "git grep --open-files-in-pager needle",
+                    "git grep --open-files-in-pager=less needle",
+                    "git grep -O needle",
+                    "git grep -Oless needle",
+                    "git grep -nOless needle",
+                    "'if' git grep needle",
+                    "xargs git grep -e needle",
+                    "git grep -e needle | git add -A")) {
+                assertFalse(compiled.evaluate(mode, command).allowed(), command);
+            }
+        }
+    }
+
+    @Test
+    void strictArgumentsAreSharedByEvaluationAndCoverageForAnUnrelatedFamily() {
+        final var compiled = compile(List.of(new CommandPermissionConfiguration(
+                new CommandStartMatcherConfiguration(
+                        new CommandOptionsConfiguration(List.of("lookup records")),
+                        List.of(),
+                        new CommandArgumentsConfiguration(List.of("--brief"), List.of("--term"), false),
+                        false),
+                PermissionMode.YOLO,
+                null)));
+        final var command = "lookup records --brief --term 'literal $x | a b' -- 'dir/a b'";
+        assertTrue(compiled.evaluate(AgentMode.BUILD, command).allowed());
+        assertEquals("lookup records", compiled.rulePrefixFor(command));
+        assertEquals(List.of("lookup records:dir/a b"), compiled.coverageKeys(command));
+        for (final var invalid : List.of(
+                "lookup records --term=x",
+                "lookup records a b",
+                "lookup records $x",
+                "lookup records --brief",
+                "lookup records --term x > out",
+                "V=x lookup records yes",
+                "lookup records x -- *.txt")) {
+            assertFalse(compiled.evaluate(AgentMode.BUILD, invalid).allowed(), invalid);
+            assertNull(compiled.rulePrefixFor(invalid), invalid);
+            assertEquals(List.of(), compiled.coverageKeys(invalid), invalid);
+        }
+    }
+
+    @Test
+    void shellPolicyCanBeReplacedAndDelegationChecksTheFixedTarget() {
+        final var custom =
+                List.of(rule(PermissionMode.YOLO, null, "echo"), rule(PermissionMode.YOLO, null, "/bin/bash"));
+        final var compiled = compile(custom);
+        assertTrue(compiled.evaluate(AgentMode.BUILD, "xargs -n2 -- echo text").allowed());
+        assertEquals(List.of(), compiled.coverageKeys("xargs echo text"));
+        assertEquals(List.of(), compiled.coverageKeys("/bin/bash -c 'echo ok'"));
+        for (final var invalid : List.of(
+                "xargs --",
+                "xargs -n",
+                "xargs --max-lines echo echo",
+                "xargs -I{} echo {}",
+                "xargs xargs echo",
+                "xargs /bin/bash -c 'echo ok'",
+                "xargs echo $x")) {
+            assertFalse(compiled.evaluate(AgentMode.BUILD, invalid).allowed(), invalid);
+        }
+
+        final var withoutPlumbing = BashRules.compile(
+                new BashPermissionsConfiguration(custom, null, 1024, List.of(), List.of(), List.of(), List.of()));
+        assertFalse(withoutPlumbing.evaluate(AgentMode.BUILD, "cd /tmp").allowed());
+        assertFalse(withoutPlumbing.evaluate(AgentMode.BUILD, "echo $(ls)").allowed());
+        assertTrue(
+                withoutPlumbing.evaluate(AgentMode.BUILD, "echo $(echo value)").allowed());
+        assertFalse(
+                withoutPlumbing.evaluate(AgentMode.BUILD, "echo x >/dev/null").allowed());
+        assertEquals(List.of("/bin/bash:echo ok"), withoutPlumbing.coverageKeys("/bin/bash -c 'echo ok'"));
+    }
 
     private static BashRules.Compiled compile(final List<CommandPermissionConfiguration> rules) {
         return BashRules.compile(new BashPermissionsConfiguration(rules, null, 1024));

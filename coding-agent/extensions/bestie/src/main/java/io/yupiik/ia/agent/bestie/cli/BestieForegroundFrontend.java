@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.cli;
 
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundResources;
@@ -34,6 +35,7 @@ public final class BestieForegroundFrontend {
     private final BestieForegroundResources resources;
     private final BtwAnswerer answerer;
     private final SubagentSessionHook children;
+    private final JsonMapper mapper;
 
     public BestieForegroundFrontend(
             final BestieForegroundSessions sessions,
@@ -42,12 +44,24 @@ public final class BestieForegroundFrontend {
             final BestieForegroundResources resources,
             final BtwAnswerer answerer,
             final SubagentSessionHook children) {
+        this(sessions, turns, store, resources, answerer, children, null);
+    }
+
+    public BestieForegroundFrontend(
+            final BestieForegroundSessions sessions,
+            final TurnRunner turns,
+            final SessionStore store,
+            final BestieForegroundResources resources,
+            final BtwAnswerer answerer,
+            final SubagentSessionHook children,
+            final JsonMapper mapper) {
         this.sessions = Objects.requireNonNull(sessions);
         this.turns = Objects.requireNonNull(turns);
         this.store = Objects.requireNonNull(store);
         this.resources = resources;
         this.answerer = answerer;
         this.children = children;
+        this.mapper = mapper;
     }
 
     /** Inputs come from authenticated entry authority. A null setup is not eligible for inferred learning. */
@@ -98,7 +112,7 @@ public final class BestieForegroundFrontend {
                     Objects.requireNonNull(frontend),
                     Objects.requireNonNull(io),
                     new ShellSession().sessionId(session.id()),
-                    new ConversationTranscript());
+                    new ConversationTranscript(mapper));
         }
 
         public String id() {

@@ -74,7 +74,12 @@ public class TaskValidationService {
         }
         validateLimits(task.limits());
         validateContinuation(task.continuation(), task.limits());
-        require(!Boolean.TRUE.equals(task.independentRuns()) || task.permitsIndependentRuns(), "independentRuns");
+        if (Boolean.TRUE.equals(task.independentRuns())) {
+            final var reasons = task.independentRunsIneligibilityReasons();
+            if (!reasons.isEmpty()) {
+                throw new ValidationException("invalid-definition", "independentRuns", reasons);
+            }
+        }
         require(task.recovery().onUnconfirmedEffects() != null, "recovery.onUnconfirmedEffects");
         if (task.reports() != null) {
             require(
@@ -498,11 +503,22 @@ public class TaskValidationService {
     public static class ValidationException extends IllegalArgumentException {
         private final String code;
         private final String field;
+        private final List<String> reasons;
 
         public ValidationException(final String code, final String field) {
-            super(code + ": " + field);
+            this(code, field, List.of());
+        }
+
+        private ValidationException(final String code, final String field, final List<String> reasons) {
+            super(code + ": " + field
+                    + (reasons.isEmpty() ? "" : " (incompatible with " + String.join(", ", reasons) + ")"));
             this.code = code;
             this.field = field;
+            this.reasons = List.copyOf(reasons);
+        }
+
+        public List<String> reasons() {
+            return reasons;
         }
 
         public String code() {

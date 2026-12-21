@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.Test;
@@ -43,6 +44,61 @@ class AcpConnectionTest {
             assertEquals(2, errors.size());
             assertTrue(errors.getFirst().contains("-32700"));
             errors.forEach(line -> assertTrue(line.contains("\"id\":null"), line));
+        }
+    }
+
+    @Test
+    void validatesEnvelopeMemberPresenceAndTypesBeforeDispatch(@Fusion final JsonMapper mapper) throws Exception {
+        final var output = new ByteArrayOutputStream();
+        try (final var nulls = mapper.as(JsonMapper.Configuring.class)
+                        .orElseThrow()
+                        .serializeNulls()
+                        .build();
+                final var stream = new PrintStream(output, true, StandardCharsets.UTF_8)) {
+            final var connection = new AcpConnection(mapper, nulls, stream, () -> true);
+            final var received = new ArrayList<Envelope>();
+            final var wire = """
+                    {"jsonrpc":"1.0","method":"initialize"}
+                    {"jsonrpc":"2.0","method":" "}
+                    {"jsonrpc":"2.0","method":null,"id":1,"result":null}
+                    {"jsonrpc":"2.0","method":"initialize","params":null}
+                    {"jsonrpc":"2.0","method":"initialize","params":[]}
+                    {"jsonrpc":"2.0","method":"initialize","result":null}
+                    {"jsonrpc":"2.0","method":"initialize","error":null}
+                    {"jsonrpc":"2.0","method":"initialize","id":1.5}
+                    {"jsonrpc":"2.0","method":"initialize","id":9223372036854775808}
+                    {"jsonrpc":"2.0","result":null}
+                    {"jsonrpc":"2.0","id":null,"result":null,"error":null}
+                    {"jsonrpc":"2.0","id":null,"result":null,"params":null}
+                    {"jsonrpc":"2.0","id":"reply","error":null}
+                    {"jsonrpc":"2.0","id":"reply","error":{"code":1.5,"message":"failed"}}
+                    {"jsonrpc":"2.0","id":"reply","error":{"code":2147483648,"message":"failed"}}
+                    {"jsonrpc":"2.0","id":"reply","error":{"code":-1,"message":null}}
+                    {"jsonrpc":"2.0","id":null,"result":null,"extension":null}
+                    {"jsonrpc":"2.0","id":"reply","error":{"code":-2147483648,"message":"failed","data":{"retry":true}}}
+                    """;
+            connection.read(
+                    new ByteArrayInputStream(wire.getBytes(StandardCharsets.UTF_8)), () -> false, received::add);
+
+            assertEquals(2, received.size());
+            final var success = received.getFirst();
+            assertTrue(success.hasId());
+            assertNull(success.id());
+            assertEquals(
+                    List.of("id", "result", "extension"),
+                    List.copyOf(success.fields().keySet()));
+            assertNull(success.result());
+            final var failure = received.getLast();
+            assertEquals("reply", failure.id());
+            assertEquals(Integer.MIN_VALUE, failure.error().code());
+            assertEquals("failed", failure.error().message());
+            assertEquals(Map.of("retry", true), failure.error().data());
+            assertEquals(
+                    16,
+                    output.toString(StandardCharsets.UTF_8)
+                            .lines()
+                            .filter(line -> line.contains("-32600"))
+                            .count());
         }
     }
 

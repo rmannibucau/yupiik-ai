@@ -119,6 +119,29 @@ it('keeps an inherited base read-only and preserves invalid JSON while preventin
   await click('Preview changes');
   expect(calls[1].body).toEqual({ revision: 'r1', base: initial.base, overlay: {} });
 });
+it('keeps Guided usable for a valid layer but rejects invalid JSON in the other writable layer', async () => {
+  await render(() => Response.json(initial));
+  await choose('Document', 'base');
+  await click('JSON');
+  const invalid = '{"private draft":';
+  await editJson(invalid);
+  await choose('Document', 'overlay');
+  await click('Guided');
+  await choose('Report generation', 'true');
+  await click('Preview changes');
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe('Base must be a valid JSON object.');
+  expect(calls).toHaveLength(1);
+
+  await choose('Document', 'base');
+  await click('JSON');
+  expect(textarea().value).toBe(invalid);
+  await editJson('{}');
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toEqual({ revision: 'r1', base: {}, overlay: {
+    ...initial.overlay, bestie: { reports: { maxStoredReports: 5, enabled: true } },
+  } });
+});
+
 
 it('invalidates preview on edit and requires a read after a stale save without retrying it', async () => {
   let revision = 'r1';
@@ -191,6 +214,14 @@ it('previews staged provider and learning changes across layers without reading 
   expect(review.querySelectorAll('details[open]')).toHaveLength(0);
   await click('Cancel preview');
   expect(calls).toHaveLength(2);
+
+  await click('JSON');
+  await editJson(JSON.stringify(stored.overlay));
+  await click('Preview changes');
+  expect(calls.at(-1)?.body).toEqual({ ...change, base: stored.base, overlay: stored.overlay });
+  await click('Cancel preview');
+  await editJson(JSON.stringify(stored.overlay, null, 2));
+  await click('Guided');
   await click('Preview changes');
   await click('Confirm and save configuration');
   expect(calls.at(-1)).toMatchObject({ path: '/configuration/save', body: { ...change, confirm: true } });

@@ -49,7 +49,6 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
 /**
@@ -82,7 +81,7 @@ public class BestieForegroundEndpoints {
             "remember",
             "profile");
     private final BestieForegroundChat chat;
-    private final BiPredicate<String, String> permits;
+    private final BestieSessionAuthority permits;
     private final BestieWebSecurity security;
     private final JsonMapper mapper;
     private final JsonMapper inputMapper;
@@ -108,7 +107,7 @@ public class BestieForegroundEndpoints {
                 new BestieForegroundChat(
                         new BestieForegroundReceipts(Objects.requireNonNull(journal), Objects.requireNonNull(mapper)),
                         runtimeLookup(Objects.requireNonNull(container))),
-                capabilities::permits,
+                new BestieSessionAuthority(capabilities::permits, capabilities::sessionId),
                 mapper,
                 () -> projects(container));
     }
@@ -218,14 +217,14 @@ public class BestieForegroundEndpoints {
             final BestieForegroundChat chat, final BestieAccessCapabilities capabilities, final JsonMapper mapper) {
         return new BestieForegroundEndpoints(
                 chat,
-                capabilities::permits,
+                new BestieSessionAuthority(capabilities::permits, capabilities::sessionId),
                 mapper,
                 () -> Map.of("mode", "legacy", "providers", List.of(), "personas", List.of()));
     }
 
     private BestieForegroundEndpoints(
             final BestieForegroundChat chat,
-            final BiPredicate<String, String> permits,
+            final BestieSessionAuthority permits,
             final JsonMapper mapper,
             final Supplier<Map<String, Object>> projects) {
         this.mapper = Objects.requireNonNull(mapper);
@@ -243,7 +242,7 @@ public class BestieForegroundEndpoints {
                 .build();
     }
 
-    public Endpoint forListener(final BiPredicate<String, String> authority) {
+    public Endpoint forListener(final BestieSessionAuthority authority) {
         Objects.requireNonNull(authority);
         return Endpoint.of(request -> request.path().startsWith(PREFIX), request -> handle(request, authority));
     }
@@ -259,7 +258,7 @@ public class BestieForegroundEndpoints {
         return handle(request, permits);
     }
 
-    private CompletionStage<Response> handle(final Request request, final BiPredicate<String, String> permits) {
+    private CompletionStage<Response> handle(final Request request, final BestieSessionAuthority permits) {
         final var denied = security.rejectManagement(request, permits);
         if (denied != null) {
             return completedFuture(denied);
@@ -308,7 +307,11 @@ public class BestieForegroundEndpoints {
                     if (!permits.test(authorization, "manage")) {
                         return error(401, "unauthorized");
                     }
-                    final var owner = ownerBinding(authorization);
+                    final var session = permits.sessionId().apply(authorization);
+                    if (session == null) {
+                        return error(401, "unauthorized");
+                    }
+                    final var owner = ownerBinding(session);
                     if (request.path().equals(PREFIX + "feedback")
                             || request.path().equals(PREFIX + "feedback-answer")) {
                         if (request.path().equals(PREFIX + "feedback")) {

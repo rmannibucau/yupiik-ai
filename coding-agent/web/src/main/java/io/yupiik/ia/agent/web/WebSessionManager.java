@@ -253,7 +253,7 @@ public class WebSessionManager implements AutoCloseable {
             }
             throw failure;
         }
-        final var transcript = new ConversationTranscript();
+        final var transcript = new ConversationTranscript(mapper);
         final var frontend =
                 new WebShellFrontend(sessionId, broker, transcript, mapper, speakerLabels, this::createSession);
         frontend.restoreSubagentInvocations(sessionStore.subagentInvocations(sessionId));

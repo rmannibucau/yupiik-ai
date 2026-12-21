@@ -50,11 +50,17 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 scratch=$(mktemp -d "${XDG_RUNTIME_DIR:?A user runtime directory is required}/bb.XXXXXX")
-tmp=$(mktemp -d /tmp/bb.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bb.XXXXXX")
 mkdir -m 700 -- "$scratch/home"
+# Parallel reactor build, keeping one core for the OS and shell: 16 cores -> -T15, 2 -> -T1, 1 -> -T1.
+cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1\n')
+threads=$(( cores - 1 ))
+if (( threads < 1 )); then
+  threads=1
+fi
 build=(env -u SSH_AUTH_SOCK HOME="$scratch/home" TMPDIR="$tmp" XDG_CONFIG_HOME="$scratch/home/config"
   XDG_RUNTIME_DIR="$scratch" GIT_TERMINAL_PROMPT=0 mvn -B -ntp -Dmaven.build.cache.enabled=false
-  "-Dmaven.repo.local=$HOME/.m2/repository")
+  "-Dmaven.repo.local=$HOME/.m2/repository" "-T${threads}")
 "${build[@]}" "-DargLine=-Duser.home=$scratch/home -Djava.io.tmpdir=$tmp" clean install
 for module in "$YCA" "$NOTIFICATIONS" "$HELPER"; do
   "${build[@]}" -pl "$module" -Pnative arthur:native-image
@@ -97,18 +103,44 @@ export YCA_BESTIE_HOME="$bestie_home" YCA_CONFIGURATION_JSON="$config"
 export YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY="${YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY:-$XDG_RUNTIME_DIR}"
 export YCA_BESTIE_SERVICE_BUSADDRESS="${YCA_BESTIE_SERVICE_BUSADDRESS:-${DBUS_SESSION_BUS_ADDRESS:-unix:path=$YCA_BESTIE_SERVICE_RUNTIMEDIRECTORY/bus}}"
 control=(bestie service control --action)
+read_status() {
+  local executable=$1 output record file="$tmp/bestie-status"
+  local machine='^bestie-service-status-v1 installed=(true|false) enabled=(enabled|disabled|unknown) active=(active|inactive|unknown) ready=(true|false) degraded=(true|false)$'
+  local legacy='^Inspection\[installed=(true|false), enabled=(enabled|disabled|unknown), active=(active|inactive|unknown), coordinator=Health\[ready=(true|false), degraded=(true|false), detail=[^][[:cntrl:]]*\]\]$'
+  "$executable" "${control[@]}" status --machine true >"$file" || fail 'Bestie service status command failed.'
+  # Read through EOF without stripping extra newlines. A NUL delimiter is itself invalid.
+  if IFS= read -r -d '' output <"$file"; then
+    fail 'Bestie service status contains an invalid byte.'
+  fi
+  [[ $output == *$'\n' ]] || fail 'Bestie service status is empty or truncated.'
+  record=${output%$'\n'}
+  # Older binaries ignore the flag and emit the human record. Never retry a failed or malformed probe.
+  if [[ $record =~ $machine || $record =~ $legacy ]]; then
+    status_installed=${BASH_REMATCH[1]}
+    status_enabled=${BASH_REMATCH[2]}
+    status_active=${BASH_REMATCH[3]}
+    status_ready=${BASH_REMATCH[4]}
+    status_degraded=${BASH_REMATCH[5]}
+  else
+    fail 'Unrecognized Bestie service status.'
+  fi
+  case "$status_installed:$status_enabled:$status_active:$status_ready:$status_degraded" in
+    false:unknown:unknown:false:true|true:enabled:active:true:false|true:disabled:active:true:false|\
+    true:enabled:active:false:true|true:disabled:active:false:true|\
+    true:enabled:inactive:false:true|true:disabled:inactive:false:true) ;;
+    *) fail 'Cannot determine a consistent Bestie service state.' ;;
+  esac
+  status=$record
+}
+
 "$staging/bestie" bestie service install --home "$bestie_home" --base-configuration "$config" \
   --native-executable "$BIN/bestie" "${vault_args[@]}" >/dev/null
-status=$("$staging/bestie" "${control[@]}" status)
+read_status "$staging/bestie"
 drained=false
-case "$status" in
-  'Inspection[installed=true, enabled='*', active=active, coordinator=Health['*)
-    "$staging/bestie" "${control[@]}" stop --apply true
-    drained=true
-    ;;
-  'Inspection[installed=false, '*|'Inspection[installed=true, enabled='*', active=inactive, coordinator=Health['*) ;;
-  *) fail "Cannot determine whether the owned Bestie service is running: $status" ;;
-esac
+if [[ $status_active == active ]]; then
+  "$staging/bestie" "${control[@]}" stop --apply true
+  drained=true
+fi
 
 for file in "$staging"/*; do
   mv -Tf -- "$file" "$BIN/${file##*/}"
@@ -119,14 +151,15 @@ if $drained; then
   "$BIN/bestie" "${control[@]}" resume --apply true
 fi
 "$BIN/bestie" "${control[@]}" start --apply true
-systemctl --user restart yca-notifications.service
 for ((attempt = 0; attempt < 30; attempt++)); do
-  status=$("$BIN/bestie" "${control[@]}" status)
-  if [[ $status == 'Inspection[installed=true, enabled='*', active=active, coordinator=Health[ready=true,'* ]]; then
+  read_status "$BIN/bestie"
+  [[ $status_installed == true && $status_active == active ]] || fail 'Bestie is not active after start.'
+  if [[ $status_ready == true ]]; then
     printf '%s\n' "$status"
+    systemctl --user restart yca-notifications.service
     systemctl --user is-active yca-notifications.service
     exit 0
   fi
   sleep 1
 done
-fail "Bestie was started, but authenticated readiness was not confirmed: $status"
+fail 'Bestie was started, but authenticated readiness was not confirmed.'

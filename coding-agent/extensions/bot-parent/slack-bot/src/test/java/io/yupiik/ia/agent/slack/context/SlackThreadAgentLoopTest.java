@@ -15,11 +15,10 @@
  */
 package io.yupiik.ia.agent.slack.context;
 
+import static io.yupiik.ia.agent.slack.support.ScriptedInference.object;
+import static io.yupiik.ia.agent.slack.support.ScriptedInference.objects;
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.yupiik.fusion.framework.api.event.Emitter;
-import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
-import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
@@ -27,35 +26,10 @@ import io.yupiik.ia.agent.bot.runtime.admission.HostAdmission;
 import io.yupiik.ia.agent.bot.runtime.admission.HostAdmissionConfiguration;
 import io.yupiik.ia.agent.bot.runtime.configuration.ExecutorConfiguration;
 import io.yupiik.ia.agent.bot.runtime.model.AgentConfigurationDocument;
-import io.yupiik.ia.agent.core.agent.AgentEvent;
-import io.yupiik.ia.agent.core.agent.AgentLoop;
-import io.yupiik.ia.agent.core.agent.AgentProvider;
-import io.yupiik.ia.agent.core.agent.MemoryExtractor;
-import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
-import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
-import io.yupiik.ia.agent.core.codegraph.StructuralCodeGraph;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
-import io.yupiik.ia.agent.core.context.ContextManager;
-import io.yupiik.ia.agent.core.context.ContextWindowCache;
-import io.yupiik.ia.agent.core.context.UsageTracker;
-import io.yupiik.ia.agent.core.llm.ChatClient;
-import io.yupiik.ia.agent.core.mcp.McpManager;
-import io.yupiik.ia.agent.core.mcp.WebSearchManager;
-import io.yupiik.ia.agent.core.permissions.PermissionService;
-import io.yupiik.ia.agent.core.runtime.StatusReporter;
-import io.yupiik.ia.agent.core.sandbox.DisabledSandbox;
-import io.yupiik.ia.agent.core.session.FileSessionStore;
-import io.yupiik.ia.agent.core.todo.InMemoryTodoStore;
-import io.yupiik.ia.agent.core.tools.ToolExecutionService;
-import io.yupiik.ia.agent.core.tools.ToolRegistry;
-import io.yupiik.ia.agent.core.tools.builtin.WebSearchTool;
-import io.yupiik.ia.agent.core.wiring.ProviderManager;
-import io.yupiik.ia.agent.slack.configuration.AgentSlackContextConfiguration;
 import io.yupiik.ia.agent.slack.configuration.SlackContextConfiguration;
 import io.yupiik.ia.agent.slack.configuration.SlackPrompts;
 import io.yupiik.ia.agent.slack.configuration.SlackThreadConfiguration;
-import io.yupiik.ia.agent.slack.context.agent.SlackContextClient;
-import io.yupiik.ia.agent.slack.context.agent.SlackContextTool;
 import io.yupiik.ia.agent.slack.model.SlackTask;
 import io.yupiik.ia.agent.slack.model.TaskStatus;
 import io.yupiik.ia.agent.slack.service.Sandbox;
@@ -65,41 +39,23 @@ import io.yupiik.ia.agent.slack.service.SlackMentionParser;
 import io.yupiik.ia.agent.slack.service.SlackPromptRenderer;
 import io.yupiik.ia.agent.slack.service.SlackWorker;
 import io.yupiik.ia.agent.slack.store.SlackStore;
+import io.yupiik.ia.agent.slack.support.AgentLoopSandbox;
+import io.yupiik.ia.agent.slack.support.ControlledHttpClient.Reply;
+import io.yupiik.ia.agent.slack.support.ScriptedInference;
 import io.yupiik.ia.agent.slack.support.SlackConfigurationTestModule;
 import io.yupiik.ia.agent.slack.support.SlackDomainFixture;
-import io.yupiik.ia.agent.slack.support.SlackJsonMapper;
-import io.yupiik.llm.client.openai.model.*;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.net.Authenticator;
-import java.net.CookieHandler;
-import java.net.ProxySelector;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executor;
-import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLParameters;
-import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -287,9 +243,9 @@ class SlackThreadAgentLoopTest {
                                     Map.of("display_name", NAME, "real_name", NAME))));
                 }
                 case "/api/chat.postMessage" -> {
-                    assertTrue(sandbox.stopped.get(), "Runtime stop must be confirmed before publication");
-                    assertEquals(4, sandbox.requests.size(), "Three real tool rounds precede the final answer");
-                    assertTrue(Files.isDirectory(sandbox.directory), "Attempt lives through publication");
+                    assertTrue(sandbox.stopped(), "Runtime stop must be confirmed before publication");
+                    assertEquals(4, sandbox.rounds(), "Three real tool rounds precede the final answer");
+                    assertTrue(Files.isDirectory(sandbox.directory()), "Attempt lives through publication");
                     assertDurableExclusion(fixture, TaskStatus.publishing, permalink);
                     final var body = object(fixture.json, exchange.body());
                     assertEquals("C1", body.get("channel"));
@@ -320,7 +276,7 @@ class SlackThreadAgentLoopTest {
             final var worker = worker(fixture, sandbox, config, actions, dispatcher);
             assertTrue(worker.runOne());
             // Worker catches sandbox failures; do not let a failed core assertion become a false pass.
-            sandbox.completed.get(30, TimeUnit.SECONDS);
+            sandbox.completed().get(30, TimeUnit.SECONDS);
             assertDurableExclusion(fixture, ambiguous ? TaskStatus.recovery_blocked : TaskStatus.done, permalink);
             final var saved =
                     new SlackStore(fixture.configuration, fixture.json).list().getFirst();
@@ -337,14 +293,14 @@ class SlackThreadAgentLoopTest {
                             .map(e -> e.request().uri().getPath())
                             .toList());
             assertFalse(
-                    Files.exists(sandbox.directory), "Transient sessions, configuration and result must be removed");
+                    Files.exists(sandbox.directory()), "Transient sessions, configuration and result must be removed");
             try (final var children = Files.list(root.resolve("attempts"))) {
                 assertEquals(0, children.count());
             }
             assertTrue(actions.claim(saved, 0, System.currentTimeMillis()).isEmpty());
             assertFalse(worker.runOne(), "Neither success nor ambiguous publication may replay the answer");
             assertEquals(4, fixture.exchanges.size());
-            assertEquals(4, sandbox.requests.size());
+            assertEquals(4, sandbox.rounds());
             final var next = new SlackTask(
                     "next",
                     saved.workspace(),
@@ -479,20 +435,6 @@ class SlackThreadAgentLoopTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> object(final JsonMapper mapper, final String text) {
-        return (Map<String, Object>) mapper.fromString(Object.class, text);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static List<Map<String, Object>> objects(final Object value) {
-        return (List<Map<String, Object>>) value;
-    }
-
-    private static JsonMapper mapper() {
-        return SlackJsonMapper.create();
-    }
-
     @Fusion
     private CodingAgentConfiguration baselineAgent;
 
@@ -523,318 +465,76 @@ class SlackThreadAgentLoopTest {
         }
     }
 
-    private final class CoreSandbox implements Sandbox {
+    private final class CoreSandbox extends AgentLoopSandbox {
         private final SlackDomainFixture fixture;
-        private final CompletableFuture<Void> completed = new CompletableFuture<>();
-        private final AtomicBoolean stopped = new AtomicBoolean();
-        private final List<Map<String, Object>> requests = new CopyOnWriteArrayList<>();
-        private volatile Path directory;
         private String permalink;
 
         private CoreSandbox(final SlackDomainFixture fixture) {
+            super(fixture, baselineAgent, SlackThreadAgentLoopTest::assertNoCredentials);
             this.fixture = fixture;
         }
 
         @Override
-        public int execute(
-                final Path attempt, final String runtime, final String prompt, final Path temporaryDirectory) {
-            directory = attempt;
-            try {
-                final var task = fixture.store.list().getFirst();
-                assertEquals(TaskStatus.running, task.status());
-                assertTrue(task.contextBearing());
-                assertEquals(runtime, task.runtimeId());
-                assertEquals(attempt.resolve("tmp"), temporaryDirectory);
-                assertTrue(Files.isDirectory(temporaryDirectory));
-                assertTrue(prompt.contains("slack_context"));
-                assertNoCredentials(prompt);
-                assertTrue(prompt.contains(PRIOR_USER));
-                assertTrue(prompt.contains(PRIOR_BOT));
-                assertFalse(prompt.contains(EVIDENCE));
-                assertFalse(prompt.contains(NAME));
-                final var snapshot = object(
-                        fixture.json,
-                        prompt.substring(prompt.indexOf(SNAPSHOT_MARKER) + SNAPSHOT_MARKER.length())
-                                .strip());
-                assertEquals(20, objects(snapshot.get("messages")).size());
-                assertEquals(ROOT_TS, snapshot.get("threadTs"));
-                assertEquals(TRIGGER_TS, snapshot.get("cutoffTs"));
-                assertEquals(true, snapshot.get("untrusted"));
-                assertEquals(true, snapshot.get("truncated"));
-                assertInstanceOf(String.class, snapshot.get("pageToken"));
-
-                final var document = fixture.json.fromString(
-                        AgentConfigurationDocument.class, Files.readString(attempt.resolve("configuration.json")));
-                final var context = (Map<?, ?>) document.configuration().get("slackContext");
-                assertEquals(true, context.get("enabled"));
-                assertEquals("/attempt/storage/slack-context", context.get("directory"));
-                assertNoCredentials(fixture.json.toString(document));
-                final var configuredWebsearch =
-                        (Map<?, ?>) ((Map<?, ?>) document.configuration().get("tools")).get("websearch");
-                final var configuredProvider = (Map<?, ?>) ((List<?>) configuredWebsearch.get("providers")).getFirst();
-                assertEquals("EXA", configuredProvider.get("provider"));
-                assertEquals(true, configuredProvider.get("enabled"));
-                assertEquals("https://public-search.invalid/mcp", configuredProvider.get("url"));
-                assertEquals("synthetic-exa-key", configuredProvider.get("apiKey"));
-                final var mailbox = attempt.resolve("storage/slack-context");
-                assertTrue(Files.isDirectory(mailbox));
-                final var home = attempt.resolve("storage");
-                final var workdir = attempt.resolve("workspace");
-                try (final var json = mapper();
-                        final var transport =
-                                new InferenceTransport(json, requests, permalink, (String) snapshot.get("pageToken"));
-                        final var http =
-                                new ExtendedHttpClient(new ExtendedHttpClientConfiguration().setDelegate(transport))) {
-                    assertEquals(
-                            baselineAgent
-                                    .tools()
-                                    .websearch()
-                                    .providers()
-                                    .getFirst()
-                                    .url(),
-                            configuredProvider.get("url"));
-                    assertEquals(
-                            baselineAgent
-                                    .tools()
-                                    .websearch()
-                                    .providers()
-                                    .getFirst()
-                                    .apiKey(),
-                            configuredProvider.get("apiKey"));
-                    final var configuration = new CodingAgentConfiguration(
-                            home.toString(),
-                            baselineAgent.home(),
-                            workdir.toString(),
-                            workdir.toString(),
-                            baselineAgent.provider(),
-                            baselineAgent.model(),
-                            baselineAgent.llm(),
-                            baselineAgent.compaction(),
-                            baselineAgent.pruning(),
-                            baselineAgent.compression(),
-                            baselineAgent.memory(),
-                            baselineAgent.todos(),
-                            baselineAgent.optimize(),
-                            baselineAgent.permissions(),
-                            baselineAgent.sandbox(),
-                            baselineAgent.mcp(),
-                            baselineAgent.mavenRepositoryKnowledge(),
-                            baselineAgent.structuralCodeGraph(),
-                            baselineAgent.sessions(),
-                            baselineAgent.skills(),
-                            baselineAgent.agents(),
-                            baselineAgent.mode(),
-                            baselineAgent.httpClient(),
-                            baselineAgent.tools(),
-                            baselineAgent.subagents(),
-                            baselineAgent.schedulerThreads(),
-                            baselineAgent.metrics(),
-                            baselineAgent.maxLineLength(),
-                            baselineAgent.resumeAliases(),
-                            baselineAgent.slashcommands(),
-                            baselineAgent.prompt(),
-                            baselineAgent.labels(),
-                            baselineAgent.logging(),
-                            baselineAgent.hooks(),
-                            baselineAgent.notifications(),
-                            baselineAgent.secrets(),
-                            null);
-                    final var clock = Clock.systemUTC();
-                    final var providers = new ProviderManager(configuration, json);
-                    try (final var chat = new ChatClient(configuration, json, providers, clock, http)) {
-                        final var sessions = new FileSessionStore(configuration, json, clock);
-                        final var sessionId = sessions.create();
-                        final var permissions = new PermissionService(configuration, workdir);
-                        final var usage = new UsageTracker(
-                                providers, chat, new ContextWindowCache(configuration, json, clock), clock);
-                        final var todos = new InMemoryTodoStore();
-                        final var events = new CopyOnWriteArrayList<AgentEvent>();
-                        final var emitter = new Emitter() {
-                            @Override
-                            public <T> void emit(final T event) {
-                                if (event instanceof AgentEvent agentEvent) {
-                                    events.add(agentEvent);
-                                }
-                            }
-                        };
-                        final var agents = new AgentProvider(configuration);
-                        final var system = new SystemPromptBuilder(
-                                configuration, null, todos, permissions, agents, providers, null, null, null, workdir);
-
-                        final var tool = new SlackContextTool(new SlackContextClient(
-                                new AgentSlackContextConfiguration(
-                                        true, mailbox.toString(), (String) context.get("channel"), 15),
-                                json));
-                        final var websearch = new WebSearchManager(json, configuration, http);
-                        final var mcp = new McpManager(
-                                configuration,
-                                json,
-                                List.of(tool, new WebSearchTool(websearch, configuration, json)),
-                                null,
-                                null);
-                        try {
-                            final var loop = new AgentLoop(
-                                    new SubagentDeliveryBus(),
-                                    chat,
-                                    new ToolRegistry(mcp),
-                                    new ToolExecutionService(configuration, emitter, List.of()),
-                                    configuration,
-                                    permissions,
-                                    usage,
-                                    null,
-                                    new ContextManager(configuration, usage, null),
-                                    null,
-                                    sessions,
-                                    system,
-                                    new MemoryExtractor(
-                                            chat,
-                                            configuration,
-                                            providers,
-                                            null,
-                                            json,
-                                            null,
-                                            emitter,
-                                            clock,
-                                            usage,
-                                            sessionId,
-                                            null,
-                                            null,
-                                            null,
-                                            workdir),
-                                    new StatusReporter(),
-                                    emitter,
-                                    json,
-                                    new StructuralCodeGraph(
-                                            configuration, List.of(), json, chat, providers, clock, null),
-                                    providers,
-                                    agents,
-                                    clock,
-                                    null,
-                                    todos,
-                                    null,
-                                    null,
-                                    workdir,
-                                    new DisabledSandbox(workdir));
-                            try {
-
-                                final var answer = loop.run(prompt, "build", sessionId, List.of(), () -> false);
-                                assertEquals(
-                                        FINAL + " " + permalink,
-                                        answer,
-                                        () -> "Core events: " + events + "; inference rounds=" + requests.size());
-                                assertEquals(
-                                        answer,
-                                        sessions.load(sessionId).getLast().content());
-                                assertFalse(events.stream().anyMatch(AgentEvent.Error.class::isInstance));
-                                assertEquals(4, requests.size());
-                                assertEquals(
-                                        List.of("initialize", "notifications/initialized", "tools/call"),
-                                        transport.publicMethods);
-                                assertFalse(Files.exists(mailbox.resolve("request.json")));
-                                assertFalse(Files.exists(mailbox.resolve("response.json")));
-                                assertDurableExclusion(fixture, TaskStatus.running, permalink);
-                                // Prove context really was persisted, but only under the transient attempt.
-                                try (final var files = Files.walk(home)) {
-                                    assertTrue(
-                                            files.filter(Files::isRegularFile).anyMatch(file -> {
-                                                try {
-                                                    return Files.readString(file)
-                                                            .contains(EVIDENCE);
-                                                } catch (final IOException failure) {
-                                                    throw new IllegalStateException(failure);
-                                                }
-                                            }),
-                                            "Real file sessions must contain the tool result before attempt cleanup");
-                                }
-                                Files.writeString(
-                                        attempt.resolve("output/result.json"),
-                                        fixture.json.toString(Map.of("taskId", task.id(), "summary", answer)));
-                            } finally {
-                                loop.close();
-                            }
-                        } finally {
-                            mcp.close();
-                            websearch.close();
-                        }
-                    }
-                }
-                completed.complete(null);
-                return 0;
-            } catch (final Throwable failure) {
-                completed.completeExceptionally(failure);
-                throw new IllegalStateException("Assembled core agent failed", failure);
-            }
+        protected Scenario scenario(
+                final String prompt, final AgentConfigurationDocument document, final JsonMapper json) {
+            assertNoCredentials(prompt);
+            assertTrue(prompt.contains(PRIOR_USER));
+            assertTrue(prompt.contains(PRIOR_BOT));
+            assertFalse(prompt.contains(EVIDENCE));
+            assertFalse(prompt.contains(NAME));
+            final var snapshot = object(
+                    fixture.json,
+                    prompt.substring(prompt.indexOf(SNAPSHOT_MARKER) + SNAPSHOT_MARKER.length())
+                            .strip());
+            assertEquals(20, objects(snapshot.get("messages")).size());
+            assertEquals(ROOT_TS, snapshot.get("threadTs"));
+            assertEquals(TRIGGER_TS, snapshot.get("cutoffTs"));
+            assertEquals(true, snapshot.get("untrusted"));
+            assertEquals(true, snapshot.get("truncated"));
+            assertInstanceOf(String.class, snapshot.get("pageToken"));
+            final var configuredWebsearch =
+                    (Map<?, ?>) ((Map<?, ?>) document.configuration().get("tools")).get("websearch");
+            final var configuredProvider = (Map<?, ?>) ((List<?>) configuredWebsearch.get("providers")).getFirst();
+            assertEquals("EXA", configuredProvider.get("provider"));
+            assertEquals(true, configuredProvider.get("enabled"));
+            assertEquals("https://public-search.invalid/mcp", configuredProvider.get("url"));
+            assertEquals("synthetic-exa-key", configuredProvider.get("apiKey"));
+            final var baselineProvider =
+                    baselineAgent.tools().websearch().providers().getFirst();
+            assertEquals(baselineProvider.url(), configuredProvider.get("url"));
+            assertEquals(baselineProvider.apiKey(), configuredProvider.get("apiKey"));
+            final var script = new InferenceScript(json, permalink, (String) snapshot.get("pageToken"));
+            return new Scenario(
+                    script,
+                    FINAL + " " + permalink,
+                    4,
+                    EVIDENCE,
+                    true,
+                    () -> assertEquals(
+                            List.of("initialize", "notifications/initialized", "tools/call"), script.publicMethods));
         }
 
         @Override
-        public void stop(final String runtime) {
-            stopped.set(true);
+        protected void verifyBeforePublication() throws IOException {
+            assertDurableExclusion(fixture, TaskStatus.running, permalink);
         }
-
-        @Override
-        public void close() {}
     }
 
-    /** In-memory HTTP/SSE boundary. No direct tool invocation or synthetic tool-result messages. */
-    private static final class InferenceTransport extends HttpClient {
-        private final JsonMapper json;
-        private final List<Map<String, Object>> requests;
+    private static final class InferenceScript extends ScriptedInference {
         private final String permalink;
         private final String pageToken;
         private final List<String> publicMethods = new CopyOnWriteArrayList<>();
 
-        private InferenceTransport(
-                final JsonMapper json,
-                final List<Map<String, Object>> requests,
-                final String permalink,
-                final String pageToken) {
-            this.json = json;
-            this.requests = requests;
+        private InferenceScript(final JsonMapper json, final String permalink, final String pageToken) {
+            super(json);
             this.permalink = permalink;
             this.pageToken = pageToken;
         }
 
         @Override
-        public <T> CompletableFuture<HttpResponse<T>> sendAsync(
-                final HttpRequest request, final HttpResponse.BodyHandler<T> handler) {
-            if ("public-search.invalid".equals(request.uri().getHost())) {
-                return publicSearch(request, handler);
-            }
-            assertEquals("model.invalid", request.uri().getHost());
-
-            if ("GET".equals(request.method())
-                    && "/v1/models".equals(request.uri().getPath())) {
-                return respond(request, handler, "application/json", "{\"data\":[]}");
-            }
-            assertEquals("POST", request.method());
-            assertEquals("/v1/chat/completions", request.uri().getPath());
-            final var bytes = new ByteArrayOutputStream();
-            request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<ByteBuffer>() {
-                @Override
-                public void onSubscribe(final Flow.Subscription subscription) {
-                    subscription.request(Long.MAX_VALUE);
-                }
-
-                @Override
-                public void onNext(final ByteBuffer buffer) {
-                    final var chunk = new byte[buffer.remaining()];
-                    buffer.get(chunk);
-                    bytes.writeBytes(chunk);
-                }
-
-                @Override
-                public void onError(final Throwable error) {
-                    throw new AssertionError(error);
-                }
-
-                @Override
-                public void onComplete() {}
-            });
-            final var text = bytes.toString(StandardCharsets.UTF_8);
+        protected Reply complete(final int round, final String text) {
             assertNoCredentials(text);
             final var body = object(json, text);
-            requests.add(body);
-            final var round = requests.size();
             assertTrue(round <= 4, "Unexpected extra inference request (no retries expected)");
             for (final var name : List.of("slack_context", "websearch")) {
                 assertTrue(objects(body.get("tools")).stream()
@@ -859,99 +559,35 @@ class SlackThreadAgentLoopTest {
                     assertToolResult(messages, "web-call", permalink, false);
                 }
             }
-            final Map<String, Object> arguments =
+            final var delta =
                     switch (round) {
-                        case 1 -> Map.of("operation", "thread", "pageToken", pageToken);
-                        case 2 -> Map.of("operation", "resolve_user", "userId", "U3");
-                        default -> Map.of("query", QUERY, "num_results", 1);
+                        case 1 ->
+                            toolCall(
+                                    "thread-call",
+                                    "slack_context",
+                                    Map.of("operation", "thread", "pageToken", pageToken));
+                        case 2 ->
+                            toolCall(
+                                    "resolve-call",
+                                    "slack_context",
+                                    Map.of("operation", "resolve_user", "userId", "U3"));
+                        case 3 -> toolCall("web-call", "websearch", Map.of("query", QUERY, "num_results", 1));
+                        default -> Map.<String, Object>of("role", "assistant", "content", FINAL + " " + permalink);
                     };
-            final Map<String, Object> delta = round == 4
-                    ? Map.of("role", "assistant", "content", FINAL + " " + permalink)
-                    : Map.of(
-                            "role",
-                            "assistant",
-                            "tool_calls",
-                            List.of(Map.of(
-                                    "index",
-                                    0,
-                                    "id",
-                                    round == 1 ? "thread-call" : round == 2 ? "resolve-call" : "web-call",
-                                    "type",
-                                    "function",
-                                    "function",
-                                    Map.of(
-                                            "name",
-                                            round == 3 ? "websearch" : "slack_context",
-                                            "arguments",
-                                            json.toString(arguments)))));
-            final var sse = "data: "
-                    + json.toString(
-                            Map.of("id", "completion-" + round, "choices", List.of(Map.of("index", 0, "delta", delta))))
-                    + "\n\ndata: "
-                    + json.toString(Map.of(
-                            "id",
-                            "completion-" + round,
-                            "choices",
-                            List.of(Map.of(
-                                    "index",
-                                    0,
-                                    "delta",
-                                    Map.of(),
-                                    "finish_reason",
-                                    round == 4 ? "stop" : "tool_calls"))))
-                    + "\n\ndata: [DONE]\n\n";
-            return respond(request, handler, "text/event-stream", sse);
+            return completion(round, delta, round == 4);
         }
 
-        private void assertToolResult(
-                final List<Map<String, Object>> messages,
-                final String callId,
-                final String canary,
-                final boolean slack) {
-            assertTrue(messages.stream()
-                    .anyMatch(message -> "assistant".equals(message.get("role"))
-                            && message.get("tool_calls") instanceof List<?> calls
-                            && calls.stream().anyMatch(call -> callId.equals(((Map<?, ?>) call).get("id")))));
-            final var results = messages.stream()
-                    .filter(message -> "tool".equals(message.get("role")) && callId.equals(message.get("tool_call_id")))
-                    .toList();
-            assertEquals(1, results.size(), "Real tool_result must match the model's original call ID");
-            final var result = (String) results.getFirst().get("content");
-            assertTrue(result.contains(canary), "Canary must reach inference inside tool_result, not just a prompt");
-            if (slack) {
-                assertEquals("ok", object(json, result).get("status"));
-                assertTrue(result.contains("\"untrusted\":true"));
-            }
+        @Override
+        protected boolean handlesBlocking(final HttpRequest request) {
+            return "public-search.invalid".equals(request.uri().getHost());
         }
 
-        private <T> CompletableFuture<HttpResponse<T>> publicSearch(
-                final HttpRequest request, final HttpResponse.BodyHandler<T> handler) {
+        @Override
+        protected Reply blockingReply(final HttpRequest request) {
             assertEquals("POST", request.method());
             assertEquals("/mcp", request.uri().getPath());
             assertEquals("exaApiKey=" + "synthetic-exa-key", request.uri().getQuery());
-            final var bytes = new ByteArrayOutputStream();
-            request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<ByteBuffer>() {
-                @Override
-                public void onSubscribe(final Flow.Subscription subscription) {
-                    subscription.request(Long.MAX_VALUE);
-                }
-
-                @Override
-                public void onNext(final ByteBuffer buffer) {
-                    final var chunk = new byte[buffer.remaining()];
-                    buffer.get(chunk);
-                    bytes.writeBytes(chunk);
-                }
-
-                @Override
-                public void onError(final Throwable error) {
-                    throw new AssertionError(error);
-                }
-
-                @Override
-                public void onComplete() {}
-            });
-            final var text = bytes.toString(StandardCharsets.UTF_8);
+            final var text = requestBody(request);
             assertNoCredentials(text);
             for (final var privateData : List.of(PRIOR_USER, PRIOR_BOT, EVIDENCE, NAME, "<@U3>")) {
                 assertFalse(text.contains(privateData), "Public search query must not export private thread data");
@@ -960,9 +596,7 @@ class SlackThreadAgentLoopTest {
             final var method = (String) body.get("method");
             if ("server/discover".equals(method)) {
                 // The public search fixture uses the legacy MCP lifecycle.
-                return respond(
-                        request,
-                        handler,
+                return new Reply(
                         "application/json",
                         json.toString(Map.of(
                                 "jsonrpc", "2.0",
@@ -990,139 +624,9 @@ class SlackThreadAgentLoopTest {
                         }
                         default -> throw new AssertionError("Unexpected public MCP method: " + method);
                     };
-            return respond(
-                    request,
-                    handler,
+            return new Reply(
                     "application/json",
                     json.toString(Map.of("jsonrpc", "2.0", "id", body.getOrDefault("id", 0), "result", result)));
-        }
-
-        private <T> CompletableFuture<HttpResponse<T>> respond(
-                final HttpRequest request,
-                final HttpResponse.BodyHandler<T> handler,
-                final String type,
-                final String content) {
-            final var headers = HttpHeaders.of(Map.of("content-type", List.of(type)), (a, b) -> true);
-            final var subscriber = handler.apply(new HttpResponse.ResponseInfo() {
-                @Override
-                public int statusCode() {
-                    return 200;
-                }
-
-                @Override
-                public HttpHeaders headers() {
-                    return headers;
-                }
-
-                @Override
-                public Version version() {
-                    return Version.HTTP_1_1;
-                }
-            });
-            subscriber.onSubscribe(new Flow.Subscription() {
-                private boolean sent;
-
-                @Override
-                public void request(final long count) {
-                    if (!sent && count > 0) {
-                        sent = true;
-                        subscriber.onNext(List.of(ByteBuffer.wrap(content.getBytes(StandardCharsets.UTF_8))));
-                        subscriber.onComplete();
-                    }
-                }
-
-                @Override
-                public void cancel() {
-                    sent = true;
-                }
-            });
-            return subscriber.getBody().toCompletableFuture().thenApply(body -> new Response<>(request, headers, body));
-        }
-
-        @Override
-        public <T> CompletableFuture<HttpResponse<T>> sendAsync(
-                final HttpRequest request,
-                final HttpResponse.BodyHandler<T> handler,
-                final HttpResponse.PushPromiseHandler<T> push) {
-            throw new AssertionError("No HTTP push expected");
-        }
-
-        @Override
-        public <T> HttpResponse<T> send(final HttpRequest request, final HttpResponse.BodyHandler<T> handler) {
-            assertEquals("public-search.invalid", request.uri().getHost());
-            return publicSearch(request, handler).join();
-        }
-
-        @Override
-        public Optional<CookieHandler> cookieHandler() {
-            return Optional.empty();
-        }
-
-        @Override
-        public Optional<Duration> connectTimeout() {
-            return Optional.empty();
-        }
-
-        @Override
-        public Redirect followRedirects() {
-            return Redirect.NEVER;
-        }
-
-        @Override
-        public Optional<ProxySelector> proxy() {
-            return Optional.empty();
-        }
-
-        @Override
-        public SSLContext sslContext() {
-            throw new AssertionError("No TLS expected");
-        }
-
-        @Override
-        public SSLParameters sslParameters() {
-            return new SSLParameters();
-        }
-
-        @Override
-        public Optional<Authenticator> authenticator() {
-            return Optional.empty();
-        }
-
-        @Override
-        public Version version() {
-            return Version.HTTP_1_1;
-        }
-
-        @Override
-        public Optional<Executor> executor() {
-            return Optional.empty();
-        }
-
-        private record Response<T>(HttpRequest request, HttpHeaders headers, T body) implements HttpResponse<T> {
-            @Override
-            public int statusCode() {
-                return 200;
-            }
-
-            @Override
-            public Optional<HttpResponse<T>> previousResponse() {
-                return Optional.empty();
-            }
-
-            @Override
-            public Optional<SSLSession> sslSession() {
-                return Optional.empty();
-            }
-
-            @Override
-            public URI uri() {
-                return request.uri();
-            }
-
-            @Override
-            public HttpClient.Version version() {
-                return HttpClient.Version.HTTP_1_1;
-            }
         }
     }
 }

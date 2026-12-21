@@ -28,6 +28,7 @@ import io.yupiik.fusion.framework.api.container.bean.BaseBean;
 import io.yupiik.fusion.framework.api.scope.DefaultScoped;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClientConfiguration;
+import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.mcp.client.MCPClient;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
@@ -95,11 +96,12 @@ class MavenKnowledgeToolsMCPTest {
     }
 
     @Test
-    void advertisesAndCallsTheMavenKnowledgeTools(@Fusion final RuntimeContainer container) throws Exception {
+    void advertisesAndCallsTheMavenKnowledgeTools(
+            @Fusion final RuntimeContainer container, @Fusion final JsonMapper jsonMapper) throws Exception {
         final var http = HttpClient.newHttpClient();
         try (http) {
             final var endpoint = endpoint(container);
-            try (final var client = new MCPClient(endpoint, http)) {
+            try (final var client = new MCPClient(endpoint, http, jsonMapper)) {
                 // handshake: initialize + notifications/initialized, keeps the session header
                 final var init = client.initialize().toCompletableFuture().join();
                 assertEquals(200, init.statusCode(), init.body());

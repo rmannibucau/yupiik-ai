@@ -116,12 +116,17 @@ function FocusedDefinition({ kind, document, other, layer, onChange, inlineId, r
       suggestions={kind === 'executionPolicy' ? suggestions.tools : suggestions.models} focused inlineId={inlineId} />;
 }
 
-export function ConfigurationDefinitionCatalog({ catalog, document, other, layer, baseWritable, locked, onLayer, onPreview }: {
+export type CatalogRouting = { id: string; layer: ConfigurationLayer; query: string; onQuery: (query: string) => void;
+  onLayer: (layer: ConfigurationLayer) => void; onDefinition: (id: string) => void };
+
+export function ConfigurationDefinitionCatalog({ catalog, document, other, layer, baseWritable, locked, onLayer, onPreview, routing }: {
   catalog: DefinitionCatalog; document: ConfigurationDocument; other: ConfigurationDocument; layer: ConfigurationLayer;
-  baseWritable: boolean; locked: boolean; onLayer: (layer: ConfigurationLayer) => void; onPreview: Change;
+  baseWritable: boolean; locked: boolean; onLayer: (layer: ConfigurationLayer) => void; onPreview: Change; routing?: CatalogRouting;
 }) {
-  const [query, setQuery] = useState('');
-  const [editorId, setEditorId] = useState<string>();
+  const [localQuery, setLocalQuery] = useState('');
+  const [localEditor, setLocalEditor] = useState<string>();
+  const query = routing?.query ?? localQuery;
+  const editorId = routing?.id || localEditor;
   const heading = useRef<HTMLHeadingElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -139,10 +144,15 @@ export function ConfigurationDefinitionCatalog({ catalog, document, other, layer
   const records = object(collection);
   const ids = kind === 'agent' ? agents.map(agent => visible(agent.name)) : Object.keys(records);
   const needle = query.trim().toLowerCase();
-  const matches = [...new Set(ids)].filter(id => id && id !== hidden && id.toLowerCase().includes(needle)).sort();
+  const visibleIds = [...new Set(ids)].filter(id => id && id !== hidden);
+  const matches = visibleIds.filter(id => id.toLowerCase().includes(needle)).sort();
   const canEdit = (id: string) => !readOnly && available && (kind === 'agent' || isObject(records[id]));
-  const editorTitle = editorId ? `${canEdit(editorId) ? 'Edit' : 'View'} ${item}` : `Create ${item}`;
-  const open = (id: string, button: HTMLButtonElement) => { trigger.current = button; setEditorId(id); };
+  const missing = !!editorId && (inherited || !visibleIds.includes(editorId));
+  const editorTitle = editorId ? `${!missing && canEdit(editorId) ? 'Edit' : 'View'} ${item}` : `Create ${item}`;
+  const open = (id: string, button: HTMLButtonElement) => {
+    if (routing && id) { routing.onDefinition(id); }
+    else { trigger.current = button; setLocalEditor(id); }
+  };
 
   return <>
     <fieldset disabled={locked || editorId !== undefined}>
@@ -151,7 +161,7 @@ export function ConfigurationDefinitionCatalog({ catalog, document, other, layer
         <label>Configuration layer<select value={layer} onChange={event => onLayer(event.target.value === 'base' ? 'base' : 'overlay')}>
           <option value="overlay">Bestie settings</option><option value="base">Shared defaults{baseWritable ? '' : ' (view only)'}</option>
         </select></label>
-        <label>Filter by ID<input type="search" value={query} onChange={event => setQuery(event.target.value)} /></label>
+        <label>Filter by ID<input type="search" value={query} onChange={event => (routing?.onQuery ?? setLocalQuery)(event.target.value)} /></label>
       </div>
       <p className="bestie-muted">{layer === 'base' ? (readOnly ? 'Shared defaults cannot be changed here.' : 'Changes to shared defaults may also affect other tools.')
         : kind === 'agent' ? 'Bestie settings take precedence when they define their own agent list.' : 'A matching ID in Bestie settings replaces the shared definition.'}</p>
@@ -174,10 +184,14 @@ export function ConfigurationDefinitionCatalog({ catalog, document, other, layer
     {editorId !== undefined && <section className="bestie-management-editor" aria-label={editorTitle}>
       <h2 tabIndex={-1} ref={heading}>{editorTitle}</h2>
       <p className="bestie-muted">{layer === 'base' ? 'Shared defaults' : 'Bestie settings'}{editorId && <> · <code>{editorId}</code></>}</p>
-      <FocusedDefinition kind={kind} document={document} other={other} layer={layer} onChange={onPreview} inlineId={editorId}
-        readOnly={locked || readOnly} />
-      <button type="button" disabled={locked} onClick={() => setEditorId(undefined)}>
-        {editorId && !canEdit(editorId) ? 'Close definition' : 'Cancel edit'}
+      {missing ? <p role="status">No matching definition in this file.</p>
+        : <FocusedDefinition kind={kind} document={document} other={other} layer={layer} onChange={onPreview} inlineId={editorId}
+          readOnly={locked || readOnly} />}
+      <button type="button" disabled={locked} onClick={() => {
+        if (routing?.id) { routing.onDefinition(''); }
+        else { setLocalEditor(undefined); }
+      }}>
+        {missing || (editorId && !canEdit(editorId)) ? 'Close definition' : 'Cancel edit'}
       </button>
     </section>}
   </>;
