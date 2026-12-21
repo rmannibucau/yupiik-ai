@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.worker;
 
+import static io.yupiik.ia.agent.bestie.worker.WorkerClosureAssertions.assertDrainRefusedWithFence;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
@@ -82,18 +83,8 @@ class WorkerClosureJoinTest {
     }
 
     @ParameterizedTest(name = "{0}")
-    @ValueSource(
-            strings = {
-                "status-only",
-                "orphan",
-                "crash",
-                "forged",
-                "stale-generation",
-                "stale-process",
-                "replay",
-                "truncated"
-            })
-    void exitStatusCompletionAndEofCannotSubstituteForEitherWitness(final String mode) throws Exception {
+    @ValueSource(strings = {"orphan", "crash"})
+    void exitWithLiveDescendantCannotSubstituteForEitherWitness(final String mode) throws Exception {
         Files.createFile(home.resolve("resource"));
         try (final var support = new ArtifactTestSupport(home);
                 final var workers = WorkerLauncher.create(
@@ -109,52 +100,25 @@ class WorkerClosureJoinTest {
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS));
                 workers.onExit().get(10, TimeUnit.SECONDS);
                 assertEquals(
-                        mode.equals("crash") ? 7 : mode.equals("forged") ? 1 : 0,
+                        mode.equals("crash") ? 7 : 0,
                         process.exitValue(),
                         "The negative scenario must execute, not pass on an unrelated fixture failure");
                 workers.reconcileClosures();
                 assertFalse(gate.workersKnownEmpty());
                 assertEquals(0, closureCount(support));
                 assertThrows(RuntimeException.class, () -> gate.workerHandoff("attempt", 2));
-                if (mode.equals("orphan") || mode.equals("crash")) {
-                    assertTrue(resourceLocked());
-                    assertTrue(descendant().isAlive());
-                }
+                assertTrue(resourceLocked());
+                assertTrue(descendant().isAlive());
                 try (final var service =
                         new ServiceControlServer(gate, () -> {}, () -> true, workers::verifyOwnership)) {
                     service.start(workers.boot());
-                    assertDrainRefusedWithFence(gate);
+                    assertDrainRefusedWithFence(home, gate);
                     assertFalse(gate.workersKnownEmpty());
                     assertEquals(0, closureCount(support));
                 }
             } finally {
                 stopDescendant();
             }
-        }
-    }
-
-    private void assertDrainRefusedWithFence(final ServiceAdmissionGate gate) throws InterruptedException {
-        final var client = new ServiceControlClient(gate);
-        final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (true) {
-            final var refusal = assertThrows(IOException.class, () -> {
-                client.stopAdmissionsAndDrain(home).close();
-                fail("Unexpected drain lease with unresolved worker ownership");
-            });
-            final var state = gate.state();
-            assertFalse(state.closed(), "Unresolved worker ownership must not produce a closed fence");
-            final var message = refusal.getMessage();
-            if (state.fenced() && message != null && message.startsWith("Unconfirmed service drain:")) {
-                return;
-            }
-            // A transient transport or gate failure does not prove that the drain reached its closure check.
-            if (System.nanoTime() >= deadline
-                    || !("Closed service control peer".equals(message)
-                            || "Service control deadline exceeded".equals(message)
-                            || "Service gate busy; drain refused".equals(message))) {
-                fail("Expected a durable fence and a refusal due to unconfirmed closure", refusal);
-            }
-            Thread.sleep(25);
         }
     }
 
@@ -173,6 +137,7 @@ class WorkerClosureJoinTest {
             workers.start(this::allowed);
             final var process = workers.launch("run", "attempt", 1, 0, gate);
             assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            workers.onExit().get(10, TimeUnit.SECONDS);
             workers.reconcileClosures();
             assertFalse(gate.workersKnownEmpty());
             gate.workerHandoff("other-attempt", 2);
@@ -197,6 +162,7 @@ class WorkerClosureJoinTest {
             workers.start(this::allowed);
             final var process = workers.launch("run", "attempt", 1, 0, gate);
             assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            workers.onExit().get(10, TimeUnit.SECONDS);
             workers.reconcileClosures();
             assertTrue(gate.workersKnownEmpty());
             assertTrue(gate.workerEffectsResolved("attempt", 1));
@@ -245,6 +211,7 @@ class WorkerClosureJoinTest {
             final var process = workers.launch("run", "attempt", 1, 0, gate);
             assertTrue(process.waitFor(10, TimeUnit.SECONDS));
             assertEquals(0, process.exitValue());
+            workers.onExit().get(10, TimeUnit.SECONDS);
             workers.reconcileClosures();
             assertFalse(gate.workersKnownEmpty());
             assertFalse(gate.workerEffectsResolved("attempt", 1));
@@ -356,6 +323,7 @@ class WorkerClosureJoinTest {
             Files.move(path, path.resolveSibling("old.lock"));
             Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
             known.set(true);
+            workers.onExit().get(10, TimeUnit.SECONDS);
             workers.reconcileClosures();
             assertFalse(gate.workersKnownEmpty());
             assertEquals(0, closureCount(support));
@@ -412,6 +380,7 @@ class WorkerClosureJoinTest {
                     service.start(workers.boot());
                     assertThrows(IOException.class, () -> new ServiceControlClient(gate).stopAdmissionsAndDrain(home));
                     assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+                    workers.onExit().get(10, TimeUnit.SECONDS);
                     workers.reconcileClosures();
                     assertFalse(gate.workersKnownEmpty());
                     assertEquals(0, closureCount(support));

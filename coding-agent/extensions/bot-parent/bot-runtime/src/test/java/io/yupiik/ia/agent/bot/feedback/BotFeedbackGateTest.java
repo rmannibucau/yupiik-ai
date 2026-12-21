@@ -20,14 +20,16 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.question.FeedbackGate;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -126,49 +128,38 @@ class BotFeedbackGateTest {
         @Test
         void concurrentCallerCannotClearOrCancelOutstandingQuestion() throws Exception {
             final var root = privateDirectory("box");
-            final var waiting = new CountDownLatch(1);
-            final var resume = new CountDownLatch(1);
-            final var failure = new AtomicReference<Throwable>();
             try (final var json = FeedbackMailboxTest.json()) {
-                final var gate = producer(root, () -> {
-                            waiting.countDown();
+                final var owner = Thread.currentThread();
+                class OutstandingQuestion {
+                    private final FeedbackGate gate =
+                            producer(root, this::answerAfterConcurrentAsk).gate(configuration, json);
+
+                    private void answerAfterConcurrentAsk() {
+                        assertSame(owner, Thread.currentThread(), "The concurrent caller must not reach polling");
+                        // The owner has published its question and stays in this hook until the contender returns.
+                        try (final var mailbox = new FeedbackMailbox(root, json)) {
+                            final var pending = mailbox.pending();
+                            assertNotNull(pending);
+                            final var contender = new FutureTask<>(() -> gate.ask(FeedbackMailboxTest.questions()));
+                            Thread.ofPlatform().daemon().start(contender);
                             try {
-                                if (!resume.await(200, TimeUnit.MILLISECONDS)) {
-                                    throw new IllegalStateException("Test did not resume question");
-                                }
+                                assertNull(contender.get(30, TimeUnit.SECONDS));
                             } catch (final InterruptedException e) {
                                 Thread.currentThread().interrupt();
+                                fail("Interrupted while waiting for the concurrent caller", e);
+                            } catch (final ExecutionException | TimeoutException e) {
+                                fail("The concurrent caller did not return normally", e);
+                            } finally {
+                                contender.cancel(true);
                             }
-                        })
-                        .gate(configuration, json);
-                final var result = new AtomicReference<Map<String, Object>>();
-                final var worker = Thread.ofPlatform().unstarted(() -> {
-                    try {
-                        result.set(gate.ask(FeedbackMailboxTest.questions()));
-                    } catch (final Throwable e) {
-                        failure.set(e);
-                    }
-                });
-                worker.start();
-                try {
-                    assertTrue(waiting.await(200, TimeUnit.MILLISECONDS));
-                    try (final var mailbox = new FeedbackMailbox(root, json)) {
-                        final var pending = mailbox.pending();
-                        assertNotNull(pending);
-                        assertNull(gate.ask(FeedbackMailboxTest.questions()));
-                        assertEquals(pending, mailbox.pending());
-                        mailbox.answer(pending, Map.of("q", "owner"), false);
-                    }
-                } finally {
-                    resume.countDown();
-                    worker.join(200);
-                    if (worker.isAlive()) {
-                        worker.interrupt();
+                            assertEquals(pending, mailbox.pending());
+                            mailbox.answer(pending, Map.of("q", "owner"), false);
+                        } catch (final IOException e) {
+                            fail("Could not inspect or answer the outstanding question", e);
+                        }
                     }
                 }
-                assertFalse(worker.isAlive());
-                assertNull(failure.get());
-                assertEquals(Map.of("q", "owner"), result.get());
+                assertEquals(Map.of("q", "owner"), new OutstandingQuestion().gate.ask(FeedbackMailboxTest.questions()));
             }
         }
 
