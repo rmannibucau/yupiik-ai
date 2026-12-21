@@ -42,7 +42,8 @@ class EmbeddedGitProxyReceiveHandlerTest {
 
     @Test
     void bothReceiveRoutesUseControllerIdentityAndOwnedBytesNeverUpstreamCredentialsOrTransport() throws Exception {
-        try (final var fixture = new Fixture(true, true, Duration.ofSeconds(5))) {
+        // The client can finish reading the GET before its server handler releases the permit.
+        try (final var fixture = new Fixture(true, true, Duration.ofSeconds(5), 2)) {
             final var advertisements = new AtomicInteger();
             final var posts = new AtomicInteger();
             final var payload = new byte[] {0, 1, 2, (byte) 255, 't', 'a', 's', 'k'};
@@ -484,6 +485,11 @@ class EmbeddedGitProxyReceiveHandlerTest {
         private final EmbeddedGitProxy.Scope scope;
 
         private Fixture(final boolean write, final boolean mediated, final Duration timeout) throws Exception {
+            this(write, mediated, timeout, 1);
+        }
+
+        private Fixture(final boolean write, final boolean mediated, final Duration timeout, final int concurrency)
+                throws Exception {
             upstreamSocket.bind(new InetSocketAddress("127.0.0.1", 0));
             upstream = URI.create("https://127.0.0.1:" + upstreamSocket.getLocalPort() + "/approved/repository.git");
             upstreamThread = Thread.ofVirtual().start(() -> {
@@ -500,7 +506,7 @@ class EmbeddedGitProxyReceiveHandlerTest {
             });
             proxy = new EmbeddedGitProxy(
                     new InetSocketAddress("127.0.0.1", 0),
-                    new EmbeddedGitProxy.Limits(64, 64, timeout, 1),
+                    new EmbeddedGitProxy.Limits(64, 64, timeout, concurrency),
                     clock,
                     null);
             final EmbeddedGitProxy.AuthorityCheck authorityCheck = id -> {
