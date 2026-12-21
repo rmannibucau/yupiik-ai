@@ -230,6 +230,65 @@ class BestieCoordinatorTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void scheduledCapacityBackoffPreservesDurableProgress(final boolean pendingWriteFull) throws Exception {
+        final var workers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "drain-exit-unknown", 2, false, 3, workers)) {
+            h.clock.freeze();
+            final var activation = h.clock.instant();
+            final var due = activation.plusSeconds(30);
+            final var automation = h.mapper.fromString(AutomationDefinition.class, """
+                {"enabled":true,"trigger":{"type":"once","instant":"%s"},
+                 "action":{"type":"agent-task","task":"audit"}}
+                """.formatted(due));
+            final var current = h.definitions.get();
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    current.revision(),
+                    current.tasks(),
+                    Map.of(
+                            "audit-schedule",
+                            new CoordinatorModels.Automation("v1", activation.toString(), automation))));
+            final var wakes = new ArrayList<Instant>();
+            h.coordinator.tick(wakes::add);
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var before = records.read();
+            final var usage = h.journal.storageUsage();
+            final var padding = Files.createFile(
+                    h.root.resolve("state/blobs/pending-123.blob"),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            try (final var file = FileChannel.open(padding, StandardOpenOption.WRITE)) {
+                // Force the hard write ceiling or only the admission reserve without allocating the bytes.
+                file.position(usage.limitBytes() - (pendingWriteFull ? 0 : usage.reservedBytes()) - 1);
+                file.write(ByteBuffer.wrap(new byte[] {1}));
+            }
+            h.clock.advance(30);
+            wakes.clear();
+            h.coordinator.tick(wakes::add);
+
+            assertEquals(List.of(due.plusSeconds(60)), wakes);
+            final var blocked = records.read();
+            final var schedule = blocked.state().schedules().get("audit-schedule");
+            assertTrue(blocked.state().runs().isEmpty());
+            assertTrue(blocked.state().receipts().isEmpty());
+            if (pendingWriteFull) {
+                assertEquals(before.revision(), blocked.revision());
+                assertEquals(before.state().schedules().get("audit-schedule"), schedule);
+            } else {
+                assertEquals(due.toString(), schedule.pendingInstant());
+            }
+
+            Files.delete(padding);
+            h.clock.advance(60);
+            h.coordinator.tick(wakes::add);
+            final var retried = records.read();
+            assertEquals(1, retried.state().runs().size());
+            assertEquals(1, retried.state().receipts().size());
+            assertNull(retried.state().schedules().get("audit-schedule").pendingOccurrence());
+            assertEquals(1, workers.attempts().size());
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"tick", "restart", "stop-and-restart", "disabled-at-admission", "missing-closure"})
     void scheduledSuccessorWaitsForPinnedSettlement(final String mode) throws Exception {
         final var firstWorkers = new CoordinatorReceiptWorker(root);
@@ -2007,6 +2066,84 @@ class BestieCoordinatorTest {
                                     BestieJournal.JournalException.class,
                                     () -> h.coordinator.resume("cli", "stale-resume", run.id(), 0))
                             .code());
+        }
+    }
+
+    @Test
+    void storageReserveDefersOnlyNewRunsAndPreservesTheScheduledOccurrence() throws Exception {
+        try (final var h = new Harness(root, "complete")) {
+            h.clock.freeze();
+            final var now = h.clock.instant();
+            final var automation = h.mapper.fromString(AutomationDefinition.class, """
+                {"enabled":true,"trigger":{"type":"once","instant":"%s"},
+                 "action":{"type":"reminder","text":"Due at the storage reserve"}}
+                """.formatted(now));
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    "config-v1",
+                    h.definitions.get().tasks(),
+                    Map.of("reminder", new CoordinatorModels.Automation("schedule-v1", now.toString(), automation))));
+            final var task = h.coordinator.runNow("owner", "task", "audit", "task-v1", Map.of());
+            final var manual = h.coordinator.runAutomationNow("owner", "manual", "reminder", "schedule-v1");
+            final var usage = h.journal.storageUsage();
+            final var pressure = Files.createFile(
+                    h.root.resolve("state/blobs/pending-capacity-test.blob"),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            try (final var file = FileChannel.open(pressure, StandardOpenOption.WRITE)) {
+                // Private sparse preparation: cross the soft admission boundary without filling the disk.
+                file.position(usage.limitBytes() - usage.reservedBytes() - usage.usedBytes() - 1);
+                file.write(ByteBuffer.wrap(new byte[1]));
+            }
+            assertEquals(
+                    task.id(),
+                    h.coordinator
+                            .runNow("owner", "task", "audit", "task-v1", Map.of())
+                            .id());
+            assertEquals(
+                    manual.id(),
+                    h.coordinator
+                            .runAutomationNow("owner", "manual", "reminder", "schedule-v1")
+                            .id());
+            assertEquals(
+                    "invalid-definition",
+                    assertThrows(
+                                    BestieJournal.JournalException.class,
+                                    () -> h.coordinator.runNow("owner", "task", "audit", "changed", Map.of()))
+                            .code());
+            assertEquals(
+                    "capacity-exhausted",
+                    assertThrows(
+                                    BestieJournal.JournalException.class,
+                                    () -> h.coordinator.runNow("owner", "new-task", "audit", "task-v1", Map.of()))
+                            .code());
+            assertEquals(
+                    "capacity-exhausted",
+                    assertThrows(
+                                    BestieJournal.JournalException.class,
+                                    () -> h.coordinator.runAutomationNow(
+                                            "owner", "new-manual", "reminder", "schedule-v1"))
+                            .code());
+
+            assertEquals(
+                    RunStatus.CANCELLED,
+                    h.coordinator.cancel("owner", "cancel", task.id(), 0).status());
+            final var deadlines = new ArrayList<Instant>();
+            final var blocked = h.coordinator.tick(deadlines::add);
+            assertEquals(2, blocked.runs().size());
+            assertNotNull(blocked.schedules().getFirst().pendingOccurrence());
+            assertTrue(deadlines.contains(now.plusSeconds(60)), "Retry should have a future deadline");
+            assertTrue(deadlines.stream().allMatch(deadline -> deadline.isAfter(now)));
+            assertEquals(RunStatus.SUCCEEDED, h.coordinator.task(manual.id()).status());
+
+            Files.delete(pressure);
+            h.clock.advance(60);
+            final var admitted = h.coordinator.tick(ignored -> {});
+            assertNull(admitted.schedules().getFirst().pendingOccurrence());
+            assertEquals(
+                    1,
+                    admitted.runs().stream()
+                            .filter(run -> run.source().equals("scheduled"))
+                            .count());
+            assertEquals(3, h.coordinator.tick(ignored -> {}).runs().size());
         }
     }
 

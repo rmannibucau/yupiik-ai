@@ -271,12 +271,38 @@ Learning retains its separate spending authority and accounting.
 Management Activity now samples fixed home-owned `state`, `sessions`, `artifacts`, `reports` and `workspaces` paths without following symlinks.
 The read is bounded by entry count, depth and elapsed time and distinguishes measured, partial and unavailable observations.
 Shared journal blobs are counted once under physical state, not attributed repeatedly to every logical reference.
-Scratch outside the home, reclaimable bytes and protected bytes remain unknown unless supplied by their owning accounting service.
+Scratch outside the home and protected bytes remain unknown unless supplied by their owning accounting service.
 No scan proves process termination, starts cleanup or deletes reusable workspaces.
+
+=== Journal capacity and compaction
+
+Each Bestie home has a 1 GiB journal storage limit, separate from filesystem free space and the whole-home inventory.
+It counts on-disk file lengths under `state/journal`: `journal.bin`, files in `blobs/` and `coordinator-parts/` (including staging files), the writer lock, and the recovery and compaction bookkeeping files.
+The independent 64 MiB limit on `journal.bin` and 8 MiB limit per logical blob still apply even when packed data uses less disk space.
+
+Management Activity (`bestie activity`, web and TUI) reports *Journal storage* as `measured` with usage, limit, reserve and a sample time, `unavailable` if the read fails, or `unknown-not-connected` if no journal usage source is wired.
+The read-only `reclaimableBytes` value is a lower bound on packing savings from a byte-bounded sample of up to four distinct recent, present, non-excluded coordinator snapshot blobs.
+It is not a retention or orphan-cleanup estimate, and zero does not mean nothing can be reclaimed.
+Subtract usage from the limit for nominal journal headroom; `availableStorageBytes` is a separate observation of usable filesystem space, not remaining journal capacity.
+New run admission checks for room for one maximum-size blob plus journal frame overhead while leaving 128 MiB for existing work, reconciliation and maintenance; this is not a per-run reservation or a guarantee that a write fits.
+If the applicable capacity check fails for lack of room, Bestie rejects the affected admission or write with `capacity-exhausted` rather than discarding receipts.
+
+When projected usage reaches 75% of the 1 GiB limit (768 MiB), new-run preflight and ordinary content commits attempt a bounded packing pass before checking journal storage headroom.
+The controller also attempts bounded compaction on unfenced startup and during routine maintenance without waiting for that threshold.
+It can losslessly pack existing v2 coordinator snapshots, compressing bytes and sharing repeated run specifications in `coordinator-parts/` when that saves space.
+Packing preserves the original logical bytes, digests, revisions and transaction receipts; it does not garbage-collect historical snapshots, other journal content, or anything outside the journal.
+Physical cleanup can remove unreferenced pack parts and pack staging files, but parts referenced by any remaining final blob, including a dormant preparation, are protected.
+If liveness cannot be verified, part deletion is held rather than guessed.
+Content retention, privacy purge and journal metadata checkpointing are separate from packing.
+For filesystem recovery and downgrade precautions, see xref:service-lifecycle.adoc#journal-backup-and-rollback[Journal backup and rollback].
+
+=== Routine retention
 
 The explicitly owned controller runs model-free run-content, report and controlled-backup retention before dispatching new work, at most once per successful minute in that controller process.
 Newly separated run summaries/checkpoints can be physically reclaimed under committed terminal-age metadata and revision-bound holds; historical mixed snapshots remain protected, as described in xref:run-retention.adoc[run-content retention].
-Restart may repeat this idempotent sweep; a failed sweep is not acknowledged or hidden as successful learning and prevents that iteration from dispatching new work.
+Restart may repeat this idempotent sweep.
+Routine maintenance holds are logged and deferred, not treated as successful cleanup or as proof that dispatch is fenced; independent readiness and dispatch checks still apply.
+Failures that propagate out of maintenance prevent the affected iteration from dispatching new work.
 Report bytes expire independently of pins or unresolved effects; independent safety/accounting receipts remain untouched.
 Report access and publication re-read the trusted retention ceiling, so lowering the current ceiling can shorten existing reports and an observed expiry cannot be reversed by clock rollback or raising the ceiling.
 Diagnostic publication and inspection also use the current trusted diagnostics retention ceiling, capped by the original admitted expiry.

@@ -144,7 +144,7 @@ This variable holds only the path, not credential contents.
 . Using the currently installed binary, run `bestie service control --action status` and then `bestie service control --action stop --apply true`.
   If stop is refused, leave the old unit and state in place and retry only after resolving the cause; do not use a raw restart or forced stop.
 . Verify that the owned unit is inactive.
-  Take any pre-change data backup while the service and other writers are stopped; the installer's recovery copy covers the unit, not your data, configuration, workspaces or credentials.
+  Take the xref:journal-backup-and-rollback[stopped pre-upgrade backup] before running the new binary against this home; the installer's recovery copy covers the unit, not your data, configuration, workspaces or credentials.
 . Point the `bestie` function and `launcher` array at the new release, preview the unit and check that only the intended launcher changes, then apply the owned replacement:
 +
 [source,bash]
@@ -169,7 +169,24 @@ bestie service control --action status
 ----
 +
 Continue to `start` only if `resume` succeeds, then check authenticated `ready=true` and verify the existing runs and configuration using read-only Bestie commands.
-This procedure preserves existing state at its original paths; it is not a data migration procedure.
+This procedure keeps existing state at its original paths, but the new binary can change the journal's on-disk blob format.
+
+[[journal-backup-and-rollback]]
+=== Journal backup and rollback
+
+With the service and all other Bestie writers stopped, back up the entire `<Bestie home>/state/journal/` directory as one private recovery set, preserving ownership and permissions.
+Include `journal.bin`, `blobs/`, `coordinator-parts/` if present, and any pending recovery files; neither `journal.bin` nor `blobs/` alone is enough.
+On restart, a compatible binary reads both raw and packed blobs and verifies reconstructed content when read.
+Do not delete pack parts by hand or bypass a cleanup hold.
+`bestie backup repair` uses an intact current journal and a valid controlled backup to repair missing committed blobs, including verified packed blobs with missing parts.
+It honors current exclusions and backup expiry and is not a filesystem restore or downgrade tool.
+
+WARNING: Binaries without packed-blob support cannot read packed blobs, and packing can start on the first unfenced startup.
+
+To roll back to a binary without packed-blob support, stop the upgraded service through the same owned stop procedure and verify it is inactive and all other writers are stopped.
+If stop is refused, do not restore over the running service or force a stop to bypass the hold.
+Restore the complete stopped pre-upgrade journal as a unit, without merging it with newer files, and use the owned replacement procedure to point the unit back to the old release without starting it.
+Rollback does not carry forward post-backup writes, safety receipts or purge exclusions; reconcile work and privacy changes made since the backup before reopening admissions.
 
 == Public composition and parent registration
 

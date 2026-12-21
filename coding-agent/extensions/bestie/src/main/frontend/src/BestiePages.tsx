@@ -631,6 +631,7 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
   ] as const;
   const work = object(fields.work);
   const retention = object(fields.retention);
+  const journalStorage = object(fields.journalStorage);
   const storage = Array.isArray(fields.storage) ? fields.storage.map(object) : [];
   const records = Array.isArray(fields.runRecords) ? fields.runRecords.map(object) : [];
   const limitRecords = records.filter(record => limitMessage(record)).slice(0, 10);
@@ -668,6 +669,11 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
     <section className="bestie-activity-section"><h3>Storage and retention</h3>
       <p>Routine history ceiling: {value(retention.maxAge)} ({value(retention.status)}). Active knowledge, reusable workspaces and required safety receipts may be exempt.</p>
       <p>Storage: {value(fields.storageStatus)}; available bytes: {value(fields.availableStorageBytes)} (as of {value(fields.availableStorageSampledAt)}). Unknown is not zero; partial bytes are not a complete inventory.</p>
+      {journalStorage.status === 'measured'
+        ? <p>Journal storage: {value(journalStorage.usedBytes)} bytes used of {value(journalStorage.limitBytes)} bytes;
+          {' '}{value(journalStorage.reservedBytes)} bytes reserved for existing work and maintenance;
+          {' '}at least {value(journalStorage.reclaimableBytes)} bytes reclaimable (as of {value(journalStorage.sampledAt)}).</p>
+        : <p>Journal storage: {value(journalStorage.status)}.</p>}
       {storage.length > 0 && <table className="bestie-operation-table"><caption>Storage accounting by category</caption><thead><tr><th scope="col">Category</th><th scope="col">Observation</th></tr></thead>
         <tbody>{storage.map(item => <tr key={value(item.category)}><th scope="row">{value(item.category)}</th><td><Facts entries={[
           ['As of', item.sampledAt], ['Quality', item.status], ['Observed bytes', item.observedBytes], ['Files', item.observedFiles],

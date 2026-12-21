@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -59,6 +60,41 @@ class BestieJournalReadEntriesTest {
                 List.of(second, third),
                 List.copyOf(journal.readEntries("source").keySet()));
         assertTrue(journal.readEntries("missing").isEmpty());
+    }
+
+    @Test
+    void distinctVisitorUsesFirstLiveReceiptAndChecksRevisionBeforeDeliveringBytes() throws Exception {
+        final var directory = temporary.toRealPath().resolve("journal");
+        final var journal = new BestieJournal(directory);
+        final var first = journal.commit("first", 0, "source", "same", "first".getBytes(UTF_8));
+        final var removed = journal.commit("removed", 1, "source", "same", "removed".getBytes(UTF_8));
+        final var last = journal.commit("last", 2, "source", "same", "last".getBytes(UTF_8));
+        journal.commit("alias", 3, "source", "same", "first".getBytes(UTF_8));
+        final var revision =
+                journal.purge("purge", 4, Set.copyOf(removed.digests())).sequence();
+        final var visited = new ArrayList<BestieJournal.Entry>();
+        journal.visitDistinctEntries("source", revision, (entry, bytes) -> {
+            visited.add(entry);
+            assertEquals(entry.transactionId(), new String(bytes, UTF_8));
+        });
+        assertEquals(List.of(first, last), visited);
+        assertEquals(
+                "stale-revision",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> journal.visitDistinctEntries(
+                                        "source", revision - 1, (entry, bytes) -> fail("Stale scan delivered bytes")))
+                        .code());
+        Files.writeString(directory.resolve("blobs").resolve(last.digests().getFirst()), "corrupt");
+        visited.clear();
+        assertEquals(
+                "reconciliation-required",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> journal.visitDistinctEntries(
+                                        "source", revision, (entry, bytes) -> visited.add(entry)))
+                        .code());
+        assertEquals(List.of(first), visited, "The visitor must never receive unverified bytes");
     }
 
     @Test

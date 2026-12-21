@@ -419,20 +419,20 @@ public final class CoordinatorRecords {
                 .forEach(roots::add);
         // Historical mixed generations are migrated, not blindly purged. Inventory their downstream
         // copies too; the existing migration owner still decides whether retiring them is safe.
-        for (final var record : journal.readEntries("coordinator").entrySet()) {
-            final var bytes = record.getValue();
+        final var selected = new HashSet<String>();
+        journal.visitDistinctEntries("coordinator", expectedRevision, (entry, bytes) -> {
             final var decoded = mapper.fromBytes(SeparatedCommit.class, bytes);
-            if (!decoded.runs().containsKey(runId)) {
-                continue;
+            final var run = decoded.runs().get(runId);
+            if (run != null && (!knownHistoricalSchema(bytes, decoded) || hasContent(run))) {
+                selected.add(entry.digests().getFirst());
             }
-            final var known = knownFields(
-                    mapper.fromBytes(Object.class, bytes), mapper.fromBytes(Object.class, mapper.toBytes(decoded)));
-            if (!known
-                    || (decoded.contentVersion() != null && !Integer.valueOf(2).equals(decoded.contentVersion()))
-                    || hasContent(decoded.runs().get(runId))) {
-                roots.add(record.getKey());
-            }
-        }
+        });
+        // All matching receipts (including aliases) remain visible in the original journal order.
+        snapshot.entries().stream()
+                .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                        && entry.kind().equals("coordinator")
+                        && selected.contains(entry.digests().getFirst()))
+                .forEach(roots::add);
         if (journal.snapshot().revision() != expectedRevision) {
             throw new BestieJournal.JournalException("stale-revision", "Coordinator privacy inventory changed");
         }
@@ -500,50 +500,58 @@ public final class CoordinatorRecords {
                         && affected.contains(entry.entityId())
                         && !snapshotExcludes(entry, copySnapshot))
                 .toList();
+        long revision = snapshot.revision();
         for (var offset = 0; offset < copies.size(); offset += 256) {
-            journal.purge(
-                    UUID.randomUUID().toString(),
-                    journal.snapshot().revision(),
-                    copies.subList(offset, Math.min(offset + 256, copies.size())).stream()
-                            .flatMap(entry -> entry.digests().stream())
-                            .collect(toSet()));
+            revision = journal.purge(
+                            UUID.randomUUID().toString(),
+                            revision,
+                            copies.subList(offset, Math.min(offset + 256, copies.size())).stream()
+                                    .flatMap(entry -> entry.digests().stream())
+                                    .collect(toSet()))
+                    .sequence();
         }
-        final var historical = journal.readEntries("coordinator");
-        final var processed = new HashSet<String>();
-        for (final var record : historical.entrySet()) {
-            final var entry = record.getKey();
-            if (!processed.add(entry.digests().getFirst())) {
-                continue;
-            }
-            final var bytes = record.getValue();
+        // Verify the live history before migrating anything. Keep only the matching receipts,
+        // then reread one verified payload at a time outside the scan's writer lock.
+        final var historical = new ArrayList<BestieJournal.Entry>();
+        journal.visitDistinctEntries("coordinator", revision, (entry, bytes) -> {
             final var decoded = mapper.fromBytes(SeparatedCommit.class, bytes);
-            if (decoded.runs().keySet().stream().noneMatch(affected::contains)) {
-                continue;
+            if (decoded.runs().keySet().stream().anyMatch(affected::contains)
+                    && (!knownHistoricalSchema(bytes, decoded)
+                            || decoded.runs().values().stream()
+                                    .filter(run -> affected.contains(run.id()))
+                                    .anyMatch(this::hasContent))) {
+                historical.add(entry);
             }
-            final var known = knownFields(
-                    mapper.fromBytes(Object.class, bytes), mapper.fromBytes(Object.class, mapper.toBytes(decoded)));
-            if (known
-                    && (decoded.contentVersion() == null || Integer.valueOf(2).equals(decoded.contentVersion()))
-                    && decoded.runs().values().stream()
-                            .filter(run -> affected.contains(run.id()))
-                            .noneMatch(this::hasContent)) {
-                continue;
-            }
-            final var migration =
-                    historicalMigration(bytes, affected, read().state().runs());
-            if (migration.safety() == null
-                    || journal.migrateHistoricalCoordinator(
-                                    journal.snapshot().revision(),
-                                    entry,
-                                    migration.safety(),
-                                    migration.transfers(),
-                                    256)
-                            .deleted()
-                            .isEmpty()) {
-                throw new BestieJournal.JournalException(
-                        "reconciliation-required", "Coordinator controlled-copy purge is pending");
+        });
+        for (final var entry : historical) {
+            revision = migrateSelectedCopy(revision, entry, affected);
+        }
+    }
+
+    private boolean knownHistoricalSchema(final byte[] bytes, final SeparatedCommit decoded) {
+        return knownFields(
+                        mapper.fromBytes(Object.class, bytes), mapper.fromBytes(Object.class, mapper.toBytes(decoded)))
+                && (decoded.contentVersion() == null || Integer.valueOf(2).equals(decoded.contentVersion()));
+    }
+
+    private long migrateSelectedCopy(final long revision, final BestieJournal.Entry entry, final Set<String> affected) {
+        final var owners = read();
+        if (owners.revision() != revision) {
+            throw new BestieJournal.JournalException("stale-revision", "Coordinator privacy ownership changed");
+        }
+        final var migration = historicalMigration(
+                journal.readBlob(entry.digests().getFirst()),
+                affected,
+                owners.state().runs());
+        if (migration.safety() != null) {
+            final var result = journal.migrateHistoricalCoordinator(
+                    revision, entry, migration.safety(), migration.transfers(), 256);
+            if (!result.deleted().isEmpty()) {
+                return result.revision();
             }
         }
+        throw new BestieJournal.JournalException(
+                "reconciliation-required", "Coordinator controlled-copy purge is pending");
     }
 
     private boolean snapshotExcludes(final BestieJournal.Entry entry, final BestieJournal.Snapshot snapshot) {

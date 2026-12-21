@@ -53,6 +53,7 @@ public final class BestieActivityObservations {
     private Long availableStorageBytes;
     private volatile Supplier<Map<String, Object>> owners = () -> Map.of("status", "unknown-owner-not-connected");
     private volatile Supplier<Map<String, Object>> budgets = () -> Map.of("status", "unknown-not-connected");
+    private volatile Supplier<BestieJournal.StorageUsage> journalUsage;
 
     /** Existing bounded, non-repairing accounting projection, not a learner or scheduler activation. */
     public BestieActivityObservations observeBudgets(final Supplier<Map<String, Object>> source) {
@@ -63,6 +64,12 @@ public final class BestieActivityObservations {
     /** Distribution wiring to already-created owner observations. Never resolves or activates an owner. */
     public BestieActivityObservations observeOwners(final Supplier<Map<String, Object>> source) {
         owners = Objects.requireNonNull(source);
+        return this;
+    }
+
+    /** Journal capacity is separate from the bounded physical-home inventory. */
+    public BestieActivityObservations observeJournalStorage(final Supplier<BestieJournal.StorageUsage> source) {
+        journalUsage = Objects.requireNonNull(source);
         return this;
     }
 
@@ -298,6 +305,7 @@ public final class BestieActivityObservations {
                         .toList());
         result.put("storageStatus", "partial");
         result.put("storageScope", "physical-home-paths; shared-journal-content-counted-once-under-state");
+        result.put("journalStorage", journalStorage());
         accountingLock.lock();
         try {
             result.put("availableStorageBytes", availableStorageBytes);
@@ -307,6 +315,26 @@ public final class BestieActivityObservations {
             accountingLock.unlock();
         }
         return result;
+    }
+
+    private Map<String, Object> journalStorage() {
+        final var source = journalUsage;
+        if (source == null) {
+            return unknown("unknown-not-connected");
+        }
+        try {
+            final var usage = source.get();
+            return Map.of(
+                    "status", "measured",
+                    "sampledAt", clock.instant().toString(),
+                    "usedBytes", usage.usedBytes(),
+                    "limitBytes", usage.limitBytes(),
+                    "reservedBytes", usage.reservedBytes(),
+                    "reclaimableBytes", usage.reclaimableBytes(),
+                    "reclaimableScope", "lower-bound");
+        } catch (final RuntimeException unavailable) {
+            return unknown("unavailable");
+        }
     }
 
     /** Observation cache only: never cache journal, ownership, policy or cleanup authority.

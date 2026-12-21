@@ -19,8 +19,10 @@ import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Set;
@@ -89,6 +91,165 @@ class BestieRoutineMaintenanceTest {
                     BestieJournal.JournalException.class,
                     () -> journal.readBlob(backup.digests().getFirst()));
             assertArrayEquals("uncertain effect".getBytes(UTF_8), journal.readBlob(hash));
+        }
+    }
+
+    @Test
+    void startupAndDeadlineCompactBoundedHistoryEvenAfterAZeroPass(@TempDir final Path directory) throws IOException {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var state = """
+                {"runs":{},"schedules":{},"receipts":{},"terminals":{},"contents":{},"isolatedRuns":[],"contentVersion":2}
+                """;
+            // The first pass has no reclaimable bytes; the physical cursor must still be revisited.
+            for (int i = 0; i < 32; i++) {
+                journal.commit("other-" + i, i, "coordinator", "runtime", state.getBytes(UTF_8));
+            }
+            final var batch = (state + " ".repeat(8192)).getBytes(UTF_8);
+            final var record = journal.commit("historical", 32, "coordinator", "runtime", batch);
+            // Recreate the legacy on-disk encoding without changing the committed digest.
+            final var path =
+                    directory.resolve("journal/blobs").resolve(record.digests().getFirst());
+            Files.write(path, batch);
+            final var before = journal.snapshot();
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+
+            maintenance.compactOnStartup();
+            maintenance.run();
+            assertEquals(before, journal.snapshot());
+            assertEquals(batch.length, Files.size(path));
+            final var next = maintenance.nextDeadline();
+            assertTrue(next.isAfter(support.clock().instant()));
+            maintenance.run();
+            assertEquals(batch.length, Files.size(path), "No unthrottled retry");
+
+            support.clock().set(next.toEpochMilli());
+            maintenance.run();
+            assertTrue(Files.size(path) < batch.length);
+            assertEquals(before, journal.snapshot(), "Physical compaction must not publish a logical revision");
+            assertArrayEquals(batch, journal.readBlob(record.digests().getFirst()));
+            assertTrue(maintenance.nextDeadline().isAfter(next));
+        }
+    }
+
+    @Test
+    void corruptHistoryHoldsPartDeletionWithoutStoppingBackupRetention(@TempDir final Path directory)
+            throws IOException {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var state = """
+                {"runs":{},"schedules":{},"receipts":{},"terminals":{},"contents":{},"isolatedRuns":[],"contentVersion":2}
+                """;
+            final var historicalBytes =
+                    ("{\"runs\":{\"old\":{\"spec\":{\"text\":\"" + "a".repeat(8192) + "\"}}}}").getBytes(UTF_8);
+            final var historical = journal.commit("historical", 0, "coordinator", "runtime", historicalBytes);
+            final var current =
+                    journal.commit("current", historical.sequence(), "coordinator", "runtime", state.getBytes(UTF_8));
+            final var source = journal.commit("effect", current.sequence(), "effect-receipt", "run", new byte[] {1});
+            final var backup = journal.createBackup(
+                    "backup",
+                    source.sequence(),
+                    "backup-id",
+                    Set.copyOf(source.digests()),
+                    support.clock().instant(),
+                    RetentionRules.defaults(),
+                    Duration.ofMillis(100));
+            final var parts = directory.resolve("journal/coordinator-parts");
+            final Path part;
+            try (final var files = Files.list(parts)) {
+                part = files.findFirst().orElseThrow();
+            }
+            final var intact = Files.readAllBytes(part);
+            final var corrupt = "private corrupt history".getBytes(UTF_8);
+            Files.write(part, corrupt);
+            final var orphan = Files.createFile(
+                    parts.resolve("pending-123.pack"),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+
+            support.clock().set(2000);
+            maintenance.compactOnStartup();
+            assertEquals(backup.sequence(), journal.snapshot().revision());
+            maintenance.run();
+            final var reopened = new BestieJournal(directory.resolve("journal"));
+            assertTrue(
+                    reopened.snapshot().exclusions().contains(backup.digests().getFirst()));
+            assertEquals(
+                    BestieJournal.Operation.PURGE_COMPLETE,
+                    reopened.snapshot().entries().getLast().operation());
+            assertFalse(Files.exists(
+                    directory.resolve("journal/blobs").resolve(backup.digests().getFirst())));
+            final var retry = support.clock().instant().plus(Duration.ofMinutes(5));
+            support.clock().set(retry.toEpochMilli());
+            maintenance.run();
+            assertTrue(Files.exists(orphan), "Unknown references must hold codec garbage");
+            assertArrayEquals(corrupt, Files.readAllBytes(part));
+            assertArrayEquals(
+                    state.getBytes(UTF_8), journal.readBlob(current.digests().getFirst()));
+            assertEquals(retry.plus(Duration.ofMinutes(5)), maintenance.nextDeadline());
+
+            Files.write(part, intact);
+            support.clock().set(maintenance.nextDeadline().toEpochMilli());
+            maintenance.run();
+            assertFalse(Files.exists(orphan), "The scheduled retry can reclaim proven garbage");
+            assertArrayEquals(
+                    historicalBytes, journal.readBlob(historical.digests().getFirst()));
+        }
+    }
+
+    @Test
+    void routineStorageHoldRetriesWithoutAcknowledgingBackupPurge(@TempDir final Path directory) throws IOException {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var source = journal.commit("effect", 0, "effect-receipt", "run", new byte[] {1});
+            final var backup = journal.createBackup(
+                    "backup",
+                    source.sequence(),
+                    "copy",
+                    Set.copyOf(source.digests()),
+                    support.clock().instant(),
+                    RetentionRules.defaults(),
+                    Duration.ofMillis(100));
+            final var path =
+                    directory.resolve("journal/blobs").resolve(backup.digests().getFirst());
+            final var intact = Files.readAllBytes(path);
+            Files.write(path, new byte[] {2});
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget()),
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+
+            support.clock().set(2000);
+            maintenance.run();
+            assertEquals(backup.sequence(), journal.snapshot().revision());
+            assertArrayEquals(new byte[] {2}, Files.readAllBytes(path));
+            assertEquals(Instant.ofEpochMilli(62_000), maintenance.nextDeadline());
+
+            Files.write(path, intact);
+            support.clock().set(62_000);
+            maintenance.run();
+            assertFalse(Files.exists(path));
+            assertEquals(
+                    BestieJournal.Operation.PURGE_COMPLETE,
+                    journal.snapshot().entries().getLast().operation());
         }
     }
 

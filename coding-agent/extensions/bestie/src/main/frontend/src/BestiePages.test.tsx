@@ -247,6 +247,7 @@ it('refreshes Activity sequentially at configured cadence, retains stale observa
       work: { status: 'last-recorded', waiting: 2, active: null }, retention: { maxAge: 'P7D' },
       runRecordsStatus: 'observed', runRecordsRevision: '6', runRecords: [{ runId: 'waiting1', taskId: 'task1', status: 'WAITING', claimsHeld: true, nextEligible: '2026-11-29T01:00:00Z' }],
       storage: [{ category: 'workspaces', status: 'partial', observedBytes: 12, sampledAt: '2026-11-28T00:00:00Z' }],
+      journalStorage: { status: 'measured', usedBytes: 100, limitBytes: 200, reservedBytes: 30, reclaimableBytes: 4, sampledAt: '2026-11-29T00:00:00Z' },
     },
   }] }));
   configureWebTransport((async (_input, init) => {
@@ -257,6 +258,8 @@ it('refreshes Activity sequentially at configured cadence, retains stale observa
   }) as typeof fetch);
   await act(async () => root.render(<ManagementPage page="activity" />)); await flush();
   expect(container.querySelector('[aria-label="Activity overview"]')?.textContent).toContain('unknown');
+  expect(container.textContent).toContain('Journal storage: 100 bytes used of 200 bytes; 30 bytes reserved');
+  expect(container.textContent).toContain('at least 4 bytes reclaimable');
   expect(container.querySelector('table')?.textContent).toContain('workspaces');
   expect(container.querySelectorAll('table:first-of-type thead th').length).toBeGreaterThan(0);
   expect([...container.querySelectorAll('table')].every(table => table.querySelectorAll('thead th').length === 2)).toBe(true);

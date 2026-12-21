@@ -302,6 +302,7 @@ public class BestieDomainProducer {
                                                                     .monitoring()
                                                                     .refreshInterval());
                                         })
+                                .observeJournalStorage(journal::storageUsage)
                                 .observeBudgets(new BestieActivityBudgetSummary(
                                         journal,
                                         mapper,

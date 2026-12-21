@@ -30,6 +30,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -546,6 +547,71 @@ class BestieKnownMixedMigrationTest {
                     .outcome()
                     .summary());
             assertFalse(Files.exists(blob(directory, source)));
+        }
+    }
+
+    @Test
+    void selectedPrivacyScansPackedAliasesAndMigratesDistinctHistoryWithoutDroppingHolds(@TempDir final Path directory)
+            throws Exception {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var records = new CoordinatorRecords(journal, support.mapper());
+            final var historical = envelope(true, Map.of());
+            final var json = support.mapper().toString(historical);
+            final var packed = (" ".repeat(2 * 1024 * 1024) + json).getBytes(StandardCharsets.UTF_8);
+            final var aliases = new ArrayList<BestieJournal.Entry>();
+            aliases.add(journal.commit("legacy", 0, "coordinator", "runtime", packed));
+            final var distinct = journal.commit(
+                    "distinct", revision(support), "coordinator", "runtime", json.getBytes(StandardCharsets.UTF_8));
+            for (int i = 0; i < 36; i++) {
+                aliases.add(journal.commit("alias-" + i, revision(support), "coordinator", "runtime", packed));
+            }
+            assertTrue(Files.size(blob(directory, aliases.getFirst())) < packed.length / 16);
+            final var raw =
+                    new HashMap<Object, Object>((Map<?, ?>) support.mapper().fromString(Object.class, json));
+            raw.put("futureSafety", "must survive");
+            final var held = journal.commit(
+                    "held",
+                    revision(support),
+                    "coordinator",
+                    "runtime",
+                    support.mapper().toBytes(raw));
+            publishCurrent(support, historical);
+            journal.commit("fence", revision(support), "run-privacy-fence", "survivor", new byte[] {1});
+
+            final var expected = new ArrayList<>(aliases);
+            expected.add(1, distinct);
+            expected.add(held);
+            final var revision = revision(support);
+            assertEquals(
+                    expected,
+                    records.previewReportRunPurge(revision, "survivor").stream()
+                            .filter(entry -> entry.kind().equals("coordinator"))
+                            .toList());
+            assertEquals(
+                    "stale-revision",
+                    assertThrows(
+                                    BestieJournal.JournalException.class,
+                                    () -> records.previewReportRunPurge(revision - 1, "survivor"))
+                            .code());
+
+            assertEquals(
+                    "reconciliation-required",
+                    assertThrows(
+                                    BestieJournal.JournalException.class,
+                                    () -> records.purgeReportRun(revision, "survivor"))
+                            .code());
+            assertFalse(Files.exists(blob(directory, aliases.getFirst())));
+            assertFalse(Files.exists(blob(directory, distinct)));
+            assertTrue(Files.exists(blob(directory, held)));
+            assertEquals(
+                    2,
+                    journal.readEntries("coordinator-retention-content").size(),
+                    "Transfer the unselected owner's content once per distinct source");
+            final var survivor = records.read().state().runs().get("survivor");
+            assertTrue(survivor.claimsHeld());
+            assertTrue(survivor.cancelRequested());
+            assertNull(survivor.outcome().summary());
         }
     }
 

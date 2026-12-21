@@ -22,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -94,12 +95,15 @@ class CoordinatorRecordsReadViewTest {
     @Test
     void queuedCancellationReusesValidatedPublisherInputsButStillCommitsFresh(@TempDir final Path directory) {
         try (final var support = new ArtifactTestSupport(directory.resolve("codecs"))) {
-            final var syncs = new AtomicInteger();
-            final var journal = new BestieJournal(directory.resolve("runs"), path -> {
-                syncs.incrementAndGet();
+            final var journalDirectory = directory.resolve("runs");
+            final var blobs = journalDirectory.resolve("blobs");
+            final var parts = journalDirectory.resolve("coordinator-parts");
+            final var syncs = new ArrayList<Path>();
+            final var journal = new BestieJournal(journalDirectory, path -> {
                 try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
                     channel.force(true);
                 }
+                syncs.add(path);
             });
             final var records = new CoordinatorRecords(journal, support.mapper());
             final var previous = run("previous", RunStatus.SUCCEEDED, false);
@@ -124,15 +128,19 @@ class CoordinatorRecordsReadViewTest {
                     assertThrows(BestieJournal.JournalException.class, () -> records.publish(observed, next))
                             .code());
 
-            syncs.set(0);
+            syncs.clear();
             final var fresh = records.readForPublish();
-            final var recoverySyncs = syncs.get();
+            final var recoverySyncs = List.copyOf(syncs);
             final var redacted = fresh.loaded().state().runs().get(previous.id());
             assertNull(redacted.outcome().summary());
-            syncs.set(0);
+            syncs.clear();
             records.publish(fresh, next);
-            // The one normal commit still recovers and syncs, without publisher snapshot/blob replays.
-            assertEquals(recoverySyncs + 1, syncs.get());
+            // The fresh commit recovers once and installs one literal envelope.
+            final var expectedSyncs = new ArrayList<>(recoverySyncs);
+            expectedSyncs.add(blobs);
+            // Packing syncs the parts and their parent, then both sides of the replacement rename.
+            expectedSyncs.addAll(List.of(parts, journalDirectory, blobs, parts));
+            assertEquals(expectedSyncs, syncs, "No extra publisher recovery or run-content publication");
             final var saved = records.read();
             assertEquals(fresh.loaded().revision() + 1, saved.revision());
             assertEquals(

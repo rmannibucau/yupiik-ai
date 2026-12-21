@@ -50,9 +50,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 @ExtendWith(TestJsonMapper.class)
 class CodexOAuthClientTest {
+    // Keep these listeners separate from the core module's browser tests in parallel Maven builds.
+    private static final int BROWSER_CALLBACK_PORT = 1461;
     private static final Pattern REDIRECT_PORT = Pattern.compile("redirect_uri=[^&]*127\\.0\\.0\\.1%3A(\\d+)[^&]*");
     private static final Pattern STATE = Pattern.compile("state=([^&]+)");
     private HttpServer issuer;
@@ -185,6 +188,7 @@ class CodexOAuthClientTest {
     }
 
     @Test
+    @ResourceLock("codex-oauth-client-test-callback-port")
     void callbackServerIsReleasedAfterSuccess(final JsonMapper mapper) throws Exception {
         // a fake id_token carrying the chatgpt_account_id claim
         final String idTokenPayload = "{\"chatgpt_account_id\":\"acc-9\"}";
@@ -201,7 +205,8 @@ class CodexOAuthClientTest {
                             + "\"}");
         });
 
-        final CodexOAuthClient oauth = new CodexOAuthClient(mapper, client, issuerUrl);
+        final var oauth = new CodexOAuthClient(
+                mapper, client, new CodexOAuthConfig(issuerUrl, null, null, null, BROWSER_CALLBACK_PORT));
         final AtomicReference<Integer> callbackPort = new AtomicReference<>();
         final AtomicReference<String> callbackState = new AtomicReference<>();
 
@@ -248,9 +253,11 @@ class CodexOAuthClientTest {
     }
 
     @Test
+    @ResourceLock("codex-oauth-client-test-callback-port")
     void callbackReportsTokenExchangeFailure(final JsonMapper mapper) throws Exception {
         issuer.createContext("/oauth/token", exchange -> respond(exchange, 400, "{\"error\":\"invalid_grant\"}"));
-        final var oauth = new CodexOAuthClient(mapper, client, issuerUrl);
+        final var oauth = new CodexOAuthClient(
+                mapper, client, new CodexOAuthConfig(issuerUrl, null, null, null, BROWSER_CALLBACK_PORT));
         final var authorizeUrl = new CompletableFuture<String>();
         final var result = CompletableFuture.supplyAsync(() -> oauth.browserFlow(authorizeUrl::complete, b -> false));
         final var url = authorizeUrl.get(5, TimeUnit.SECONDS);

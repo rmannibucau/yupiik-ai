@@ -694,7 +694,20 @@ class BestieTuiContributionTest {
                 "partial",
                 "Recorded, not readiness",
                 List.of(new BestieManagement.Row(
-                        "activity", "1", "Activity", Map.of("refreshIntervalMillis", 3000), List.of())),
+                        "activity",
+                        "1",
+                        "Activity",
+                        Map.of(
+                                "refreshIntervalMillis",
+                                3000,
+                                "journalStorage",
+                                Map.of(
+                                        "status", "measured",
+                                        "usedBytes", 100,
+                                        "limitBytes", 200,
+                                        "reservedBytes", 30,
+                                        "reclaimableBytes", 4)),
+                        List.of())),
                 List.of());
         final var management = new BestieManagement(Map.of("activity", new BestieManagement.Port() {
             @Override
@@ -747,6 +760,7 @@ class BestieTuiContributionTest {
                 .open(new ShellEnv(frontend, io, null, null))
                 .toCompletableFuture();
         assertEquals(1, queue.size());
+        assertTrue(rendered.getLast().contains("Journal storage: 100 bytes used of 200 bytes; 30 bytes reserved"));
         queue.removeFirst().run();
         assertEquals(2, reads.get());
         assertTrue(queue.isEmpty(), "In-flight read cannot queue another refresh");

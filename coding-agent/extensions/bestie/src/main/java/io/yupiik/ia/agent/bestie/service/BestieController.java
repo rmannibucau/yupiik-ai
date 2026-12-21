@@ -34,6 +34,7 @@ public final class BestieController implements AutoCloseable {
     private final int deliveryLimit;
     private final Function<Consumer<Instant>, LearningObservation> idleWork;
     private final Runnable storageMaintenance;
+    private final Runnable startupMaintenance;
     private final Supplier<Instant> maintenanceDeadline;
     private final ServiceControlServer lifecycle;
     private final ServiceControlServer.LearningBatch manualLearning;
@@ -127,6 +128,28 @@ public final class BestieController implements AutoCloseable {
             final ServiceControlServer lifecycle,
             final ServiceControlServer.LearningBatch manualLearning,
             final Supplier<Instant> maintenanceDeadline) {
+        this(
+                coordinator,
+                delivery,
+                deliveryLimit,
+                idleWork,
+                storageMaintenance,
+                lifecycle,
+                manualLearning,
+                maintenanceDeadline,
+                () -> {});
+    }
+
+    public BestieController(
+            final BestieCoordinator coordinator,
+            final BestieRunDelivery delivery,
+            final int deliveryLimit,
+            final Function<Consumer<Instant>, LearningObservation> idleWork,
+            final Runnable storageMaintenance,
+            final ServiceControlServer lifecycle,
+            final ServiceControlServer.LearningBatch manualLearning,
+            final Supplier<Instant> maintenanceDeadline,
+            final Runnable startupMaintenance) {
         this.coordinator = Objects.requireNonNull(coordinator);
         this.delivery = Objects.requireNonNull(delivery);
         if (deliveryLimit < 1 || deliveryLimit > 128) {
@@ -135,6 +158,7 @@ public final class BestieController implements AutoCloseable {
         this.deliveryLimit = deliveryLimit;
         this.idleWork = Objects.requireNonNull(idleWork);
         this.storageMaintenance = Objects.requireNonNull(storageMaintenance);
+        this.startupMaintenance = Objects.requireNonNull(startupMaintenance);
         this.maintenanceDeadline = Objects.requireNonNull(maintenanceDeadline);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.manualLearning = Objects.requireNonNull(manualLearning);
@@ -147,7 +171,14 @@ public final class BestieController implements AutoCloseable {
             if (closed) {
                 throw new IllegalStateException("Controller closed");
             }
-            lifecycle.start(coordinator.acquireServingOwnership(), this::quiesce, this::learn);
+            final var owner = coordinator.acquireServingOwnership();
+            if (!coordinator.serviceGate().state().fenced()) {
+                // Optional history maintenance can hold physical cleanup. Loading current
+                // authority is not optional, and must still fail closed before serving.
+                coordinator.snapshot();
+                startupMaintenance.run();
+            }
+            lifecycle.start(owner, this::quiesce, this::learn);
         } finally {
             lock.unlock();
         }

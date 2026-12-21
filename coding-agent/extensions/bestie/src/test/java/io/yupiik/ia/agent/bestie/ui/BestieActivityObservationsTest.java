@@ -30,6 +30,45 @@ class BestieActivityObservationsTest {
     private final BestieManagement.Owner owner = new BestieManagement.Owner("owner");
 
     @Test
+    void journalStorageReportsByteUsageAndReserveWithoutCreatingState(@TempDir final Path home) {
+        try (final var support = new ArtifactTestSupport(home)) {
+            final var journal = support.journal();
+            final var observations = new BestieActivityObservations(
+                            () -> journal.inspect(BestieJournal.Inspection::snapshot),
+                            inbox(support),
+                            support.clock(),
+                            BestieActivity.Work::unavailable,
+                            BestieActivityObservations.Inventory::unknown,
+                            () -> new BestieActivityObservations.Retention("config", "P7D", "PT2S"))
+                    .observeJournalStorage(journal::storageUsage);
+            final var page = new BestieServicePages(support.mapper(), journal).activity(observations);
+            final var absent = object(observations.snapshot(owner).get("journalStorage"));
+            assertFalse(Files.exists(home.resolve("journal")), "Status must not create journal state");
+            assertTrue(absent.get("usedBytes") == null || Long.valueOf(0).equals(absent.get("usedBytes")));
+
+            journal.commit("existing", 0, "effect", "run", new byte[] {1});
+            final var usage = journal.storageUsage();
+            final var before = journal.inspect(BestieJournal.Inspection::snapshot);
+            final var fields = page.read(owner, "")
+                    .toCompletableFuture()
+                    .join()
+                    .rows()
+                    .getFirst()
+                    .fields();
+            final var storage = object(fields.get("journalStorage"));
+            assertEquals("measured", storage.get("status"));
+            assertEquals(usage.usedBytes(), storage.get("usedBytes"));
+            assertEquals(usage.limitBytes(), storage.get("limitBytes"));
+            assertEquals(usage.reservedBytes(), storage.get("reservedBytes"));
+            assertEquals(usage.reclaimableBytes(), storage.get("reclaimableBytes"));
+            assertEquals("lower-bound", storage.get("reclaimableScope"));
+            assertEquals(before, journal.inspect(BestieJournal.Inspection::snapshot));
+            assertTrue(usage.usedBytes() > 0);
+            assertTrue(usage.reservedBytes() > 0);
+        }
+    }
+
+    @Test
     void ownerProjectionRemainsModelFreeReadOnlyAndUnavailableIsExplicit(@TempDir final Path home) throws IOException {
         try (final var support = new ArtifactTestSupport(home)) {
             final var owners = new BestieActivityOwners(support.clock());

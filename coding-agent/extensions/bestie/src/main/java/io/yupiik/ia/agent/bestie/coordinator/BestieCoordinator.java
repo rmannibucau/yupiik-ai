@@ -2499,8 +2499,23 @@ public final class BestieCoordinator implements AutoCloseable {
                     pendingInstant,
                     expired,
                     evaluated.coalesced());
-            if (!next.equals(previous)) {
-                update(state -> new State(state.runs(), replace(state.schedules(), id, next), state.receipts()));
+            try {
+                if (!next.equals(previous)) {
+                    update(state -> new State(state.runs(), replace(state.schedules(), id, next), state.receipts()));
+                }
+                if (pending != null) {
+                    admitScheduledOccurrence(definitions, automation, next);
+                }
+            } catch (final BestieJournal.JournalException full) {
+                if (!"capacity-exhausted".equals(full.code())) {
+                    throw full;
+                }
+                if (wakeAt != null) {
+                    // Retry durable pending, or reevaluate from the last durable watermark if
+                    // publishing pending itself ran out of space.
+                    wakeAt.accept(now.plusSeconds(60));
+                }
+                continue;
             }
             if (wakeAt != null) {
                 schedules
@@ -2513,44 +2528,35 @@ public final class BestieCoordinator implements AutoCloseable {
                                 1)
                         .forEach(occurrence -> wakeAt.accept(Instant.parse(occurrence.instant())));
             }
-            if (pending == null) {
-                continue;
-            }
-            final var key = hash("schedule|" + id + "|" + automation.revision() + "|" + pending);
-            if (load().state().receipts().containsKey(key)) {
-                clearPending(id, next);
-                continue;
-            }
-            final var spec = automationSpec(definitions, id, automation);
-            try {
-                update(state -> {
-                    final var admitted =
-                            admit(state, key, key, queued(key, spec, "scheduled", next.pendingOccurrence()));
-                    return new State(
-                            admitted.runs(),
-                            replace(
-                                    admitted.schedules(),
-                                    id,
-                                    new Schedule(
-                                            id,
-                                            next.revision(),
-                                            next.activatedAt(),
-                                            next.evaluatedThrough(),
-                                            null,
-                                            null,
-                                            next.expiredOccurrence(),
-                                            next.coalesced())),
-                            admitted.receipts());
-                });
-            } catch (final BestieJournal.JournalException full) {
-                if (!full.code().equals("capacity-exhausted")) {
-                    throw full;
-                }
-                if (wakeAt != null) {
-                    wakeAt.accept(now);
-                }
-            }
         }
+    }
+
+    private void admitScheduledOccurrence(final Catalog definitions, final Automation automation, final Schedule next) {
+        final var id = next.id();
+        final var key = hash("schedule|" + id + "|" + next.revision() + "|" + next.pendingOccurrence());
+        if (load().state().receipts().containsKey(key)) {
+            clearPending(id, next);
+            return;
+        }
+        final var spec = automationSpec(definitions, id, automation);
+        update(state -> {
+            final var admitted = admit(state, key, key, queued(key, spec, "scheduled", next.pendingOccurrence()));
+            return new State(
+                    admitted.runs(),
+                    replace(
+                            admitted.schedules(),
+                            id,
+                            new Schedule(
+                                    id,
+                                    next.revision(),
+                                    next.activatedAt(),
+                                    next.evaluatedThrough(),
+                                    null,
+                                    null,
+                                    next.expiredOccurrence(),
+                                    next.coalesced())),
+                    admitted.receipts());
+        });
     }
 
     private void clearPending(final String id, final Schedule schedule) {
@@ -2793,6 +2799,9 @@ public final class BestieCoordinator implements AutoCloseable {
             require(prior.binding().equals(binding), "invalid-definition", "Idempotency key was reused");
             return state;
         }
+        // Check under the service gate, after the durable idempotency check on every CAS retry.
+        // Existing runs and their reconciliation must still be able to use the journal reserve.
+        journal.requireAdmissionCapacity();
         require(
                 mapper.toBytes(run.spec()).length <= 900 * 1024,
                 "capacity-exhausted",

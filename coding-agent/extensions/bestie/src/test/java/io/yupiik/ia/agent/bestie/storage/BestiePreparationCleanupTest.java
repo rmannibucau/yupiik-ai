@@ -62,6 +62,33 @@ class BestiePreparationCleanupTest {
     }
 
     @Test
+    void routineSweepHoldsCodecGarbageUntilHistoryCanBeVerified(@TempDir final Path home) throws Exception {
+        final var journal = new BestieJournal(home);
+        final var original = "verified history";
+        final var history = journal.commit("history", 0, "coordinator", "runtime", original.getBytes(UTF_8));
+        final var historicalBlob =
+                home.resolve("blobs").resolve(history.digests().getFirst());
+        final var parts = Files.createDirectory(
+                home.resolve("coordinator-parts"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        final var orphan = Files.createFile(
+                parts.resolve("pending-123.pack"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Files.writeString(historicalBlob, "corrupt history");
+
+        final var result = journal.sweepStorage(RetentionRules.defaults(), Instant.EPOCH, 128);
+        assertEquals(history.sequence(), result.preparations().revision());
+        assertTrue(result.preparations().deleted().isEmpty());
+        assertTrue(result.preparations().blocked().isEmpty(), "Codec holds are not preparation holds");
+        assertTrue(Files.exists(orphan));
+        assertEquals("corrupt history", Files.readString(historicalBlob));
+
+        Files.writeString(historicalBlob, original);
+        journal.sweepStorage(RetentionRules.defaults(), Instant.EPOCH, 128);
+        assertFalse(Files.exists(orphan));
+    }
+
+    @Test
     void storageMaintenanceCleansPreparationsAfterBackupExpiryWithoutRemovingItsSource(@TempDir final Path home)
             throws Exception {
         final var journal = new BestieJournal(home);
@@ -153,6 +180,7 @@ class BestiePreparationCleanupTest {
         final var result = journal.purgePreparations(journal.snapshot().revision(), 1);
         assertEquals(1, result.deleted().size());
         assertEquals(2, result.blocked().size());
+        assertTrue(result.blocked().contains(claimDigest(unknown.getFileName().toString())));
         assertTrue(Files.exists(unknown));
         assertTrue(Files.exists(first) || Files.exists(second));
         final var protectedBlob = journal.commit(

@@ -365,6 +365,7 @@ public class BestieControllerProducer {
                 lifecycle,
                 current -> learning.tick(
                         () -> current.getAsBoolean() ? observation.get() : BestieLearningLifecycle.Idle.UNKNOWN),
-                () -> privacyRetry.get() ? Instant.MIN : maintenance.nextDeadline());
+                () -> privacyRetry.get() ? Instant.MIN : maintenance.nextDeadline(),
+                maintenance::compactOnStartup);
     }
 }

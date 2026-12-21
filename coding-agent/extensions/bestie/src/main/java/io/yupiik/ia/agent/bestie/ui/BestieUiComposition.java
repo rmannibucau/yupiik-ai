@@ -71,25 +71,28 @@ public final class BestieUiComposition {
                 viewer,
                 diagnostics,
                 new BestieActivityObservations(
-                        journal::snapshot,
-                        inbox,
-                        Clock.systemUTC(),
-                        runs::activity,
-                        BestieActivityObservations.Inventory::unknown,
-                        () -> {
-                            final var resolved = configuration.resolve();
-                            final var retention = resolved.settings().retention();
-                            return new BestieActivityObservations.Retention(
-                                    resolved.snapshot().revision(),
-                                    retention == null ? "P7D" : retention.maxAge(),
-                                    resolved.settings().monitoring() == null
-                                                    || resolved.settings()
-                                                                    .monitoring()
-                                                                    .refreshInterval()
-                                                            == null
-                                            ? "PT2S"
-                                            : resolved.settings().monitoring().refreshInterval());
-                        }));
+                                () -> journal.inspect(BestieJournal.Inspection::snapshot),
+                                inbox,
+                                Clock.systemUTC(),
+                                runs::inspectActivity,
+                                BestieActivityObservations.Inventory::unknown,
+                                () -> {
+                                    final var resolved = configuration.resolve();
+                                    final var retention = resolved.settings().retention();
+                                    return new BestieActivityObservations.Retention(
+                                            resolved.snapshot().revision(),
+                                            retention == null ? "P7D" : retention.maxAge(),
+                                            resolved.settings().monitoring() == null
+                                                            || resolved.settings()
+                                                                            .monitoring()
+                                                                            .refreshInterval()
+                                                                    == null
+                                                    ? "PT2S"
+                                                    : resolved.settings()
+                                                            .monitoring()
+                                                            .refreshInterval());
+                                })
+                        .observeJournalStorage(journal::storageUsage));
     }
 
     /** Parent-supplied model-free work/accounting snapshots. No filesystem inventory is performed by this path.

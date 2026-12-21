@@ -446,6 +446,22 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         .append('\n');
             }
         }
+        if (page == BestieManagement.Page.ACTIVITY && fields.get("journalStorage") instanceof Map<?, ?> usage) {
+            text.append("- Journal storage: ");
+            if ("measured".equals(usage.get("status"))) {
+                text.append(escape(String.valueOf(usage.get("usedBytes"))))
+                        .append(" bytes used of ")
+                        .append(escape(String.valueOf(usage.get("limitBytes"))))
+                        .append(" bytes; ")
+                        .append(escape(String.valueOf(usage.get("reservedBytes"))))
+                        .append(" bytes reserved; at least ")
+                        .append(escape(String.valueOf(usage.get("reclaimableBytes"))))
+                        .append(" bytes reclaimable");
+            } else {
+                text.append(escape(String.valueOf(usage.get("status"))));
+            }
+            text.append('\n');
+        }
         if (page == BestieManagement.Page.RUNS && "worker-failed".equals(fields.get("reason"))) {
             text.append("The worker ended without an accepted completion. Inspect diagnostics for this run, or check"
                     + " the Bestie service journal around the admission time.\n");
