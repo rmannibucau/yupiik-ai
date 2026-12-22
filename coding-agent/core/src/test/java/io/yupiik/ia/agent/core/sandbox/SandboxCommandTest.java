@@ -10,15 +10,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 class SandboxCommandTest {
     @Test
@@ -45,8 +51,48 @@ class SandboxCommandTest {
         }
     }
 
+    @Test
+    @Timeout(10)
+    void forcedStopDoesNotClosePipesBeforeScopeTeardown() throws Exception {
+        Assumptions.assumeTrue(Files.isExecutable(Path.of("/bin/sleep")));
+        final var leader = new ProcessBuilder("/bin/sleep", "60").start();
+        final var cleanup = new AtomicInteger();
+        final var process = new CompletedProcess() {
+            @Override
+            public ProcessHandle toHandle() {
+                return leader.toHandle();
+            }
+
+            @Override
+            public int waitFor() throws InterruptedException {
+                return leader.waitFor();
+            }
+
+            @Override
+            public int exitValue() {
+                return leader.exitValue();
+            }
+
+            @Override
+            public void destroy() {
+                throw new AssertionError("closing a pipe can block behind its reader");
+            }
+        };
+        try {
+            assertTrue(process.isAlive());
+            final var command = new SandboxCommand(process, cleanup::incrementAndGet);
+            command.close();
+            assertFalse(leader.isAlive());
+            assertEquals(1, cleanup.get());
+        } finally {
+            leader.toHandle().destroyForcibly();
+            leader.waitFor(5, TimeUnit.SECONDS);
+            process.getInputStream().close();
+        }
+    }
+
     /** Models the JDK behavior where destroying a completed process closes unread buffered output. */
-    private static final class CompletedProcess extends Process {
+    private static class CompletedProcess extends Process {
         private final InputStream output =
                 new BufferedInputStream(new ByteArrayInputStream("remaining output".getBytes(StandardCharsets.UTF_8)));
 
@@ -66,7 +112,7 @@ class SandboxCommandTest {
         }
 
         @Override
-        public int waitFor() {
+        public int waitFor() throws InterruptedException {
             return 0;
         }
 

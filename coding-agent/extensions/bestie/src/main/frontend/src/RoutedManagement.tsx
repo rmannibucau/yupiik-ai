@@ -1,12 +1,12 @@
 import { Navigate, useLocation, useNavigate } from 'react-router';
-import { ManagementPage, type ManagementFilters } from './BestiePages';
+import { ManagementPage, type HeldCleanupState, type ManagementFilters } from './BestiePages';
 import { detailIdentity, detailLocation, filterHash, managementIdentity } from './manageLocation';
 import type { Page } from './management';
 
 const detailPages = new Set<Page>(['tasks', 'automations', 'runs', 'knowledge', 'reports', 'diagnostics', 'custom-tools']);
 
-export function RoutedManagement({ page, configurationCapability, onConfigurationLost }: {
-  page: Page; configurationCapability?: string; onConfigurationLost: () => void;
+export function RoutedManagement({ page, configurationCapability, onConfigurationLost, heldCleanup }: {
+  page: Page; configurationCapability?: string; onConfigurationLost: () => void; heldCleanup?: HeldCleanupState;
 }) {
   const navigate = useNavigate();
   const { pathname, hash, state } = useLocation();
@@ -34,7 +34,7 @@ export function RoutedManagement({ page, configurationCapability, onConfiguratio
     return <Navigate to={{ pathname: base, hash: serialize({ ...filters, preview: false }) }} replace />;
   }
   return <ManagementPage page={page} initialTarget={target} configurationAccess={{ capability: configurationCapability, onAccessLost: onConfigurationLost }}
-    routing={{ filters, updateFilters }} onNavigate={(next, id = '') => {
+    heldCleanup={heldCleanup} routing={{ filters, updateFilters }} onNavigate={(next, id = '') => {
       if (id && (!detailPages.has(next) || !managementIdentity.test(id))) { return; }
       if (next === page && id === target) { return; }
       if (next === page && !id && state?.managementListFrom === base) { void navigate(-1); return; }

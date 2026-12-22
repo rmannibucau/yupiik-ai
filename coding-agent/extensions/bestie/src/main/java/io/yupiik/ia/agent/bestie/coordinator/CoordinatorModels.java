@@ -12,6 +12,7 @@ import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskFailure;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
+import io.yupiik.ia.agent.bestie.task.TaskProjectMembership;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -33,7 +34,40 @@ public final class CoordinatorModels {
             String admittedAt,
             RunBudgetLedger.Limits budget,
             String action,
-            String text) {
+            String text,
+            Boolean independentRuns) {
+        public RunSpec(
+                final String taskId,
+                final String taskRevision,
+                final String configurationRevision,
+                final TaskDefinition task,
+                final Map<String, TaskDefinition.Value> inputs,
+                final Map<String, String> pins,
+                final List<String> claims,
+                final String admittedAt,
+                final RunBudgetLedger.Limits budget,
+                final String action,
+                final String text) {
+            this(
+                    taskId,
+                    taskRevision,
+                    configurationRevision,
+                    task,
+                    inputs,
+                    pins,
+                    claims,
+                    admittedAt,
+                    budget,
+                    action,
+                    text,
+                    null);
+        }
+
+        public boolean permitsIndependentRuns() {
+            // Legacy specifications never permitted an explicit workspace to opt in.
+            return independentRuns == null ? task != null && task.permitsIndependentRuns() : independentRuns;
+        }
+
         public RunSpec {
             inputs = Map.copyOf(inputs);
             pins = Map.copyOf(pins);
@@ -77,7 +111,29 @@ public final class CoordinatorModels {
             String pendingOccurrence,
             String pendingInstant,
             String expiredOccurrence,
-            boolean coalesced) {}
+            boolean coalesced,
+            AdmissionRejection.Reason pendingReason) {
+        public Schedule(
+                final String id,
+                final String revision,
+                final String activatedAt,
+                final String evaluatedThrough,
+                final String pendingOccurrence,
+                final String pendingInstant,
+                final String expiredOccurrence,
+                final boolean coalesced) {
+            this(
+                    id,
+                    revision,
+                    activatedAt,
+                    evaluatedThrough,
+                    pendingOccurrence,
+                    pendingInstant,
+                    expiredOccurrence,
+                    coalesced,
+                    null);
+        }
+    }
 
     @JsonModel
     public record Receipt(String binding, String runId, EffectsAcknowledgment effectsAcknowledgment) {
@@ -216,6 +272,7 @@ public final class CoordinatorModels {
         }
         return switch (Objects.toString(run.reason(), "")) {
             case "effects-unconfirmed" -> "released-effects-unconfirmed";
+            case "orphan-recovery-verified" -> "released-verified-orphan";
             case "unknown-effects-acknowledged" -> "released-effects-acknowledged";
             default -> "closed";
         };
@@ -242,10 +299,27 @@ public final class CoordinatorModels {
 
     public record Automation(String revision, String activatedAt, AutomationDefinition definition) {}
 
-    public record Catalog(String revision, Map<String, Task> tasks, Map<String, Automation> automations) {
+    public record Catalog(
+            String revision,
+            Map<String, Task> tasks,
+            Map<String, Automation> automations,
+            TaskProjectMembership membership) {
+        public Catalog(
+                final String revision, final Map<String, Task> tasks, final Map<String, Automation> automations) {
+            this(revision, tasks, automations, new TaskProjectMembership(Map.of(), Map.of()));
+        }
+
         public Catalog {
             tasks = Map.copyOf(tasks);
             automations = Map.copyOf(automations);
+        }
+
+        public boolean privateProject(final String taskId, final TaskDefinition task) {
+            return membership.isPrivate(taskId, task.project());
+        }
+
+        public boolean permitsIndependentRuns(final String taskId, final TaskDefinition task) {
+            return task.permitsIndependentRuns(privateProject(taskId, task));
         }
     }
 }

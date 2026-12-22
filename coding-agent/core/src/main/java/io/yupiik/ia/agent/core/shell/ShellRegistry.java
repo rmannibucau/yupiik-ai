@@ -114,16 +114,38 @@ public class ShellRegistry {
         return List.copyOf(shellsBySession.keySet());
     }
 
-    /** Forwards an agent event to the shell owning its session, no-op when unknown or untagged. */
+    /** Routes session events and offers verified child tool details to the parent's frontend. */
     public void onEvent(@OnEvent final AgentEvent event) {
         final var binding = event.sessionId() == null ? null : shellsBySession.get(event.sessionId());
         if (binding == null) {
             // Headless runtimes have no shell but still expose child conversations through
             // SubagentRegistry. Do not make that process-wide capture depend on a display owner.
             captureChildStream(event);
+        } else {
+            binding.forward(event);
+        }
+        forwardChildToolEvent(event);
+    }
+
+    private void forwardChildToolEvent(final AgentEvent event) {
+        final var subagents = subagentRegistry;
+        if (subagents == null
+                || event.subagentId() == null
+                || !(event instanceof AgentEvent.ToolStarted
+                        || event instanceof AgentEvent.ToolStream
+                        || event instanceof AgentEvent.ToolFilesChanged
+                        || event instanceof AgentEvent.ToolFinished)) {
             return;
         }
-        binding.forward(event);
+        subagents
+                .get(event.subagentId())
+                .filter(child -> child.childSessionId().equals(event.sessionId()))
+                .ifPresent(child -> {
+                    final var parent = shellsBySession.get(child.parentSessionId());
+                    if (parent != null) {
+                        parent.forwardChildToolEvent(event);
+                    }
+                });
     }
 
     private void forward(final AgentEvent event, final Consumer<AgentEvent> sink) {
@@ -163,6 +185,12 @@ public class ShellRegistry {
         private synchronized void forward(final AgentEvent event) {
             if (!disposed) {
                 ShellRegistry.this.forward(event, sink);
+            }
+        }
+
+        private synchronized void forwardChildToolEvent(final AgentEvent event) {
+            if (!disposed) {
+                env.frontend().onChildToolEvent(event);
             }
         }
 

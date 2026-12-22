@@ -1,6 +1,6 @@
 = Bestie worker completion and continuation boundaries
 
-This page describes the implemented JVM worker completion contract, not a declaration of full Bestie production qualification.
+This page describes the JVM worker completion contract and the prior-boot orphan recovery design, not a declaration of full Bestie production qualification.
 Unsupported provider routes and capabilities remain denied.
 
 == Typed control values
@@ -75,7 +75,9 @@ Provider, sandbox, dispatcher, process/descendant, accounting, and publication e
 Privacy deletion and transcript closure do not prove external-effect certainty.
 
 The authenticated `resources_closed` control message supplies scope-qualified closure separately from the model's completion envelope.
-Service handoff release joins that authenticated YCA task-scope receipt with exit of the exact controller-spawned worker Process and durably records the result under the private-home gate.
+For a worker that constructed a runtime, the trusted launcher joins authenticated YCA task-scope cleanup, the configured backend, and the observed exit status of the actual worker `Process` it spawned.
+It durably records that termination proof for the exact worker handoff, run ID and attempt generation under the private-home gate, separately from and before writing the normal `service-worker-closure` record.
+The separate write preserves the evidence if the launcher cannot commit normal closure after recording proof.
 The long-running controller starts YCA workers directly; the existing portable YCA sandbox abstraction owns Bubblewrap/tool resources, without a second outer sandbox or a kernel-wide whole-worker witness prerequisite.
 EOF, callback return, cancellation and `onExit` alone do not discharge task resource debt, and this join makes no kernel-wide descendant-death claim.
 The runtime sends cleanup evidence after closing its scope on normal completion, failure and cooperative cancellation, including on the bounded cleanup-only channel after execution authority is revoked.
@@ -83,20 +85,42 @@ Effect certainty remains independent: by default a drained scope with unknown ex
 For Linux commands with HTTPS egress, local drainage requires the namespace launcher to exit and the command's CONNECT proxy to close its sockets and stop its executors.
 That local evidence says nothing about requests already received by a remote service.
 A registered worker that exits without task cleanup evidence retains debt; a never-registered trusted worker has not constructed a runtime and can close its startup-only handoff.
-Automatic recovery is limited to two retries (at most three attempt generations), for nonzero pre-registration startup failures or fully drained exact read/glob/grep work with settled usage and resolved effects, never for malformed completions, report publication, uncertain effects or cancellation.
+Automatic execution retries are limited to two retries (at most three attempt generations), for nonzero pre-registration startup failures or fully drained exact read/glob/grep work with settled usage and resolved effects, never for malformed completions, report publication, uncertain effects or cancellation.
 Retries retain the original immutable specification, cumulative ledger, absolute invocation deadline and run expiry; each attempt consumes the existing invocation budget and authority is revalidated before dispatch.
 Normal controller shutdown first revokes workers and permits bounded cleanup/settlement without holding the coordinator lock, then joins exit and records known cleanup; an incomplete join remains debt rather than a death claim.
+
+[#orphan-recovery]
+=== Prior-boot orphan recovery
+
+At startup the owning coordinator can settle a held run from a previous boot using durable termination proof or an existing qualified closure for that exact handoff, even if the service fence remains set and lifecycle closure is incomplete.
+During ordinary unfenced operation the coordinator rechecks those holds, as well as current-owner holds from scheduled occurrences, before evaluating and dispatching schedules.
+New durable evidence can wake the daemon immediately; while an eligible hold remains, the scheduler also asks to recheck within a minute without a change notification.
+This covers proof and settlement that arrive after the initial check; it does not recreate missing evidence or automatically acknowledge unknown effects.
+The active owner's web and TUI Management can check and apply the same recovery without a completed whole-service drain; see xref:coordinator.adoc#reconcile[Recover a held run].
+On Linux, the launcher records the direct worker child's PID and start instant with the kernel boot ID and PID namespace when available, before sending the worker its launch packet.
+Recovery checks that exact handoff's identity against the OS without restarting Bestie or the host and checks again before publishing a release.
+A matching live process blocks recovery; a different start instant, no visible process, or an unverifiable identity does not supply exit or cleanup evidence.
+This lookup is unavailable for legacy launches without the scoped identity and is not used for a backend that may launch through a supervisor.
+Proof establishes termination for that worker only, not service drain, controller resource closure, accounting settlement, report cleanup, or effect certainty.
+Recovery must preserve any retained outcome and settle the remaining obligations under the run's pinned policy before releasing its claims.
+It does not manufacture a closure receipt, clear the fence, replay the invocation, or start new work.
+
+If journal storage exhaustion prevents proof from being stored and no qualified exact closure exists, the orphan cannot be recovered through this path, even if space later becomes available.
+A legacy lone launch or any other missing proof without a qualified exact closure remains held as an audited incident.
+A missing PID, a stopped unit, or an owner's acknowledgment cannot supply missing termination evidence.
+There is no same-boot administrative substitute for a legacy lone launch: the handoff does not identify a process, and even a registered PID does not account for descendants or establish that the YCA task scope closed.
 
 === Independent recurring runs
 
 For a saved task whose future runs must not depend on the previous run's remote effects, the owner can set `independentRuns: true` in its definition before admission.
-This opt-in requires the task-managed workspace, no continuation, no explicit conflict keys and no mediated Git grants.
+This opt-in requires no continuation, no explicit conflict keys and no mediated Git grants.
+Use the default managed workspace or a reusable workspace in an unambiguously single-task project; see xref:coordinator.adoc#independent-runs[Independent runs].
 Use it only when each run can independently observe current state and the owner accepts the possibility of unconfirmed remote effects from an older run.
 For example, pair a recurring read-only report with a short-lived, read-only credential and an explicit egress allowlist as described in xref:worker-credentials.adoc[worker credentials].
 Set the saved prompt to read the workspace `README` and reuse its helper script; those files remain task data, not policy or credentials.
 
 The coordinator can retain a validated result, including one backed by an accepted report, while recording `effects-unconfirmed` separately as the run reason.
-It releases local execution and workspace claims only after the authenticated worker closure and exit join and after report staging, provider reservations, custom effects and mediated Git obligations have been accounted for.
+It releases local execution and workspace claims only with exact worker termination evidence and after controller resources, report staging, provider reservations, custom effects and mediated Git obligations have been accounted for.
 A stopped invocation without an accepted result is not treated as successful.
 A fresh manual or scheduled run is a new run, not a replay of the old invocation.
 Changing a task today does not opt in previously pinned attempts or turn unknown effects into confirmed ones.

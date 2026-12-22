@@ -4,9 +4,15 @@ export const pages = ['tasks', 'automations', 'runs', 'inbox', 'knowledge', 'set
 export type Page = typeof pages[number];
 export type Action = { id: string; paid: boolean; destructive: boolean; input: boolean };
 export type Row = { id: string; revision: string; title: string; fields: Record<string, unknown>; actions: Action[] };
-export type View = { page: Page; revision: string; status: string; message: string; rows: Row[]; actions: Action[] };
+export type View = { page: Page; revision: string; status: string; message: string; rows: Row[]; actions: Action[]; resolvedProjectIds?: string[] };
 export type Command = { target: string; expectedRevision: string; targetRevision: string; requestId: string; consent: boolean; input: Record<string, unknown> };
 export type Result = { status: string; message: string; data: Record<string, unknown> };
+export class TaskRunRefused extends Error {
+  constructor(readonly reasonCode: string, detail: string) { super(detail); }
+}
+export class ManagementRejected extends Error {
+  constructor(readonly status: number, detail: string) { super(detail); this.name = 'ManagementRejected'; }
+}
 export const managementChatPath = '/api/bestie/management-chat';
 
 function isTaskChoiceQuery(url: URL, method: string) {
@@ -83,23 +89,53 @@ export async function pair(credential: string): Promise<unknown> {
 async function checked<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await webFetch(`/api/bestie/${path}`, { ...init, cache: 'no-store', credentials: 'omit' });
   if (!response.ok) {
-    let admissionDetail: string | undefined;
-    if (response.status === 400 && (path === 'tasks/actions/RUN' || path === 'runs/actions/RESUME')) {
+    let detail: string | undefined;
+    const taskRun = path === 'tasks/actions/RUN';
+    const admission = taskRun || path === 'runs/actions/RESUME';
+    const taskSave = path === 'tasks/actions/SAVE';
+    if (response.status === 400 && (admission || taskSave)) {
       const rejection = await response.json().catch(() => undefined);
-      // Only this management envelope carries a server-allowlisted diagnostic.
-      if (rejection?.error === 'admission-rejected' && typeof rejection.detail === 'string') {
-        admissionDetail = rejection.detail;
+      // These management envelopes carry server-allowlisted diagnostics.
+      const diagnostic: unknown = rejection?.detail;
+      if (rejection?.error === (admission ? 'admission-rejected' : 'task-policy-rejected') && typeof diagnostic === 'string') {
+        detail = diagnostic;
+        if (taskRun && diagnostic.trim() && typeof rejection.reasonCode === 'string' && /^[a-z][a-z-]{0,63}$/.test(rejection.reasonCode)) {
+          throw new TaskRunRefused(rejection.reasonCode, diagnostic);
+        }
       }
     }
-    const error = new Error(admissionDetail ?? (response.status === 409 ? 'Revision changed. Reload; do not resubmit an old action.'
-      : 'Unavailable, denied, or action status unknown. Inspect receipts before starting a new action.'));
-    if ([400, 401, 403, 409, 413].includes(response.status)) { error.name = 'ManagementRejected'; }
-    throw error;
+    if (taskRun) { throw new Error('Task run status unknown'); }
+    const message = detail ?? (response.status === 409 ? 'Revision changed. Reload; do not resubmit an old action.'
+      : 'Unavailable, denied, or action status unknown. Inspect receipts before starting a new action.');
+    if ([400, 401, 403, 409, 413].includes(response.status) || (path === 'runs/actions/RECONCILE' && response.status === 404)) {
+      throw new ManagementRejected(response.status, message);
+    }
+    throw new Error(message);
   }
   return response.json() as Promise<T>;
 }
 export function read(page: Page | 'task-choices', target = '', signal?: AbortSignal) {
   return checked<View>(page + (target ? `/${encodeURIComponent(target)}` : ''), { signal });
+}
+export type UnblockResult = { status: 'eligible'; reason: string; token: string }
+  | { status: 'blocked' | 'abandoned'; reason: string };
+export async function ownerUnblock(runId: string, generation: string, confirmationToken?: string): Promise<UnblockResult> {
+  const apply = confirmationToken !== undefined;
+  const result = await checked<{ status?: unknown; reason?: unknown; token?: unknown; runId?: unknown; generation?: unknown }>(
+    `runs/${encodeURIComponent(runId)}/unblock/${apply ? 'apply' : 'check'}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-bestie-owner-unblock': '1' },
+      body: JSON.stringify(apply ? { generation, token: confirmationToken,
+        acceptance: 'verified-cleanup-accept-unknown-effects-no-replay' } : { generation }),
+    });
+  if (result?.runId === runId && result.generation === generation && typeof result.reason === 'string' && result.reason.trim()) {
+    if (result.status === 'blocked' || (apply && result.status === 'abandoned')) {
+      return { status: result.status, reason: result.reason };
+    }
+    if (!apply && result.status === 'eligible' && typeof result.token === 'string' && result.token.trim() && result.token.length <= 4096) {
+      return { status: result.status, reason: result.reason, token: result.token };
+    }
+  }
+  throw new Error('Unbound owner recovery response');
 }
 export function readEditDraft(page: 'tasks' | 'automations' | 'settings', target: string, signal: AbortSignal) {
   return checked<{ input: unknown; revision: string; targetRevision: string }>(

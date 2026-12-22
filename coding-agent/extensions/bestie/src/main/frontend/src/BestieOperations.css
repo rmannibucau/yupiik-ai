@@ -31,6 +31,16 @@
 .bestie-activity-totals dd { font-size: 1.25rem; font-weight: 700; }
 .bestie-operation-markers { font-weight: 650; }
 .bestie-diagnostic-detail { white-space: pre-wrap; }
+.bestie-project-notice {
+  padding: .5rem .75rem;
+  border-inline-start: .25rem solid var(--yca-warning);
+  background: var(--yca-warning-soft);
+  overflow-wrap: anywhere;
+}
+.bestie-project-notice[role=alert] {
+  border-color: var(--yca-error);
+  background: var(--yca-error-soft);
+}
 .bestie-run-recovery {
   margin-block: .75rem 1rem;
   padding: .75rem 1rem;

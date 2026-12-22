@@ -90,21 +90,21 @@ public class BestieTasksExecutionPolicyCommand implements Runnable {
             throw new IllegalArgumentException("Unknown task ID.");
         }
         final var task = selected.definition();
+        final var privateProject = current.privateProject(options.task(), task);
+        final var reasons = task.independentRunsIneligibilityReasons(privateProject);
         final var output = new LinkedHashMap<String, Object>();
         output.put("taskId", options.task());
         output.put("revision", current.revision());
         output.put("taskRevision", selected.revision());
         output.put("status", status);
         output.put("independentRuns", Boolean.TRUE.equals(task.independentRuns()));
-        output.put("permitsIndependentRuns", task.permitsIndependentRuns());
-        output.put("independentRunsIneligibilityReasons", task.independentRunsIneligibilityReasons());
+        output.put("permitsIndependentRuns", task.permitsIndependentRuns(privateProject));
+        output.put("independentRunsIneligibilityReasons", reasons);
         output.put("scope", "future-admissions-only");
         output.put("activation", "unchanged");
         if (proposed != null) {
             output.put("proposedIndependentRuns", proposed);
-            output.put(
-                    "canApply",
-                    !proposed || task.independentRunsIneligibilityReasons().isEmpty());
+            output.put("canApply", !proposed || reasons.isEmpty());
         }
         try {
             final var observed = runs.inspectRuns();

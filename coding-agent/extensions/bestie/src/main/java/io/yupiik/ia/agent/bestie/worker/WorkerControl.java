@@ -358,6 +358,7 @@ public final class WorkerControl implements AutoCloseable {
         requests.lock();
         java.util.concurrent.ScheduledFuture<?> timeout = null;
         boolean retainAccountingChannel = false;
+        boolean restoreInterrupt = false;
         try {
             final var revoked = cancelled();
             if (completed
@@ -376,6 +377,10 @@ public final class WorkerControl implements AutoCloseable {
             timeout = heartbeat.schedule(
                     this::revoke, Math.max(1, launch.control().exchangeTimeoutMillis()), TimeUnit.MILLISECONDS);
             final var process = ProcessHandle.current();
+            // A cancelled turn can unwind with its interrupt flag set. An interruptible
+            // channel would close before sending the already-qualified scope receipt.
+            // Defer only that pending interrupt; the same channel and timeout still apply.
+            restoreInterrupt = operation == WorkerProtocol.Operation.RESOURCES_CLOSED && Thread.interrupted();
             WorkerProtocol.write(
                     mapper,
                     new WorkerProtocol.Request(
@@ -492,6 +497,9 @@ public final class WorkerControl implements AutoCloseable {
                 timeout.cancel(false);
             }
             requests.unlock();
+            if (restoreInterrupt) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

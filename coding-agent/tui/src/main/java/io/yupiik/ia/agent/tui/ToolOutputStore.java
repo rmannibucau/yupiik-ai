@@ -128,9 +128,11 @@ public final class ToolOutputStore {
                 notice = diff.stream().anyMatch(line -> line.startsWith("...") || line.startsWith("(diff omitted:"))
                         ? Notice.PARTIAL_DIFF
                         : null;
-                patch = "--- " + (file.kind() == FileMutation.Kind.CREATE ? "/dev/null" : "a/" + path)
-                        + "\n+++ " + (file.kind() == FileMutation.Kind.DELETE ? "/dev/null" : "b/" + path)
-                        + "\n" + String.join("\n", diff);
+                final var oldPath = path.isAbsolute() ? path.toString() : "a/" + path;
+                final var newPath = path.isAbsolute() ? path.toString() : "b/" + path;
+                patch = "--- " + (file.kind() == FileMutation.Kind.CREATE ? "/dev/null" : oldPath) + "\n+++ "
+                        + (file.kind() == FileMutation.Kind.DELETE ? "/dev/null" : newPath) + "\n"
+                        + String.join("\n", diff);
                 if (patch.length() > remaining) {
                     // A preview can end mid-line, but is never passed off as a complete patch.
                     patch = patch.substring(0, remaining);

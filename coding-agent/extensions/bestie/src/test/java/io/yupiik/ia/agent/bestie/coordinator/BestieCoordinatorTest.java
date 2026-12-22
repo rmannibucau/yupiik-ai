@@ -49,10 +49,12 @@ import io.yupiik.ia.agent.bestie.service.BestieRunDelivery;
 import io.yupiik.ia.agent.bestie.service.BestieTaskSessionRetention;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.service.ServiceControlClient;
+import io.yupiik.ia.agent.bestie.service.ServiceControlServer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
+import io.yupiik.ia.agent.bestie.task.TaskProjectMembership;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.bestie.ui.BestieCoordinatorPages;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
@@ -62,6 +64,7 @@ import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import io.yupiik.ia.agent.core.session.FileSessionStore;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.StandardProtocolFamily;
@@ -75,6 +78,7 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
@@ -84,6 +88,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -97,9 +102,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class BestieCoordinatorTest {
@@ -107,6 +114,90 @@ class BestieCoordinatorTest {
     Path root;
 
     private final TestStandardStreams streams = new TestStandardStreams();
+
+    @Test
+    void authenticatedStopAcceptsOnlyAnExactAdministrativeDisposition() throws Exception {
+        try (final var h = new Harness(root, "orphan-drain", 1, true)) {
+            Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"));
+            final var admitted = h.coordinator.runNow("owner", "orphan", "audit", "task-v1", Map.of());
+            final var original = new CoordinatorRecords(h.journal, h.mapper)
+                    .read()
+                    .state()
+                    .runs()
+                    .get(admitted.id());
+            final var attempt = "legacy-attempt";
+            final var gate = h.coordinator.serviceGate();
+            final var orphan = new CoordinatorModels.Run(
+                    original.id(),
+                    original.spec(),
+                    original.source(),
+                    original.intent(),
+                    RunStatus.RECONCILIATION_REQUIRED,
+                    1,
+                    1,
+                    true,
+                    true,
+                    attempt,
+                    "old-boot",
+                    123,
+                    h.clock.instant().toString(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    Map.of(),
+                    "owner-restarted");
+            h.ledger.open("legacy-budget", orphan.id(), original.spec().budget());
+            h.ledger.beginInvocation("legacy-invocation", orphan.id());
+            gate.workerHandoff(attempt, 1);
+            final var handoff = h.journal.snapshot().entries().getLast();
+            h.journal.commit(
+                    "legacy-run",
+                    handoff.sequence(),
+                    "coordinator",
+                    "runtime",
+                    h.mapper.toBytes(new CoordinatorRecords.SeparatedCommit(
+                            Map.of(orphan.id(), orphan), Map.of(), Map.of(), Map.of(), Map.of(), Set.of(), 2)));
+            final ServiceAdmissionGate.State fence;
+            try (final var lease = gate.exclusive()) {
+                lease.verify();
+                fence = gate.publish("old-service", true, "request", false);
+            }
+            final var boot =
+                    new AtomicReference<>(new LegacyOrphanAbandonment.HostBoot("b".repeat(32), "a".repeat(32)));
+            final var admin = new LegacyOrphanAbandonment(h.journal, gate, h.mapper, h.clock, target -> boot.get());
+            final var selection = new LegacyOrphanAbandonment.Selection(
+                    fence.generation(), orphan.id(), 1, attempt, handoff.sequence());
+            admin.witness(selection);
+            boot.set(new LegacyOrphanAbandonment.HostBoot("b".repeat(32), "c".repeat(32)));
+            admin.execute(
+                    selection,
+                    new LegacyOrphanAbandonment.Approval(
+                            fence.revision(),
+                            h.journal.snapshot().revision(),
+                            handoff.digests().getFirst(),
+                            LegacyOrphanAbandonment.ACCEPTANCE,
+                            LegacyOrphanAbandonment.HOST_ATTESTATION));
+
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
+            try (final var controller = new BestieController(
+                    h.coordinator, delivery, 1, () -> new BestieController.LearningObservation("disabled", 0, 0))) {
+                controller.startServing();
+                assertFalse(h.coordinator.serviceWorkersKnownEmpty(), "Ordinary worker evidence remains unavailable");
+                try (final var lease = new ServiceControlClient(gate).stopAdmissionsAndDrain(root.toRealPath())) {
+                    assertTrue(lease.currentEvidence().workersDrained());
+                    CompletableFuture.runAsync(controller::close).get(5, TimeUnit.SECONDS);
+                    assertTrue(gate.state().closed());
+                    assertFalse(gate.workerKnownClosed(attempt, 1));
+                    assertFalse(gate.workerEffectsResolved(attempt, 1));
+                    assertEquals(
+                            RunStatus.FAILED, h.coordinator.task(orphan.id()).status());
+                }
+            }
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
@@ -219,6 +310,92 @@ class BestieCoordinatorTest {
         }
     }
 
+    @Test
+    void repeatedInterruptedWorkerFailuresReleaseScheduledSuccessorsOnlyWithCleanupProof() throws Exception {
+        try (final var h = new Harness(root, "interrupted-cleanup")) {
+            h.clock.freeze();
+            final var activation = h.clock.instant();
+            final var schedule =
+                    h.mapper.fromString(AutomationDefinition.class, """
+                {"enabled":true,"trigger":{"type":"interval","anchor":"%s","interval":"PT5M"},
+                 "action":{"type":"agent-task","task":"audit"}}
+                """.formatted(activation.plusSeconds(60)));
+            final var current = h.definitions.get();
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    current.revision(),
+                    current.tasks(),
+                    Map.of(
+                            "audit-schedule",
+                            new CoordinatorModels.Automation("schedule-v1", activation.toString(), schedule))));
+            h.coordinator.tick();
+            h.clock.advance(60);
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var observed = new HashSet<String>();
+            String held = null;
+            for (var occurrence = 1; occurrence <= 3; occurrence++) {
+                h.coordinator.tick();
+                final var latest = records.read().state().runs();
+                assertEquals(occurrence, latest.size());
+                final var run = latest.values().stream()
+                        .filter(it -> !observed.contains(it.id()))
+                        .findFirst()
+                        .orElseThrow();
+                assertTrue(observed.add(run.id()));
+                assertEquals("scheduled", run.source());
+                assertEquals(1, run.generation());
+                final var resource = root.resolve(run.id() + ".open");
+                final var exit = h.workers.onExit();
+                final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!Files.exists(resource)) {
+                    assertFalse(exit.isDone(), "Worker exited before its cleanup barrier");
+                    assertTrue(System.nanoTime() < deadline, "Worker did not reach its cleanup barrier");
+                    Thread.sleep(10);
+                }
+                h.coordinator.tick(); // Recovery checks while the actual scope is still open.
+                final var gate = h.coordinator.serviceGate();
+                assertFalse(gate.workerKnownClosed(run.attempt(), run.generation()));
+                assertTrue(h.coordinator.task(run.id()).claimsHeld());
+
+                final var qualified = occurrence < 3;
+                // Publish the signal atomically so the worker never reads an empty file.
+                Files.move(
+                        Files.writeString(root.resolve("release-next"), qualified ? "closed" : "unresolved"),
+                        root.resolve(run.id() + ".release"),
+                        StandardCopyOption.ATOMIC_MOVE);
+                exit.get(10, TimeUnit.SECONDS);
+                h.coordinator.tick();
+                h.coordinator.tick();
+                assertEquals(!qualified, Files.exists(resource));
+                assertEquals(qualified, gate.workerKnownClosed(run.attempt(), run.generation()));
+                assertEquals(qualified, Files.exists(root.resolve(run.id() + ".interrupt-restored")));
+                final var settled = h.coordinator.task(run.id());
+                assertEquals(qualified ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED, settled.status());
+                assertEquals(!qualified, settled.claimsHeld());
+                assertNull(h.coordinator.outcome(run.id()));
+                if (!qualified) {
+                    held = run.id();
+                }
+                h.clock.advance(300);
+            }
+            h.coordinator.tick();
+            h.coordinator.tick();
+            final var finalRuns = h.coordinator.list();
+            assertEquals(4, finalRuns.size());
+            final var successor = finalRuns.stream()
+                    .filter(run -> !observed.contains(run.id()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(RunStatus.QUEUED, successor.status());
+            assertEquals(0, successor.generation());
+            assertNull(h.ledger.state(successor.id()));
+            assertTrue(h.coordinator.task(held).claimsHeld());
+            for (final var previous : observed) {
+                assertEquals(1, h.coordinator.task(previous).generation());
+                assertEquals(1, h.ledger.state(previous).invocations(), "No replay of a failed occurrence");
+            }
+        }
+    }
+
     private static void qualifyFailedExit(final Harness harness, final CoordinatorReceiptWorker.Attempt attempt) {
         assertTrue(attempt.send(
                         WorkerProtocol.Operation.REGISTER,
@@ -289,7 +466,15 @@ class BestieCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"tick", "restart", "stop-and-restart", "disabled-at-admission", "missing-closure"})
+    @ValueSource(
+            strings = {
+                "tick",
+                "restart",
+                "stop-and-restart",
+                "disabled-at-admission",
+                "missing-closure",
+                "reusable-becomes-shared"
+            })
     void scheduledSuccessorWaitsForPinnedSettlement(final String mode) throws Exception {
         final var firstWorkers = new CoordinatorReceiptWorker(root);
         final var optedIn = !mode.equals("disabled-at-admission");
@@ -303,17 +488,24 @@ class BestieCoordinatorTest {
                      "action":{"type":"agent-task","task":"audit"}}
                     """.formatted(activation.plusSeconds(60)));
             final var initial = h.definitions.get();
-            final var taskJson = h.mapper.toString(initial.tasks().get("audit").definition());
+            final var reusable = mode.equals("reusable-becomes-shared");
+            final var original = initial.tasks().get("audit").definition();
+            final var taskJson = reusable
+                    ? h.mapper.toString(original).replaceFirst("^\\{", "{\"workspace\":{\"path\":\"/reused\"},")
+                    : h.mapper.toString(original);
             final var on = h.mapper.fromString(TaskDefinition.class, taskJson);
             final var off = h.mapper.fromString(
                     TaskDefinition.class, taskJson.replace("\"independentRuns\":true", "\"independentRuns\":false"));
             assertFalse(off.permitsIndependentRuns());
             final var automations = Map.of(
                     "audit-schedule", new CoordinatorModels.Automation("schedule-v1", activation.toString(), schedule));
+            final var membership = new TaskProjectMembership(
+                    Map.of(original.project(), () -> root), Map.of("audit", original.project()));
             h.definitions.set(new CoordinatorModels.Catalog(
                     "config-v1",
                     Map.of("audit", new CoordinatorModels.Task("task-v1", optedIn ? on : off)),
-                    automations));
+                    automations,
+                    membership));
             h.coordinator.tick();
             h.clock.advance(60);
             h.coordinator.tick();
@@ -341,7 +533,12 @@ class BestieCoordinatorTest {
             h.definitions.set(new CoordinatorModels.Catalog(
                     "config-v2",
                     Map.of("audit", new CoordinatorModels.Task("task-v2", optedIn ? off : on)),
-                    automations));
+                    automations,
+                    reusable
+                            ? new TaskProjectMembership(
+                                    Map.of(original.project(), () -> root),
+                                    Map.of("audit", original.project(), "another-task", original.project()))
+                            : membership));
             h.clock.advance(300);
             h.coordinator.tick();
             assertEquals(1, firstWorkers.attempts().size(), "An accepted result alone cannot release claims");
@@ -450,6 +647,7 @@ class BestieCoordinatorTest {
             final var view = page.read(owner, run.id()).toCompletableFuture().join();
             assertEquals(
                     List.of(
+                            BestieManagement.Action.CHECK_RECOVERY,
                             BestieManagement.Action.RECONCILE,
                             BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS,
                             BestieManagement.Action.CANCEL),
@@ -1048,22 +1246,22 @@ class BestieCoordinatorTest {
                     .isEmpty());
             assertFalse(Files.exists(h.root.resolve("control")));
             final var before = h.journal.snapshot().revision();
-            assertEquals(
-                    "unchanged",
-                    page.mutate(
-                                    owner,
-                                    new BestieManagement.Command(
-                                            "runs",
-                                            BestieManagement.Action.RECONCILE,
-                                            run.id(),
-                                            view.revision(),
-                                            "0",
-                                            "ui-reconcile",
-                                            true,
-                                            Map.of()))
-                            .toCompletableFuture()
-                            .join()
-                            .status());
+            final var recovery = page.mutate(
+                            owner,
+                            new BestieManagement.Command(
+                                    "runs",
+                                    BestieManagement.Action.RECONCILE,
+                                    run.id(),
+                                    view.revision(),
+                                    "0",
+                                    "ui-reconcile",
+                                    true,
+                                    Map.of()))
+                    .toCompletableFuture()
+                    .join();
+            assertEquals("unknown", recovery.status());
+            assertTrue(recovery.message().contains("Check this run and generation again"));
+            assertFalse(recovery.data().containsKey("blockedBy"));
             assertEquals(before, h.journal.snapshot().revision());
         }
     }
@@ -2025,6 +2223,10 @@ class BestieCoordinatorTest {
             h.coordinator.close();
             try (final var restarted = h.service()) {
                 restarted.tick();
+                assertTrue(restarted
+                        .recoverFailedRun(run.id(), 1, false)
+                        .blockers()
+                        .contains("worker-termination-proof-unavailable"));
                 assertEquals(
                         RunStatus.RECONCILIATION_REQUIRED,
                         restarted.task(run.id()).status());
@@ -2035,6 +2237,733 @@ class BestieCoordinatorTest {
                                         BestieJournal.JournalException.class,
                                         () -> restarted.resume("cli", "resume", run.id(), 1))
                                 .code());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"resolved", "unknown", "wrong-boot"})
+    void restartProjectsOnlyQualifiedFinishingAndFreesDrainedCapacity(final String fixture) throws Exception {
+        final var firstWorkers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "waiting-capacity", 1, false, 3, firstWorkers)) {
+            h.clock.freeze();
+            final var catalog = h.definitions.get();
+            final var independent = h.mapper.fromString(
+                    TaskDefinition.class,
+                    h.mapper
+                            .toString(catalog.tasks().get("audit").definition())
+                            .replace("\"project\":\"project\"", "\"project\":\"independent\""));
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    "config-v1",
+                    Map.of(
+                            "audit",
+                            catalog.tasks().get("audit"),
+                            "independent",
+                            new CoordinatorModels.Task("task-v1", independent)),
+                    Map.of()));
+            final var first = h.coordinator.runNow("owner", "first", "audit", "task-v1", Map.of());
+            h.coordinator.tick();
+            final var worker = firstWorkers.attempts().getFirst();
+            assertTrue(worker.send(
+                            WorkerProtocol.Operation.REGISTER,
+                            h.journal.snapshot().revision(),
+                            null,
+                            null)
+                    .allowed());
+            final var outcome = new TaskOutcome(
+                    TaskOutcome.Status.COMPLETED, "Accepted outcome", List.of(), List.of(), null, null, null);
+            assertTrue(worker.send(
+                            WorkerProtocol.Operation.COMPLETE,
+                            h.journal.snapshot().revision(),
+                            new WorkerProtocol.Completion(outcome, Map.of(), true, true),
+                            null)
+                    .allowed());
+            final var persisted = h.coordinator.outcome(first.id());
+            final var charged = h.ledger.state(first.id());
+            h.clock.advance(1);
+            final var second = h.coordinator.runNow("owner", "second", "independent", "task-v1", Map.of());
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var run = records.read().state().runs().get(first.id());
+            assertEquals(RunStatus.FINISHING, run.status());
+            h.coordinator.close();
+            recordProof(
+                    h,
+                    run,
+                    fixture.equals("wrong-boot") ? "unrelated-boot" : run.boot(),
+                    0,
+                    !fixture.equals("unknown"));
+
+            final var replacement = new CoordinatorReceiptWorker(root);
+            try (final var restarted = h.service(replacement, 1)) {
+                final var gate = restarted.serviceGate();
+                final ServiceAdmissionGate.State fence;
+                try (final var exclusion = gate.exclusive()) {
+                    exclusion.verify();
+                    fence = gate.publish(firstWorkers.boot(), true, "fixture-drain", false);
+                }
+                restarted.acquireServingOwnership();
+                restarted.recoverOrphanedRuns();
+                assertEquals(fence, gate.state());
+                assertTrue(replacement.attempts().isEmpty());
+                assertFalse(
+                        gate.workerKnownClosed(run.attempt(), run.generation()), "Do not project a synthetic closure");
+                assertEquals(
+                        fixture.equals("resolved") ? RunStatus.SUCCEEDED : RunStatus.FINISHING,
+                        restarted.task(first.id()).status());
+                assertEquals(
+                        !fixture.equals("resolved"), restarted.task(first.id()).claimsHeld());
+                assertEquals(persisted, restarted.outcome(first.id()));
+                try (final var exclusion = gate.exclusive()) {
+                    exclusion.verify();
+                    gate.publish(replacement.boot(), false, "", false);
+                }
+                restarted.tick();
+                assertEquals(
+                        fixture.equals("wrong-boot") ? 0 : 1,
+                        restarted.task(second.id()).generation());
+                assertEquals(1, restarted.task(first.id()).generation());
+                assertEquals(charged, h.ledger.state(first.id()));
+                assertEquals(persisted, restarted.outcome(first.id()));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fencedRecoveryOverActualControlSocketChecksAppliesAndRechecksLostReply(final boolean loseReply)
+            throws Exception {
+        final var firstWorkers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "drain-exit-unknown", 2, false, 3, firstWorkers)) {
+            final var admitted = h.coordinator.runNow("owner", "orphan", "audit", "task-v1", Map.of());
+            h.coordinator.tick();
+            final var gate = h.coordinator.serviceGate();
+            try (final var exclusion = gate.exclusive()) {
+                exclusion.verify();
+                gate.publish(firstWorkers.boot(), true, "fixture-drain", false);
+            }
+            h.coordinator.drainService();
+            h.coordinator.close();
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var run = records.read().state().runs().get(admitted.id());
+            final var charged = h.ledger.state(run.id());
+            final var replacement = new CoordinatorReceiptWorker(root);
+            try (final var restarted = h.service(replacement);
+                    final var client = h.service(new CoordinatorReceiptWorker(root));
+                    final var socket = new ServiceControlServer(gate, () -> {}, () -> false)) {
+                restarted.acquireServingOwnership();
+                restarted.recoverOrphanedRuns(); // No proof yet: leave the orphan for the socket path.
+                final var drop = new AtomicBoolean();
+                socket.start(
+                        replacement.boot(),
+                        () -> {},
+                        current -> {
+                            throw new AssertionError("Not learning");
+                        },
+                        (expected, payload) -> {
+                            final var result = restarted.localOwnerRecovery(expected, payload);
+                            if (drop.getAndSet(false)) {
+                                throw new IOException("Fixture dropped the reply after durable apply");
+                            }
+                            return result;
+                        });
+                final var fence = gate.state();
+                assertTrue(fence.fenced());
+                assertFalse(fence.closed());
+                recordProof(h, run, run.boot(), 7, true);
+                final var before = h.journal.snapshot();
+                assertEquals(
+                        "ready",
+                        client.ownerRecovery(BestieCoordinator.RecoveryAction.CHECK, "owner", "check", run.id(), 1)
+                                .status());
+                assertEquals(
+                        "stale-revision",
+                        assertThrows(
+                                        BestieJournal.JournalException.class,
+                                        () -> client.ownerRecovery(
+                                                BestieCoordinator.RecoveryAction.RELEASE,
+                                                "owner",
+                                                "stale",
+                                                run.id(),
+                                                2))
+                                .code());
+                assertEquals(before, h.journal.snapshot(), "Check and stale apply must not publish");
+
+                drop.set(loseReply);
+                final var apply =
+                        client.ownerRecovery(BestieCoordinator.RecoveryAction.RELEASE, "owner", "apply", run.id(), 1);
+                assertEquals(loseReply ? "unknown" : "released", apply.status());
+                if (loseReply) {
+                    assertEquals(List.of("owner-recovery-unavailable"), apply.blockers());
+                    assertTrue(apply.guidance().getFirst().contains("check this generation again"));
+                }
+                assertEquals(
+                        "released",
+                        client.ownerRecovery(BestieCoordinator.RecoveryAction.CHECK, "owner", "recheck", run.id(), 1)
+                                .status());
+                assertEquals(RunStatus.FAILED, client.task(run.id()).status());
+                assertFalse(client.task(run.id()).claimsHeld());
+                assertEquals(
+                        1,
+                        records.read().state().receipts().values().stream()
+                                .filter(receipt -> receipt.binding().startsWith("[\"failed-run-release-v1\""))
+                                .count());
+                assertEquals(charged, h.ledger.state(run.id()));
+                assertEquals(fence, gate.state());
+                assertTrue(replacement.attempts().isEmpty());
+            }
+        }
+    }
+
+    private void recordProof(
+            final Harness h,
+            final CoordinatorModels.Run run,
+            final String boot,
+            final int exit,
+            final boolean resolved) {
+        final var snapshot = h.journal.snapshot();
+        final var launch = snapshot.entries().stream()
+                .filter(entry -> entry.kind().equals("service-worker")
+                        && entry.entityId().equals(run.attempt()))
+                .findFirst()
+                .orElseThrow();
+        // Crash-window fixture: trusted proof committed before the closure projection.
+        final var proof = launch.sequence() + "\n" + launch.digests().getFirst() + "\n" + run.id() + "\n" + boot
+                + "\nv2/" + "a".repeat(64) + "/" + exit + "/fixture/effects-" + (resolved ? "resolved" : "unknown");
+        h.journal.commit(
+                "service-worker-proof-" + launch.transactionId(),
+                snapshot.revision(),
+                "service-worker-proof",
+                run.attempt(),
+                proof.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    @Test
+    void recoverySocketReturnsAnExplicitBoundedSubsetOfClaimHolders() throws Exception {
+        final var workers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "many-claims", 24, false, 3, workers);
+                final var client = h.service(new CoordinatorReceiptWorker(root));
+                final var socket = new ServiceControlServer(h.coordinator.serviceGate(), () -> {}, () -> false)) {
+            h.clock.freeze();
+            final var original = h.definitions.get();
+            final var definition = original.tasks().get("audit");
+            final var tasks = new LinkedHashMap<String, CoordinatorModels.Task>();
+            for (int i = 0; i < 24; i++) {
+                tasks.put("holder-" + i, definition);
+            }
+            tasks.put("queued", definition);
+            h.definitions.set(new CoordinatorModels.Catalog(original.revision(), tasks, Map.of()));
+            for (final var task : tasks.keySet()) {
+                if (!"queued".equals(task)) {
+                    h.coordinator.runNow("owner", task, task, "task-v1", Map.of());
+                }
+            }
+            h.coordinator.tick();
+            final var queued = h.coordinator.runNow("owner", "queued", "queued", "task-v1", Map.of());
+            final var all =
+                    h.coordinator.recoverFailedRun(queued.id(), 0, false).blockedBy();
+            assertEquals(24, all.size());
+            final var gate = h.coordinator.serviceGate();
+            try (final var exclusion = gate.exclusive()) {
+                exclusion.verify();
+                gate.publish(workers.boot(), true, "fixture-drain", false);
+            }
+            socket.start(
+                    workers.boot(),
+                    () -> {},
+                    current -> {
+                        throw new AssertionError("Not learning");
+                    },
+                    h.coordinator::localOwnerRecovery);
+            final var before = h.journal.snapshot();
+            final var result =
+                    client.ownerRecovery(BestieCoordinator.RecoveryAction.CHECK, "owner", "check", queued.id(), 0);
+            assertEquals("blocked-by-claims", result.status());
+            assertEquals(List.of("inspect-claim-holders", "claim-holders-truncated"), result.blockers());
+            assertFalse(result.blockedBy().isEmpty());
+            assertTrue(result.blockedBy().size() < all.size());
+            assertEquals(all.subList(0, result.blockedBy().size()), result.blockedBy());
+            assertEquals(before, h.journal.snapshot());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void daemonUsesPinnedRecoveryPolicyOnAnActiveScheduledExit(final boolean strict) throws Exception {
+        final var workers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "drain-exit-unknown", 2, false, 3, workers)) {
+            h.clock.freeze();
+            final var activation = h.clock.instant();
+            final var anchor = activation.plusSeconds(60);
+            final var recurring = h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"interval","anchor":"%s","interval":"PT5M"},
+                     "action":{"type":"agent-task","task":"audit"}}
+                    """.formatted(anchor));
+            final var reminder =
+                    h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"once","instant":"%s"},
+                     "action":{"type":"reminder","text":"Unrelated scheduled work"}}
+                    """.formatted(anchor.plusSeconds(300)));
+            final var defaultTask = h.definitions.get().tasks().get("audit").definition();
+            assertNull(defaultTask.recovery());
+            final var json = h.mapper.toString(defaultTask);
+            final var strictTask = h.mapper.fromString(
+                    TaskDefinition.class,
+                    "{\"recovery\":{\"onUnconfirmedEffects\":\"require-reconciliation\"}," + json.substring(1));
+            final var automations = Map.of(
+                    "audit-schedule", new CoordinatorModels.Automation("v1", activation.toString(), recurring),
+                    "reminder", new CoordinatorModels.Automation("v1", activation.toString(), reminder));
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    "config-v1",
+                    Map.of("audit", new CoordinatorModels.Task("task-v1", strict ? strictTask : defaultTask)),
+                    automations));
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
+            try (final var controller = new BestieController(h.coordinator, delivery, 4)) {
+                controller.startServing();
+                controller.daemonTick(activation, true, false);
+                h.clock.advance(60);
+                controller.daemonTick(h.clock.instant(), false, false);
+                final var first = workers.attempts().getFirst();
+                assertTrue(h.coordinator.task(first.runId()).status().active());
+                final var charged = h.ledger.state(first.runId());
+                h.definitions.set(new CoordinatorModels.Catalog(
+                        "config-v2",
+                        Map.of("audit", new CoordinatorModels.Task("task-v2", strict ? defaultTask : strictTask)),
+                        automations));
+                first.qualifiedExit(7, false);
+                h.clock.advance(300);
+                controller.daemonTick(h.clock.instant(), true, false);
+                final var failed = h.coordinator.task(first.runId());
+                assertEquals(strict ? RunStatus.RECONCILIATION_REQUIRED : RunStatus.FAILED, failed.status());
+                assertEquals(strict, failed.claimsHeld());
+                assertEquals("effects-unconfirmed", failed.reason());
+                assertNull(h.coordinator.outcome(first.runId()));
+                final var second = h.coordinator.list().stream()
+                        .filter(run -> run.taskId().equals("audit") && !run.id().equals(first.runId()))
+                        .findFirst()
+                        .orElseThrow();
+                assertEquals(strict ? RunStatus.QUEUED : RunStatus.PREPARING, second.status());
+                assertTrue(h.coordinator.list().stream()
+                        .anyMatch(run -> run.taskId().equals("reminder") && run.status() == RunStatus.SUCCEEDED));
+
+                if (strict) {
+                    assertNull(h.ledger.state(second.id()));
+                    h.clock.advance(300);
+                    controller.daemonTick(h.clock.instant(), false, false);
+                    final var third = h.coordinator.list().stream()
+                            .filter(run -> run.taskId().equals("audit")
+                                    && !Set.of(first.runId(), second.id()).contains(run.id()))
+                            .findFirst()
+                            .orElseThrow();
+                    assertEquals(
+                            RunStatus.RECONCILIATION_REQUIRED,
+                            h.coordinator.task(first.runId()).status());
+                    assertEquals(RunStatus.QUEUED, third.status());
+                    assertEquals(1, workers.attempts().size());
+                    assertEquals(
+                            "released",
+                            h.coordinator
+                                    .acknowledgeUnknownEffects("owner", "acknowledge", first.runId(), 1)
+                                    .status());
+                    controller.daemonTick(h.clock.instant(), true, false);
+                    assertEquals(
+                            RunStatus.QUEUED, h.coordinator.task(third.id()).status());
+                    assertNull(h.ledger.state(third.id()));
+                }
+                assertEquals(charged, h.ledger.state(first.runId()));
+                assertEquals(
+                        List.of(first.runId(), second.id()),
+                        workers.attempts().stream()
+                                .map(CoordinatorReceiptWorker.Attempt::runId)
+                                .toList());
+            }
+        }
+    }
+
+    @Test
+    void daemonKeepsIneligibleReusableOccurrencePendingWithoutBlockingLaterAutomation() throws Exception {
+        final var workers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "drain-exit-unknown", 2, false, 3, workers)) {
+            h.clock.freeze();
+            final var activation = h.clock.instant();
+            final var taskJson =
+                    h.mapper.toString(h.definitions.get().tasks().get("audit").definition());
+            final var reusable = h.mapper.fromString(
+                    TaskDefinition.class, "{\"workspace\":{\"path\":\"/reused\"}," + taskJson.substring(1));
+            final var task = new CoordinatorModels.Task("task-v1", reusable);
+            final var scheduled =
+                    h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"once","instant":"%s"},
+                     "action":{"type":"agent-task","task":"audit"}}
+                    """.formatted(activation.plusSeconds(60)));
+            final var reminder =
+                    h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"once","instant":"%s"},
+                     "action":{"type":"reminder","text":"Unrelated scheduled work"}}
+                    """.formatted(activation.plusSeconds(180)));
+            final var automations = Map.of(
+                    "audit-schedule", new CoordinatorModels.Automation("v1", activation.toString(), scheduled),
+                    "reminder", new CoordinatorModels.Automation("v1", activation.toString(), reminder));
+            final var projects = Map.<String, Supplier<Path>>of(reusable.project(), () -> root);
+            final var privateProject = new TaskProjectMembership(projects, Map.of("audit", reusable.project()));
+            final var initial =
+                    new CoordinatorModels.Catalog("config-v1", Map.of("audit", task), automations, privateProject);
+            h.definitions.set(initial);
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
+            try (final var controller = new BestieController(h.coordinator, delivery, 4)) {
+                controller.startServing();
+                controller.daemonTick(activation, true, false);
+                h.definitions.set(new CoordinatorModels.Catalog(
+                        "config-v2",
+                        Map.of("audit", task, "other", task),
+                        automations,
+                        new TaskProjectMembership(
+                                projects, Map.of("audit", reusable.project(), "other", reusable.project()))));
+                h.clock.advance(60);
+                controller.daemonTick(h.clock.instant(), true, false);
+                final var blocked = h.coordinator.snapshot().schedules().getFirst();
+                assertEquals("audit-schedule", blocked.id());
+                assertNotNull(blocked.pendingOccurrence());
+                assertEquals(AdmissionRejection.Reason.PRIVATE_PROJECT_REQUIRED, blocked.pendingReason());
+                assertTrue(h.coordinator.list().isEmpty());
+                final var blockedRevision = h.journal.snapshot().revision();
+                h.clock.advance(60);
+                controller.daemonTick(h.clock.instant(), false, false);
+                assertEquals(blockedRevision, h.journal.snapshot().revision(), "Retry must not rewrite pending");
+                h.clock.advance(60);
+                controller.daemonTick(h.clock.instant(), false, false);
+                assertEquals(blocked, h.coordinator.snapshot().schedules().getFirst());
+                final var unrelated = h.coordinator.list().getFirst();
+                assertEquals("reminder", unrelated.taskId());
+                assertEquals(RunStatus.SUCCEEDED, unrelated.status());
+                assertTrue(workers.attempts().isEmpty());
+
+                h.definitions.set(
+                        new CoordinatorModels.Catalog("config-v3", initial.tasks(), automations, privateProject));
+                controller.daemonTick(h.clock.instant(), true, false);
+                final var admitted = h.coordinator.list().stream()
+                        .filter(run -> run.taskId().equals("audit"))
+                        .findFirst()
+                        .orElseThrow();
+                assertTrue(admitted.independentRuns());
+                final var records = new CoordinatorRecords(h.journal, h.mapper);
+                assertEquals(
+                        blocked.pendingOccurrence(),
+                        records.read().state().runs().get(admitted.id()).intent());
+                assertEquals(admitted.id(), workers.attempts().getFirst().runId());
+                assertNull(h.coordinator.snapshot().schedules().getFirst().pendingReason());
+                controller.daemonTick(h.clock.instant(), true, false);
+                assertEquals(2, h.coordinator.list().size());
+                assertEquals(1, workers.attempts().size());
+            }
+        }
+    }
+
+    private enum HeldOccurrence {
+        PRIOR_BOOT,
+        SAME_OWNER,
+        STRICT_POLICY,
+        MISSING_PROOF
+    }
+
+    @ParameterizedTest
+    @EnumSource(HeldOccurrence.class)
+    void daemonRechecksHeldOccurrencesWithoutReplay(final HeldOccurrence fixture) throws Exception {
+        final var firstWorkers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "drain-exit-unknown", 2, false, 3, firstWorkers)) {
+            h.clock.freeze();
+            final var activation = h.clock.instant();
+            final var anchor = activation.plusSeconds(60);
+            final var recurring = h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"interval","anchor":"%s","interval":"PT5M"},
+                     "action":{"type":"agent-task","task":"audit"}}
+                    """.formatted(anchor));
+            final var reminder =
+                    h.mapper.fromString(AutomationDefinition.class, """
+                    {"enabled":true,"trigger":{"type":"interval","anchor":"%s","interval":"PT5M"},
+                     "action":{"type":"reminder","text":"Unrelated scheduled work"}}
+                    """.formatted(anchor.plusSeconds(300)));
+            final var current = h.definitions.get();
+            final var strict = fixture == HeldOccurrence.STRICT_POLICY;
+            final var taskJson = h.mapper.toString(current.tasks().get("audit").definition());
+            final var task = h.mapper.fromString(
+                    TaskDefinition.class,
+                    "{\"recovery\":{\"onUnconfirmedEffects\":\"%s\"},%s"
+                            .formatted(strict ? "require-reconciliation" : "allow-next-run", taskJson.substring(1)));
+            h.definitions.set(new CoordinatorModels.Catalog(
+                    current.revision(),
+                    Map.of("audit", new CoordinatorModels.Task("task-v1", task)),
+                    Map.of(
+                            "audit-schedule", new CoordinatorModels.Automation("v1", activation.toString(), recurring),
+                            "reminder", new CoordinatorModels.Automation("v1", activation.toString(), reminder))));
+            h.coordinator.tick();
+            h.clock.advance(60);
+            h.coordinator.tick();
+            final var firstWorker = firstWorkers.attempts().getFirst();
+            final var firstId = firstWorker.runId();
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var first = records.read().state().runs().get(firstId);
+            final var sameOwner = fixture == HeldOccurrence.SAME_OWNER;
+            if (sameOwner) {
+                assertTrue(firstWorker
+                        .send(
+                                WorkerProtocol.Operation.REGISTER,
+                                h.journal.snapshot().revision(),
+                                null,
+                                null)
+                        .allowed());
+                assertTrue(firstWorker
+                        .account(
+                                WorkerProtocol.Operation.REQUEST,
+                                h.journal.snapshot().revision(),
+                                false,
+                                "late-accounting",
+                                10,
+                                10)
+                        .allowed());
+            } else {
+                h.coordinator.close();
+            }
+            final var activeWorkers = sameOwner ? firstWorkers : new CoordinatorReceiptWorker(root);
+            final var owner = sameOwner ? h.coordinator : h.service(activeWorkers);
+            final var inbox = new InboxService(
+                    h.journal, h.mapper, h.clock, new StaticReportSanitizer(value -> true), Duration.ofDays(7));
+            final var delivery = new BestieRunDelivery(h.journal, h.mapper, inbox, h.clock, TestBestieEmitter.DISCARD);
+            try (final var controller = new BestieController(owner, delivery, 4)) {
+                controller.startServing();
+                final var fence = owner.serviceGate().state();
+                final var charged = h.ledger.state(firstId);
+                h.clock.advance(300);
+                final var due = h.clock.instant();
+                controller.daemonTick(due, true, false);
+                assertEquals(due.plusSeconds(60), controller.daemonTick(due, false, false));
+                assertEquals(
+                        RunStatus.RECONCILIATION_REQUIRED, owner.task(firstId).status());
+                final var second = owner.list().stream()
+                        .filter(run -> run.taskId().equals("audit") && !run.id().equals(firstId))
+                        .findFirst()
+                        .orElseThrow();
+                assertEquals(RunStatus.QUEUED, second.status());
+                assertEquals(0, second.generation());
+                assertNull(h.ledger.state(second.id()));
+                assertTrue(owner.list().stream()
+                        .anyMatch(run -> run.taskId().equals("reminder") && run.status() == RunStatus.SUCCEEDED));
+
+                if (sameOwner) {
+                    firstWorker.qualifiedExit(7, false);
+                    controller.daemonTick(due, true, false);
+                    assertEquals(
+                            RunStatus.RECONCILIATION_REQUIRED,
+                            owner.task(firstId).status());
+                    assertNull(h.ledger.state(second.id()));
+                    final var request = charged.requests().entrySet().iterator().next();
+                    h.ledger.settleRequest(
+                            "b".repeat(64),
+                            firstId,
+                            request.getKey(),
+                            request.getValue().inputTokens(),
+                            request.getValue().outputTokens());
+                } else if (fixture != HeldOccurrence.MISSING_PROOF) {
+                    recordProof(h, first, first.boot(), 7, !strict);
+                }
+
+                // There is no restart, owner action, or change hint on this retry.
+                h.clock.advance(60);
+                controller.daemonTick(h.clock.instant(), false, true);
+                final var mayRelease = sameOwner || fixture == HeldOccurrence.PRIOR_BOOT;
+                assertEquals(
+                        mayRelease ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED,
+                        owner.task(firstId).status());
+                assertEquals(!mayRelease, owner.task(firstId).claimsHeld());
+                assertEquals(1, owner.task(firstId).generation());
+                assertEquals(1, h.ledger.state(firstId).invocations());
+                assertNull(owner.outcome(firstId));
+                assertEquals(mayRelease ? 1 : 0, owner.task(second.id()).generation());
+                assertEquals(fence, owner.serviceGate().state());
+
+                h.clock.advance(240);
+                controller.daemonTick(h.clock.instant(), true, false);
+                final var third = owner.list().stream()
+                        .filter(run -> run.taskId().equals("audit")
+                                && !Set.of(firstId, second.id()).contains(run.id()))
+                        .findFirst()
+                        .orElseThrow();
+                if (mayRelease) {
+                    final var secondWorker = activeWorkers.attempts().getLast();
+                    assertEquals(second.id(), secondWorker.runId());
+                    // This owner also recovers the next failed occurrence during operation.
+                    h.clock.advance(60);
+                    controller.daemonTick(h.clock.instant(), false, false);
+                    assertEquals(
+                            RunStatus.RECONCILIATION_REQUIRED,
+                            owner.task(second.id()).status());
+                    secondWorker.qualifiedExit(7, false);
+                    h.clock.advance(60);
+                    controller.daemonTick(h.clock.instant(), false, true);
+                    assertEquals(RunStatus.FAILED, owner.task(second.id()).status());
+                    assertEquals(1, h.ledger.state(second.id()).invocations());
+                    assertEquals(1, owner.task(third.id()).generation());
+                } else {
+                    assertTrue(activeWorkers.attempts().isEmpty());
+                    assertEquals(RunStatus.QUEUED, owner.task(third.id()).status());
+                    assertNull(h.ledger.state(third.id()));
+                }
+                controller.daemonTick(h.clock.instant(), true, false);
+                assertEquals(
+                        3,
+                        owner.list().stream()
+                                .filter(run -> run.taskId().equals("audit"))
+                                .count());
+                assertEquals(
+                        2,
+                        owner.list().stream()
+                                .filter(run -> run.taskId().equals("reminder") && run.status() == RunStatus.SUCCEEDED)
+                                .count());
+                assertEquals(
+                        mayRelease
+                                ? (sameOwner
+                                        ? List.of(firstId, second.id(), third.id())
+                                        : List.of(second.id(), third.id()))
+                                : List.of(),
+                        activeWorkers.attempts().stream()
+                                .map(CoordinatorReceiptWorker.Attempt::runId)
+                                .toList());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"proof", "closure", "missing", "wrong-boot", "zero-exit", "strict-policy", "accounting"})
+    void fencedOrphanRecoveryUsesOnlyExactDurableEvidence(final String fixture) throws Exception {
+        final var firstWorkers = new CoordinatorReceiptWorker(root);
+        try (final var h = new Harness(root, "drain-exit-unknown", 2, false, 3, firstWorkers)) {
+            if (fixture.equals("strict-policy")) {
+                final var original = h.definitions.get();
+                final var taskJson =
+                        h.mapper.toString(original.tasks().get("audit").definition());
+                final var strict = h.mapper.fromString(
+                        TaskDefinition.class,
+                        taskJson.contains("allow-next-run")
+                                ? taskJson.replace("allow-next-run", "require-reconciliation")
+                                : taskJson.replaceFirst(
+                                        "^\\{",
+                                        "{\"recovery\":{\"onUnconfirmedEffects\":\"require-reconciliation\"},"));
+                h.definitions.set(new CoordinatorModels.Catalog(
+                        "config-v1", Map.of("audit", new CoordinatorModels.Task("task-v1", strict)), Map.of()));
+            }
+            final var admitted = h.coordinator.runNow("owner", "orphan", "audit", "task-v1", Map.of());
+            h.coordinator.tick();
+            if (fixture.equals("accounting")) {
+                final var worker = firstWorkers.attempts().getFirst();
+                assertTrue(worker.send(
+                                WorkerProtocol.Operation.REGISTER,
+                                h.journal.snapshot().revision(),
+                                null,
+                                null)
+                        .allowed());
+                assertTrue(worker.account(
+                                WorkerProtocol.Operation.REQUEST,
+                                h.journal.snapshot().revision(),
+                                false,
+                                "orphan-request",
+                                10,
+                                10)
+                        .allowed());
+            }
+            final var gate = h.coordinator.serviceGate();
+            final ServiceAdmissionGate.State fence;
+            try (final var exclusion = gate.exclusive()) {
+                exclusion.verify();
+                fence = gate.publish(firstWorkers.boot(), true, "fixture-drain", false);
+            }
+            h.coordinator.drainService();
+            h.coordinator.close();
+            final var records = new CoordinatorRecords(h.journal, h.mapper);
+            final var run = records.read().state().runs().get(admitted.id());
+            final var charged = h.ledger.state(run.id());
+            assertEquals("service-drain-termination-unconfirmed", run.reason());
+            assertTrue(run.claimsHeld());
+            if (fixture.equals("closure")) {
+                firstWorkers.attempts().getFirst().qualifiedExit(7, true);
+            } else if (!fixture.equals("missing")) {
+                recordProof(
+                        h,
+                        run,
+                        fixture.equals("wrong-boot") ? "unrelated-boot" : run.boot(),
+                        fixture.equals("zero-exit") ? 0 : 7,
+                        !fixture.equals("strict-policy"));
+            }
+            final var nextWorkers = new CoordinatorReceiptWorker(root);
+            try (final var restarted = h.service(nextWorkers)) {
+                restarted.acquireServingOwnership();
+                restarted.recoverOrphanedRuns();
+                assertEquals(fence, gate.state());
+                assertTrue(nextWorkers.attempts().isEmpty());
+                assertEquals(charged, h.ledger.state(run.id()));
+                assertEquals(
+                        fixture.equals("closure"),
+                        gate.workerKnownClosed(run.attempt(), 1),
+                        "Recovery does not forge a closure");
+                final var check =
+                        restarted.ownerRecovery(BestieCoordinator.RecoveryAction.CHECK, "owner", "check", run.id(), 1);
+                assertEquals(
+                        "stale-revision",
+                        assertThrows(
+                                        BestieJournal.JournalException.class,
+                                        () -> restarted.ownerRecovery(
+                                                BestieCoordinator.RecoveryAction.RELEASE,
+                                                "owner",
+                                                "stale",
+                                                run.id(),
+                                                2))
+                                .code());
+                if (fixture.equals("proof") || fixture.equals("closure")) {
+                    assertEquals("released", check.status());
+                    assertEquals("orphan-recovery-verified", check.reason());
+                    final var audits = records.read().state().receipts().values().stream()
+                            .filter(receipt -> receipt.binding().startsWith("[\"failed-run-release-v1\""))
+                            .toList();
+                    assertEquals(1, audits.size());
+                    final var audit = (List<?>)
+                            h.mapper.fromString(Object.class, audits.getFirst().binding());
+                    assertEquals("startup", audit.get(1));
+                    assertEquals(nextWorkers.boot(), audit.get(2));
+                    assertEquals(run.attempt(), audit.get(4));
+                    assertTrue(audit.get(7)
+                            .toString()
+                            .startsWith(fixture.equals("proof") ? "service-worker-proof:" : "service-worker-closure:"));
+                    final var revision = h.journal.snapshot().revision();
+                    assertEquals(check, restarted.recoverFailedRun(run.id(), 1, true));
+                    assertEquals(revision, h.journal.snapshot().revision());
+                    assertFalse(restarted.task(run.id()).claimsHeld());
+                } else {
+                    assertEquals("held", check.status());
+                    if (fixture.equals("missing")) {
+                        assertTrue(check.blockers().contains("worker-process-identity-unverified"), check::toString);
+                    }
+                    assertTrue(
+                            check.blockers()
+                                    .contains(
+                                            switch (fixture) {
+                                                case "zero-exit" -> "nonzero-worker-exit-unverified";
+                                                case "strict-policy" -> "worker-effects-acknowledgment-required";
+                                                case "accounting" -> "request-accounting-unsettled";
+                                                default -> "worker-termination-proof-unavailable";
+                                            }),
+                            check::toString);
+                    final var acknowledgment = restarted.ownerRecovery(
+                            BestieCoordinator.RecoveryAction.ACKNOWLEDGE, "owner", "ack", run.id(), 1);
+                    assertEquals(fixture.equals("strict-policy") ? "released" : "held", acknowledgment.status());
+                    assertEquals(
+                            !fixture.equals("strict-policy"),
+                            restarted.task(run.id()).claimsHeld());
+                }
+                assertEquals(1, restarted.task(run.id()).generation());
+                assertEquals(fence, gate.state());
+                assertTrue(nextWorkers.attempts().isEmpty());
             }
         }
     }
@@ -2480,8 +3409,23 @@ class BestieCoordinatorTest {
                                             fixture,
                                             BestieWorkerSessionFactory.KNOWLEDGE_PIN_KEY,
                                             "report-pin")
-                                    : Map.of("fixture", fixture),
-                            List.of("workspace:" + (fixture.equals("waiting-capacity") ? task.project() : "project")));
+                                    : fixture.equals("interrupted-cleanup")
+                                            ? Map.of(
+                                                    "fixture",
+                                                    fixture,
+                                                    "fixture-cleanup-directory",
+                                                    Harness.this.root.toString())
+                                            : Map.of("fixture", fixture),
+                            switch (fixture) {
+                                case "many-claims" ->
+                                    "queued".equals(taskId)
+                                            ? java.util.stream.IntStream.range(0, 24)
+                                                    .mapToObj(i -> "workspace:holder-" + i)
+                                                    .toList()
+                                            : List.of("workspace:" + taskId);
+                                case "waiting-capacity" -> List.of("workspace:" + task.project());
+                                default -> List.of("workspace:project");
+                            });
                 }
 
                 @Override
@@ -2602,6 +3546,10 @@ class BestieCoordinatorTest {
         }
 
         private BestieCoordinator service(final WorkerLauncher launcher) {
+            return service(launcher, 2);
+        }
+
+        private BestieCoordinator service(final WorkerLauncher launcher, final int capacity) {
             return new BestieCoordinator(
                     journal,
                     mapper,
@@ -2611,7 +3559,7 @@ class BestieCoordinatorTest {
                     launcher,
                     new ResultSanitizer(
                             new PersistentContentSecrets(new SecretRegistry(null, List.of(), null, List.of()))),
-                    2,
+                    capacity,
                     64,
                     null,
                     TestBestieEmitter.DISCARD);

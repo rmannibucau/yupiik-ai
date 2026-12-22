@@ -340,14 +340,22 @@ public record TaskDefinition(
     }
 
     public boolean permitsIndependentRuns() {
+        return permitsIndependentRuns(false);
+    }
+
+    public boolean permitsIndependentRuns(final boolean privateProject) {
         return Boolean.TRUE.equals(independentRuns)
-                && independentRunsIneligibilityReasons().isEmpty();
+                && independentRunsIneligibilityReasons(privateProject).isEmpty();
     }
 
     /** Field paths that make the opt-in ineligible, regardless of its current setting. */
     public List<String> independentRunsIneligibilityReasons() {
+        return independentRunsIneligibilityReasons(false);
+    }
+
+    public List<String> independentRunsIneligibilityReasons(final boolean privateProject) {
         final var reasons = new ArrayList<String>(4);
-        if (workspace != null) {
+        if (workspace != null && !privateProject) {
             reasons.add("workspace");
         }
         if (continuation != null) {

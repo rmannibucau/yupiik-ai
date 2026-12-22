@@ -115,6 +115,14 @@ class DiffRendererTest {
     }
 
     @Test
+    void preservesOpenCodeFilenamesEndingInCountLikeText() {
+        final var diff = "*** Add File: notes.txt (+9 -8)\n+hello\n*** End Patch";
+        assertEquals(
+                "*** Add File: notes.txt (+9 -8) (+1 -0)",
+                plain(renderer.render(diff, 100, PaletteTest.palette()).getFirst()));
+    }
+
+    @Test
     void rendersHunkCounter() {
         final var diff = """
                 @@ -1,3 +1,4 @@

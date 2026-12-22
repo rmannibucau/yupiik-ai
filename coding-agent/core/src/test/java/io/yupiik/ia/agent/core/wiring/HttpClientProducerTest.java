@@ -56,6 +56,8 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Handler;
@@ -392,6 +394,30 @@ class HttpClientProducerTest {
     @FusionSupport(modules = GlobalHeadersSources.class)
     class GlobalHeaders {
         @Test
+        void publishesClientWhileTransportBuildIsQueued(@Fusion final CodingAgentConfiguration configuration)
+                throws Exception {
+            final var release = new CountDownLatch(1);
+            try (final var workers = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>())) {
+                final var blocker = workers.submit(() -> release.await(5, TimeUnit.SECONDS));
+                try (final var shared = new HttpClientProducer()
+                        .httpClient(configuration, new NativeProviderConfiguration(null, null), workers)) {
+                    try {
+                        Assertions.assertEquals(1, workers.getQueue().size());
+                        assertFalse(blocker.isDone());
+                    } finally {
+                        release.countDown();
+                    }
+                    assertTrue(blocker.get());
+                    Assertions.assertEquals(HttpClient.Redirect.NORMAL, shared.followRedirects());
+                    Assertions.assertSame(shared.sslContext(), shared.sslContext());
+                } finally {
+                    release.countDown();
+                }
+                assertFalse(workers.isShutdown());
+            }
+        }
+
+        @Test
         void sessionHeadersOverrideGlobalsWithoutChangingApplicationPrecedence(
                 @Fusion final CodingAgentConfiguration configuration) throws Exception {
             server.createContext("/headers", exchange -> {
@@ -418,6 +444,11 @@ class HttpClientProducerTest {
                     Assertions.assertEquals(
                             "global/default/configured-agent",
                             shared.send(request).body());
+                    Assertions.assertEquals(
+                            "global/default/configured-agent",
+                            shared.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                                    .get(5, TimeUnit.SECONDS)
+                                    .body());
                 }
                 Assertions.assertEquals(
                         "global/default/configured-agent", shared.send(request).body());

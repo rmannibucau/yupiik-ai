@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.service;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.coordinator.OwnerOrphanRecovery;
 import io.yupiik.ia.agent.bestie.runtime.BestieForegroundOwnership;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.testing.TestJsonMappers;
@@ -22,12 +23,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
@@ -55,6 +58,42 @@ class ServiceControlIntegrationTest {
 
     @TempDir
     Path root;
+
+    @Test
+    void ownerCheckDoesNotRepairAnInterruptedJournalAtChallengeOrReply() throws Exception {
+        final var home = root.resolve("owner-check");
+        final var gate = gate(home);
+        final var active = home.resolve("state/journal/journal.bin");
+        final var run = "a".repeat(64);
+        final var dispatched = new AtomicInteger();
+        final byte[] partial = {0x42, 0x53};
+        try (final var controller = emptyController(gate)) {
+            controller.start(
+                    "fixture-controller",
+                    () -> {},
+                    current -> {
+                        throw new AssertionError("Unexpected learning request");
+                    },
+                    (expected, payload) -> {
+                        dispatched.incrementAndGet();
+                        Files.write(active, partial, StandardOpenOption.APPEND);
+                        return "unused";
+                    });
+            final var complete = Files.readAllBytes(active);
+            final var incomplete = Arrays.copyOf(complete, complete.length + partial.length);
+            System.arraycopy(partial, 0, incomplete, complete.length, partial.length);
+            Files.write(active, partial, StandardOpenOption.APPEND);
+            assertEquals("blocked", OwnerOrphanRecovery.check(home, run, 1).get("status"));
+            assertArrayEquals(incomplete, Files.readAllBytes(active));
+            assertEquals(0, dispatched.get());
+
+            gate.state(); // Simulate ordinary writer recovery in the fixture, not in the check.
+            assertArrayEquals(complete, Files.readAllBytes(active));
+            assertEquals("blocked", OwnerOrphanRecovery.check(home, run, 1).get("status"));
+            assertArrayEquals(incomplete, Files.readAllBytes(active));
+            assertEquals(1, dispatched.get());
+        }
+    }
 
     @Test
     void authenticatedDrainLogsInitialGateContentionWithoutFencing() throws Exception {

@@ -20,6 +20,9 @@ import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.management.BestieRuns;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
+import io.yupiik.ia.agent.bestie.service.ServiceControlServer;
+import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.web.BestieAccessCapabilities;
 import io.yupiik.ia.agent.bestie.web.BestieWebSecurity;
 import io.yupiik.ia.agent.web.WebEndpointDispatcher;
@@ -51,11 +54,149 @@ import org.junit.jupiter.api.io.TempDir;
 
 class BestieManagementEndpointsTest {
     @Test
+    void ownerUnblockRequiresExactOriginManagementAuthorityAndConfirmation(@TempDir final Path home) throws Exception {
+        try (final var support = new UiTestSupport(home);
+                final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage", "configure"));
+                final var client = HttpClient.newHttpClient()) {
+            final var homeLookups = new AtomicInteger();
+            final var endpoint = new BestieManagementEndpoints(
+                    new BestieManagement(Map.of()),
+                    new BestieManagement.Owner("owner"),
+                    support.mapper(),
+                    null,
+                    capabilities::permits,
+                    capabilities::revoke,
+                    () -> {
+                        homeLookups.incrementAndGet();
+                        return home;
+                    });
+            final var security = new BestieWebSecurity(capabilities, endpoint.endpoints(), support.mapper());
+            final var port = new AtomicInteger();
+            final var dispatcher =
+                    new WebEndpointDispatcher(security.endpoints(), "127.0.0.1", Optional.of(security), port::get);
+            try (final var server =
+                    new JreHttpServer(new JreHttpServerConfiguration("127.0.0.1", 0, true), List.of(dispatcher))) {
+                server.start();
+                port.set(server.port());
+                final var origin = "http://127.0.0.1:" + server.port();
+                final var credentials = capabilities.exchange(capabilities.createConfigurationPairing());
+                final var access = credentials.accessCapability();
+                final var runId = "a".repeat(64);
+                final var path = "/api/bestie/runs/" + runId + "/unblock/";
+                final var check = """
+                        {"generation":"9223372036854775807"}
+                        """;
+                assertEquals(
+                        405,
+                        send(client, origin, path + "check", access, null, origin)
+                                .statusCode());
+                assertEquals(
+                        403,
+                        send(client, origin, path + "check", access, check, "http://127.0.0.1:1", true)
+                                .statusCode());
+                assertEquals(
+                        401,
+                        send(client, origin, path + "check", null, check, origin, true)
+                                .statusCode());
+                assertEquals(
+                        401,
+                        send(client, origin, path + "apply", credentials.configurationCapability(), check, origin, true)
+                                .statusCode());
+                final var withoutHeader = send(client, origin, path + "check", access, check, origin);
+                assertEquals(400, withoutHeader.statusCode());
+                assertEquals(
+                        Map.of("error", "owner-unblock-header-required"),
+                        parse(support.mapper(), withoutHeader.body()));
+                assertEquals(
+                        400,
+                        send(client, origin, path + "check?generation=1", access, check, origin, true)
+                                .statusCode());
+                for (final var invalid : List.of(
+                        "{\"generation\":1}",
+                        "{\"generation\":\"01\"}",
+                        "{\"generation\":\"9223372036854775808\"}",
+                        "{\"generation\":\"1\",\"generation\":\"2\"}",
+                        "{\"generation\":\"1\",\"runId\":\"different-run\"}",
+                        "{\"generation\":\"1\",\"home\":\"other\"}")) {
+                    assertEquals(
+                            400,
+                            send(client, origin, path + "check", access, invalid, origin, true)
+                                    .statusCode());
+                }
+                for (final var invalid : List.of(
+                        check,
+                        "{\"generation\":\"1\",\"token\":\"preview\",\"acceptance\":true}",
+                        "{\"generation\":\"1\",\"token\":\"preview\",\"acceptance\":\"verified-cleanup-accept-unknown-effects\"}",
+                        "{\"generation\":\"1\",\"token\":\"\",\"acceptance\":\"verified-cleanup-accept-unknown-effects-no-replay\"}")) {
+                    assertEquals(
+                            400,
+                            send(client, origin, path + "apply", access, invalid, origin, true)
+                                    .statusCode());
+                }
+                assertEquals(0, homeLookups.get(), "Rejected requests never consult the owner home");
+                final var revision = support.journal().snapshot().revision();
+                final var apply = """
+                        {"generation":"9223372036854775807","token":"%s",
+                         "acceptance":"verified-cleanup-accept-unknown-effects-no-replay"}
+                        """.formatted("b".repeat(64));
+                for (final var command : Map.of("check", check, "apply", apply).entrySet()) {
+                    final var blocked =
+                            send(client, origin, path + command.getKey(), access, command.getValue(), origin, true);
+                    assertEquals(200, blocked.statusCode(), blocked.body());
+                    assertEquals(
+                            "private, no-store",
+                            blocked.headers().firstValue("cache-control").orElseThrow());
+                    final var result = parse(support.mapper(), blocked.body());
+                    assertEquals(Set.of("status", "reason", "runId", "generation"), result.keySet());
+                    assertEquals("blocked", result.get("status"));
+                    assertEquals(runId, result.get("runId"));
+                    assertEquals("9223372036854775807", result.get("generation"));
+                }
+                assertEquals(2, homeLookups.get());
+                assertEquals(revision, support.journal().snapshot().revision());
+
+                final var gate = new ServiceAdmissionGate(
+                        home, new BestieJournal(home.resolve("state/journal")), support.mapper());
+                final var handled = new AtomicInteger();
+                try (final var controller = new ServiceControlServer(gate, () -> {}, () -> true)) {
+                    controller.start(
+                            "fixture-controller",
+                            () -> {},
+                            current -> {
+                                throw new AssertionError("Unexpected learning request");
+                            },
+                            (expected, payload) -> {
+                                handled.incrementAndGet();
+                                // Deterministically close the accepted socket after dispatch but before the reply.
+                                assertThrows(IllegalStateException.class, controller::close);
+                                return "unused";
+                            });
+                    final var unknown = send(client, origin, path + "apply", access, apply, origin, true);
+                    assertEquals(503, unknown.statusCode(), unknown.body());
+                    assertEquals(
+                            "private, no-store",
+                            unknown.headers().firstValue("cache-control").orElseThrow());
+                    assertEquals(
+                            Map.of("error", "operation-status-unknown-reload-do-not-replay"),
+                            parse(support.mapper(), unknown.body()));
+                    assertEquals(1, handled.get(), "The controller received exactly one apply before shutdown");
+                }
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("try") // Publishing the fixture fence requires home exclusion.
     void admissionResponsesExposeOnlyTypedDetails(@TempDir final Path home) throws Exception {
         try (final var support = new UiTestSupport(home);
                 final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage"))) {
             final var reason = AdmissionRejection.Reason.NETWORK_NOT_ALLOWED;
             final var sensitive = "network-not-allowed: token=private-value /private/workspace";
+            final var gate = new ServiceAdmissionGate(home, support.journal(), support.mapper());
+            try (final var exclusion = gate.exclusive()) {
+                gate.publish("private-generation", true, "private-drain-id", false);
+            }
+            final var fencedRevision = support.journal().snapshot().revision();
             final var port = new BestieManagement.Port() {
                 @Override
                 public CompletionStage<BestieManagement.View> read(
@@ -71,6 +212,10 @@ class BestieManagementEndpointsTest {
                         case "wrapped" ->
                             CompletableFuture.failedFuture(new CompletionException(new AdmissionRejection(reason)));
                         case "raw" -> CompletableFuture.failedFuture(new IllegalArgumentException(sensitive));
+                        case "fenced" -> gate.admitted(() -> fail("Fenced admission must not execute"));
+                        case "not-ready" ->
+                            throw new BestieJournal.JournalException(
+                                    "not-ready", "Service admissions are durably fenced");
                         default -> throw new IllegalStateException(sensitive);
                     };
                 }
@@ -86,7 +231,7 @@ class BestieManagementEndpointsTest {
             final var expected =
                     Map.of("error", "admission-rejected", "reasonCode", reason.code(), "detail", reason.detail());
             for (final var action : List.of("tasks/actions/RUN", "runs/actions/RESUME")) {
-                for (final var id : List.of("typed", "wrapped", "raw", "unknown")) {
+                for (final var id : List.of("typed", "wrapped", "raw", "fenced", "not-ready", "unknown")) {
                     final var response = endpoint.handle(admissionRequest(action, token, id))
                             .toCompletableFuture()
                             .join();
@@ -95,11 +240,18 @@ class BestieManagementEndpointsTest {
                             switch (id) {
                                 case "typed", "wrapped" -> expected;
                                 case "raw" -> Map.of("error", "invalid-command");
+                                case "fenced" ->
+                                    Map.of(
+                                            "error", "admission-rejected",
+                                            "reasonCode", "service-admissions-fenced",
+                                            "detail", AdmissionRejection.Reason.SERVICE_ADMISSIONS_FENCED.detail());
+                                case "not-ready" -> Map.of("error", "operation-not-applied-or-receipt-required");
                                 default -> Map.of("error", "operation-status-unknown-reload-do-not-replay");
                             },
                             parse(support.mapper(), responseText(response)));
                 }
             }
+            assertEquals(fencedRevision, support.journal().snapshot().revision());
         }
     }
 
@@ -702,7 +854,22 @@ class BestieManagementEndpointsTest {
             final String body,
             final String origin)
             throws Exception {
+        return send(client, base, path, token, body, origin, false);
+    }
+
+    private HttpResponse<String> send(
+            final HttpClient client,
+            final String base,
+            final String path,
+            final String token,
+            final String body,
+            final String origin,
+            final boolean ownerUnblockHeader)
+            throws Exception {
         final var request = HttpRequest.newBuilder(URI.create(base + path));
+        if (ownerUnblockHeader) {
+            request.header("x-bestie-owner-unblock", "1");
+        }
         if (token != null) {
             request.header("authorization", "Bearer " + token);
         }

@@ -339,7 +339,7 @@ public final class RunBudgetLedger {
     }
 
     /** Read-only accounting join; uses the owner codec without running journal recovery. */
-    public State inspectState(final BestieJournal.Inspection inspection, final String runId) {
+    public static State inspectState(final BestieJournal.Inspection inspection, final String runId) {
         id(runId);
         return inspection.snapshot().entries().reversed().stream()
                 .filter(e -> e.operation() == BestieJournal.Operation.PUT
@@ -794,11 +794,11 @@ public final class RunBudgetLedger {
         }
     }
 
-    private State decode(final byte[] bytes) {
+    private static State decode(final byte[] bytes) {
         return decodeStored(bytes).state();
     }
 
-    private Stored decodeStored(final byte[] bytes) {
+    private static Stored decodeStored(final byte[] bytes) {
         try (final var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
             final var version = input.readInt();
             if (version != 3 && version != 4) {

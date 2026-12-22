@@ -20,6 +20,7 @@ import io.yupiik.ia.agent.bestie.learning.BestieLearningSettings;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskProjectMembership;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
@@ -47,6 +48,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /** Model-free file service. Reads always revalidate; there is no stale-success fallback. */
 @ApplicationScoped
@@ -256,7 +258,7 @@ public class BestieConfigurationService {
             final Map<String, Object> overlay,
             final List<Map<String, Object>> edits) {
         final var current = files.readPair();
-        return editorView(prepareEditor(revision, current, base, overlay, edits), revision);
+        return editorView(prepareEditor(revision, current, base, overlay, edits), revision, true);
     }
 
     /** Validate a single guided edit without publishing it. */
@@ -282,7 +284,7 @@ public class BestieConfigurationService {
         return withWriter(journal -> {
             final var current = files.unlocked();
             final var prepared = prepareEditor(revision, current, base, overlay, edits);
-            final var response = editorView(prepared, revision(prepared, "absent"));
+            final var response = editorView(prepared, revision(prepared, "absent"), true);
             files.publish(current, prepared);
             return response;
         });
@@ -488,11 +490,19 @@ public class BestieConfigurationService {
     }
 
     private Map<String, Object> editorView(final Documents pair, final String revision) {
+        return editorView(pair, revision, false);
+    }
+
+    private Map<String, Object> editorView(
+            final Documents pair, final String revision, final boolean validatePolicies) {
         try {
             final var base = editorBase(pair);
             final var overlay = parseOrEmpty(pair.overlay());
             final var merged = merger.merge(pair.effectiveBase(documents), overlay);
             final var projection = projectRuntime(merged);
+            if (validatePolicies) {
+                validateTaskPolicies(projection);
+            }
             // Validate that the merged settings can also be represented by the real bootstrap source.
             final var source = new BestieConfigurationSource(merged, mapper);
             source.validateEncodings();
@@ -512,6 +522,8 @@ public class BestieConfigurationService {
                                     "creation", BestieGuidedConfiguration.creation(projection.document()),
                                     "definitions", BestieGuidedDefinitions.metadata(base, overlay),
                                     "learning", learningDiagnostic(projection.settings(), revision, source)));
+        } catch (final TaskPolicyException invalid) {
+            throw invalid;
         } catch (final RuntimeException invalid) {
             throw new IllegalArgumentException("Invalid Bestie configuration documents");
         }
@@ -553,19 +565,53 @@ public class BestieConfigurationService {
         final var settings = mapper.fromString(
                 BestieConfiguration.class, mapper.toString(document.getOrDefault("bestie", Map.of())));
         new BestieSettingsValidation().validate(settings);
-        object(object(document.getOrDefault("bestie", Map.of())).getOrDefault("tasks", Map.of()))
-                .values()
-                .forEach(value -> {
-                    if (Boolean.TRUE.equals(object(value).get("independentRuns"))) {
-                        final var task = mapper.fromString(TaskDefinition.class, mapper.toString(value));
-                        final var reasons = task.independentRunsIneligibilityReasons();
-                        if (!reasons.isEmpty()) {
-                            throw new IllegalArgumentException(
-                                    "independentRuns is incompatible with " + String.join(", ", reasons));
-                        }
-                    }
-                });
         return new RuntimeProjection(constrained, settings, merger.projectRuntime(document, constrained.document()));
+    }
+
+    private void validateTaskPolicies(final RuntimeProjection projection) {
+        final var tasks = object(
+                object(projection.document().getOrDefault("bestie", Map.of())).getOrDefault("tasks", Map.of()));
+        if (tasks.values().stream()
+                .noneMatch(value -> Boolean.TRUE.equals(object(value).get("independentRuns")))) {
+            return;
+        }
+        final var assignments = new LinkedHashMap<String, String>();
+        tasks.forEach((id, value) -> {
+            final var fields = object(value);
+            if (fields.get("project") instanceof String project) {
+                assignments.put(id, project);
+            } else if (fields.get("project") != null) {
+                assignments.put(id, ""); // A malformed assignment cannot prove distinct membership.
+            }
+        });
+        final var projects = new LinkedHashMap<String, Supplier<Path>>();
+        projection.settings().projects().forEach((id, project) -> {
+            if (project.path() != null) {
+                projects.put(id, project::directory);
+            }
+        });
+        final var membership = new TaskProjectMembership(projects, assignments);
+        tasks.forEach((id, value) -> {
+            if (Boolean.TRUE.equals(object(value).get("independentRuns"))) {
+                final var task = mapper.fromString(TaskDefinition.class, mapper.toString(value));
+                final var reasons = task.independentRunsIneligibilityReasons(membership.isPrivate(id, task.project()));
+                if (!reasons.isEmpty()) {
+                    throw new TaskPolicyException("Task " + id + ": independentRuns is incompatible with "
+                            + String.join(", ", reasons)
+                            + (reasons.contains("workspace")
+                                    ? ". A reusable workspace requires an unambiguous single-task project; switch"
+                                            + " this task to managed or disable independent runs first."
+                                    : ""));
+                }
+            }
+        });
+    }
+
+    /** Safe diagnostic built only from a validated task ID and fixed eligibility reason codes. */
+    public static final class TaskPolicyException extends IllegalArgumentException {
+        private TaskPolicyException(final String message) {
+            super(message);
+        }
     }
 
     /** Revision-checked import of a complete partial overlay; never writes the inherited base. */
@@ -573,7 +619,7 @@ public class BestieConfigurationService {
     public void validateOverlay(final String expectedRevision, final String candidate) {
         final var pair = files.readPair();
         requireRevision(expectedRevision, pair);
-        projectRuntime(merger.merge(pair.effectiveBase(documents), documents.parse(candidate)));
+        validateTaskPolicies(projectRuntime(merger.merge(pair.effectiveBase(documents), documents.parse(candidate))));
     }
 
     public Snapshot importOverlay(final String expectedRevision, final String candidate) {
@@ -733,7 +779,8 @@ public class BestieConfigurationService {
             requireRevision(expectedRevision, current);
             final var encoded = candidate.apply(current);
             checkSize(encoded);
-            projectRuntime(merger.merge(current.effectiveBase(documents), documents.parse(encoded)));
+            validateTaskPolicies(
+                    projectRuntime(merger.merge(current.effectiveBase(documents), documents.parse(encoded))));
             final var intent = new LinkedHashMap<String, Object>();
             intent.put("expectedRevision", expectedRevision);
             intent.put("beforeBase", current.baseIdentity());

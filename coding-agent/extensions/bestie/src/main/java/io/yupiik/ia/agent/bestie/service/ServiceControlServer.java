@@ -52,6 +52,7 @@ public final class ServiceControlServer implements AutoCloseable {
     private Object socketIdentity;
     private Runnable quiesce;
     private LearningBatch learning;
+    private Recovery recovery;
     private volatile boolean closed;
 
     public ServiceControlServer(
@@ -81,6 +82,16 @@ public final class ServiceControlServer implements AutoCloseable {
         BestieLearningService.Tick run(BooleanSupplier current) throws IOException;
     }
 
+    @FunctionalInterface
+    public interface Recovery {
+        /** ASCII result budget after the two nonces, separators and frame signature. */
+        int MAX_RESULT_BYTES = ServiceControlChannel.MAX_FRAME_BYTES
+                - ServiceControlChannel.SIGNATURE_BYTES
+                - 2 * (ServiceControlChannel.NONCE_BYTES + 1);
+
+        String run(ServiceAdmissionGate.State expected, String payload) throws IOException;
+    }
+
     public void start(final String controllerIdentity) {
         start(controllerIdentity, () -> {});
     }
@@ -91,6 +102,14 @@ public final class ServiceControlServer implements AutoCloseable {
     }
 
     public void start(final String controllerIdentity, final Runnable quiesce, final LearningBatch learning) {
+        start(controllerIdentity, quiesce, learning, null);
+    }
+
+    public void start(
+            final String controllerIdentity,
+            final Runnable quiesce,
+            final LearningBatch learning,
+            final Recovery recovery) {
         if (closed || server != null) {
             throw new IllegalStateException("Service control already started or closed");
         }
@@ -98,6 +117,7 @@ public final class ServiceControlServer implements AutoCloseable {
             ignored.verify();
             this.quiesce = java.util.Objects.requireNonNull(quiesce);
             this.learning = java.util.Objects.requireNonNull(learning);
+            this.recovery = recovery;
             ownership.verify();
             final var previous = gate.state();
             generation = controllerIdentity;
@@ -163,7 +183,8 @@ public final class ServiceControlServer implements AutoCloseable {
         try (channel) {
             final var wire = new ServiceControlChannel(channel);
             verifySource();
-            final var before = gate.state();
+            // The operation is not known at challenge time; even a check must not repair the journal.
+            final var before = gate.inspectState();
             if (!generation.equals(before.generation())) {
                 return;
             }
@@ -182,6 +203,7 @@ public final class ServiceControlServer implements AutoCloseable {
             }
             final ServiceAdmissionGate.State response;
             BestieLearningService.Tick result = null;
+            String recoveryResult = null;
             final var operation = ServiceControlChannel.Operation.fromWire(request[5]);
             if (operation == ServiceControlChannel.Operation.DRAIN) {
                 wire.awaitDrain();
@@ -240,6 +262,23 @@ public final class ServiceControlServer implements AutoCloseable {
                     return;
                 }
                 response = gate.state();
+            } else if (operation == ServiceControlChannel.Operation.RECOVER) {
+                if (recovery == null) {
+                    return;
+                }
+                wire.awaitRecovery();
+                final var payload = wire.read(key);
+                final var prefix = challenge + ":" + request[3] + ":";
+                if (!payload.startsWith(prefix)) {
+                    return;
+                }
+                verifySource();
+                recoveryResult = recovery.run(before, payload.substring(prefix.length()));
+                verifySource();
+                response = gate.inspectState();
+                if (!response.equals(before)) {
+                    return;
+                }
             } else {
                 verifySource();
                 response = gate.state();
@@ -253,6 +292,9 @@ public final class ServiceControlServer implements AutoCloseable {
                             + request[4] + ":"
                             + response.fenced() + ":" + response.closed()
                             + (result == null ? "" : ":" + encodeLearning(result)));
+            if (recoveryResult != null) {
+                wire.write(key, request[4] + ":" + request[3] + ":" + recoveryResult);
+            }
         } catch (final IOException | RuntimeException unverified) {
             // No content/credentials or peer-controlled exceptions are logged.
             if (drainStage != null) {

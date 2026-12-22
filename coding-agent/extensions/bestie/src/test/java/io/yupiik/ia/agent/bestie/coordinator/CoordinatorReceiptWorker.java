@@ -11,6 +11,7 @@ import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol;
 import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Path;
@@ -27,6 +28,7 @@ public class CoordinatorReceiptWorker extends WorkerLauncher {
     private final String boot = UUID.randomUUID().toString();
     private final List<Attempt> attempts = new ArrayList<>();
     private Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler;
+    private boolean serving;
 
     protected CoordinatorReceiptWorker(final Path home) {
         super(null, null, null, null);
@@ -48,6 +50,7 @@ public class CoordinatorReceiptWorker extends WorkerLauncher {
             final Function<WorkerProtocol.Request, WorkerProtocol.Reply> callback,
             final Consumer<String> disconnected) {
         handler = callback;
+        serving = true;
     }
 
     @Override
@@ -84,8 +87,16 @@ public class CoordinatorReceiptWorker extends WorkerLauncher {
     }
 
     @Override
+    public void verifyOwnership() throws IOException {
+        if (!serving) {
+            throw new IOException("Fixture controller is not serving");
+        }
+    }
+
+    @Override
     public void close() {
-        // No OS resources allocated.
+        // Keep the post-transport callback so tests can exercise coordinator rejection after close.
+        serving = false;
     }
 
     public final class Attempt extends Process {

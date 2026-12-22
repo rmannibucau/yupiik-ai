@@ -17,6 +17,8 @@ import io.yupiik.ia.agent.core.shell.ShellOutcome;
 import io.yupiik.ia.agent.tui.TuiUiContribution;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -36,6 +38,10 @@ import java.util.regex.Pattern;
 /** One contribution replaces the old Activity-only contribution; all interaction uses asynchronous ShellIO. */
 public final class BestieTuiContribution implements TuiUiContribution {
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+    private static final String MANAGED_WORKSPACE = "Use a managed workspace instead";
+    private static final String REUSE_WORKSPACE = "Set a reusable workspace path";
+    private static final String DISABLE_INDEPENDENT = "Turn off independent runs for this task";
+    private static final String ENABLE_INDEPENDENT = "Opt in to independent runs for this task";
     private final BestieManagement management;
     private final Supplier<BestieManagement.Owner> authenticate;
     private final Executor executor;
@@ -292,10 +298,15 @@ public final class BestieTuiContribution implements TuiUiContribution {
                             .thenComposeAsync(owner -> management.read(owner, page, selected.get()), executor)
                             .thenCompose(view -> show(env, view, selected.get(), ""));
                 })
-                .exceptionally(failure -> failure.getCause() instanceof NestedConfigurationFailure nested
-                        ? configurationFailure(nested.getCause())
-                        : ShellOutcome.error("Management unavailable or command status unknown. Reload and inspect"
-                                + " receipts before a new action; nothing was automatically retried."));
+                .exceptionally(failure -> {
+                    if (failure.getCause() instanceof TaskDraftFailure draft) {
+                        return ShellOutcome.error(escape(draft.getMessage()));
+                    }
+                    return failure.getCause() instanceof NestedConfigurationFailure nested
+                            ? configurationFailure(nested.getCause())
+                            : ShellOutcome.error("Management unavailable or command status unknown. Reload and inspect"
+                                    + " receipts before a new action; nothing was automatically retried.");
+                });
     }
 
     private CompletionStage<ShellOutcome> inspect(final ShellEnv env, final String page, final String target) {
@@ -526,10 +537,14 @@ public final class BestieTuiContribution implements TuiUiContribution {
         final var choices = new ArrayList<Choice>();
         // Report account passwords must never pass through the generic JSON editor/transcript.
         if (!view.page().equals("report-users")) {
-            view.actions().forEach(action -> choices.add(new Choice("", view.revision(), action)));
+            view.actions().stream()
+                    .filter(action -> action != BestieManagement.Action.CHECK_RECOVERY)
+                    .forEach(action -> choices.add(new Choice("", view.revision(), action)));
             view.rows()
-                    .forEach(row ->
-                            row.actions().forEach(action -> choices.add(new Choice(row.id(), row.revision(), action))));
+                    .forEach(row -> row.actions().stream()
+                            .filter(action -> action != BestieManagement.Action.CHECK_RECOVERY
+                                    || canCheckRecovery(view, row, observedTarget))
+                            .forEach(action -> choices.add(new Choice(row.id(), row.revision(), action))));
         }
         final var labels = new ArrayList<>(choices.stream()
                 .map(choice -> actionLabel(view, choice)
@@ -692,6 +707,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         return inspect(env, link.page(), link.target());
                     }
                     final var choice = choices.get(index);
+                    if (choice.action() == BestieManagement.Action.CHECK_RECOVERY) {
+                        return checkRecovery(env, view, choice);
+                    }
                     if (view.page().equals("secrets")) {
                         final var operation = new BestieTuiSecrets(
                                         management,
@@ -748,9 +766,10 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                                     boundChoice.revision().equals(view.revision())
                                                             ? expectedRevision
                                                             : boundChoice.revision();
-                                            return confirmPreview(
+                                            return approveInput(
                                                             env,
-                                                            view.page(),
+                                                            view,
+                                                            observedTarget.isEmpty(),
                                                             expectedRevision,
                                                             new Choice(
                                                                     boundChoice.target(),
@@ -758,8 +777,8 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                                                     boundChoice.action()),
                                                             target.get(),
                                                             data)
-                                                    .thenCompose(consent -> {
-                                                        if (!consent) {
+                                                    .thenCompose(approved -> {
+                                                        if (approved.isEmpty()) {
                                                             return completedFuture(ShellOutcome.none());
                                                         }
                                                         final var command = new BestieManagement.Command(
@@ -771,7 +790,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                                                 UUID.randomUUID()
                                                                         .toString(),
                                                                 true,
-                                                                data);
+                                                                approved.get());
                                                         // Make the identity inspectable even if authority revalidation
                                                         // or the response fails after a durable commit.
                                                         env.frontend().transcript("Request " + command.requestId());
@@ -807,6 +826,86 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                         });
                             });
                 });
+    }
+
+    private boolean canCheckRecovery(
+            final BestieManagement.View view, final BestieManagement.Row row, final String observedTarget) {
+        return view.page().equals("runs")
+                && ("observed".equals(view.status()) || "available".equals(view.status()))
+                && (observedTarget.isEmpty() || observedTarget.equals(row.id()))
+                && ID.matcher(row.id()).matches()
+                && canonicalGeneration(row.revision())
+                && Boolean.TRUE.equals(row.fields().get("claimsHeld"))
+                && "reconciliation-required".equals(row.fields().get("status"));
+    }
+
+    private boolean canonicalGeneration(final String revision) {
+        try {
+            final var generation = Long.parseLong(revision);
+            return generation >= 0 && Long.toString(generation).equals(revision);
+        } catch (final NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private CompletionStage<ShellOutcome> checkRecovery(
+            final ShellEnv env, final BestieManagement.View view, final Choice choice) {
+        final var command = new BestieManagement.Command(
+                view.page(),
+                choice.action(),
+                choice.target(),
+                view.revision(),
+                choice.revision(),
+                UUID.randomUUID().toString(),
+                false,
+                Map.of());
+        return CompletableFuture.supplyAsync(authenticate, executor)
+                .thenComposeAsync(owner -> management.mutate(owner, command), executor)
+                .thenApply(result -> {
+                    if (!choice.target().equals(result.data().get("runId"))
+                            || !choice.revision().equals(result.data().get("generation"))) {
+                        return ShellOutcome.error(
+                                "Recovery check did not match the selected attempt. No release was requested.");
+                    }
+                    final var status =
+                            switch (result.status()) {
+                                case "held",
+                                        "ready",
+                                        "released",
+                                        "unchanged",
+                                        "active",
+                                        "blocked-by-claims",
+                                        "unknown" -> result.message();
+                                default -> null;
+                            };
+                    if (status == null) {
+                        return ShellOutcome.error("Recovery check could not be verified. No release was requested.");
+                    }
+                    final var text = new StringBuilder("Recovery check for run ")
+                            .append(escape(choice.target()))
+                            .append(", generation ")
+                            .append(choice.revision())
+                            .append(": ")
+                            .append(escape(status));
+                    final var guidance = result.data().get("guidance") instanceof List<?> entries ? entries : List.of();
+                    if (result.data().get("blockers") instanceof List<?> blockers) {
+                        for (var index = 0; index < blockers.size(); index++) {
+                            if (blockers.get(index) instanceof String blocker) {
+                                text.append("\n- ").append(escape(blocker));
+                                if (index < guidance.size() && guidance.get(index) instanceof String detail) {
+                                    text.append(": ").append(escape(detail));
+                                }
+                            }
+                        }
+                    }
+                    return ShellOutcome.transcript(
+                            text.append("\n\nThis check did not release claims or verify external effects."
+                                            + " Any release requires a separate action and a fresh backend check.")
+                                    .toString());
+                })
+                .exceptionally(
+                        failure -> ShellOutcome.error(
+                                "Recovery check unavailable or the attempt changed. Refresh the run observation. No release was requested."));
     }
 
     private CompletionStage<ShellOutcome> savedTask(
@@ -870,7 +969,8 @@ public final class BestieTuiContribution implements TuiUiContribution {
                             view.page(),
                             protectedEdit
                                     ? object(draft.get(key))
-                                    : row.map(BestieManagement.Row::fields).orElse(Map.of()),
+                                    : row.map(item -> editableFields(view.page(), item.fields()))
+                                            .orElse(Map.of()),
                             () -> CompletableFuture.supplyAsync(authenticate, executor)
                                     .thenComposeAsync(owner -> management.read(owner, "secrets", "names"), executor)
                                     .thenApply(names -> "available".equals(names.status())
@@ -892,9 +992,12 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                     : null)
                     .thenApply(edited -> edited.map(values -> {
                         if (!protectedEdit) {
+                            if ("tasks".equals(view.page()) && values.containsKey("preserveHidden")) {
+                                throw new TaskDraftFailure("preserveHidden is reserved for protected task edits.");
+                            }
                             return values;
                         }
-                        final var input = new java.util.LinkedHashMap<>(values);
+                        final var input = new LinkedHashMap<>(values);
                         input.put("preserveHidden", true);
                         return input;
                     })));
@@ -911,6 +1014,285 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 .thenComposeAsync(owner -> management.read(owner, "tasks", target), executor);
     }
 
+    private static Map<String, Object> editableFields(final String page, final Map<String, Object> fields) {
+        if (!"tasks".equals(page)) {
+            return fields;
+        }
+        final var editable = new LinkedHashMap<>(fields);
+        List.of(
+                        "workspaceMode",
+                        "projectAliases",
+                        "projectMembershipUncertain",
+                        "permitsIndependentRuns",
+                        "independentRunsIneligibilityReasons")
+                .forEach(editable::remove);
+        return editable;
+    }
+
+    private CompletionStage<Optional<Map<String, Object>>> approveInput(
+            final ShellEnv env,
+            final BestieManagement.View view,
+            final boolean fullView,
+            final String revision,
+            final Choice choice,
+            final String target,
+            final Map<String, Object> data) {
+        if (!"tasks".equals(view.page()) || choice.action() != BestieManagement.Action.SAVE) {
+            return confirmPreview(env, view.page(), revision, choice, target, data, TaskReview.NONE)
+                    .thenApply(answer ->
+                            answer.filter(it -> it.startsWith("Confirm ")).map(it -> data));
+        }
+        final var tasks = fullView && revision.equals(view.revision()) ? completedFuture(view) : savedTasks("");
+        return tasks.thenCompose(current -> {
+            if (!"available".equals(current.status()) || !revision.equals(current.revision())) {
+                throw new TaskDraftFailure("Task assignments changed or are unavailable. Reopen Tasks and review"
+                        + " the draft before saving. Nothing was saved.");
+            }
+            final var rows = current.rows().stream()
+                    .filter(row -> !"removed-by-overlay".equals(row.fields().get("status")))
+                    .toList();
+            final var project = projectId(object(data.get("definition")).get("project"));
+            final var unobservedProjectUnresolved = project != null
+                    && current.resolvedProjectIds() != null
+                    && !current.resolvedProjectIds().contains(project);
+            return approveTask(env, revision, choice, target, data, rows, unobservedProjectUnresolved);
+        });
+    }
+
+    private CompletionStage<Optional<Map<String, Object>>> approveTask(
+            final ShellEnv env,
+            final String revision,
+            final Choice choice,
+            final String target,
+            final Map<String, Object> input,
+            final List<BestieManagement.Row> rows,
+            final boolean unobservedProjectUnresolved) {
+        final var saved = rows.stream()
+                .filter(row -> target.equals(row.id()))
+                .findFirst()
+                .map(BestieManagement.Row::fields)
+                .orElse(Map.of());
+        final var protectedEdit = Boolean.TRUE.equals(input.get("preserveHidden"));
+        final var definition = new LinkedHashMap<>(object(input.get("definition")));
+        final var savedReusable = "reusable".equals(saved.get("workspaceMode"));
+        final boolean reusable;
+        if (protectedEdit) {
+            if (definition.containsKey("workspace")) {
+                throw new TaskDraftFailure("A protected task edit cannot set a workspace path. Remove the workspace"
+                        + " field from the draft. To set a new reusable path, edit the trusted configuration.");
+            }
+            if (definition.containsKey("workspaceMode")
+                    && !(savedReusable && "managed".equals(definition.get("workspaceMode")))) {
+                throw new TaskDraftFailure("A protected task edit can only switch a reusable workspace to managed.");
+            }
+            reusable = savedReusable && !definition.containsKey("workspaceMode");
+        } else {
+            if (definition.containsKey("workspaceMode")) {
+                throw new TaskDraftFailure("Use workspace.path for reuse, or omit workspace for managed mode.");
+            }
+            normalizeWorkspace(definition);
+            reusable = definition.containsKey("workspace");
+        }
+
+        final var review =
+                taskReview(target, definition, saved, rows, protectedEdit, reusable, unobservedProjectUnresolved);
+        final var data = new LinkedHashMap<>(input);
+        data.put("definition", definition);
+        return confirmPreview(env, "tasks", revision, choice, target, data, review)
+                .thenCompose(answer -> {
+                    final var selection = answer.orElse("");
+                    if (selection.startsWith("Confirm ")) {
+                        return completedFuture(Optional.of(data));
+                    }
+                    switch (selection) {
+                        case MANAGED_WORKSPACE -> {
+                            if (protectedEdit) {
+                                definition.put("workspaceMode", "managed");
+                            } else {
+                                definition.remove("workspace");
+                            }
+                        }
+                        case ENABLE_INDEPENDENT -> definition.put("independentRuns", true);
+                        case DISABLE_INDEPENDENT -> definition.put("independentRuns", false);
+                        case REUSE_WORKSPACE -> {
+                            return BestieTuiEditor.prompt(
+                                            env, "Reusable workspace path (blank clears it; Esc returns to review): ")
+                                    .thenCompose(path -> {
+                                        path.ifPresent(value -> definition.put("workspace", Map.of("path", value)));
+                                        return approveTask(
+                                                env, revision, choice, target, data, rows, unobservedProjectUnresolved);
+                                    });
+                        }
+                        default -> {
+                            return completedFuture(Optional.empty());
+                        }
+                    }
+                    return approveTask(env, revision, choice, target, data, rows, unobservedProjectUnresolved);
+                });
+    }
+
+    private static void normalizeWorkspace(final Map<String, Object> definition) {
+        final var workspace = definition.get("workspace");
+        if (workspace == null || workspace instanceof Map<?, ?> fields && fields.isEmpty()) {
+            definition.remove("workspace");
+            return;
+        }
+        if (workspace instanceof Map<?, ?> fields && fields.size() == 1 && fields.containsKey("path")) {
+            final var value = fields.get("path");
+            if (value == null || value instanceof String path && path.isBlank()) {
+                definition.remove("workspace");
+                return;
+            }
+            if (value instanceof String path && !"<redacted>".equals(path)) {
+                return;
+            }
+        }
+        throw new TaskDraftFailure(
+                "Set workspace.path to an explicit reusable path, or clear workspace" + " for managed mode.");
+    }
+
+    private static TaskReview taskReview(
+            final String target,
+            final Map<String, Object> definition,
+            final Map<String, Object> saved,
+            final List<BestieManagement.Row> rows,
+            final boolean protectedEdit,
+            final boolean reusable,
+            final boolean unobservedProjectUnresolved) {
+        final var selected = projectId(definition.get("project"));
+        final var previous = projectId(saved.get("project"));
+        final var previousUncertain = uncertainProject(saved);
+        final var others = rows.stream().filter(row -> !target.equals(row.id())).toList();
+        final var shared = selected == null
+                ? List.<BestieManagement.Row>of()
+                : others.stream()
+                        .filter(row -> matchesProject(row.fields(), selected))
+                        .toList();
+        final var newlyShared = shared.stream()
+                .filter(row -> previous == null || !matchesProject(row.fields(), previous))
+                .toList();
+        final var selectedUncertain = unobservedProjectUnresolved
+                || (selected == null
+                        ? (protectedEdit && previous == null && previousUncertain) || definition.get("project") != null
+                        : rows.stream()
+                                .anyMatch(row ->
+                                        matchesProject(row.fields(), selected) && uncertainProject(row.fields())));
+        final var invalidated = (selectedUncertain ? others : newlyShared)
+                .stream()
+                        .filter(row -> "reusable".equals(row.fields().get("workspaceMode")))
+                        .filter(row -> Boolean.TRUE.equals(row.fields().get("independentRuns")))
+                        .filter(row -> !selectedUncertain
+                                || !previousUncertain
+                                        && !savedReasons(row.fields()).contains("workspace"))
+                        .toList();
+
+        final var reasons = new LinkedHashSet<String>();
+        if (protectedEdit) {
+            reasons.addAll(savedReasons(saved));
+            reasons.remove("workspace");
+            // Opaque conflicts and git grants survive protected edits. Visible continuation can be cleared.
+            if (saved.get("continuation") instanceof Map<?, ?> fields && !fields.containsValue("<redacted>")) {
+                reasons.remove("continuation");
+            }
+        }
+        if (reusable
+                && (selected == null
+                        || selectedUncertain
+                        || !shared.isEmpty()
+                        || others.stream().anyMatch(row -> uncertainProject(row.fields())))) {
+            reasons.add("workspace");
+        }
+        if (definition.get("continuation") != null) {
+            reasons.add("continuation");
+        }
+        if (nonEmptyList(definition.get("conflicts"))) {
+            reasons.add("conflicts");
+        }
+        if (definition.get("restrictions") instanceof Map<?, ?> restrictions
+                && nonEmptyList(restrictions.get("gitGrants"))) {
+            reasons.add("restrictions.gitGrants");
+        }
+        final var optedIn = Boolean.TRUE.equals(definition.get("independentRuns"));
+        final var notes = new ArrayList<String>();
+        if (!newlyShared.isEmpty()) {
+            notes.add("Warning: this assignment makes project " + selected + " shared with " + taskIds(newlyShared)
+                    + " (including disabled tasks). Saving does not change those tasks.");
+        }
+        if (!invalidated.isEmpty()) {
+            notes.add((selectedUncertain
+                            ? "Cannot save: this unresolved assignment would invalidate independent runs (workspace) for "
+                            : "Cannot save: this assignment would invalidate independent runs (workspace) for ")
+                    + taskIds(invalidated) + ". Choose another resolved project, or separately edit the listed tasks"
+                    + " to use managed workspaces or turn off independent runs, then reopen this draft.");
+        }
+        if (reusable || optedIn || !reasons.isEmpty()) {
+            notes.add("Workspace: " + (reusable ? "reusable" : "managed") + ". Independent runs: "
+                    + (optedIn ? "opted in" : "off") + "."
+                    + (reasons.isEmpty()
+                            ? ""
+                            : " " + (optedIn ? "Cannot save with independent runs: " : "Ineligible: ")
+                                    + String.join(", ", reasons) + "."));
+        }
+        if (reasons.contains("workspace")) {
+            notes.add("A reusable workspace needs a resolved, single-task project for independent runs. Choose"
+                    + " an unshared resolved project, use managed mode, or leave independent runs off.");
+        }
+        final var controls = new ArrayList<String>();
+        if (invalidated.isEmpty()) {
+            if (reusable) {
+                controls.add(MANAGED_WORKSPACE);
+            } else if (!protectedEdit) {
+                controls.add(REUSE_WORKSPACE);
+            }
+            if (optedIn) {
+                controls.add(DISABLE_INDEPENDENT);
+            } else if (reasons.isEmpty()) {
+                controls.add(ENABLE_INDEPENDENT);
+            }
+        }
+        return new TaskReview(!invalidated.isEmpty() || optedIn && !reasons.isEmpty(), notes, controls);
+    }
+
+    private static String projectId(final Object value) {
+        return value instanceof String id && ID.matcher(id).matches() ? id : null;
+    }
+
+    private static boolean uncertainProject(final Map<String, Object> fields) {
+        return Boolean.TRUE.equals(fields.get("projectMembershipUncertain"));
+    }
+
+    private static boolean matchesProject(final Map<String, Object> fields, final String project) {
+        return project.equals(fields.get("project"))
+                || fields.get("projectAliases") instanceof List<?> aliases && aliases.contains(project);
+    }
+
+    private static boolean nonEmptyList(final Object value) {
+        return value instanceof List<?> list && !list.isEmpty();
+    }
+
+    private static List<String> savedReasons(final Map<String, Object> fields) {
+        return fields.get("independentRunsIneligibilityReasons") instanceof List<?> reasons
+                ? reasons.stream()
+                        .filter(String.class::isInstance)
+                        .map(String.class::cast)
+                        .toList()
+                : List.of();
+    }
+
+    private static List<String> taskIds(final List<BestieManagement.Row> rows) {
+        return rows.stream().map(BestieManagement.Row::id).sorted().toList();
+    }
+
+    private record TaskReview(boolean blocked, List<String> notes, List<String> controls) {
+        private static final TaskReview NONE = new TaskReview(false, List.of(), List.of());
+    }
+
+    private static final class TaskDraftFailure extends IllegalArgumentException {
+        private TaskDraftFailure(final String message) {
+            super(message);
+        }
+    }
+
     private CompletionStage<Optional<String>> createSavedTask(
             final ShellEnv env, final AtomicReference<String> revision) {
         return BestieTuiEditor.prompt(env, "New saved task identity (Esc returns to automation): ")
@@ -923,14 +1305,14 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         env.frontend().transcript("Invalid saved task identity. No task was created.");
                         return completedFuture(Optional.empty());
                     }
-                    return savedTasks(id).thenCompose(view -> {
+                    return savedTasks("").thenCompose(view -> {
                         if (!"available".equals(view.status())
                                 || !view.actions().contains(BestieManagement.Action.SAVE)
                                 || !revision.get().equals(view.revision())) {
                             throw new IllegalStateException(
                                     "Task definitions unavailable or automation draft is stale");
                         }
-                        if (!view.rows().isEmpty()) {
+                        if (view.rows().stream().anyMatch(row -> id.equals(row.id()))) {
                             env.frontend()
                                     .transcript("That task identity is already defined or removed by the overlay."
                                             + " No task was overwritten.");
@@ -944,9 +1326,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
                             // Nested owner-definition creation may have advanced the same draft's CAS fence.
                             final var expected = revision.get();
                             final var save = new Choice(id, expected, BestieManagement.Action.SAVE);
-                            return confirmPreview(env, "tasks", expected, save, id, draft.get())
-                                    .thenCompose(confirmed -> {
-                                        if (!confirmed) {
+                            return approveInput(env, view, true, expected, save, id, draft.get())
+                                    .thenCompose(approved -> {
+                                        if (approved.isEmpty()) {
                                             return completedFuture(Optional.empty());
                                         }
                                         final var command = new BestieManagement.Command(
@@ -957,7 +1339,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                                 expected,
                                                 UUID.randomUUID().toString(),
                                                 true,
-                                                draft.get());
+                                                approved.get());
                                         env.frontend().transcript("Request " + command.requestId());
                                         return CompletableFuture.supplyAsync(authenticate, executor)
                                                 .thenComposeAsync(owner -> management.mutate(owner, command), executor)
@@ -1013,13 +1395,14 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 .thenComposeAsync(owner -> management.read(owner, BestieTaskChoices.PAGE, policy), executor);
     }
 
-    private CompletionStage<Boolean> confirmPreview(
+    private CompletionStage<Optional<String>> confirmPreview(
             final ShellEnv env,
             final String page,
             final String revision,
             final Choice choice,
             final String target,
-            final Map<String, Object> data) {
+            final Map<String, Object> data,
+            final TaskReview review) {
         final var preview = new StringBuilder("Exact proposed command (not yet applied)\nPage: ")
                 .append(page)
                 .append("\nAction: ")
@@ -1049,8 +1432,10 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 switch (choice.action()) {
                     case RUN -> "Admission is not execution or delivery. No audit guarantee is added by this action.";
                     case CANCEL -> "Cancellation does not prove remote effects stopped.";
+                    case RECONCILE ->
+                        "Requests release only if the controller verifies its prerequisites. Claim release does not establish what happened externally.";
                     case ACKNOWLEDGE_UNKNOWN_EFFECTS ->
-                        "Prior effects may already have happened. A queued successor may start immediately and cause duplicate effects. This owner decision is recorded for the exact run and generation.";
+                        "Check recovery and inspect the external system first. Prior effects may already have happened. A queued successor may start immediately and cause duplicate effects. Owner acknowledgment is not safety evidence and cannot override other recovery blockers.";
                     case RESUME ->
                         "Requests continuation of this recorded run, not a new task run. It does not prove execution started.";
                     case ACKNOWLEDGE -> "Marking an item read does not resolve attention or outcomes.";
@@ -1060,6 +1445,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
         if (!consequence.isEmpty()) {
             preview.append('\n').append(consequence);
         }
+        review.notes().forEach(note -> preview.append('\n').append(note));
         preview.append(
                 choice.action().paid()
                         ? "\nPAID: this explicit action may call models/use tools; admission must still authorize it."
@@ -1073,25 +1459,35 @@ public final class BestieTuiContribution implements TuiUiContribution {
         } else {
             pane.management(escape(preview.toString()));
         }
-        final var question = "Apply " + choice.action().name() + " to "
+        final var question = (review.blocked() ? "Review blocked " : "Apply ")
+                + choice.action().name() + " to "
                 + escape(target.isEmpty() ? "complete settings overlay" : target)
                 + " at configuration/observation revision " + escape(revision)
                 + " and target revision " + escape(choice.revision())
-                + "? Explicit confirmation required; cancel/No makes no changes. "
+                + (review.blocked()
+                        ? ". Resolve the issues below before applying; cancel makes no changes. "
+                        : "? Explicit confirmation required; cancel/No makes no changes. ")
                 + (choice.action().paid() ? "This may call paid models/use tools. " : "No paid model call requested. ")
-                + consequence;
-        final CompletionStage<Boolean> confirmation;
+                + consequence
+                + (review.notes().isEmpty() ? "" : " " + escape(String.join(" ", review.notes())));
+        final CompletionStage<Optional<String>> confirmation;
         if (List.of("tasks", "automations", "settings").contains(page)
                 && List.of(BestieManagement.Action.SAVE, BestieManagement.Action.DELETE, BestieManagement.Action.RESET)
                         .contains(choice.action())) {
             final var explicit = "Confirm " + choice.action().name() + " "
                     + escape(target.isEmpty() ? "complete settings overlay" : target)
                     + " at " + escape(revision) + " / " + escape(choice.revision());
-            confirmation = env.io()
-                    .pick(question, List.of("Cancel - no changes", explicit))
-                    .thenApply(answer -> answer.filter(explicit::equals).isPresent());
+            final var options = new ArrayList<String>();
+            options.add("Cancel - no changes");
+            if (!review.blocked()) {
+                options.add(explicit);
+            }
+            options.addAll(review.controls());
+            confirmation = env.io().pick(question, options).thenApply(answer -> answer.filter(options::contains));
         } else {
-            confirmation = env.io().confirm(question);
+            confirmation = env.io()
+                    .confirm(question)
+                    .thenApply(confirmed -> confirmed ? Optional.of("Confirm action") : Optional.empty());
         }
         return confirmation.whenComplete((confirmed, failure) -> {
             if (pane != null) {
@@ -1161,6 +1557,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 case RUN -> (page == BestieManagement.Page.AUTOMATIONS ? "Run automation" : "Run task") + target;
                 case CANCEL -> "Cancel run" + target;
                 case RESUME -> "Resume run" + target;
+                case CHECK_RECOVERY -> "Check recovery for run" + target + " (generation " + choice.revision() + ")";
                 case RECONCILE -> "Reconcile run" + target;
                 case ACKNOWLEDGE_UNKNOWN_EFFECTS -> "Acknowledge unknown effects for run" + target;
                 case RESET -> "Reset overrides" + target;

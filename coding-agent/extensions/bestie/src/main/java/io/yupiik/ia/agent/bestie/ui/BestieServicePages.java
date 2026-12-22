@@ -13,6 +13,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.configuration.BestieTaskEdit;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Catalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Observation;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
@@ -101,10 +102,19 @@ public final class BestieServicePages {
     }
 
     private static Map<String, Object> taskFields(
-            final Map<String, Object> effective, final Map<String, Object> raw, final TaskDefinition task) {
+            final Map<String, Object> effective,
+            final Map<String, Object> raw,
+            final TaskDefinition task,
+            final Catalog catalog,
+            final String taskId) {
         final var fields = new LinkedHashMap<>(BestieTaskEdit.project(effective, raw));
-        fields.put("permitsIndependentRuns", task.permitsIndependentRuns());
-        fields.put("independentRunsIneligibilityReasons", task.independentRunsIneligibilityReasons());
+        fields.put("workspaceMode", task.workspace() == null ? "managed" : "reusable");
+        fields.put("projectAliases", catalog.membership().aliases(task.project()));
+        fields.put("projectMembershipUncertain", catalog.membership().unresolved(task.project()));
+        fields.put("permitsIndependentRuns", catalog.permitsIndependentRuns(taskId, task));
+        fields.put(
+                "independentRunsIneligibilityReasons",
+                task.independentRunsIneligibilityReasons(catalog.privateProject(taskId, task)));
         return fields;
     }
 
@@ -474,6 +484,7 @@ public final class BestieServicePages {
                     final var resolved = service.resolve();
                     final var snapshot = resolved.snapshot();
                     final var rows = new ArrayList<BestieManagement.Row>();
+                    List<String> resolvedProjectIds = null;
                     if (page.equals("settings")) {
                         rows.add(new BestieManagement.Row(
                                 "settings",
@@ -496,6 +507,9 @@ public final class BestieServicePages {
                             throw new BestieJournal.JournalException("stale-revision", "Configuration changed");
                         }
                         final var taskPage = page.equals("tasks");
+                        if (taskPage && target.isEmpty()) {
+                            resolvedProjectIds = catalog.membership().resolvedProjectIds();
+                        }
                         final var schedules = taskPage ? Map.<String, Map<String, Object>>of() : scheduleFields();
                         final var sampledAt = clock.instant();
                         final var effective = taskPage ? resolved.effective() : snapshot.effective();
@@ -513,7 +527,9 @@ public final class BestieServicePages {
                                                 ? taskFields(
                                                         effective,
                                                         object(definition),
-                                                        catalog.tasks().get(id).definition())
+                                                        catalog.tasks().get(id).definition(),
+                                                        catalog,
+                                                        id)
                                                 : automationFields(
                                                         object(definition),
                                                         schedules,
@@ -535,9 +551,10 @@ public final class BestieServicePages {
                                                                                 .definition()
                                                                                 .action()
                                                                                 .task()))
-                                                                .anyMatch(task -> task.getValue()
-                                                                        .definition()
-                                                                        .permitsIndependentRuns())),
+                                                                .anyMatch(task -> catalog.permitsIndependentRuns(
+                                                                        task.getKey(),
+                                                                        task.getValue()
+                                                                                .definition()))),
                                         List.of(
                                                 BestieManagement.Action.SAVE,
                                                 BestieManagement.Action.DELETE,
@@ -577,7 +594,8 @@ public final class BestieServicePages {
                                             + " No run or schedule is activated here. Runtime actions require a"
                                             + " coordinator adapter.",
                             rows,
-                            List.of(BestieManagement.Action.SAVE));
+                            List.of(BestieManagement.Action.SAVE),
+                            resolvedProjectIds);
                 },
                 (owner, command) -> {
                     if (page.equals("automations")

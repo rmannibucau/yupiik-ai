@@ -18,6 +18,7 @@ import io.yupiik.ia.agent.bestie.coordinator.ResultSanitizer;
 import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.runtime.BestieTaskTool;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
@@ -283,6 +284,27 @@ class BestieCoordinatorPagesTest {
                                 .rows()
                                 .getFirst()
                                 .actions());
+
+                final var gate = coordinator.serviceGate();
+                try (final var exclusion = gate.exclusive()) {
+                    exclusion.verify();
+                    gate.publish("drain-generation", true, "drain-request", false);
+                }
+                final var fencedRevision = support.journal().snapshot().revision();
+                assertThrows(
+                        ServiceAdmissionGate.AdmissionsFenced.class,
+                        () -> tasks.mutate(
+                                owner,
+                                command(
+                                        "tasks",
+                                        BestieManagement.Action.RUN,
+                                        "audit",
+                                        view.revision(),
+                                        row.revision(),
+                                        "fenced-run")));
+                assertEquals(fencedRevision, support.journal().snapshot().revision());
+                assertEquals(1, authorizations.get());
+                assertEquals(1, coordinator.list().size());
             }
         }
     }

@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.ui;
 
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
+import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.parse;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -27,6 +28,7 @@ import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -245,6 +247,9 @@ class BestieTuiEditorTest {
             assertEquals(before, command.targetRevision());
             assertEquals(BestieManagement.Action.SAVE, command.action());
             assertTrue(command.consent());
+            final var definition = object(command.input().get("definition"));
+            assertFalse(definition.containsKey("workspace"));
+            assertFalse(definition.containsKey("workspaceMode"));
             assertEquals(5, fixture.authentications.get(), "Three choice reads plus the list and save");
             final var task = fixture.definition("tasks", "manual");
             assertEquals("PLAN", task.get("mode"));
@@ -520,6 +525,274 @@ class BestieTuiEditorTest {
             assertInstanceOf(ShellOutcome.Status.class, outcome.join());
             assertEquals("advanced", fixture.definition("tasks", "manual").get("name"));
             script.exhausted();
+        }
+    }
+
+    @Test
+    void protectedReusableWorkspaceIsPreservedUnlessExplicitlySwitchedToManaged() throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            final var path = Files.createDirectory(home.resolve("private-workspace"));
+            workspaceTaskBase(
+                    fixture,
+                    Map.of("existing", Map.of("project", "primary", "workspace", Map.of("path", path.toString()))));
+            final var unchanged = new Script("Edit task existing [changes/deletes data]", STRUCTURED)
+                    .field("name", "Renamed")
+                    .add(DONE, "Close");
+            final var first = fixture.open("tasks", unchanged, true);
+            assertTrue(fixture.pane.contains(BestieTuiContribution.escape("Workspace: reusable")));
+            assertFalse(fixture.pane.contains(path.toString()));
+            unchanged.confirm.complete(true);
+            assertInstanceOf(ShellOutcome.Status.class, first.join());
+            final var kept = object(fixture.commands.getFirst().input().get("definition"));
+            assertFalse(kept.containsKey("workspace"));
+            assertFalse(kept.containsKey("workspaceMode"));
+            assertEquals(
+                    Map.of("path", path.toString()),
+                    fixture.definition("tasks", "existing").get("workspace"));
+
+            final var switched = new Script("Edit task existing [changes/deletes data]", STRUCTURED, DONE, "Close");
+            switched.reviewActions.add("Use a managed workspace instead");
+            final var second = fixture.open("tasks", switched, true);
+            assertFalse(second.isDone());
+            assertFalse(fixture.pane.contains(path.toString()));
+            switched.confirm.complete(true);
+            assertInstanceOf(ShellOutcome.Status.class, second.join());
+            final var command = fixture.commands.getLast();
+            assertEquals(true, command.input().get("preserveHidden"));
+            final var changed = object(command.input().get("definition"));
+            assertEquals("managed", changed.get("workspaceMode"));
+            assertFalse(changed.containsKey("workspace"));
+            final var persisted = fixture.definition("tasks", "existing");
+            assertFalse(persisted.containsKey("workspace"));
+            assertFalse(persisted.containsKey("workspaceMode"));
+            assertFalse(Boolean.TRUE.equals(persisted.get("independentRuns")));
+            unchanged.exhausted();
+            switched.exhausted();
+        }
+    }
+
+    @Test
+    void protectedManagedTaskCannotSetAReusablePath() throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            workspaceTaskBase(fixture, Map.of("existing", Map.of("project", "primary")));
+            final var script = new Script("Edit task existing [changes/deletes data]", "Advanced JSON import", """
+                    {"definition":{"project":"primary","workspace":{"path":"do-not-use"}}}
+                    """);
+            final var error = assertInstanceOf(
+                    ShellOutcome.Error.class,
+                    fixture.open("tasks", script, true).join());
+            assertTrue(error.message().contains("protected task edit cannot set a workspace path"));
+            assertFalse(error.message().contains("do-not-use"));
+            assertTrue(fixture.commands.isEmpty());
+            script.exhausted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rawWorkspaceSelectionSendsAnExplicitPathOrOmitsWorkspaceEntirely(final boolean reuse) throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            final var path = Files.createDirectory(home.resolve("private-workspace"));
+            workspaceTaskBase(fixture, Map.of());
+            final var script =
+                    new Script("Save task by identity [changes/deletes data]", "new-task", "Advanced JSON import", """
+                    {"definition":{"project":"primary","workspace":{"path":""}}}
+                    """);
+            if (reuse) {
+                script.reviewActions.add("Set a reusable workspace path");
+                script.add(path.toString());
+            }
+            script.add("Close");
+            final var pending = fixture.open("tasks", script, true);
+            assertFalse(pending.isDone());
+            script.confirm.complete(true);
+            assertInstanceOf(ShellOutcome.Status.class, pending.join());
+            final var definition = object(fixture.commands.getFirst().input().get("definition"));
+            assertFalse(definition.containsKey("workspaceMode"));
+            if (reuse) {
+                assertEquals(Map.of("path", path.toString()), definition.get("workspace"));
+            } else {
+                assertFalse(definition.containsKey("workspace"));
+            }
+            script.exhausted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aliasReassignmentFromExactTaskViewWarnsAndBlocksOnlyInvalidatingSharing(final boolean optedIn)
+            throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            final var path = Files.createDirectory(home.resolve("private-workspace"));
+            workspaceTaskBase(
+                    fixture,
+                    Map.of(
+                            "existing",
+                            Map.of(
+                                    "project",
+                                    "primary",
+                                    "enabled",
+                                    false,
+                                    "independentRuns",
+                                    optedIn,
+                                    "workspace",
+                                    Map.of("path", path.toString())),
+                            "editing",
+                            Map.of("project", "separate"),
+                            "archived",
+                            Map.of("project", "primary")));
+            final var script = new Script(
+                    "Inspect exact record identity",
+                    "editing",
+                    "Edit task editing [changes/deletes data]",
+                    "Advanced JSON import",
+                    "{\"definition\":{\"project\":\"alias\"}}");
+            if (!optedIn) {
+                script.add("Close");
+            }
+            final var pending = fixture.open("tasks", script, true);
+            assertTrue(fixture.commands.isEmpty());
+            assertTrue(script.question.contains(
+                    BestieTuiContribution.escape("makes project alias shared with [existing]")));
+            assertFalse(script.question.contains("archived"));
+            assertFalse(script.question.contains(path.toString()));
+            if (optedIn) {
+                assertTrue(script.question.contains(
+                        BestieTuiContribution.escape("would invalidate independent runs (workspace) for [existing]")));
+                assertEquals(List.of("Cancel - no changes"), script.reviewChoices);
+                script.confirm.complete(false);
+                assertEquals(ShellOutcome.none(), pending.join());
+                assertTrue(fixture.commands.isEmpty());
+            } else {
+                script.confirm.complete(true);
+                assertInstanceOf(ShellOutcome.Status.class, pending.join());
+                final var command = fixture.commands.getFirst();
+                assertEquals("editing", command.target());
+                assertEquals(Map.of("project", "alias"), command.input().get("definition"));
+            }
+            assertEquals(false, fixture.definition("tasks", "existing").get("enabled"));
+            assertEquals(optedIn, fixture.definition("tasks", "existing").get("independentRuns"));
+            script.exhausted();
+        }
+    }
+
+    @Test
+    void reassignmentClearsWorkspaceReasonButRetainsHiddenConflicts() throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            final var path = Files.createDirectory(home.resolve("private-workspace"));
+            workspaceTaskBase(
+                    fixture,
+                    Map.of(
+                            "existing",
+                                    Map.of(
+                                            "project",
+                                            "primary",
+                                            "workspace",
+                                            Map.of("path", path.toString()),
+                                            "conflicts",
+                                            List.of("private-lock")),
+                            "other", Map.of("project", "primary"),
+                            "private-lock", Map.of("project", "primary")));
+            final var script = new Script(
+                    "Edit task existing [changes/deletes data]",
+                    "Advanced JSON import",
+                    "{\"definition\":{\"project\":\"separate\",\"independentRuns\":true}}");
+            final var pending = fixture.open("tasks", script, true);
+            assertNotNull(
+                    script.question, () -> pending.isDone() ? pending.join().toString() : "No review");
+            assertTrue(script.question.contains(
+                    BestieTuiContribution.escape("Cannot save with independent runs: conflicts.")));
+            assertFalse(script.question.contains("single-task project"));
+            assertFalse(script.question.contains("private-lock"));
+            assertFalse(script.reviewChoices.stream().anyMatch(choice -> choice.startsWith("Confirm ")));
+            script.confirm.complete(false);
+            assertEquals(ShellOutcome.none(), pending.join());
+            assertTrue(fixture.commands.isEmpty());
+            script.exhausted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"project\":\"unresolved\"}", "{\"project\":\"offline\"}"})
+    void reusableOptInNeedsAResolvedProject(final String assignment) throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            final var path = Files.createDirectory(home.resolve("private-workspace"));
+            workspaceTaskBase(fixture, Map.of());
+            final var definition = new LinkedHashMap<>(parse(fixture.configuration.mapper(), assignment));
+            definition.put("workspace", Map.of("path", path.toString()));
+            definition.put("independentRuns", true);
+            final var script = new Script(
+                    "Save task by identity [changes/deletes data]",
+                    "new-task",
+                    "Advanced JSON import",
+                    fixture.configuration.mapper().toString(Map.of("definition", definition)));
+            final var pending = fixture.open("tasks", script, true);
+            assertTrue(script.question.contains(
+                    BestieTuiContribution.escape("Cannot save with independent runs: workspace.")));
+            assertTrue(script.reviewChoices.contains("Use a managed workspace instead"));
+            assertFalse(script.reviewChoices.stream().anyMatch(choice -> choice.startsWith("Confirm ")));
+            script.confirm.complete(false);
+            assertEquals(ShellOutcome.none(), pending.join());
+            assertTrue(fixture.commands.isEmpty());
+            script.exhausted();
+        }
+    }
+
+    @Test
+    void unresolvedUnassignedProjectBlocksEvenAManagedTaskWhenItWouldInvalidateAnotherOptIn() throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            workspaceTaskBase(
+                    fixture,
+                    Map.of(
+                            "existing",
+                            Map.of(
+                                    "project",
+                                    "primary",
+                                    "independentRuns",
+                                    true,
+                                    "workspace",
+                                    Map.of("path", home.toString()))));
+            final var script = new Script(
+                    "Save task by identity [changes/deletes data]",
+                    "new-task",
+                    "Advanced JSON import",
+                    "{\"definition\":{\"project\":\"offline\"}}");
+            final var pending = fixture.open("tasks", script, true);
+            assertTrue(script.question.contains(BestieTuiContribution.escape(
+                    "this unresolved assignment would invalidate independent runs (workspace) for [existing]")));
+            assertEquals(List.of("Cancel - no changes"), script.reviewChoices);
+            script.confirm.complete(false);
+            assertEquals(ShellOutcome.none(), pending.join());
+            assertTrue(fixture.commands.isEmpty());
+            script.exhausted();
+        }
+    }
+
+    private void workspaceTaskBase(final Fixture fixture, final Map<String, Object> tasks) throws Exception {
+        final var separate = Files.createDirectories(home.resolve("separate-project"));
+        Files.writeString(
+                home.resolve("configuration.json"),
+                fixture.configuration
+                        .mapper()
+                        .toString(Map.of(
+                                "bestie",
+                                Map.of(
+                                        "projects",
+                                        Map.of(
+                                                "primary", Map.of("path", home.toString()),
+                                                "alias", Map.of("path", home.toString()),
+                                                "offline",
+                                                        Map.of(
+                                                                "path",
+                                                                home.resolve("missing-project-directory")
+                                                                        .toString()),
+                                                "separate", Map.of("path", separate.toString())),
+                                        "tasks",
+                                        tasks))));
+        if (tasks.containsKey("archived")) {
+            fixture.config.importOverlay(fixture.config.resolve().snapshot().revision(), """
+                    {"bestie":{"inheritance":{"removeTaskIds":["archived"]}}}
+                    """);
         }
     }
 
@@ -971,10 +1244,12 @@ class BestieTuiEditorTest {
 
     private static final class Script implements ShellIO {
         private final ArrayDeque<String> steps = new ArrayDeque<>();
+        private final ArrayDeque<String> reviewActions = new ArrayDeque<>();
         private final CompletableFuture<Boolean> confirm = new CompletableFuture<>();
         private final CompletableFuture<Boolean> configConfirm = new CompletableFuture<>();
         private CompletableFuture<Optional<String>> line;
         private String question;
+        private List<String> reviewChoices;
 
         private Script(final String... values) {
             add(values);
@@ -991,6 +1266,7 @@ class BestieTuiEditorTest {
 
         private void exhausted() {
             assertTrue(steps.isEmpty(), () -> "Unused steps: " + steps);
+            assertTrue(reviewActions.isEmpty(), () -> "Unused review actions: " + reviewActions);
         }
 
         private Optional<String> next() {
@@ -1030,13 +1306,24 @@ class BestieTuiEditorTest {
                 assertEquals("Cancel - no changes", choices.getFirst());
                 return nestedTaskConfirm.thenApply(value -> Optional.of(choices.get(value ? 1 : 0)));
             }
-            if (title.startsWith("Apply ")) {
+            if (title.startsWith("Apply ") || title.startsWith("Review blocked ")) {
                 assertNull(question);
-                question = title;
                 assertEquals(
                         "Cancel - no changes", choices.getFirst(), "Enter must default to cancellation, never Yes");
-                assertTrue(choices.get(1).startsWith("Confirm "));
-                return confirm.thenApply(value -> Optional.of(choices.get(value ? 1 : 0)));
+                if (!reviewActions.isEmpty()) {
+                    final var action = reviewActions.removeFirst();
+                    assertTrue(choices.contains(action), () -> title + "\n" + choices + " missing " + action);
+                    return completedFuture(Optional.of(action));
+                }
+                question = title;
+                reviewChoices = List.copyOf(choices);
+                return confirm.thenApply(value -> Optional.of(
+                        value
+                                ? choices.stream()
+                                        .filter(it -> it.startsWith("Confirm "))
+                                        .findFirst()
+                                        .orElseThrow()
+                                : choices.getFirst()));
             }
             final var answer = next().map(step -> choices.stream()
                     .filter(choice -> choice.equals(step) || choice.startsWith(step + " - "))

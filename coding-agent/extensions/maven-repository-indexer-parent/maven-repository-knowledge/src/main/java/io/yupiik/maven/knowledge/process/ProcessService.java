@@ -194,7 +194,14 @@ public class ProcessService {
             LOGGER.log(Level.FINE, "cannot enumerate descendants of pid " + process.pid() + ": " + e.getMessage());
         }
         if (process.isAlive()) {
-            process.destroyForcibly();
+            // Process.destroyForcibly() can close pipes synchronously and block behind a reader
+            // if a descendant that escaped the snapshot still holds the other end.
+            try {
+                process.toHandle().destroyForcibly();
+            } catch (final UnsupportedOperationException noHandle) {
+                // Custom Process implementations need not expose an OS process handle.
+                process.destroyForcibly();
+            }
         }
         LOGGER.log(Level.FINE, "disposed process tree of pid " + process.pid());
     }

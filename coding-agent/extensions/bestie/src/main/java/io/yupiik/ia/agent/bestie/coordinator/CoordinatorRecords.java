@@ -701,7 +701,8 @@ public final class CoordinatorRecords {
                     decoded.terminals(),
                     decoded.contents(),
                     decoded.isolatedRuns(),
-                    decoded.contentVersion()));
+                    decoded.contentVersion(),
+                    decoded.legacyOrphanDisposition()));
             // Independent proof: remove only the enumerated disposable fields from the original
             // generic tree, then require exact equality with the archive. A successful typed decode
             // alone is not proof that safety/accounting or future fields survived the rewrite.
@@ -1211,7 +1212,7 @@ public final class CoordinatorRecords {
                                 invocationLimit ? (long) run.spec().budget().maxInvocations() : null),
                 detail == null ? null : detail.budgetDenials(),
                 blockedBy,
-                run.spec().task() != null && run.spec().task().permitsIndependentRuns(),
+                run.spec().permitsIndependentRuns(),
                 CoordinatorModels.settlement(run));
     }
 
@@ -1272,7 +1273,19 @@ public final class CoordinatorRecords {
             Map<String, TerminalTransition> terminals,
             Map<String, String> contents,
             Set<String> isolatedRuns,
-            Integer contentVersion) {
+            Integer contentVersion,
+            LegacyOrphanAbandonment.Disposition legacyOrphanDisposition) {
+        public SeparatedCommit(
+                final Map<String, Run> runs,
+                final Map<String, Schedule> schedules,
+                final Map<String, CoordinatorModels.Receipt> receipts,
+                final Map<String, TerminalTransition> terminals,
+                final Map<String, String> contents,
+                final Set<String> isolatedRuns,
+                final Integer contentVersion) {
+            this(runs, schedules, receipts, terminals, contents, isolatedRuns, contentVersion, null);
+        }
+
         public SeparatedCommit {
             runs = Map.copyOf(runs);
             schedules = Map.copyOf(schedules);

@@ -15,7 +15,10 @@ import io.yupiik.fusion.http.server.api.Response;
 import io.yupiik.fusion.http.server.spi.Endpoint;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
+import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService.TaskPolicyException;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
+import io.yupiik.ia.agent.bestie.coordinator.OwnerOrphanRecovery;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.web.BestieAccessCapabilities;
 import io.yupiik.ia.agent.bestie.web.BestieWebSecurity;
@@ -23,6 +26,7 @@ import java.io.ByteArrayOutputStream;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -37,10 +41,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /** Install these in BestieWebSecurity, behind the shared exact Host/Origin dispatcher, never as a second listener. */
 public final class BestieManagementEndpoints {
     private static final String PREFIX = "/api/bestie/";
+    private static final String ORPHAN_ACCEPTANCE = "verified-cleanup-accept-unknown-effects-no-replay";
+    private static final Pattern RUN_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+    private static final Pattern RUN_GENERATION = Pattern.compile("[1-9][0-9]{0,18}");
     private final BestieManagement management;
     private final BiPredicate<String, String> permits;
     private final Consumer<String> revoke;
@@ -48,6 +56,7 @@ public final class BestieManagementEndpoints {
     private final BestieManagement.Owner owner;
     private final JsonMapper mapper;
     private final Supplier<BestieConfigurationService> configuration;
+    private final Supplier<Path> ownerHome;
 
     public BestieManagementEndpoints(
             final BestieManagement management,
@@ -73,7 +82,19 @@ public final class BestieManagementEndpoints {
             final Supplier<BestieConfigurationService> configuration,
             final BiPredicate<String, String> permits,
             final Consumer<String> revoke) {
+        this(management, owner, mapper, configuration, permits, revoke, null);
+    }
+
+    public BestieManagementEndpoints(
+            final BestieManagement management,
+            final BestieManagement.Owner owner,
+            final JsonMapper mapper,
+            final Supplier<BestieConfigurationService> configuration,
+            final BiPredicate<String, String> permits,
+            final Consumer<String> revoke,
+            final Supplier<Path> ownerHome) {
         this.configuration = configuration;
+        this.ownerHome = ownerHome;
         this.mapper = mapper;
         this.management = management;
         this.permits = permits;
@@ -117,6 +138,12 @@ public final class BestieManagementEndpoints {
             }
             if (!BestieManagement.PAGES.contains(path[0])) {
                 return completedFuture(error(404, "not-found"));
+            }
+            if (path.length == 4
+                    && "runs".equals(path[0])
+                    && "unblock".equals(path[2])
+                    && ("check".equals(path[3]) || "apply".equals(path[3]))) {
+                return ownerUnblock(request, path[1], "apply".equals(path[3]));
             }
             if ("GET".equals(request.method())
                     && (path.length == 2 && "settings".equals(path[0]) && "draft".equals(path[1])
@@ -180,6 +207,87 @@ public final class BestieManagementEndpoints {
         } catch (final RuntimeException failure) {
             return completedFuture(failure(failure));
         }
+    }
+
+    private CompletionStage<Response> ownerUnblock(final Request request, final String run, final boolean apply) {
+        if (!"POST".equals(request.method())) {
+            return completedFuture(error(405, "method-not-allowed"));
+        }
+        // The listener enforces exact Host/Origin. A non-simple header additionally makes this
+        // request impossible to issue from a cross-origin HTML form or without CORS preflight.
+        if (!"1".equals(request.header("x-bestie-owner-unblock"))) {
+            return completedFuture(error(400, "owner-unblock-header-required"));
+        }
+        if (ownerHome == null) {
+            return completedFuture(error(503, "owner-unblock-unavailable"));
+        }
+        if (!RUN_ID.matcher(run).matches()) {
+            return completedFuture(error(400, "invalid-command"));
+        }
+        return body(request)
+                .thenApply(text -> {
+                    if (!permits.test(request.header("authorization"), "manage")) {
+                        return error(401, "unauthorized");
+                    }
+                    final var data = parse(mapper, text);
+                    if (!data.keySet()
+                                    .equals(apply ? Set.of("generation", "token", "acceptance") : Set.of("generation"))
+                            || !(data.get("generation") instanceof String generation)
+                            || !RUN_GENERATION.matcher(generation).matches()) {
+                        return error(400, "invalid-command");
+                    }
+                    final long exactGeneration = Long.parseLong(generation);
+                    final Map<String, Object> result;
+                    if (apply) {
+                        if (!(data.get("token") instanceof String token)
+                                || !validUnblockToken(token)
+                                || !ORPHAN_ACCEPTANCE.equals(data.get("acceptance"))) {
+                            return error(400, "invalid-owner-unblock-confirmation");
+                        }
+                        result = OwnerOrphanRecovery.apply(
+                                ownerHome.get(), run, exactGeneration, token, ORPHAN_ACCEPTANCE);
+                    } else {
+                        result = OwnerOrphanRecovery.check(ownerHome.get(), run, exactGeneration);
+                    }
+                    if (!(result.get("reason") instanceof String reason)
+                            || reason.isBlank()
+                            || reason.length() > 1024) {
+                        return error(503, "operation-status-unknown-reload-do-not-replay");
+                    }
+                    final var status = result.get("status");
+                    if (apply && "unknown".equals(status)) {
+                        return error(503, "operation-status-unknown-reload-do-not-replay");
+                    }
+                    if ("blocked".equals(status) || (apply && "abandoned".equals(status))) {
+                        return response(
+                                200,
+                                Map.of("status", status, "reason", reason, "runId", run, "generation", generation));
+                    }
+                    if (!apply
+                            && "eligible".equals(status)
+                            && result.get("token") instanceof String token
+                            && validUnblockToken(token)) {
+                        return response(
+                                200,
+                                Map.of(
+                                        "status",
+                                        status,
+                                        "reason",
+                                        reason,
+                                        "runId",
+                                        run,
+                                        "generation",
+                                        generation,
+                                        "token",
+                                        token));
+                    }
+                    return error(503, "operation-status-unknown-reload-do-not-replay");
+                })
+                .exceptionally(this::failure);
+    }
+
+    private static boolean validUnblockToken(final String token) {
+        return !token.isBlank() && token.length() <= 4096;
     }
 
     private CompletionStage<BestieManagement.View> taskChoices(final String pathPolicy, final String query) {
@@ -382,13 +490,20 @@ public final class BestieManagementEndpoints {
 
     private Response actionFailure(final String page, final String action, final Throwable cause) {
         final var failure = unwrap(cause);
-        if ((("tasks".equals(page) && "RUN".equals(action)) || ("runs".equals(page) && "RESUME".equals(action)))
-                && failure instanceof AdmissionRejection rejection) {
-            final var reason = rejection.reason();
-            return response(
-                    400, Map.of("error", "admission-rejected", "reasonCode", reason.code(), "detail", reason.detail()));
+        if (("tasks".equals(page) && "RUN".equals(action)) || ("runs".equals(page) && "RESUME".equals(action))) {
+            if (failure instanceof ServiceAdmissionGate.AdmissionsFenced) {
+                return admissionRejected(AdmissionRejection.Reason.SERVICE_ADMISSIONS_FENCED);
+            }
+            if (failure instanceof AdmissionRejection rejection) {
+                return admissionRejected(rejection.reason());
+            }
         }
         return failure(failure);
+    }
+
+    private Response admissionRejected(final AdmissionRejection.Reason reason) {
+        return response(
+                400, Map.of("error", "admission-rejected", "reasonCode", reason.code(), "detail", reason.detail()));
     }
 
     private static Throwable unwrap(final Throwable cause) {
@@ -418,6 +533,9 @@ public final class BestieManagementEndpoints {
                         default -> 400;
                     },
                     "operation-not-applied-or-receipt-required");
+        }
+        if (failure instanceof TaskPolicyException policy) {
+            return response(400, Map.of("error", "task-policy-rejected", "detail", policy.getMessage()));
         }
         if (failure instanceof IllegalArgumentException) {
             return error(400, "invalid-command");

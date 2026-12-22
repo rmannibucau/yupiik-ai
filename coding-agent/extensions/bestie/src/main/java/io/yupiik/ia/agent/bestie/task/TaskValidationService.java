@@ -75,7 +75,7 @@ public class TaskValidationService {
         validateLimits(task.limits());
         validateContinuation(task.continuation(), task.limits());
         if (Boolean.TRUE.equals(task.independentRuns())) {
-            final var reasons = task.independentRunsIneligibilityReasons();
+            final var reasons = task.independentRunsIneligibilityReasons(id.equals(bindings.privateProjectTask()));
             if (!reasons.isEmpty()) {
                 throw new ValidationException("invalid-definition", "independentRuns", reasons);
             }
@@ -544,7 +544,45 @@ public class TaskValidationService {
             Set<String> sources,
             Map<String, String> dataPolicyRevisions,
             Map<String, KnowledgeItem> knowledge,
-            String phase) {
+            String phase,
+            String privateProjectTask) {
+        public Bindings(
+                final Set<String> agents,
+                final Set<String> projects,
+                final Set<String> executionPolicies,
+                final Set<String> modelRefs,
+                final Set<String> conflicts,
+                final Set<String> sources,
+                final Map<String, String> dataPolicyRevisions,
+                final Map<String, KnowledgeItem> knowledge,
+                final String phase) {
+            this(
+                    agents,
+                    projects,
+                    executionPolicies,
+                    modelRefs,
+                    conflicts,
+                    sources,
+                    dataPolicyRevisions,
+                    knowledge,
+                    phase,
+                    null);
+        }
+
+        public Bindings withPrivateProjectTask(final String taskId) {
+            return new Bindings(
+                    agents,
+                    projects,
+                    executionPolicies,
+                    modelRefs,
+                    conflicts,
+                    sources,
+                    dataPolicyRevisions,
+                    knowledge,
+                    phase,
+                    taskId);
+        }
+
         public Bindings {
             agents = Set.copyOf(agents);
             projects = Set.copyOf(projects);

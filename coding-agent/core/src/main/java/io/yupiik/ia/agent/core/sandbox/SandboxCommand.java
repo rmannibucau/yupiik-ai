@@ -45,7 +45,14 @@ public final class SandboxCommand implements Sandbox.Command {
             // Natural-exit cleanup must not destroy an already terminated Process: some JDK
             // implementations close its buffered stdout/stderr, racing the caller's final drain.
             if (process.isAlive()) {
-                process.destroyForcibly();
+                // Signal without closing the Java pipes. A blocked reader can otherwise prevent
+                // this thread from reaching the remaining signals and namespace/proxy teardown.
+                try {
+                    process.toHandle().destroyForcibly();
+                } catch (final UnsupportedOperationException noHandle) {
+                    // Custom Process implementations need not expose an OS process handle.
+                    process.destroyForcibly();
+                }
             }
             descendants.reversed().forEach(ProcessHandle::destroyForcibly);
             for (; ; ) {

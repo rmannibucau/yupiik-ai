@@ -70,6 +70,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import java.util.logging.Logger;
@@ -83,11 +85,18 @@ import javax.net.ssl.X509TrustManager;
 
 @DefaultScoped
 public class HttpClientProducer {
+    public SessionCapableClient httpClient(
+            final CodingAgentConfiguration configuration,
+            final NativeProviderConfiguration nativeProviderConfiguration) {
+        return httpClient(configuration, nativeProviderConfiguration, ForkJoinPool.commonPool());
+    }
+
     @Bean
     @ApplicationScoped
     public SessionCapableClient httpClient(
             final CodingAgentConfiguration configuration,
-            final NativeProviderConfiguration nativeProviderConfiguration) {
+            final NativeProviderConfiguration nativeProviderConfiguration,
+            final ExecutorService executor) {
         final var cfg = configuration.httpClient();
         if (cfg.disableTlsCheck()
                 && System.getProperty("jdk.internal.httpclient.disableHostnameVerification") == null) {
@@ -139,7 +148,7 @@ public class HttpClientProducer {
             listeners.add(new CurlLoggerListener(
                     new CurlLoggerListener.Configuration(Logger.getLogger("yca.http")).setLogPayload(true)));
         }
-        final var base = builder.build();
+        final var base = new ExecutorBackedHttpClient(builder, executor);
         try {
             final var transport = new OpenCodeHttpClient(
                     UnixProviderHttpClient.fromConfiguration(base, nativeProviderConfiguration),

@@ -16,6 +16,7 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskProjectMembership;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
 import io.yupiik.ia.agent.core.configuration.AgentConfiguration;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -120,15 +121,32 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
             final String taskId,
             final TaskDefinition task,
             final Map<String, TaskDefinition.Value> inputs) {
-        require(catalog.get().revision().equals(definitions.revision()), Reason.CONFIGURATION_CHANGED);
+        final var current = catalog.get();
+        require(current.revision().equals(definitions.revision()), Reason.CONFIGURATION_CHANGED);
         final var settings = trusted.get();
+        String privateProjectTask = null;
+        if (task.workspace() != null && Boolean.TRUE.equals(task.independentRuns())) {
+            final var projects = new HashMap<String, Supplier<Path>>();
+            settings.projects().forEach((id, path) -> projects.put(id, () -> path));
+            final var assignments = new HashMap<String, String>();
+            current.tasks().forEach((id, entry) -> {
+                final var project = entry.definition().project();
+                if (project != null) {
+                    assignments.put(id, project);
+                }
+            });
+            require(
+                    new TaskProjectMembership(projects, assignments).isPrivate(taskId, task.project()),
+                    Reason.PRIVATE_PROJECT_REQUIRED);
+            privateProjectTask = taskId;
+        }
         final var resolved = resolve(settings, taskId, task, true);
         final var session = resolved.worker();
         final var references = checked(Reason.INVALID_TASK, () -> validation.normalizeKnowledge(task));
         final var metadata = new HashMap<String, TaskValidationService.KnowledgeItem>();
         references.forEach(
                 ref -> metadata.put(ref.id(), new TaskValidationService.KnowledgeItem(ref.kind(), "available")));
-        final var bindings = bindings(settings, task, metadata);
+        final var bindings = bindings(settings, task, metadata).withPrivateProjectTask(privateProjectTask);
         final var validated = checked(Reason.INVALID_TASK, () -> validation.validate(taskId, task, inputs, bindings));
         final var required = references.stream()
                 .filter(ref -> !Boolean.FALSE.equals(ref.required()))
@@ -162,7 +180,7 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
                         document.id(),
                         new TaskValidationService.KnowledgeItem(
                                 document.kind().name().toLowerCase(java.util.Locale.ROOT), "available")));
-        final var actualBindings = bindings(settings, task, metadata);
+        final var actualBindings = bindings(settings, task, metadata).withPrivateProjectTask(privateProjectTask);
         checked(
                 Reason.KNOWLEDGE_UNAVAILABLE,
                 () -> validation.validate(taskId, task, validated.inputs(), actualBindings));

@@ -492,6 +492,7 @@ const runsObservation = (rows = [heldRun], revision = '42') => Response.json({ s
 const reviewRecovery = 'Review run recovery';
 const confirmRecovery = 'Check and release claims if verified';
 const acknowledgmentLabel = 'Acknowledge unknown effects';
+const confirmAcknowledgment = 'Acknowledge risk and request release';
 const acknowledgmentAction = { ...recoveryAction, id: 'ACKNOWLEDGE_UNKNOWN_EFFECTS' };
 const acknowledgmentBlocker = 'custom-effects-acknowledgment-required';
 const heldWithAcknowledgment = { ...heldRun, actions: [recoveryAction, acknowledgmentAction] };
@@ -505,6 +506,210 @@ const reviewHeldRun = async () => {
   await authorizeRecovery();
   await click(confirmRecovery);
 };
+
+const checkAction = { ...recoveryAction, id: 'CHECK_RECOVERY', destructive: false };
+const checkLabel = 'Check recovery';
+
+const cleanupLabel = 'Clean up held runs';
+const confirmCleanup = 'Confirm verified cleanup';
+const cleanupPreviewPanel = () => container.querySelector('[aria-label="Held-run cleanup preview"]')!;
+const cleanupResultsPanel = () => container.querySelector('[aria-label="Held-run cleanup results"]')!;
+const cleanupButton = () => [...container.querySelectorAll('button')].find(button => button.textContent === cleanupLabel);
+
+it('previews only eligible exact held runs matching the bounded list search, without sending a command', async () => {
+  const row = (id: string, status = 'RECONCILIATION_REQUIRED') => ({ ...heldRun, id, fields: { ...heldRun.fields, status } });
+  const rows = [row('match-held'), row('outside-search'), row('match-live', 'RUNNING'), row('match-queued', 'QUEUED'),
+    { ...row('match-ack-only'), actions: [acknowledgmentAction] },
+    { ...row('match-no-claims'), fields: { ...heldRun.fields, claimsHeld: false } },
+    { ...row('match-bad-generation'), revision: '4.5' },
+    { ...row('match-paid'), actions: [{ ...recoveryAction, paid: true }] }];
+  const transport = vi.fn(async () => runsObservation(rows));
+  configureWebTransport(transport as typeof fetch);
+  const render = (query: string) => root.render(<ManagementPage page="runs" routing={{
+    filters: { query, unreadOnly: false, attentionOnly: false, preview: false }, updateFilters: () => undefined,
+  }} />);
+  await act(async () => render('match-'));
+  await click(cleanupLabel);
+  const panel = cleanupPreviewPanel();
+  expect([...panel.querySelectorAll('li')].map(li => li.textContent)).toEqual(['match-held / generation 4']);
+  expect(panel.textContent).toContain('loaded, bounded Runs list matching the current search');
+  expect(panel.textContent).toContain('not a service-wide scan');
+  expect(panel.textContent).toContain('3 other visible held records are not eligible');
+  expect(panel.textContent).toContain('admission fence is unchanged');
+  await act(async () => render('outside-search'));
+  expect(panel.textContent).toContain('The observation or search changed');
+  await click(confirmCleanup, panel);
+  await click('Cancel cleanup', panel);
+  expect(cleanupPreviewPanel()).toBeNull();
+  expect(transport).toHaveBeenCalledTimes(1);
+});
+
+it('does not offer list cleanup on exact-run detail or a last-recorded (stale) list', async () => {
+  configureWebTransport((async (url) => String(url).endsWith('/held-run') ? runsObservation() : Response.json({
+    status: 'last-recorded', revision: '42', message: '', actions: [recoveryAction], rows: [heldRun],
+  })) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
+  expect(cleanupButton()).toBeUndefined();
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  expect(cleanupButton()).toBeUndefined();
+});
+
+it('submits one exact verified release per previewed run sequentially after one confirmation, even when double-clicked', async () => {
+  const second = { ...heldRun, id: 'held-second', revision: '7' };
+  const calls: string[] = [];
+  const commands: Record<string, unknown>[] = [];
+  let releaseFirst!: (response: Response) => void;
+  const first = new Promise<Response>(resolve => { releaseFirst = resolve; });
+  const recorded = (id: string, generation: number) => Response.json({ status: 'recorded', message: '', data: { runId: id, generation, blockers: [] } });
+  configureWebTransport((async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (init?.method === 'POST') {
+      commands.push(JSON.parse(init.body as string));
+      return commands.length === 1 ? first : recorded(second.id, 7);
+    }
+    return commands.length ? runsObservation([], '44') : runsObservation([heldRun, second]);
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  await click(cleanupLabel);
+  const confirm = [...cleanupPreviewPanel().querySelectorAll('button')].find(button => button.textContent === confirmCleanup)!;
+  await act(async () => { confirm.click(); confirm.click(); });
+  expect(commands).toHaveLength(1);
+  expect(cleanupResultsPanel().textContent).toContain('Checking: 1');
+  await act(async () => releaseFirst(recorded(heldRun.id, 4)));
+  expect(commands).toEqual([heldRun, second].map(row => ({ target: row.id, targetRevision: row.revision, expectedRevision: '42',
+    consent: true, input: {}, requestId: expect.any(String) })));
+  expect(commands[0].requestId).not.toBe(commands[1].requestId);
+  expect(calls).toEqual(['GET /api/bestie/runs', 'POST /api/bestie/runs/actions/RECONCILE',
+    'POST /api/bestie/runs/actions/RECONCILE', 'GET /api/bestie/runs']);
+  const result = cleanupResultsPanel().textContent;
+  expect(result).toContain('Released: 2');
+  expect(result).toContain('held-second / generation 7: Released');
+  expect(result).toContain('successor execution was not confirmed');
+  await click('Refresh');
+  expect(cleanupResultsPanel().textContent).toBe(result);
+  expect(cleanupButton()).toBeUndefined();
+});
+
+it('retains mixed released, held, no-change and refused outcomes with actionable guidance', async () => {
+  const rows = ['released-run', 'stale-run', 'held-effects', 'changed-run'].map(id => ({ ...heldWithAcknowledgment, id }));
+  const sent: string[] = [];
+  configureWebTransport((async (url, init) => {
+    if (init?.method !== 'POST') { return runsObservation(rows); }
+    expect(url).toBe('/api/bestie/runs/actions/RECONCILE');
+    const { target } = JSON.parse(init.body as string);
+    sent.push(target);
+    if (target === 'stale-run') { return new Response(null, { status: 409 }); }
+    const held = target === 'held-effects';
+    return Response.json({ status: held ? 'held' : target === 'changed-run' ? 'active' : 'recorded', message: '',
+      data: { runId: target, generation: '4', blockers: held ? [acknowledgmentBlocker] : [] } });
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  await click(cleanupLabel);
+  expect(sent).toEqual([]);
+  await click(confirmCleanup);
+  expect(sent).toEqual(rows.map(row => row.id));
+  const text = cleanupResultsPanel().textContent;
+  expect(text).toContain('Released: 1; Still held: 1; No change: 1; Refused: 1; Unknown: 0; Not attempted: 0');
+  expect(text).toContain('stale-run / generation 4: Refused');
+  expect(text).toContain('Inspect the refreshed Runs view');
+  expect(text).toContain(acknowledgmentBlocker);
+  expect(text).toContain('Inspect the external system');
+  expect(container.textContent).not.toContain(acknowledgmentLabel);
+});
+
+it.each(['network', 'unknown receipt', 'wrong generation', 'invalid JSON', 'owner denied'])('stops without replay on %s and refreshes', async mode => {
+  const remaining = { ...heldRun, id: 'not-attempted' };
+  const writes: string[] = [];
+  let reads = 0;
+  configureWebTransport((async (url, init) => {
+    if (init?.method !== 'POST') { reads++; return runsObservation([heldRun, remaining]); }
+    writes.push(`${url} ${JSON.parse(init.body as string).target}`);
+    if (mode === 'network') { throw new Error('connection lost'); }
+    if (mode === 'owner denied') { return new Response(null, { status: 403 }); }
+    if (mode === 'invalid JSON') { return new Response('bad response'); }
+    return Response.json({ status: mode === 'unknown receipt' ? 'unknown' : 'recorded', message: '',
+      data: { runId: heldRun.id, generation: mode === 'wrong generation' ? '5' : '4' } });
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  await click(cleanupLabel);
+  await click(confirmCleanup);
+  expect(writes).toEqual(['/api/bestie/runs/actions/RECONCILE held-run']);
+  expect(reads).toBe(2);
+  const result = cleanupResultsPanel().textContent;
+  expect(result).toContain('not-attempted / generation 4: Not attempted');
+  if (mode === 'owner denied') {
+    expect(result).toContain('Refused: 1; Unknown: 0');
+    expect(result).toContain('Reconnect as the owner');
+  } else {
+    expect(result).toContain('Refused: 0; Unknown: 1');
+    expect(result).toContain('No request was retried');
+    expect(cleanupButton()?.disabled).toBe(true);
+  }
+  await click('Refresh');
+  expect(cleanupResultsPanel().textContent).toBe(result);
+  expect(writes).toHaveLength(1);
+});
+
+it.each(['ready', 'held'] as const)('checks the exact generation without authorizing release (%s)', async status => {
+  const generation = '9223372036854775807';
+  const row = { ...heldWithAcknowledgment, revision: generation, actions: [checkAction, ...heldWithAcknowledgment.actions] };
+  const blockers = status === 'held' ? ['git-effects-unsettled', 'report-staging-cleanup-unverified', acknowledgmentBlocker] : [];
+  const guidance = ['Use verified Git reconciliation.', 'Consult the report cleanup diagnostics.', 'Inspect the external system.'];
+  const commands: unknown[] = [];
+  configureWebTransport((async (url, init) => {
+    if (init?.method !== 'POST') { return runsObservation([row]); }
+    expect(url).toBe('/api/bestie/runs/actions/CHECK_RECOVERY');
+    commands.push(JSON.parse(init.body as string));
+    return Response.json({ status, message: '', data: { runId: row.id, generation, blockers, guidance: guidance.slice(0, blockers.length) } });
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={row.id} />));
+  expect(commands).toHaveLength(0);
+  expect(recoveryPanel().textContent).toContain(`Check recovery on generation ${generation}`);
+  await click(checkLabel, recoveryPanel());
+  const result = container.querySelector('[aria-label="Run recovery result"]')!;
+  expect(result.textContent).toContain('This check did not release claims or verify external effects');
+  expect(result.textContent).toContain(status === 'ready' ? 'No blockers reported at check time' : 'Claims retained');
+  expect([...result.querySelectorAll('li')].map(li => li.textContent)).toEqual(blockers.map((code, index) => `${code}: ${guidance[index]}`));
+  expect(recoveryPanel().textContent).not.toContain(acknowledgmentLabel);
+  expect(container.querySelector('.bestie-management-editor')).toBeNull();
+  expect(commands).toEqual([{ target: row.id, targetRevision: generation, expectedRevision: '42', consent: false, input: {}, requestId: expect.any(String) }]);
+});
+
+it.each([false, true])('requires separate acknowledgment consent after an eligible check (generation changed: %s)', async changed => {
+  const row = { ...heldWithAcknowledgment, actions: [checkAction, ...heldWithAcknowledgment.actions] };
+  const posts: string[] = [];
+  configureWebTransport((async (url, init) => {
+    if (init?.method === 'POST') {
+      posts.push(String(url));
+      return Response.json({ ...eligibleReview, data: { ...eligibleReview.data, generation: row.revision } });
+    }
+    return runsObservation([{ ...row, revision: changed && posts.length ? '5' : row.revision }]);
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  await click(checkLabel, recoveryPanel());
+  if (changed) {
+    expect(recoveryPanel().textContent).not.toContain(acknowledgmentLabel);
+  } else {
+    await click(acknowledgmentLabel, recoveryPanel());
+    expect(recoveryPanel().textContent).toContain('Acknowledgment is not safety evidence');
+    const submit = [...recoveryPanel().querySelectorAll('button')].find(button => button.textContent === confirmAcknowledgment);
+    expect(submit?.disabled).toBe(true);
+  }
+  expect(posts).toEqual(['/api/bestie/runs/actions/CHECK_RECOVERY']);
+});
+
+it('does not present a mismatched recovery check as evidence about the held attempt', async () => {
+  const row = { ...heldWithAcknowledgment, actions: [checkAction, ...heldWithAcknowledgment.actions] };
+  const transport = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST'
+    ? Response.json({ ...eligibleReview, data: { ...eligibleReview.data, generation: '5' } }) : runsObservation([row]));
+  configureWebTransport(transport as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  await click(checkLabel, recoveryPanel());
+  expect(container.textContent).toContain('Recovery check could not be verified. No release was requested.');
+  expect(container.querySelector('[aria-label="Run recovery result"]')).toBeNull();
+  expect(recoveryPanel().textContent).not.toContain(acknowledgmentLabel);
+  expect(transport.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+});
 
 it('follows a queued successor to the claim holder, then requires separate consent after ordinary review', async () => {
   const successor = { ...heldRun, id: 'successor', revision: '0', title: 'Queued successor', actions: [], fields: {
@@ -532,13 +737,13 @@ it('follows a queued successor to the claim holder, then requires separate conse
   await click(acknowledgmentLabel, recoveryPanel());
   expect(container.textContent).toContain('Prior effects may already have happened');
   expect(container.textContent).toContain('may start immediately and cause duplicate effects');
-  const submit = [...recoveryPanel().querySelectorAll('button')].find(button => button.textContent === 'Acknowledge and release if safe')!;
+  const submit = [...recoveryPanel().querySelectorAll('button')].find(button => button.textContent === confirmAcknowledgment)!;
   expect(submit.disabled).toBe(true);
   expect(requests).toEqual([{ url: '/api/bestie/runs/actions/RECONCILE', body: expect.objectContaining({
     target: heldRun.id, expectedRevision: '42', targetRevision: '4', consent: true, input: {},
   }) }]);
   await authorizeRecovery();
-  await click('Acknowledge and release if safe');
+  await click(confirmAcknowledgment);
   expect(requests[1]).toEqual({ url: '/api/bestie/runs/actions/ACKNOWLEDGE_UNKNOWN_EFFECTS', body: expect.objectContaining({
     target: heldRun.id, expectedRevision: '43', targetRevision: '4', consent: true, input: {},
   }) });
@@ -555,7 +760,9 @@ it.each(['list', 'detail'])('offers direct recovery from the held run %s, then r
     calls.push(String(url));
     if (init?.method === 'POST') {
       commands.push(JSON.parse(init.body as string));
-      return Response.json({ status: 'recorded', message: '', data: { generation: 4, blockers: [] } });
+      return Response.json({ status: 'recorded', message: '', data: {
+        runId: heldRun.id, generation: 4, settlement: 'released-verified-orphan', blockers: [],
+      } });
     }
     return runsObservation(commands.length ? [{ ...heldRun, actions: [], fields: { ...heldRun.fields, status: 'FAILED', claimsHeld: false } }] : [heldRun]);
   }) as typeof fetch);
@@ -564,7 +771,8 @@ it.each(['list', 'detail'])('offers direct recovery from the held run %s, then r
   expect(recoveryPanel().querySelector('h3')?.textContent).toBe('Recovery required');
   expect(recoveryPanel().textContent).toContain('Other runs that need the same claims are blocked');
   expect(recoveryPanel().textContent).toContain('Do not retry this run or submit a replacement');
-  expect(recoveryPanel().querySelector('.bestie-actions')?.textContent).toBe(`${reviewRecovery}Inspect run diagnostics`);
+  expect(recoveryPanel().querySelector('.bestie-actions')?.textContent)
+    .toBe(`${reviewRecovery}Inspect run diagnostics${entry === 'detail' ? 'Unblock run' : ''}`);
   expect(recoveryPanel().querySelector('button.bestie-primary')?.textContent).toBe(reviewRecovery);
   await click(reviewRecovery, recoveryPanel());
   const editor = () => container.querySelector('.bestie-management-editor')!;
@@ -583,8 +791,65 @@ it.each(['list', 'detail'])('offers direct recovery from the held run %s, then r
   await click(confirmRecovery, editor());
   expect(calls).toEqual([scope, '/api/bestie/runs/actions/RECONCILE', scope]);
   expect(commands).toEqual([{ target: heldRun.id, expectedRevision: '42', targetRevision: '4', consent: true, input: {}, requestId: expect.any(String) }]);
-  expect(container.querySelector('[aria-label="Run recovery result"]')?.textContent).toContain('Run closed as failed; claims released without replay');
+  const result = container.querySelector('article [aria-label="Run recovery result"]');
+  expect(result?.textContent).toContain('Controller reports the run closed as failed and claims released without replay');
+  expect(result?.textContent).toContain('Claims released after verified orphan recovery');
+  expect(result?.textContent).toContain('does not establish what happened externally');
+  expect(container.querySelector('article')?.textContent).toContain('FAILED');
+  expect(recoveryPanel()).toBeNull();
   expect([...container.querySelectorAll('button')].map(button => button.textContent)).not.toContain(reviewRecovery);
+});
+
+it('keeps the refusal beside the recovery action across observation refreshes', async () => {
+  const calls: string[] = [];
+  configureWebTransport((async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (init?.method === 'POST') {
+      return Response.json({ status: 'held', message: 'Claims remain held.', data: {
+        runId: heldRun.id, generation: 4, settlement: 'held',
+        blockers: ['worker-termination-proof-unavailable', 'active-owner-or-drain-required'],
+        guidance: [
+          'No trusted exact termination and scope-cleanup proof is available.',
+          "Use Check recovery in the active owner's Management for an orphan. Offline CLI apply still requires a completed drain.",
+        ],
+      } });
+    }
+    return runsObservation([heldRun], calls.length === 1 ? '42' : '43');
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
+  await reviewHeldRun();
+  const assertRefusal = () => {
+    const result = recoveryPanel().querySelector('[aria-label="Run recovery result"]');
+    expect(result?.querySelector('[role="status"]')?.textContent).toBe('Run held-run, generation 4: No change: claims were not released and remained held.');
+    expect(result?.textContent).toContain("could not verify that this run's worker stopped and its resources were cleaned up");
+    expect(result?.textContent).toContain('Only the controller that owns the service can check its live resources');
+    expect(recoveryPanel().textContent).toContain(reviewRecovery);
+    expect(recoveryPanel().textContent).not.toContain(acknowledgmentLabel);
+    expect(container.textContent).toContain('Revision: 43');
+  };
+  assertRefusal();
+  await click('Refresh');
+  assertRefusal();
+  expect(calls).toEqual(['GET /api/bestie/runs/held-run', 'POST /api/bestie/runs/actions/RECONCILE',
+    'GET /api/bestie/runs/held-run', 'GET /api/bestie/runs/held-run']);
+});
+
+it('reports an unchanged release request without inferring claims are still held', async () => {
+  let submitted = false;
+  configureWebTransport((async (_url, init) => {
+    if (init?.method === 'POST') {
+      submitted = true;
+      return Response.json({ status: 'unchanged', message: 'No change.', data: { runId: heldRun.id, generation: 4, blockers: [] } });
+    }
+    return runsObservation(submitted ? [{ ...heldRun, actions: [], fields: { ...heldRun.fields, status: 'SUCCEEDED', claimsHeld: false } }] : [heldRun]);
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />));
+  await reviewHeldRun();
+  const result = container.querySelector('article [aria-label="Run recovery result"]');
+  expect(result?.textContent).toContain('No change from this request');
+  expect(result?.textContent).not.toContain('claims released');
+  expect(recoveryPanel()).toBeNull();
+  expect(container.querySelector('article')?.textContent).toContain('SUCCEEDED');
 });
 
 it('opens diagnostics for the held run from the recovery panel without dispatching', async () => {
@@ -595,6 +860,96 @@ it('opens diagnostics for the held run from the recovery panel without dispatchi
   await click('Inspect run diagnostics', recoveryPanel());
   expect(navigate).toHaveBeenCalledExactlyOnceWith('diagnostics', heldRun.id);
   expect(transport).toHaveBeenCalledTimes(1);
+});
+
+it('abandons only the previewed exact generation after both fresh owner confirmations', async () => {
+  const generation = '9223372036854775807';
+  const bound = { runId: heldRun.id, generation };
+  const writes: { path: string; body: unknown }[] = [];
+  configureWebTransport((async (url, init) => {
+    const path = String(url);
+    if (init?.method !== 'POST') {
+      return runsObservation([writes.some(write => write.path.endsWith('/apply'))
+        ? { ...heldRun, revision: generation, actions: [], fields: { ...heldRun.fields, status: 'FAILED', claimsHeld: false } }
+        : { ...heldRun, revision: generation }]);
+    }
+    expect(new Headers(init.headers).get('x-bestie-owner-unblock')).toBe('1');
+    writes.push({ path, body: JSON.parse(init.body as string) });
+    return Response.json(path.endsWith('/check')
+      ? { ...bound, status: 'eligible', reason: 'Legacy hold', token: `preview-${writes.length}` }
+      : { ...bound, status: 'abandoned', reason: 'Recorded' });
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
+  const scope = '/api/bestie/runs/held-run/unblock';
+  const panel = () => container.querySelector('[aria-label="Unblock run preview"]')!;
+  const confirm = 'Confirm irreversible abandonment';
+  const checkbox = (index: number) => panel().querySelectorAll('input')[index];
+  expect(writes).toEqual([]);
+  await click('Unblock run');
+  expect(panel().textContent).toContain(`held-run, generation ${generation}`);
+  expect(panel().textContent).toContain('all descendants have stopped');
+  expect(panel().textContent).toContain('original physical host and Bestie home');
+  expect(panel().textContent).toContain('UNKNOWN');
+  expect(panel().textContent).toContain('duplicate effects');
+  await act(async () => checkbox(0).click());
+  await click(confirm, panel());
+  expect(writes).toEqual([{ path: `${scope}/check`, body: { generation } }]);
+  await click('Cancel unblock');
+  expect(panel()).toBeNull();
+  await click('Unblock run');
+  expect(checkbox(0).checked).toBe(false);
+  await act(async () => checkbox(1).click());
+  await click('Refresh');
+  expect(panel()).toBeNull();
+  await click('Unblock run');
+  expect(checkbox(1).checked).toBe(false);
+  await act(async () => { checkbox(0).click(); checkbox(1).click(); });
+  await click(confirm, panel());
+  expect(writes).toEqual([
+    ...Array.from({ length: 3 }, () => ({ path: `${scope}/check`, body: { generation } })),
+    { path: `${scope}/apply`, body: { generation, token: 'preview-3', acceptance: 'verified-cleanup-accept-unknown-effects-no-replay' } },
+  ]);
+  expect(container.textContent).toContain('administratively abandoned and claims released');
+  expect(container.textContent).toContain('Service admissions are separate and were not changed');
+  expect(recoveryPanel()).toBeNull();
+});
+
+it.each(['blocked', 'mismatched'])('does not offer owner confirmation for a %s preview', async (outcome) => {
+  const transport = vi.fn(async (_url, init?: RequestInit) => init?.method !== 'POST' ? runsObservation() : Response.json({
+    runId: heldRun.id, generation: outcome === 'blocked' ? '4' : '5', status: outcome === 'blocked' ? 'blocked' : 'eligible',
+    reason: 'Not a legacy hold', token: 'not-for-this-generation',
+  }));
+  configureWebTransport(transport as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
+  await click('Unblock run');
+  expect(container.querySelector('[aria-label="Unblock run preview"]')).toBeNull();
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain(outcome === 'blocked' ? 'Not a legacy hold' : 'No abandonment was requested');
+  expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it.each(['network failure', 'unknown reply', 'blocked reply'])('does not replay an unconfirmed owner apply (%s)', async (outcome) => {
+  const transport = vi.fn(async (url, init?: RequestInit) => {
+    if (init?.method !== 'POST') { return runsObservation(); }
+    if (String(url).endsWith('/apply')) {
+      if (outcome === 'network failure') { throw new Error('Connection lost'); }
+      if (outcome === 'unknown reply') {
+        return Response.json({ error: 'operation-status-unknown-reload-do-not-replay' }, { status: 503 });
+      }
+      return Response.json({ runId: heldRun.id, generation: '4', status: 'blocked', reason: 'Controller reply unavailable' });
+    }
+    return Response.json({ runId: heldRun.id, generation: '4', status: 'eligible', reason: 'Legacy hold', token: 'preview' });
+  });
+  configureWebTransport(transport as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
+  await click('Unblock run');
+  const panel = container.querySelector('[aria-label="Unblock run preview"]')!;
+  await act(async () => panel.querySelectorAll('input').forEach(input => input.click()));
+  await click('Confirm irreversible abandonment', panel);
+  expect(container.querySelector('[role="alert"]')?.textContent)
+    .toContain(outcome === 'blocked reply' ? 'Abandonment not confirmed' : 'Unblock outcome unknown');
+  expect(container.querySelector('[aria-label="Unblock run preview"]')).toBeNull();
+  await click('Unblock run');
+  expect(transport).toHaveBeenCalledTimes(3);
 });
 
 it.each([
@@ -661,6 +1016,7 @@ it('requires a new ordinary review after an explicit refresh', async () => {
   expect(recoveryPanel().textContent).toContain(acknowledgmentLabel);
   await click('Refresh');
   expect(recoveryPanel().textContent).not.toContain(acknowledgmentLabel);
+  expect(recoveryPanel().querySelector('[aria-label="Run recovery result"]')).not.toBeNull();
 });
 
 it('does not use an acknowledgment receipt as a substitute for ordinary review', async () => {
@@ -670,7 +1026,7 @@ it('does not use an acknowledgment receipt as a substitute for ordinary review',
   await reviewHeldRun();
   await click(acknowledgmentLabel, recoveryPanel());
   await authorizeRecovery();
-  await click('Acknowledge and release if safe');
+  await click(confirmAcknowledgment);
   expect(recoveryPanel().textContent).not.toContain(acknowledgmentLabel);
   expect(recoveryPanel().textContent).toContain(reviewRecovery);
 });
@@ -678,7 +1034,7 @@ it('does not use an acknowledgment receipt as a substitute for ordinary review',
 it('explains every recovery blocker and does not offer unadvertised or inapplicable recovery', async () => {
   const guidance = {
     'service-fenced': 'verify ownership and drain status',
-    'active-owner-or-drain-required': 'complete a drain before inspecting recovery offline',
+    'active-owner-or-drain-required': 'finish shutting down active work (a drain) before inspecting recovery offline',
     'attempt-unavailable': 'investigate the controller record',
     'nonzero-worker-exit-unverified': 'check the worker exit record',
     'resources-not-drained': 'check custom tool, HTTPS, and Git activity',
@@ -703,7 +1059,7 @@ it('explains every recovery blocker and does not offer unadvertised or inapplica
   await authorizeRecovery();
   await click(confirmRecovery);
   const result = container.querySelector('[aria-label="Run recovery result"]')!;
-  expect(result.textContent).toContain('Run held-run, generation 4: Claims retained');
+  expect(result.textContent).toContain('Run held-run, generation 4: No change: claims were not released');
   expect(result.textContent).toContain('Do not retry this run or submit a replacement');
   const items = [...result.querySelectorAll('li')].map(item => item.textContent);
   for (const [code, detail] of Object.entries(guidance)) {
@@ -711,11 +1067,15 @@ it('explains every recovery blocker and does not offer unadvertised or inapplica
   }
 });
 
-it.each([409, 503])('does not replay a rejected or uncertain recovery (%s)', async (status) => {
+it.each([409, 503, 200])('does not replay a rejected or uncertain recovery (%s)', async (status) => {
   const calls: string[] = [];
   configureWebTransport((async (url, init) => {
     calls.push(`${init?.method ?? 'GET'} ${url}`);
-    return init?.method === 'POST' ? new Response(null, { status }) : runsObservation([heldRun], calls.length === 1 ? '42' : '43');
+    return init?.method === 'POST'
+      ? status === 200
+        ? Response.json({ status: 'unknown', message: 'Recovery result unknown. Check this run and generation again.', data: {} })
+        : new Response(null, { status })
+      : runsObservation([heldRun], calls.length === 1 ? '42' : '43');
   }) as typeof fetch);
   await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
   await click(reviewRecovery);

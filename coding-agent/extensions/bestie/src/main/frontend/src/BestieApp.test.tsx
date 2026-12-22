@@ -78,6 +78,10 @@ const pairExplicitly = async (path: string) => {
   expect(container.querySelector('nav')).toBeNull();
   expect(container.querySelector('.bestie-brand img')?.getAttribute('alt')).toBe('');
   expect(container.textContent).toContain('bestie management --allow-configuration true');
+  await submitPairing();
+};
+
+const submitPairing = async () => {
   await act(async () => {
     const input = container.querySelector<HTMLInputElement>('[aria-label="Pairing credential"]')!;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'explicit-local-credential');
@@ -168,6 +172,86 @@ it('groups every destination once and keeps contextual navigation, active state 
   expect(localStorage.getItem(refreshKey)).toBeNull();
   expect(container.querySelector('nav')).toBeNull();
   expect(container.querySelector('h1')?.textContent).toBe('Pair this Bestie origin');
+});
+
+function mockHeldCleanup() {
+  const pending = deferResponse();
+  const writes: string[] = [];
+  const runs = ['held-first', 'held-second'].map(id => ({ id, title: id, revision: '4',
+    fields: { status: 'reconciliation-required', claimsHeld: true },
+    actions: [{ id: 'RECONCILE', label: 'Review recovery', paid: false, destructive: true }],
+  }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (input === '/api/pair') { return Response.json({ accessCapability, refreshToken: initialRefresh }); }
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (request.method === 'POST') {
+      expect(path).toBe('/api/bestie/runs/actions/RECONCILE');
+      writes.push((await request.json()).target);
+      return (await pending.promise).clone();
+    }
+    return Response.json({ status: 'available', revision: '42', message: '', actions: [],
+      rows: path === '/api/bestie/runs' ? runs : runs.filter(row => path.endsWith(`/${row.id}`)) });
+  }));
+  return { writes, resolve: pending.resolve };
+}
+
+const cleanupResults = () => container.querySelector('[aria-label="Held-run cleanup results"]');
+const cleanupButton = () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Clean up held runs');
+
+it('retains the confirmed cleanup summary through run detail and back without replay or browser storage', async () => {
+  const cleanup = mockHeldCleanup();
+  await pairExplicitly('/manage/runs');
+  await click('Clean up held runs');
+  await click('Confirm verified cleanup');
+  await act(async () => cleanup.resolve(Response.json({ status: 'held', message: 'private receipt text',
+    data: { runId: 'held-first', generation: '4', blockers: ['private-token'], guidance: ['private guidance'] } })));
+  // The second response does not match the second run, so it remains unknown.
+  const summary = cleanupResults()?.textContent;
+  expect(summary).toContain('held-first / generation 4: Still held');
+  expect(summary).toContain('held-second / generation 4: Unknown');
+  expect(summary).not.toContain('private');
+  await click('Inspect run');
+  expect(cleanupResults()).toBeNull();
+  await click('Back to complete bounded list');
+  expect(cleanupResults()?.textContent).toBe(summary);
+  expect(cleanupButton()?.disabled).toBe(true);
+  expect(cleanup.writes).toEqual(['held-first', 'held-second']);
+  expect(localStorage.length).toBe(1);
+  expect(localStorage.getItem(refreshKey)).toBe(initialRefresh);
+  expect(sessionStorage.length).toBe(0);
+});
+
+it.each(['return before settlement', 'sign in again before settlement'])('does not resume a cleanup after leaving the Runs route (%s)', async mode => {
+  const cleanup = mockHeldCleanup();
+  await pairExplicitly('/manage/runs');
+  await click('Clean up held runs');
+  await click('Confirm verified cleanup');
+  expect(cleanupResults()?.textContent).toContain('Checking: 1');
+  if (mode === 'return before settlement') {
+    const navigate = async (label: string) => act(async () => {
+      [...container.querySelectorAll<HTMLAnchorElement>('nav a')].find(link => link.textContent === label)!.click();
+    });
+    await navigate('Tasks');
+    await navigate('Runs');
+    expect(cleanupResults()?.textContent).toContain('Checking: 1');
+    expect(cleanupButton()?.disabled).toBe(true);
+  } else {
+    await click('Log out');
+    await submitPairing();
+    expect(cleanupResults()).toBeNull();
+    expect(cleanupButton()?.disabled).toBe(false);
+  }
+  await act(async () => cleanup.resolve(Response.json({ status: 'recorded', message: '', data: { runId: 'held-first', generation: 4 } })));
+  if (mode === 'return before settlement') {
+    expect(cleanupResults()?.textContent).toContain('held-first / generation 4: Released');
+    expect(cleanupResults()?.textContent).toContain('held-second / generation 4: Not attempted');
+    expect(cleanupButton()?.disabled).toBe(false);
+  } else {
+    expect(cleanupResults()).toBeNull();
+    expect(cleanupButton()?.disabled).toBe(false);
+  }
+  expect(cleanup.writes).toEqual(['held-first']);
 });
 
 it('keeps standalone report pairing separate and memory-only across remounts', async () => {

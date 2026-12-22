@@ -32,6 +32,9 @@ public interface ShellFrontend {
         return this::onEvent;
     }
 
+    /** Receives tool details from a verified child execution of this shell's session, for inline display. */
+    default void onChildToolEvent(final AgentEvent event) {}
+
     /** Releases display ordering state when its owning shell is unregistered. */
     default void disposeSession(final String sessionId) {}
 

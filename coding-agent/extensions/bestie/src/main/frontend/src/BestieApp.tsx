@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router';
 import { configureWebTransport } from '@shared/api/transport';
-import { pageLabel } from './BestiePages';
+import { pageLabel, type HeldCleanupState } from './BestiePages';
 import { RoutedManagement } from './RoutedManagement';
 import { RoutedConfiguration } from './RoutedConfiguration';
 import { pages, pair, type Page } from './management';
@@ -66,7 +66,8 @@ function ManagedSession({ daemon }: { daemon: boolean }) {
   const active = controller.current!;
   if (session) {
     return <ConfigurationTransport.Provider value={active.configurationTransport}>
-      <BestieShell account={daemon ? { management: session.management, transport: active.accessTransport } : undefined}
+      <BestieShell key={JSON.stringify([session.identity.sub, session.identity.sid, session.management])}
+        account={daemon ? { management: session.management, transport: active.accessTransport } : undefined}
         identity={session.identity} configurationCapability={session.configuration ? 'session-configuration' : undefined}
         onConfigurationLost={active.dropConfiguration} onLogout={() => {
           if (pending) { return; }
@@ -111,6 +112,8 @@ function BestieShell({ configurationCapability, onConfigurationLost, onLogout, a
   identity: SessionView['identity']; logoutPending: boolean;
 }) {
   const { pathname } = useLocation();
+  // Keep only display summaries for this authenticated session, never in storage or history.
+  const heldCleanup: HeldCleanupState = useState<HeldCleanupState[0]>();
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLButtonElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -158,7 +161,8 @@ function BestieShell({ configurationCapability, onConfigurationLost, onLogout, a
       {pages.map(page =>
         <Route key={page} path={`/manage/${page}/*`} element={page === 'configuration'
           ? <ConfigurationPage capability={configurationCapability} onAccessLost={onConfigurationLost} />
-          : <RoutedManagement key={page} page={page} configurationCapability={configurationCapability} onConfigurationLost={onConfigurationLost} />} />)}</>}
+          : <RoutedManagement key={page} page={page} configurationCapability={configurationCapability} onConfigurationLost={onConfigurationLost}
+            heldCleanup={page === 'runs' ? heldCleanup : undefined} />} />)}</>}
         <Route path="*" element={<Navigate to={account && !account.management ? '/reports' : '/manage/activity'} replace />} /></Routes>
     </div>
   </div>;

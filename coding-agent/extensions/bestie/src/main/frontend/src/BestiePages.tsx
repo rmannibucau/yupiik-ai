@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { read, readEditDraft, mutate, reportLink, type Action, type Command, type Page, type Result, type Row, type View } from './management';
+import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import { read, readEditDraft, mutate, ownerUnblock, reportLink, ManagementRejected, TaskRunRefused, type Action, type Command, type Page, type Result, type Row, type View } from './management';
 import { containsRedaction, ManagementForm, objectInput, pickerLabel, type CreateFromPicker, type PickerKind } from './ManagementForm';
 import { ConfigurationPairingInstructions, ConfigurationPickerEditor } from './ConfigurationPage';
 import { SecretsPage } from './SecretsPage';
@@ -8,10 +8,19 @@ import { ManagementReportPreview } from './ReportViewer';
 import { knowledgeDraft } from './KnowledgeForm';
 import { LocalTimestamp } from './LocalTimestamp';
 import { managementIdentity as boundedIdentity } from './manageLocation';
+import { assessTaskProject, type TaskProjectScope, workspaceInputError } from './taskWorkspace';
 import './BestieOperations.css';
 
 type Pending = { action: Action; command: Command; runInputJson?: string; rowId?: string; lockedTarget?: boolean; original?: Record<string, unknown> };
-type RecoveryReceipt = { actionId: string; command: Command; result: Result };
+type RecoveryReceipt = { actionId: string; command: Command; result: Result; reviewStale?: boolean };
+type UnblockPreview = { view: View; runId: string; generation: string; token: string; reason: string };
+type CleanupCandidate = { id: string; generation: string; action: Action };
+type CleanupPreview = { view: View; search: string; runs: CleanupCandidate[] };
+const cleanupOutcomes = ['Released', 'Still held', 'No change', 'Refused', 'Unknown', 'Not attempted', 'Checking'] as const;
+type CleanupResult = Pick<CleanupCandidate, 'id' | 'generation'> & {
+  outcome: typeof cleanupOutcomes[number]; requestId?: string; detail?: string; blockers?: string[];
+};
+export type HeldCleanupState = [CleanupResult[] | undefined, Dispatch<SetStateAction<CleanupResult[] | undefined>>];
 type Picker = { kind: PickerKind; select: (id: string) => void; savedId?: string };
 type ConfigurationAccess = { capability?: string; onAccessLost: () => void };
 export type ManagementFilters = { query: string; unreadOnly: boolean; attentionOnly: boolean; preview: boolean };
@@ -24,21 +33,37 @@ const identity = (item: unknown) => typeof item === 'string' && boundedIdentity.
 const runStatus = (status: unknown) => typeof status === 'string' ? status.toLowerCase().replace(/_/g, '-') : '';
 const heldForRecovery = (fields: Record<string, unknown>) => fields.claimsHeld === true
   && runStatus(fields.status) === 'reconciliation-required';
+const CHECK_RECOVERY = 'CHECK_RECOVERY';
 const RECONCILE = 'RECONCILE';
+const verifiedReleaseAction = (row: Row) => row.actions.find(action => action.id === RECONCILE && !action.paid && !action.input);
 const ACKNOWLEDGE_EFFECTS = 'ACKNOWLEDGE_UNKNOWN_EFFECTS';
 const acknowledgmentBlocker = 'custom-effects-acknowledgment-required';
-const recoveryAction = (id: string) => id === RECONCILE || id === ACKNOWLEDGE_EFFECTS;
+const acknowledgmentBlockers = new Set([
+  acknowledgmentBlocker, 'worker-effects-acknowledgment-required', 'pinned-recovery-policy-unavailable',
+]);
+const recoveryAction = (id: string) => id === CHECK_RECOVERY || id === RECONCILE || id === ACKNOWLEDGE_EFFECTS;
 const runGeneration = (value: unknown) => typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value)
   && (value.length < 19 || value <= '9223372036854775807');
+const recoveryBlockerCodes = (raw: unknown): string[] => Array.isArray(raw) ? raw.map((code: unknown) =>
+  typeof code === 'string' && /^[a-z0-9][a-z0-9-]{0,127}$/.test(code) ? code : '') : [];
+
+function exactRecoveryResult(command: Command, result: Result) {
+  const { runId, generation } = result.data ?? {};
+  return runId === command.target && (generation === command.targetRevision
+    || (typeof generation === 'number' && Number.isSafeInteger(generation) && String(generation) === command.targetRevision));
+}
+
+function exactHeldRun(view: View, target: string, row: Row) {
+  return ['available', 'observed'].includes(view.status) && (!target || target === row.id)
+    && identity(row.id) && runGeneration(row.revision) && heldForRecovery(row.fields);
+}
 
 function eligibleAcknowledgment(row: Row, review: RecoveryReceipt | undefined) {
-  if (review?.actionId !== RECONCILE || review.result.status !== 'held'
+  if (!review || review.reviewStale || (review.actionId !== CHECK_RECOVERY && review.actionId !== RECONCILE) || review.result.status !== 'held'
     || review.command.target !== row.id || review.command.targetRevision !== row.revision) { return false; }
-  const { runId, generation, blockers } = review.result.data ?? {};
-  // The controller returns a JSON long; an unsafe number cannot prove an exact match.
-  return runId === row.id && typeof generation === 'number' && Number.isSafeInteger(generation)
-    && String(generation) === row.revision && Array.isArray(blockers) && blockers.length > 0
-    && blockers.every(code => code === acknowledgmentBlocker);
+  const { blockers } = review.result.data ?? {};
+  return exactRecoveryResult(review.command, review.result) && Array.isArray(blockers) && blockers.length > 0
+      && blockers.every(code => acknowledgmentBlockers.has(code));
 }
 const editInputKey = (page: Page) => page === 'settings' ? 'overlay' : 'definition';
 const isEditInput = (input: unknown, key: string): input is Record<string, unknown> => {
@@ -55,6 +80,9 @@ const definitionFromRow = (page: Page, fields: Record<string, unknown>) => {
   if (page === 'tasks') {
     delete definition.permitsIndependentRuns;
     delete definition.independentRunsIneligibilityReasons;
+    delete definition.workspaceMode;
+    delete definition.projectAliases;
+    delete definition.projectMembershipUncertain;
   }
   if (page === 'automations') {
     delete definition.scheduleObservation;
@@ -85,24 +113,25 @@ function inboxAttention(fields: Record<string, unknown>): boolean | undefined {
 export const pageLabel = (page: Page) => page === 'custom-tools' ? 'Custom tools' : page === 'report-users' ? 'Report users' : page[0].toUpperCase() + page.slice(1);
 
 type ManagementPageProps = { page: Page; initialTarget?: string; onNavigate?: (page: Page, target?: string) => void;
-  configurationAccess?: ConfigurationAccess; routing?: ManagementRouting };
+  configurationAccess?: ConfigurationAccess; routing?: ManagementRouting; heldCleanup?: HeldCleanupState };
 
-export function ManagementPage({ initialTarget = '', ...props }: ManagementPageProps) {
-  return <ManagementDestination key={`${props.page}/${initialTarget}`} {...props} initialTarget={initialTarget} />;
+export function ManagementPage({ initialTarget = '', heldCleanup, ...props }: ManagementPageProps) {
+  const localCleanup = useState<CleanupResult[]>();
+  return <ManagementDestination key={`${props.page}/${initialTarget}`} {...props} initialTarget={initialTarget} heldCleanup={heldCleanup ?? localCleanup} />;
 }
 
-function ManagementDestination({ page, initialTarget, onNavigate, configurationAccess, routing }: ManagementPageProps & { initialTarget: string }) {
+function ManagementDestination({ page, initialTarget, onNavigate, configurationAccess, routing, heldCleanup }: ManagementPageProps & { initialTarget: string }) {
   const [destination, setDestination] = useState({ page, target: initialTarget });
   const navigate = onNavigate ?? ((next: Page, target = '') => setDestination({ page: next, target }));
   if (destination.page === 'secrets') { return <SecretsPage navigate={navigate} />; }
   if (destination.page === 'report-users') { return <ReportUsersPage navigate={navigate} />; }
   return <ManagementDetail key={`${destination.page}/${destination.target}`} page={destination.page} initialTarget={destination.target}
-    navigate={navigate} configurationAccess={configurationAccess} routing={routing} />;
+    navigate={navigate} configurationAccess={configurationAccess} routing={routing} heldCleanup={destination.page === 'runs' ? heldCleanup : undefined} />;
 }
 
-function ManagementDetail({ page, initialTarget, navigate, configurationAccess, taskCreation, routing }: {
+function ManagementDetail({ page, initialTarget, navigate, configurationAccess, taskCreation, routing, heldCleanup }: {
   page: Page; initialTarget: string; navigate: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess;
-  taskCreation?: { onSaved: (id: string) => void; onCancel: () => void }; routing?: ManagementRouting;
+  taskCreation?: { onSaved: (id: string) => void; onCancel: () => void }; routing?: ManagementRouting; heldCleanup?: HeldCleanupState;
 }) {
   const [view, setView] = useState<View>();
   const [error, setError] = useState('');
@@ -119,9 +148,22 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   const setQuery = (query: string) => updateFilters({ query }, true);
   const [receipt, setReceipt] = useState<Record<string, unknown>>();
   const [recoveryResult, setRecoveryResult] = useState<RecoveryReceipt>();
+  const [unblockPreview, setUnblockPreview] = useState<UnblockPreview>();
+  const [unblockNotice, setUnblockNotice] = useState<{ text: string; unknown?: boolean }>();
+  const [unblockVerified, setUnblockVerified] = useState(false);
+  const [unblockAccepted, setUnblockAccepted] = useState(false);
+  const unblockHeading = useRef<HTMLHeadingElement>(null);
+  const unblockTrigger = useRef<HTMLButtonElement>(null);
+  const [cleanupPreview, setCleanupPreview] = useState<CleanupPreview>();
+  const [cleanupResults, setCleanupResults] = heldCleanup ?? [];
+  const cleanupChecking = cleanupResults?.some(result => result.outcome === 'Checking') ?? false;
+  const lastCleanupResults = useRef(cleanupResults);
+  const cleanupMounted = useRef(false);
+  const cleanupHeading = useRef<HTMLHeadingElement>(null);
   const [savedTask, setSavedTask] = useState<{ id: string; name: string }>();
   const [uncertain, setUncertain] = useState<Pending>();
   const [pending, setPending] = useState<Pending>();
+  const [fullTasks, setFullTasks] = useState<{ revision: string; view?: View }>();
   const [loadingDraft, setLoadingDraft] = useState(false);
   const draftRequest = useRef<AbortController>(null);
   const [formError, setFormError] = useState('');
@@ -144,12 +186,23 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   const requestedRun = identity(diagnosticRun.trim());
   const search = (page === 'diagnostics' ? query.trim() : query).toLowerCase();
   const [refresh, setRefresh] = useState(0);
+  useLayoutEffect(() => {
+    cleanupMounted.current = true;
+    return () => { cleanupMounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (cleanupResults && cleanupResults !== lastCleanupResults.current && !cleanupChecking) {
+      setView(undefined); setRefresh(value => value + 1);
+    }
+    lastCleanupResults.current = cleanupResults;
+  }, [cleanupResults, cleanupChecking]);
   useEffect(() => {
     const controller = new AbortController();
     const current = ++generation.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let interval = 2000;
     setView(undefined); setPending(undefined); setLoadingDraft(false); setError('');
+    setUnblockPreview(undefined); setUnblockNotice(undefined);
     const load = async () => {
       try {
         const value = await read(page, target, controller.signal);
@@ -171,6 +224,30 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     };
   }, [page, target, refresh]);
 
+  const taskSaveRevision = page === 'tasks' && pending?.action.id === 'SAVE' ? pending.command.expectedRevision : undefined;
+  useEffect(() => {
+    setFullTasks(undefined);
+    if (!target || taskSaveRevision === undefined) { return; }
+    const controller = new AbortController();
+    void read('tasks', '', controller.signal).then(result => {
+      if (!controller.signal.aborted) {
+        setFullTasks({ revision: taskSaveRevision, view: result.status === 'available' && result.revision === taskSaveRevision ? result : undefined });
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) { setFullTasks({ revision: taskSaveRevision }); }
+    });
+    return () => controller.abort();
+  }, [target, taskSaveRevision]);
+  const taskList = target ? (fullTasks?.revision === taskSaveRevision ? fullTasks?.view : undefined)
+    : (view?.revision === taskSaveRevision && view?.status === 'available' ? view : undefined);
+  const taskScope: TaskProjectScope | undefined = taskSaveRevision !== undefined ? {
+    rows: taskList?.rows,
+    resolvedProjectIds: taskList?.resolvedProjectIds,
+    loading: !!target && fullTasks?.revision !== taskSaveRevision,
+    editedId: pending?.lockedTarget ? pending.rowId : undefined,
+    original: pending?.lockedTarget ? pending.original : undefined,
+  } : undefined;
+
   useEffect(() => {
     if (!pending || picker) { return; }
     if (pickerTrigger.current?.isConnected && !pickerTrigger.current.closest('details:not([open])')) { pickerTrigger.current.focus(); }
@@ -182,18 +259,17 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   useEffect(() => { if (operational && initialTarget) { pageHeading.current?.focus(); } }, [initialTarget, operational]);
 
   const recoveryActionsFor = (row: Row) => {
-    if (page !== 'runs' || !view || !['available', 'observed'].includes(view.status)
-      || (target && target !== row.id) || !identity(row.id) || !runGeneration(row.revision)
-      || !heldForRecovery(row.fields)) { return []; }
-    const review = row.actions.find(action => action.id === RECONCILE && !action.paid && !action.input);
-    if (!review) { return []; }
+    if (page !== 'runs' || !view || !exactHeldRun(view, target, row)) { return []; }
+    const check = row.actions.find(action => action.id === CHECK_RECOVERY && !action.paid && !action.input && !action.destructive);
+    const review = verifiedReleaseAction(row);
+    if (!check && !review) { return []; }
     const acknowledgment = eligibleAcknowledgment(row, recoveryResult)
       && row.actions.find(action => action.id === ACKNOWLEDGE_EFFECTS && !action.paid && !action.input);
-    return acknowledgment ? [review, acknowledgment] : [review];
+    return [check, review, acknowledgment].filter((action): action is Action => !!action);
   };
 
   const select = async (action: Action, row?: Row, duplicate = false) => {
-    if (!view || pending || draftRequest.current || busy || uncertain) { return; }
+    if (!view || pending || draftRequest.current || busy || uncertain || cleanupPreview || cleanupChecking || unblockPreview || submitting.current) { return; }
     if (recoveryAction(action.id) && (!row || !recoveryActionsFor(row).includes(action))) { return; }
     setError(''); setMessage(''); setFormError(''); setConsent(false);
     const editable = action.id === 'SAVE' && isDefinitionPage(page);
@@ -202,6 +278,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       target: duplicate ? '' : row?.id ?? (page === 'knowledge' ? 'new' : ''), expectedRevision: view.revision, targetRevision: duplicate ? view.revision : row?.revision ?? view.revision,
       requestId: crypto.randomUUID(), consent: false, input: {},
     } };
+    if (action.id === CHECK_RECOVERY) { await dispatch(request); return; }
     if (preservesHidden(page, request) && (page === 'settings' || isDefinitionPage(page))) {
       const controller = new AbortController();
       draftRequest.current = controller;
@@ -212,7 +289,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         if (draft.revision !== request.command.expectedRevision || draft.targetRevision !== request.command.targetRevision) {
           setError('The edit draft no longer matches the observed revision. Refresh before editing.'); return;
         }
-        if (!isEditInput(draft.input, editInputKey(page)) || (page === 'tasks' && containsRedaction(draft.input))) {
+        if (!isEditInput(draft.input, editInputKey(page)) || (page === 'tasks' && (containsRedaction(draft.input)
+          || Object.hasOwn(object(draft.input.definition), 'workspace') || Object.hasOwn(object(draft.input.definition), 'workspaceMode')))) {
           throw new Error('Invalid edit draft');
         }
         setInput(JSON.stringify(draft.input, null, 2));
@@ -257,6 +335,13 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         setFormError(`Supply a complete ${key} object inside the ${key} property.`); return;
       }
     }
+    if (taskScope) {
+      const definition = object(data.definition);
+      const impact = assessTaskProject(definition, taskScope);
+      if (impact.saveBlocked) { return; }
+      const invalid = workspaceInputError(definition, taskScope.original);
+      if (invalid) { setFormError(invalid); return; }
+    }
     setFormError('');
     const command = { ...pending.command, consent: true, input: saveInput(page, pending, data) };
     await dispatch({ ...pending, command, runInputJson: pending.action.id === 'RUN' ? input : undefined });
@@ -267,9 +352,18 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     submitting.current = true; setBusy(true); setError('');
     setRecoveryResult(undefined);
     const reconciliation = page === 'runs' && recoveryAction(request.action.id);
+    const checking = request.action.id === CHECK_RECOVERY;
+    const taskRun = page === 'tasks' && request.action.id === 'RUN';
     try {
       const result = await mutate(page, request.action, request.command, request.runInputJson);
-      if (reconciliation && !['held', 'recorded', 'unchanged', 'active', 'blocked-by-claims'].includes(result.status)) { throw new Error('Run recovery outcome could not be verified.'); }
+      if (taskRun && (!(result?.status === 'admitted' || result?.status === 'duplicate')
+        || typeof result.message !== 'string' || !result.data || object(result.data) !== result.data)) {
+        throw new Error('Invalid task run receipt');
+      }
+      const dispositions = ['held', 'unchanged', 'active', 'blocked-by-claims'];
+      if (reconciliation && !(checking
+        ? exactRecoveryResult(request.command, result) && [...dispositions, 'ready', 'released', 'unknown'].includes(result.status)
+        : [...dispositions, 'recorded'].includes(result.status))) { throw new Error('Run recovery outcome could not be verified.'); }
       setReceipt({ requestId: request.command.requestId, ...result });
       if (reconciliation) {
         // Wait for a fresh advertisement before offering any follow-up action.
@@ -285,7 +379,26 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       }
       setMessage(reconciliation ? '' : `${result.status}: ${result.message}`); setPending(undefined); setUncertain(undefined); setRefresh(value => value + 1);
     } catch (failure) {
+      if (taskRun) {
+        const refused = failure instanceof TaskRunRefused;
+        // A refusal of a resend does not resolve an earlier submission with a lost outcome.
+        const initialRefusal = refused && uncertain?.command.requestId !== request.command.requestId;
+        const unknown = 'Task run status is unknown. Refresh and inspect Runs and the action receipt before taking another action.';
+        setError(initialRefusal ? `Run task request refused. ${failure.message}`
+          : refused ? `The recovery submission was refused. ${failure.message} ${unknown}` : unknown);
+        setReceipt({ requestId: request.command.requestId, ...(initialRefusal
+          ? { status: 'refused', reasonCode: failure.reasonCode, message: failure.message }
+          : { status: 'not-confirmed' }) });
+        setUncertain(initialRefusal ? undefined : request);
+        setPending(undefined);
+        return;
+      }
       const rejected = failure instanceof Error && failure.name === 'ManagementRejected';
+      if (checking) {
+        if (rejected) { setView(undefined); }
+        setError(rejected ? failure.message : 'Recovery check could not be verified. No release was requested.');
+        return;
+      }
       setError(reconciliation && !rejected ? '' : failure instanceof Error ? failure.message : 'Status unknown. Reload and inspect receipts.');
       setReceipt({ requestId: request.command.requestId, status: 'not-confirmed' });
       if (reconciliation && rejected) { setView(undefined); }
@@ -361,10 +474,124 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       : <ConfigurationPickerEditor capability={configurationAccess?.capability} onAccessLost={configurationAccess!.onAccessLost}
         creation={{ kind: picker.kind, onCancel: cancelPicker, onSaved: confirmPickerSave }} />}
   </section>;
-  const filteringDisabled = busy || loadingDraft || !!pending;
-  const disabled = filteringDisabled || !!uncertain;
+  const filteringDisabled = busy || loadingDraft || !!pending || !!cleanupPreview || cleanupChecking;
+  const disabled = filteringDisabled || !!uncertain || !!unblockPreview;
   const rows = view?.rows.filter(row => (!search || JSON.stringify(row).toLowerCase().includes(search))
     && (page !== 'inbox' || ((!unreadOnly || row.fields.unread === true) && (!attentionOnly || inboxAttention(row.fields) === true)))) ?? [];
+  const unblockRow = page === 'runs' && target && view?.rows.length === 1 && rows.length === 1
+    && rows[0].revision !== '0' && exactHeldRun(view, target, rows[0]) ? rows[0] : undefined;
+  const currentUnblock = unblockPreview?.view === view && unblockPreview?.runId === unblockRow?.id
+    && unblockPreview?.generation === unblockRow?.revision ? unblockPreview : undefined;
+  useEffect(() => { if (currentUnblock) { unblockHeading.current?.focus(); } }, [currentUnblock]);
+
+  const unblock = async (apply: boolean) => {
+    if (!view || !unblockRow || filteringDisabled || uncertain || submitting.current || unblockNotice?.unknown
+      || (apply ? !currentUnblock || !unblockVerified || !unblockAccepted : !!unblockPreview)) { return; }
+    const observed = generation.current;
+    const runId = unblockRow.id;
+    const exactGeneration = unblockRow.revision;
+    submitting.current = true;
+    setBusy(true);
+    setUnblockNotice(undefined);
+    setUnblockVerified(false);
+    setUnblockAccepted(false);
+    if (apply) { setUnblockPreview(undefined); }
+    try {
+      const result = await ownerUnblock(runId, exactGeneration, apply ? currentUnblock!.token : undefined);
+      if (observed !== generation.current) { return; }
+      if (result.status === 'eligible') {
+        setUnblockPreview({ view, runId, generation: exactGeneration, token: result.token, reason: result.reason });
+      } else if (result.status === 'abandoned') {
+        setRecoveryResult(undefined);
+        setMessage(`Run ${runId}, generation ${exactGeneration}: administratively abandoned and claims released. External effects remain UNKNOWN. The run was not replayed. Service admissions are separate and were not changed.`);
+        setRefresh(value => value + 1);
+      } else {
+        setUnblockNotice({ unknown: apply, text: apply
+          ? `Abandonment not confirmed for run ${runId}, generation ${exactGeneration}: ${result.reason}. Refresh and inspect the exact run and audit record before taking further action. Do not retry the run.`
+          : `Unblock preview blocked for run ${runId}, generation ${exactGeneration}: ${result.reason}. No abandonment was requested. Refresh and inspect diagnostics; if the hold persists, ask the service operator.` });
+      }
+    } catch {
+      if (observed !== generation.current) { return; }
+      setUnblockNotice(apply
+        ? { unknown: true, text: `Unblock outcome unknown for run ${runId}, generation ${exactGeneration}. No request was retried. Refresh and inspect the exact run and audit record before taking further action. Do not retry the run.` }
+        : { text: 'Could not preview Unblock run. No abandonment was requested. Refresh and inspect the run or ask the service operator.' });
+    } finally {
+      submitting.current = false;
+      if (observed === generation.current) { setBusy(false); }
+    }
+  };
+  const cleanupList = page === 'runs' && !target ? view : undefined;
+  const visibleHeld = cleanupList ? rows.filter(row => heldForRecovery(row.fields)) : [];
+  const cleanupRuns: CleanupCandidate[] = [];
+  if (cleanupList && visibleHeld.length) {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const row of cleanupList.rows) {
+      if (seen.has(row.id)) { duplicates.add(row.id); }
+      seen.add(row.id);
+    }
+    for (const row of visibleHeld) {
+      const action = verifiedReleaseAction(row);
+      if (action && !duplicates.has(row.id) && exactHeldRun(cleanupList, '', row)) {
+        cleanupRuns.push({ id: row.id, generation: row.revision, action });
+      }
+    }
+  }
+  const cleanupUnknown = cleanupResults?.some(result => result.outcome === 'Unknown');
+  const cleanupPreviewCurrent = cleanupPreview && cleanupPreview.view === cleanupList && cleanupPreview.search === search;
+  useEffect(() => { if (cleanupPreview) { cleanupHeading.current?.focus(); } }, [cleanupPreview]);
+
+  const cleanUpHeldRuns = async () => {
+    if (!setCleanupResults || !cleanupPreview || !cleanupPreviewCurrent || submitting.current || pending || uncertain || cleanupChecking || cleanupUnknown) { return; }
+    const { runs, view: previewView } = cleanupPreview;
+    const current = generation.current;
+    const results: CleanupResult[] = runs.map(({ id, generation }) => ({ id, generation, outcome: 'Not attempted' }));
+    submitting.current = true;
+    setCleanupPreview(undefined); setError(''); setMessage(''); setRecoveryResult(undefined);
+    try {
+      // The enclosing revision identifies the preview, not a global write fence. The controller checks each generation.
+      for (const [index, run] of runs.entries()) {
+        if (!cleanupMounted.current || generation.current !== current) { break; }
+        const command: Command = { target: run.id, targetRevision: run.generation, expectedRevision: previewView.revision,
+          requestId: crypto.randomUUID(), consent: true, input: {} };
+        const summary = { id: run.id, generation: run.generation, requestId: command.requestId };
+        results[index] = { ...summary, outcome: 'Checking' };
+        setCleanupResults([...results]);
+        let stop = false;
+        try {
+          const result = await mutate('runs', run.action, command);
+          if (!result || !['held', 'unchanged', 'active', 'blocked-by-claims', 'recorded'].includes(result.status)
+            || !exactRecoveryResult(command, result)) { throw new Error('Unverified recovery receipt'); }
+          const blockers = recoveryBlockerCodes(result.data?.blockers)
+            .filter(code => plainRecoveryReasons.has(code) || Object.hasOwn(recoveryBlockerGuidance, code));
+          results[index] = { ...summary, blockers,
+            outcome: result.status === 'recorded' ? 'Released' : result.status === 'held' ? 'Still held' : 'No change' };
+        } catch (failure) {
+          if (failure instanceof ManagementRejected) {
+            stop = failure.status === 401 || failure.status === 403;
+            const detail = stop ? 'Owner authorization was denied. Reconnect as the owner and inspect Runs before taking further action.'
+              : failure.status === 409 || failure.status === 404 ? 'This exact run or generation is no longer available. Inspect the refreshed Runs view.'
+                : 'The controller refused the request. Inspect run diagnostics or ask the service operator before taking further action.';
+            results[index] = { ...summary, outcome: 'Refused', detail };
+          } else {
+            results[index] = { ...summary, outcome: 'Unknown',
+              detail: 'The exact recovery outcome could not be verified. Inspect the refreshed run and its diagnostics, or ask the service operator. Do not retry or submit a replacement based on this response.' };
+            stop = true;
+          }
+        }
+        if (stop) { break; }
+      }
+    } finally {
+      submitting.current = false;
+      // Publish the in-flight request's result even if the submitting route was left.
+      setCleanupResults([...results]);
+      if (cleanupMounted.current && generation.current === current) {
+        pageHeading.current?.focus();
+      }
+    }
+  };
+  const visibleRecoveryResult = recoveryResult && (!target || recoveryResult.command.target === target) ? recoveryResult : undefined;
+  const recoveryResultRow = rows.find(row => row.id === visibleRecoveryResult?.command.target);
   const inspect = (id: string) => {
     if (routing && id !== target) { navigate(page, id); return; }
     if (id !== target) { setRecoveryResult(undefined); }
@@ -372,13 +599,21 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     if (page === 'diagnostics') { setDiagnosticRun(id); }
     if (operational) { pageHeading.current?.focus(); }
   };
+  const recoveryNotice = visibleRecoveryResult && <RunRecoveryResult {...visibleRecoveryResult} inspect={inspect} disabled={disabled} />;
   const actionButton = (action: Action, row?: Row) => <button key={action.id} disabled={disabled}
-    className={action.id === 'SAVE' || action.id === RECONCILE ? 'bestie-primary' : action.destructive ? 'bestie-danger' : undefined}
+    className={action.id === 'SAVE' || action.id === CHECK_RECOVERY || action.id === RECONCILE ? 'bestie-primary' : action.destructive ? 'bestie-danger' : undefined}
     onClick={event => { actionTrigger.current = event.currentTarget; void select(action, row); }}>{actionLabel(page, action, !!row)}{action.paid ? ' (paid)' : ''}</button>;
   const inline = pending?.action.id === 'SAVE' && (isDefinitionPage(page) || page === 'settings');
   const reviewingRecovery = page === 'runs' && pending?.action.id === 'RECONCILE';
   const acknowledgingEffects = page === 'runs' && pending?.action.id === 'ACKNOWLEDGE_UNKNOWN_EFFECTS';
   const heading = pending && (inline && pending.rowId && !pending.lockedTarget ? 'Duplicate with new identity' : actionLabel(page, pending.action, !!pending.rowId));
+  let projectSaveBlocked = false;
+  if (taskScope) {
+    try {
+      const impact = assessTaskProject(object(objectInput(input).definition), taskScope);
+      projectSaveBlocked = impact.saveBlocked;
+    } catch { /* Invalid JSON is handled at submission. */ }
+  }
   const editor = pending && <section hidden={!!picker} ref={editorRef} tabIndex={-1}
       className="bestie-management-editor" aria-label={heading}>
       {pending.rowId ? <h3>{heading}</h3> : <h2>{heading}</h2>}
@@ -389,7 +624,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         ? <p>Use a reference’s Create button to add a missing definition. Preview and save it separately, then explicitly rebase this task draft to select it.</p>
         : <p>You can still select existing references or enter exact IDs. Creating an agent, project, execution policy, or data policy requires owner Configuration access.
           Save or copy any task edits you want to keep before logging out. <ConfigurationPairingInstructions /></p>)}
-      {inline && page === 'tasks' && pending.lockedTarget ? <p role="note">The saved name, instructions, and other editable fields are prefilled. Hidden fields, including model routes, restrictions, and workspace paths, stay unchanged; edit them in trusted local configuration.</p>
+      {inline && page === 'tasks' && pending.lockedTarget ? <p role="note">The saved name, instructions, and other editable fields are prefilled. Hidden settings stay unchanged unless you explicitly switch a reusable workspace to Bestie-managed. Set new paths or edit other hidden settings in trusted local configuration.</p>
         : page !== 'tasks' && preservesHidden(page, pending) && <p role="note">Leave existing <code>{'<redacted>'}</code> values in place to keep them on save.</p>}
       {page === 'reports' && <p>{pending.action.id === 'DELETE'
         ? 'Delete this exact report, its journal-dependent content and report projection copies. This does not cancel or terminate execution, retry delivery, or change learning outcomes.'
@@ -402,8 +637,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         <p>A queued successor may start immediately after release.</p>
       </> : acknowledgingEffects ? <>
         <p>Run generation: <strong>{pending.command.targetRevision}</strong>.</p>
-        <p>Use this only after checking the external system and reviewing ordinary recovery. Prior effects may already have happened. A queued successor may start immediately and cause duplicate effects.</p>
-        <p>If all other safeguards pass, Bestie records your owner acknowledgment and closes this exact run as failed without replay. Acknowledgment neither verifies nor undoes effects.</p>
+        <p>Use this only after checking the external system and reviewing the recovery findings. Prior effects may already have happened. A queued successor may start immediately and cause duplicate effects.</p>
+        <p>If all other safeguards pass, Bestie records your owner acknowledgment and closes this exact run as failed without replay. Acknowledgment is not safety evidence and neither verifies nor undoes effects.</p>
       </> : pending.action.destructive && !inline && <p>Changes or deletes controlled data.</p>}
       {actionConsequences[pending.action.id] && <p>{actionConsequences[pending.action.id]}</p>}
       {page !== 'settings' && <label>{inline && !pending.lockedTarget ? 'New identity' : 'Target identity'}<input aria-label="Target identity" disabled={busy || pending.lockedTarget} value={pending.command.target}
@@ -411,6 +646,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       {(pending.action.input || pending.action.id === 'RUN') && <fieldset disabled={busy || !!picker}><ManagementForm page={page} action={pending.action.id} text={input} discoverChoices rowFields={view?.rows.find(row => row.id === pending.rowId)?.fields} setText={value => { setInput(value); setConsent(false); setFormError(''); }}
         prefillCompaction={!pending.rowId && !busy && !picker}
         protectedTask={inline && page === 'tasks' && pending.lockedTarget ? pending.original : undefined}
+        taskScope={taskScope}
         choiceRefresh={choiceRefresh} createFromPicker={inline && (page === 'automations' || (page === 'tasks' && configurationAccess?.capability)) ? openPicker : undefined} /></fieldset>}
       <details><summary>Request and revision details</summary><p>Revision {pending.command.expectedRevision}; target revision {pending.command.targetRevision}; request {pending.command.requestId}</p></details>
       {(pending.action.input || pending.action.id === 'RUN') && <details><summary>{inline ? 'Review replacement and exact input' : 'Review exact input'}</summary>
@@ -424,7 +660,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         : acknowledgingEffects ? 'I accept possible duplicate effects and immediate successor execution for this exact run and generation.'
         : 'I authorize this exact action and its displayed cost/data consequences.'}</label>
       <div className="bestie-actions">
-        <button className={pending.action.destructive && !inline ? 'bestie-danger' : 'bestie-primary'} disabled={!consent || busy} onClick={() => { void submit(); }}>{submitLabel(page, pending.action)}</button>
+        <button className={pending.action.destructive && !inline ? 'bestie-danger' : 'bestie-primary'} disabled={!consent || busy || projectSaveBlocked} onClick={() => { void submit(); }}>{submitLabel(page, pending.action)}</button>
         <button disabled={busy} onClick={() => setPending(undefined)}>Cancel without changes</button>
       </div>
     </section>;
@@ -457,7 +693,16 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       <div className="bestie-actions" aria-label="Page actions">
         {view?.actions.filter(action => !recoveryAction(action.id)
           && (!target || !isDefinitionPage(page) || action.id !== 'SAVE')).map(action => actionButton(action))}
-        <button disabled={filteringDisabled} onClick={() => { setRecoveryResult(undefined); setRefresh(value => value + 1); }}>Refresh</button>
+        {cleanupRuns.length > 0 && <button disabled={disabled || cleanupUnknown} onClick={() => {
+          if (!cleanupList || submitting.current) { return; }
+          setCleanupPreview({ view: cleanupList, search, runs: cleanupRuns });
+        }}>Clean up held runs</button>}
+        <button disabled={filteringDisabled} onClick={() => {
+          // Keep the historical result, but require a new review before offering acknowledgment.
+          setUnblockPreview(undefined);
+          setRecoveryResult(current => current && { ...current, reviewStale: true });
+          setRefresh(value => value + 1);
+        }}>Refresh</button>
       </div>
     </header>
     {target && <div className={operational ? 'bestie-operation-scope' : undefined}>
@@ -470,11 +715,27 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       <p>Saved task definition: <strong>{savedTask.name}</strong> ({savedTask.id}). This did not run the task.</p>
       <button disabled={filteringDisabled} onClick={() => inspect(savedTask.id)}>Open saved task</button>
     </section>}
-    {recoveryResult && (!target || recoveryResult.command.target === target) && <RunRecoveryResult {...recoveryResult} inspect={inspect} disabled={disabled} />}
+    {cleanupResults && !target && <HeldCleanupResults results={cleanupResults} />}
+    {cleanupPreview && <section className="bestie-management-editor" aria-label="Held-run cleanup preview">
+      <h2 tabIndex={-1} ref={cleanupHeading}>Clean up held runs</h2>
+      <p>{cleanupPreview.runs.length} exact runs in the loaded, bounded Runs list{cleanupPreview.search ? ' matching the current search' : ''}. Runs outside this list or search are not included. This is not a service-wide scan.</p>
+      {cleanupPreviewCurrent && visibleHeld.length > cleanupPreview.runs.length && <p>{visibleHeld.length - cleanupPreview.runs.length} other visible held records are not eligible for this action.</p>}
+      <ul>{cleanupPreview.runs.map(run => <li key={run.id}><code>{run.id}</code> / generation <strong>{run.generation}</strong></li>)}</ul>
+      <p>The controller checks each listed generation in order. Only verified recovery can close a run as failed and release its claims. This does not acknowledge unknown effects, verify or undo external effects, or retry or resume a run.</p>
+      <p>The service admission fence is unchanged. A queued successor may start after release if admission allows it; this action does not confirm that anything resumed.</p>
+      {!cleanupPreviewCurrent && <p role="alert">The observation or search changed. Cancel and open a new preview; nothing was submitted.</p>}
+      <div className="bestie-actions">
+        <button className="bestie-primary" disabled={!cleanupPreviewCurrent} onClick={() => void cleanUpHeldRuns()}>Confirm verified cleanup</button>
+        <button onClick={() => { setCleanupPreview(undefined); pageHeading.current?.focus(); }}>Cancel cleanup</button>
+      </div>
+    </section>}
+    {!recoveryResultRow && recoveryNotice}
     {uncertain && page === 'runs' && recoveryAction(uncertain.action.id) ? <section className="bestie-card" role="alert">
       <p>Run recovery outcome is unknown. Refresh the run observation before taking another action. Do not retry the run or submit replacement work based on this response.</p>
       <button disabled={busy} onClick={() => { setUncertain(undefined); inspect(uncertain.command.target); setRefresh(value => value + 1); }}>Refresh run observation</button>
-    </section> : uncertain && <section className="bestie-card" role="alert"><p>Action status is uncertain. Inspect current observations. Recovering a receipt resends only the exact original command; it does not authorize replacement work.</p>
+    </section> : uncertain && <section className="bestie-card" role="alert"><p>{page === 'tasks' && uncertain.action.id === 'RUN'
+      ? 'Nothing is retried automatically. Recovering the exact request resends the original command and can admit it if no receipt exists. Inspect Runs first; do not submit replacement work.'
+      : 'Action status is uncertain. Inspect current observations. Recovering a receipt resends only the exact original command; it does not authorize replacement work.'}</p>
       <button disabled={busy} onClick={() => { void dispatch(uncertain); }}>Recover exact request receipt</button>
     </section>}
     {receipt && <details><summary>Action receipt</summary><pre>{JSON.stringify(receipt, null, 2)}</pre></details>}
@@ -535,9 +796,13 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         const name = row.fields.name;
         const taskTitle = typeof name === 'string' && name.trim() && !containsRedaction(name.trim()) ? name : row.id;
         const held = page === 'runs' && heldForRecovery(row.fields);
-        const [review, acknowledgment] = held ? recoveryActionsFor(row) : [];
+        const recovery = held ? recoveryActionsFor(row) : [];
+        const check = recovery.find(action => action.id === CHECK_RECOVERY);
+        const review = recovery.find(action => action.id === RECONCILE);
+        const acknowledgment = recovery.find(action => action.id === ACKNOWLEDGE_EFFECTS);
         const diagnostics = <button disabled={disabled} onClick={() => navigate('diagnostics', row.id)}>Inspect run diagnostics</button>;
         const recoveryEditor = pending?.rowId === row.id && recoveryAction(pending.action.id);
+        const rowRecoveryNotice = row === recoveryResultRow && recoveryNotice;
         return <article key={row.id}>
           <Title>{page === 'tasks' ? taskTitle : row.title}</Title>
           <p className="bestie-muted">{row.id} <small> / revision {row.revision}</small></p>
@@ -548,15 +813,36 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
             <p>Do not retry this run or submit a replacement while its claims are held.</p>
             <p>Editing the task does not change this run's pinned policy or release its claims.</p>
             {row.fields.independentRuns === true && <p>Independent runs still require verified local closure. This hold does not establish what happened externally.</p>}
-            {review ? <p>Review recovery to check whether Bestie can release the claims without retrying this run.</p>
-              : <p>Recovery is not offered in this observation. Refresh or ask the service operator to review the hold.</p>}
-            <div className="bestie-actions">{review && actionButton(review, row)}{identity(row.id) && diagnostics}</div>
+            {check ? <p>Check recovery on generation {row.revision} without releasing claims. Releasing claims is a separate action.</p>
+              : review ? <p>Review recovery to check whether Bestie can release the claims without retrying this run.</p>
+            : <p>{row === unblockRow ? 'Verified recovery' : 'Recovery'} is not offered in this observation. Refresh or ask the service operator to review the hold.</p>}
+            <div className="bestie-actions">{check && actionButton(check, row)}{review && actionButton(review, row)}{identity(row.id) && diagnostics}
+              {row === unblockRow && <button ref={unblockTrigger} disabled={disabled || unblockNotice?.unknown}
+                onClick={() => void unblock(false)}>Unblock run</button>}</div>
+            {row === unblockRow && unblockNotice && <p role="alert">{unblockNotice.text}</p>}
+            {row === unblockRow && currentUnblock && <section className="bestie-management-editor" aria-label="Unblock run preview">
+              <h3 ref={unblockHeading} tabIndex={-1}>Review owner abandonment</h3>
+              <p>Run <strong>{currentUnblock.runId}</strong>, generation <strong>{currentUnblock.generation}</strong>.</p>
+              <p>Eligible for owner abandonment: {currentUnblock.reason}. Eligibility does not verify cleanup or external effects.</p>
+              <p>This irreversibly abandons this generation and releases its claims. External effects remain UNKNOWN; subsequent work may duplicate them. This does not retry, resume, or replay the run, or reopen service admissions.</p>
+              <div><label><input type="checkbox" checked={unblockVerified} onChange={event => setUnblockVerified(event.target.checked)} />
+                On the original physical host and Bestie home, I independently verified that this generation's worker, custom tools, and all descendants have stopped (including any that escaped the service unit) and all of its resources have been cleaned up.</label></div>
+              <div><label><input type="checkbox" checked={unblockAccepted} onChange={event => setUnblockAccepted(event.target.checked)} />
+                I accept irreversible abandonment, UNKNOWN effects, and the risk of duplicate effects, without replay.</label></div>
+              <div className="bestie-actions">
+                <button className="bestie-primary" disabled={filteringDisabled || !unblockVerified || !unblockAccepted}
+                  onClick={() => void unblock(true)}>Confirm irreversible abandonment</button>
+                <button onClick={() => { setUnblockPreview(undefined); requestAnimationFrame(() => unblockTrigger.current?.focus()); }}>Cancel unblock</button>
+              </div>
+            </section>}
+            {rowRecoveryNotice}
             {acknowledgment && <div>
-              <p>Ordinary recovery found only unknown custom effects blocking release. Inspect the external system before deciding whether to accept the risk of duplicate effects.</p>
+              <p>Recovery reported only unknown custom effects blocking release. Inspect the external system before deciding whether to accept the risk of duplicate effects.</p>
               {actionButton(acknowledgment, row)}
             </div>}
             {recoveryEditor && editor}
           </section>}
+          {!held && rowRecoveryNotice}
           <RowSummary page={page} row={row} detail={!!target} />
           {page === 'runs' && <ClaimHolders value={row.fields.blockedBy} inspect={inspect} disabled={disabled} />}
           {page === 'automations' && row.fields.taskPermitsIndependentRuns === true && <p><span className="bestie-policy-badge">Independent runs (current task)</span></p>}
@@ -751,7 +1037,6 @@ function RunResumeTime({ fields }: { fields: Record<string, unknown> }) {
 
 const recoveryBlockerGuidance: Record<string, string> = {
   'service-fenced': 'The controller is fenced. Ask the service operator to verify ownership and drain status before checking again.',
-  'active-owner-or-drain-required': 'Use management on the active controller, or ask the service operator to complete a drain before inspecting recovery offline.',
   'attempt-unavailable': 'The exact worker attempt is missing. Inspect run diagnostics and ask the service operator to investigate the controller record.',
   'nonzero-worker-exit-unverified': 'The controller has no verified nonzero exit for this attempt. Ask the service operator to check the worker exit record; a cancellation request or missing worker is not evidence.',
   'resources-not-drained': 'Managed resources are not confirmed drained. Ask the service operator to check custom tool, HTTPS, and Git activity for this attempt.',
@@ -764,6 +1049,11 @@ const recoveryBlockerGuidance: Record<string, string> = {
   'request-accounting-unsettled': 'Request accounting is still unsettled. Ask the service operator to review the request records for this attempt.',
   'report-staging-cleanup-unverified': 'The controller cannot verify report staging cleanup. Ask the service operator to check managed report staging for this attempt.',
 };
+
+const plainRecoveryReasons = new Map([
+  ['worker-termination-proof-unavailable', 'Bestie could not verify that this run\'s worker stopped and its resources were cleaned up. A restart or a missing worker process is not proof. Ask the service operator to investigate.'],
+  ['active-owner-or-drain-required', 'Only the controller that owns the service can check its live resources. Use its Management UI, or ask the service operator to finish shutting down active work (a drain) before inspecting recovery offline.'],
+]);
 
 function ClaimHolders({ value, inspect, disabled }: { value: unknown; inspect: (id: string) => void; disabled: boolean }) {
   const holders = Array.isArray(value) ? value.map(object).filter(item => identity(item.runId)) : [];
@@ -834,24 +1124,52 @@ function AutomationSummary({ fields }: { fields: Record<string, unknown> }) {
   </section>;
 }
 
-function RunRecoveryResult({ command, result, inspect, disabled }: { command: Command; result: Result; inspect: (id: string) => void; disabled: boolean }) {
-  const rawBlockers = result.data?.blockers;
-  const blockers = Array.isArray(rawBlockers) ? [...new Set(rawBlockers.map((code: unknown) =>
-    typeof code === 'string' && /^[a-z0-9][a-z0-9-]{0,127}$/.test(code) ? code : ''))] : [];
+function HeldCleanupResults({ results }: { results: CleanupResult[] }) {
+  const counts = Object.fromEntries(cleanupOutcomes.map(outcome => [outcome, 0]));
+  for (const result of results) { counts[result.outcome]++; }
+  return <section className="bestie-card" aria-label="Held-run cleanup results">
+    <h2>Latest held-run cleanup results</h2>
+    <p role="status">{results.length} selected. {cleanupOutcomes.filter(outcome => outcome !== 'Checking' || counts.Checking)
+      .map(outcome => `${outcome}: ${counts[outcome]}`).join('; ')}.</p>
+    <p>These are results of the confirmed requests, not current run status. The service admission fence was not changed; successor execution was not confirmed.</p>
+    {counts.Unknown > 0 && <p role="alert">Cleanup stopped at an unknown outcome. No request was retried. Inspect the exact run before taking further action; another cleanup cannot be started from this page.</p>}
+    <ul>{results.map(({ id, generation, outcome, requestId, blockers, detail }) => <li key={id}>
+      <strong>{id}</strong> / generation {generation}: <strong>{outcome}</strong>.
+      {detail && <p>{detail}</p>}
+      {outcome === 'Released' && <p>The controller reports this run closed as failed and its claims released without replay. The release may already have been recorded.</p>}
+      {outcome === 'Not attempted' && <p>No request was sent for this run.</p>}
+      {(outcome === 'Still held' || outcome === 'No change') && <RecoveryBlockers data={{ blockers }} showFallback />}
+      {requestId && <small>Request: <code>{requestId}</code></small>}
+    </li>)}</ul>
+  </section>;
+}
+
+function RecoveryBlockers({ data, showFallback }: { data: Result['data']; showFallback: boolean }) {
+  const blockers = recoveryBlockerCodes(data?.blockers);
+  const guidance = Array.isArray(data?.guidance) ? data.guidance : [];
   const fallback = 'Review the action receipt and run diagnostics, then ask the service operator to investigate.';
+  return blockers.length ? <ul>{blockers.map((code, index) => <li key={index}>
+    {code && <><code>{code}</code>: </>}{plainRecoveryReasons.get(code) ?? (typeof guidance[index] === 'string' && guidance[index].trim()
+      ? guidance[index] : (Object.hasOwn(recoveryBlockerGuidance, code) && recoveryBlockerGuidance[code]) || fallback)}
+  </li>)}</ul> : showFallback ? <p>No blocker details were returned. {fallback}</p> : null;
+}
+
+function RunRecoveryResult({ actionId, command, result, inspect, disabled }: RecoveryReceipt & { inspect: (id: string) => void; disabled: boolean }) {
+  const checking = actionId === CHECK_RECOVERY;
   return <section className="bestie-card" aria-label="Run recovery result">
-    <h2>Run recovery result</h2>
+    <h3>{checking ? 'Last recovery check' : 'Last recovery result'}</h3>
     <p role="status">Run <strong>{command.target}</strong>, generation <strong>{command.targetRevision}</strong>: {result.status === 'held'
-      ? 'Claims retained' : result.status === 'recorded' ? 'Run closed as failed; claims released without replay' : 'No change'}.</p>
+      ? checking ? 'Claims retained' : 'No change: claims were not released and remained held'
+      : result.status === 'recorded' ? 'Controller reports the run closed as failed and claims released without replay'
+        : result.status === 'ready' ? 'No blockers reported at check time'
+          : result.status === 'released' ? 'Claims already released'
+            : result.status === 'unknown' ? 'Recovery result unknown; check this generation again' : 'No change from this request'}.</p>
+    {checking && <p>This check did not release claims or verify external effects. Any release requires a separate action and a fresh backend check.</p>}
     <ClaimHolders value={result.data?.blockedBy} inspect={inspect} disabled={disabled} />
-    <RunSettlement fields={result.data ?? {}} />
-    {result.status === 'held' ? <>
-      {blockers.length > 0 ? <ul>{blockers.map(code => <li key={code}>
-        {code && <><code>{code}</code>: </>}{(Object.hasOwn(recoveryBlockerGuidance, code) && recoveryBlockerGuidance[code]) || fallback}
-      </li>)}</ul> : <p>No blocker details were returned. {fallback}</p>}
-      <p>Do not retry this run or submit a replacement while its claims are held.</p>
-    </> : result.status === 'recorded' ? <p>No run was retried. Claim release does not establish what happened externally. A queued successor may start immediately.</p>
-      : <p>{result.message}</p>}
+    {result.status !== 'unknown' && <RunSettlement fields={result.data ?? {}} />}
+  <RecoveryBlockers data={result.data} showFallback={result.status === 'held'} />
+    {result.status === 'held' && <p>Do not retry this run or submit a replacement while its claims are held.</p>}
+    {result.status === 'recorded' && <p>The release may have already been recorded before this request. Claim release does not establish what happened externally. A queued successor may start immediately.</p>}
   </section>;
 }
 
@@ -860,6 +1178,7 @@ const settlements = new Map([
   ['held', 'Claims held; reconciliation required'],
   ['closed', 'Closed; claims released'],
   ['released-effects-unconfirmed', 'Claims released; external effects remain unconfirmed'],
+  ['released-verified-orphan', 'Claims released after verified orphan recovery'],
   ['released-effects-acknowledged', 'Claims released after owner acknowledgment; external effects were not verified'],
 ]);
 
@@ -1077,7 +1396,7 @@ function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boole
 }
 
 const actionLabels: Record<string, string> = {
-  RUN: 'Run task', CANCEL: 'Cancel run', RESUME: 'Resume run', RECONCILE: 'Review run recovery',
+  RUN: 'Run task', CANCEL: 'Cancel run', RESUME: 'Resume run', CHECK_RECOVERY: 'Check recovery', RECONCILE: 'Review run recovery',
   ACKNOWLEDGE_UNKNOWN_EFFECTS: 'Acknowledge unknown effects',
   ACKNOWLEDGE: 'Mark as read', PURGE: 'Purge controlled content', PREVIEW: 'Preview saved definition',
   DELETE: 'Remove definition', RESET: 'Reset to inherited definition', REMEMBER: 'Remember knowledge', IMPORT: 'Import knowledge',
@@ -1100,7 +1419,7 @@ function submitLabel(page: Page, action: Action): string {
   if (action.id === 'SAVE') { return page === 'settings' ? 'Save settings overlay' : page === 'tasks' ? 'Save task' : 'Save automation'; }
   if (action.id === 'RUN') { return 'Request task run'; }
   if (page === 'runs' && action.id === 'RECONCILE') { return 'Check and release claims if verified'; }
-  if (page === 'runs' && action.id === 'ACKNOWLEDGE_UNKNOWN_EFFECTS') { return 'Acknowledge and release if safe'; }
+  if (page === 'runs' && action.id === ACKNOWLEDGE_EFFECTS) { return 'Acknowledge risk and request release'; }
   if (page === 'reports' && action.id === 'PURGE') { return 'Confirm privacy purge'; }
   return `Confirm: ${actionLabel(page, action, true)}`;
 }

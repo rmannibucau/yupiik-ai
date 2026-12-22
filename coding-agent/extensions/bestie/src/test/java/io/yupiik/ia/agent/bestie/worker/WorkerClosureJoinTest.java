@@ -12,6 +12,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate.WorkerEvidenceStatus;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate.WorkerLiveness;
 import io.yupiik.ia.agent.bestie.service.ServiceControlClient;
 import io.yupiik.ia.agent.bestie.service.ServiceControlServer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
@@ -30,6 +32,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -37,6 +41,37 @@ import org.junit.jupiter.params.provider.ValueSource;
 class WorkerClosureJoinTest {
     @TempDir
     private Path home;
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void persistedProcessObservationDoesNotSettleAWorkerHandoff() throws Exception {
+        try (final var support = new ArtifactTestSupport(home)) {
+            final var gate = new ServiceAdmissionGate(home, support.journal(), support.mapper());
+            final var child = new ProcessBuilder("/bin/sleep", "60").start();
+            try {
+                gate.admitted(() -> {
+                    gate.workerHandoff("attempt", 1).observeSpawn("run", "boot", child);
+                    return null;
+                });
+                final var reader = new ServiceAdmissionGate(home, support.journal(), support.mapper());
+                final var snapshot = support.journal().snapshot();
+                assertEquals(WorkerLiveness.LIVE, reader.workerLiveness("run", "boot", "attempt", 1));
+                assertEquals(WorkerLiveness.UNVERIFIED, reader.workerLiveness("run", "different", "attempt", 1));
+                assertEquals(WorkerLiveness.UNVERIFIED, reader.workerLiveness("run", "boot", "attempt", 2));
+                child.destroyForcibly();
+                assertTrue(child.waitFor(5, TimeUnit.SECONDS));
+                assertEquals(WorkerLiveness.NOT_OBSERVED, reader.workerLiveness("run", "boot", "attempt", 1));
+                assertEquals(
+                        WorkerEvidenceStatus.TERMINATION_UNVERIFIED,
+                        reader.workerEvidence("run", "boot", "attempt", 1).status());
+                assertFalse(reader.workersKnownEmpty());
+                assertEquals(snapshot, support.journal().snapshot());
+            } finally {
+                child.destroyForcibly();
+                assertTrue(child.waitFor(5, TimeUnit.SECONDS));
+            }
+        }
+    }
 
     @Test
     void physicalScopeAndBackendJoinSurvivesReloadAndDoesNotResolveEffectDebt() throws Exception {
@@ -224,12 +259,16 @@ class WorkerClosureJoinTest {
         Files.createFile(home.resolve("resource"));
         try (final var support = new ArtifactTestSupport(home)) {
             final var gate = new ServiceAdmissionGate(home, support.journal(), support.mapper());
-            try (final var workers = WorkerLauncher.create(
+            final var workers = WorkerLauncher.create(
                     home.resolve("control"),
                     support.mapper(),
                     () -> WorkerClosureProcess.command(home, "closed"),
                     physicalBackend(new AtomicBoolean(false)),
-                    TestBestieEmitter.DISCARD)) {
+                    TestBestieEmitter.DISCARD);
+            // Close the old controller first. Its exit callback can still access the journal,
+            // so drain it before starting the successor or letting @TempDir clean up.
+            try (final AutoCloseable _ = () -> workers.onExit().get(10, TimeUnit.SECONDS);
+                    workers) {
                 workers.start(this::allowed);
                 final var process = workers.launch("run", "attempt", 1, 0, gate);
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS));

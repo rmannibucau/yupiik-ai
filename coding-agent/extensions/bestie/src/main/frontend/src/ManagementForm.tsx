@@ -8,6 +8,7 @@ import { AutomationActionFields, hasUnsafeAutomationNumber } from './AutomationA
 import { TimezoneChooser } from './TimezoneChooser';
 import { RunInputForm } from './RunInputForm';
 import { definitionLabels, type DefinitionKind } from './ConfigurationDefinitions';
+import { assessTaskProject, reusableWorkspace, type TaskProjectScope, workspaceInputError, workspacePath } from './taskWorkspace';
 import specs from '../../resources/META-INF/bestie/form-spec.json';
 
 enum FieldType { TEXT = 'TEXT', MULTILINE = 'MULTILINE', CHOICE = 'CHOICE', BOOLEAN = 'BOOLEAN', TEXT_LIST = 'TEXT_LIST', CHOICE_LIST = 'CHOICE_LIST', TIMEZONE = 'TIMEZONE' }
@@ -38,9 +39,9 @@ export const pickerLabel = (kind: PickerKind) => kind === 'savedTask' ? 'saved t
 export type CreateFromPicker = (kind: PickerKind, select: (id: string) => void, trigger: HTMLButtonElement) => void;
 
 /** Structured fields and advanced JSON share one draft; never reconstruct an effective redacted document. */
-export function ManagementForm({ page, action, text, setText, rowFields, discoverChoices = false, createFromPicker, choiceRefresh, protectedTask, prefillCompaction }: {
+export function ManagementForm({ page, action, text, setText, rowFields, discoverChoices = false, createFromPicker, choiceRefresh, protectedTask, prefillCompaction, taskScope }: {
   page: Page; action: string; text: string; setText: (value: string) => void; rowFields?: Record<string, unknown>; discoverChoices?: boolean;
-  createFromPicker?: CreateFromPicker; choiceRefresh?: string; protectedTask?: ObjectValue; prefillCompaction?: boolean;
+  createFromPicker?: CreateFromPicker; choiceRefresh?: string; protectedTask?: ObjectValue; prefillCompaction?: boolean; taskScope?: TaskProjectScope;
 }) {
   let parsed: ObjectValue | undefined;
   try { parsed = objectInput(text); } catch { /* Leave invalid JSON editable without rebuilding the draft. */ }
@@ -88,7 +89,7 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
   if (action === 'RUN') { return <RunInputForm text={text} setText={setText} draft={parsed} declarations={rowFields?.inputs} />; }
   const choices = referenceChoices;
   const savedTasks = discovery?.key === choiceKey ? discovery.tasks : undefined;
-  const update = (key: string, value: unknown) => setText(JSON.stringify({ ...envelope, definition: { ...definition, [key]: value } }, null, 2));
+  const update = (key: string, value: unknown) => setText(JSON.stringify({ ...envelope, definition: writeField(definition, key, value) }, null, 2));
   const trigger = objectFields(definition.trigger);
   const taskField = (field: FieldSpec) => {
     const change = (value: unknown) => setText(JSON.stringify({ ...envelope, definition: writeField(definition, field.id, value === '' ? undefined : value) }, null, 2));
@@ -125,6 +126,7 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
     || (['agent', 'project', 'executionPolicy', 'mode'].includes(id) && readField(protectedTask, id) !== '<redacted>')) : taskFields;
   const protectedRecovery = protectedTask?.recovery;
   const recoveryWithheld = protectedRecovery === '<redacted>' || objectFields(protectedRecovery).onUnconfirmedEffects === '<redacted>';
+  const project = assessTaskProject(definition, taskScope);
   return <>
     {page === 'knowledge' && parsed && <KnowledgeForm action={action} value={parsed} choices={choices} change={value => setText(JSON.stringify(value, null, 2))} />}
     {referenceStatus && <p role="status">{referenceStatus === 'unavailable'
@@ -132,16 +134,20 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
     {structured && definitionEditor && page === 'tasks' && <fieldset><legend>{specs.tasks.title}</legend>
       <fieldset className="bestie-task-fields"><legend>Task and references</legend>
         <div className="bestie-form-fields">{visibleTaskFields.filter(field => taskReferenceFields.includes(field.id)).map(taskField)}</div>
+        {project.scopeMessage && <p role="status">{project.scopeMessage}</p>}
+        {project.sharing.length > 0 && <p className="bestie-project-notice" role="status">Saving this assignment will share the project with {taskIds(project.sharing)}. A shared project cannot use independent runs with a reusable workspace.</p>}
+        {project.blockedBy.length > 0 && <p className="bestie-project-notice" role="alert">{project.unresolved ? 'Cannot save this unresolved assignment:' : 'Cannot save this assignment:'} {taskIds(project.blockedBy)} already opted into independent runs with a reusable workspace. Choose a different project, or edit the listed tasks separately to use a Bestie-managed workspace, move projects, or turn off independent runs before saving this assignment.</p>}
       </fieldset>
       <fieldset className="bestie-task-fields"><legend>Execution</legend>
         <div className="bestie-form-fields">{visibleTaskFields.filter(field => !taskReferenceFields.includes(field.id) && field.type !== FieldType.MULTILINE).map(taskField)}</div>
       </fieldset>
       {!recoveryWithheld && <TaskRecoveryField value={definition.recovery} change={value => update('recovery', value)} />}
-      <TaskIndependentRunsField definition={definition} protectedTask={protectedTask} change={value => update('independentRuns', value)} />
+      <TaskWorkspaceField key={jsonRevision} definition={definition} protectedTask={protectedTask} change={update} />
+      <TaskIndependentRunsField definition={definition} protectedTask={protectedTask} workspaceReason={project.workspaceReason} change={value => update('independentRuns', value)} />
       {showBackgroundRoutes && <BackgroundRoutes modelRef={modelRef} routes={backgroundRoutes} loading={backgroundLoading}
         explicitCompaction={typeof compaction === 'string' && !!compaction.trim()} />}
       {visibleTaskFields.filter(field => field.type === FieldType.MULTILINE).map(taskField)}
-      {!protectedTask && <p>An omitted workspace uses the task-specific Bestie workspace. Reusable folders are never automatically cleaned. Policy, sandbox qualification, credential visibility and enforced limits remain server-owned; no audit/no-write guarantee is inferred from a prompt or mode.</p>}
+      {!protectedTask && <p>Policy, sandbox qualification, credential visibility and enforced limits remain server-owned; no audit/no-write guarantee is inferred from a prompt or mode.</p>}
       <TaskDetailFields definition={definition} change={update} choices={choices} choiceStatus={referenceStatus} invalidate={() => setText(text)}
         protectedTask={protectedTask} createDataPolicy={createFromPicker && ((select, trigger) => createFromPicker('dataPolicy', select, trigger))} />
       {!protectedTask && <details><summary>Advanced task JSON sections</summary>
@@ -209,16 +215,49 @@ export function ManagementForm({ page, action, text, setText, rowFields, discove
 }
 
 const objectFields = (value: unknown) => isObject(value) ? value : {};
+const taskIds = (rows: Row[]) => rows.map(row => row.id).join(', ');
+
+function TaskWorkspaceField({ definition, protectedTask, change }: {
+  definition: ObjectValue; protectedTask?: ObjectValue; change: (key: string, value: unknown) => void;
+}) {
+  const [enteringPath, setEnteringPath] = useState(false);
+  const wasReusable = reusableWorkspace({}, protectedTask);
+  const reuse = reusableWorkspace(definition, protectedTask) || enteringPath;
+  const inputError = workspaceInputError(definition, protectedTask);
+  return <fieldset className="bestie-task-fields"><legend>Workspace</legend>
+    <label>Workspace mode<select aria-label="Workspace mode" value={reuse ? 'reusable' : 'managed'} disabled={!!protectedTask && !wasReusable}
+      onChange={event => {
+        const selectedReuse = event.target.value === 'reusable';
+        if (protectedTask) { change('workspaceMode', selectedReuse ? undefined : 'managed'); }
+        else {
+          setEnteringPath(selectedReuse);
+          if (!selectedReuse) { change('workspace', undefined); }
+        }
+      }}>
+      <option value="managed">Bestie-managed (default)</option>
+      {(!protectedTask || wasReusable) && <option value="reusable">Reuse an existing workspace</option>}
+    </select></label>
+    {!protectedTask && reuse && <label>Reusable workspace path<input aria-label="Reusable workspace path" value={workspacePath(definition)}
+      onChange={event => {
+        const path = event.target.value;
+        setEnteringPath(true);
+        change('workspace', path.trim() ? { path } : undefined);
+      }} /></label>}
+    {protectedTask ? <p>{wasReusable ? 'The saved reusable path is hidden. Switching to Bestie-managed removes the reusable workspace setting on save.'
+      : 'Use trusted local configuration to set a reusable workspace path for this saved task.'}</p>
+      : <p>A blank path uses the task-specific Bestie-managed workspace. Reusable paths must point to an existing directory within the trusted project. Bestie never automatically cleans reusable folders.</p>}
+    {inputError && <p role="status">{inputError}</p>}
+  </fieldset>;
+}
 
 const independentRunsReasons = new Map([
-  ['workspace', 'Use a Bestie-managed workspace; remove the reusable workspace.'],
   ['continuation', 'Remove the continuation policy.'],
   ['conflicts', 'Remove explicit conflict keys.'],
   ['restrictions.gitGrants', 'Remove task Git grants.'],
 ]);
 
-function TaskIndependentRunsField({ definition, protectedTask, change }: {
-  definition: ObjectValue; protectedTask?: ObjectValue; change: (item: boolean) => void;
+function TaskIndependentRunsField({ definition, protectedTask, workspaceReason, change }: {
+  definition: ObjectValue; protectedTask?: ObjectValue; workspaceReason?: string; change: (item: boolean) => void;
 }) {
   const value = definition.independentRuns;
   const malformed = value !== undefined && typeof value !== 'boolean';
@@ -228,7 +267,7 @@ function TaskIndependentRunsField({ definition, protectedTask, change }: {
     // Hidden fields cannot be evaluated from the draft. The server projects only safe reason codes.
     if (Array.isArray(saved)) {
       for (const reason of strings(saved)) {
-        if (reason !== 'continuation' || protectedTask.continuation === '<redacted>' || containsRedaction(protectedTask.continuation)) {
+        if (reason !== 'workspace' && (reason !== 'continuation' || containsRedaction(protectedTask.continuation))) {
           reasons.add(reason);
         }
       }
@@ -236,7 +275,6 @@ function TaskIndependentRunsField({ definition, protectedTask, change }: {
       reasons.add('eligibility-unknown');
     }
   } else {
-    if (definition.workspace != null) { reasons.add('workspace'); }
     if (definition.conflicts != null && (!Array.isArray(definition.conflicts) || definition.conflicts.length)) { reasons.add('conflicts'); }
     const restrictions = definition.restrictions;
     const grants = objectFields(restrictions).gitGrants;
@@ -244,6 +282,8 @@ function TaskIndependentRunsField({ definition, protectedTask, change }: {
       reasons.add('restrictions.gitGrants');
     }
   }
+  const hiddenReasons = !!protectedTask && reasons.size > 0;
+  if (reusableWorkspace(definition, protectedTask) && workspaceReason) { reasons.add('workspace'); }
   if (definition.continuation != null) { reasons.add('continuation'); }
   return <fieldset className="bestie-task-fields"><legend>Independent runs</legend>
     <label><input type="checkbox" checked={value === true} disabled={malformed || (value !== true && reasons.size > 0)}
@@ -251,8 +291,8 @@ function TaskIndependentRunsField({ definition, protectedTask, change }: {
     <p>After verified local closure, a later run can proceed even if earlier external effects are unknown. Those effects may already have happened and could be duplicated. This does not retry the earlier run or permit overlapping runs.</p>
     {malformed && <p role="status">Set independentRuns to true or false (or omit it) in the task JSON.</p>}
     {reasons.size > 0 && <div role="status"><p>This draft is not eligible for independent runs:</p><ul>{[...reasons].map(reason => <li key={reason}>
-      {independentRunsReasons.get(reason) ?? 'Eligibility could not be confirmed from this observation.'}
-    </li>)}</ul>{protectedTask && <p>Change any hidden settings in trusted local configuration.</p>}</div>}
+      {(reason === 'workspace' ? workspaceReason : independentRunsReasons.get(reason)) ?? 'Eligibility could not be confirmed from this observation.'}
+    </li>)}</ul>{hiddenReasons && <p>Change any hidden settings in trusted local configuration.</p>}</div>}
   </fieldset>;
 }
 

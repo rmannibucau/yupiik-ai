@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.service;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
+import io.yupiik.ia.agent.bestie.coordinator.LegacyOrphanAbandonment;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -21,6 +22,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.DateTimeException;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -31,10 +34,14 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /** OS exclusion orders handoffs; only journal commits publish authority. No marker is authority. */
 public final class ServiceAdmissionGate {
+    private static final String WORKER_PROOF = "service-worker-proof";
+    private static final String WORKER_PROCESS = "service-worker-process";
     /** Runtime authority carries the same home gate through the existing canonical access binding. */
     public interface Bound {
         ServiceAdmissionGate serviceGate();
@@ -71,20 +78,32 @@ public final class ServiceAdmissionGate {
     public void requireOpen() {
         verifyHeld();
         if (state().fenced()) {
-            throw new BestieJournal.JournalException("not-ready", "Service admissions are durably fenced");
+            throw new AdmissionsFenced();
+        }
+    }
+
+    /** A verified closed admission gate, not a generic readiness or journal failure. */
+    public static final class AdmissionsFenced extends BestieJournal.JournalException {
+        private AdmissionsFenced() {
+            super("not-ready", "Service admissions are durably fenced");
         }
     }
 
     /** A retained OS lease prevents revision-checked resume/replacement through destructive removal. */
     public Lease exclusive() {
-        return acquire(false);
+        return acquire(false, true);
     }
 
     public Lease tryExclusive() {
-        return acquire(true);
+        return acquire(true, true);
     }
 
-    private Lease acquire(final boolean nonblocking) {
+    /** Non-provisioning exclusion for inspection of an existing fence. */
+    public Lease tryExclusiveExisting() {
+        return acquire(true, false);
+    }
+
+    private Lease acquire(final boolean nonblocking, final boolean provision) {
         final var holds = HELD.get();
         final var current = holds.get(home);
         if (current != null) {
@@ -108,15 +127,17 @@ public final class ServiceAdmissionGate {
         }
         FileChannel channel = null;
         try {
-            journal.snapshot(); // provisions private ancestors through the existing journal authority
+            if (provision) {
+                journal.snapshot(); // provisions private ancestors through the existing journal authority
+            }
             final var directory = home.resolve("state/service");
-            if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+            if (provision && !Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
                 Files.createDirectories(
                         directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             }
             privatePath(directory, true);
             final var path = directory.resolve("gate.lock");
-            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            if (provision && !Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
                 try {
                     Files.createFile(
                             path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
@@ -186,14 +207,28 @@ public final class ServiceAdmissionGate {
 
     public State state() {
         final var view = journal.readView(Set.of("service-control"));
-        final var latest = view.snapshot().entries().stream()
+        return state(view.snapshot(), view.content()::get);
+    }
+
+    public State inspectState() {
+        return journal.inspect(this::state);
+    }
+
+    public State state(final BestieJournal.Inspection inspection) {
+        return state(
+                inspection.snapshot(),
+                entry -> inspection.readBlob(entry.digests().getFirst()));
+    }
+
+    private State state(final BestieJournal.Snapshot snapshot, final Function<BestieJournal.Entry, byte[]> reader) {
+        final var latest = snapshot.entries().stream()
                 .filter(entry -> entry.kind().equals("service-control"))
                 .max(Comparator.comparingLong(BestieJournal.Entry::sequence))
                 .orElse(null);
         if (latest == null) {
             return new State(0, "", false, "", false);
         }
-        final var content = view.content().get(latest);
+        final var content = reader.apply(latest);
         if (content == null) {
             throw new BestieJournal.JournalException("revoked", "Service authority content is unavailable");
         }
@@ -292,17 +327,305 @@ public final class ServiceAdmissionGate {
     }
 
     public boolean workersKnownEmpty() {
-        final var snapshot = journal.snapshot();
+        return unmatchedWorkerHandoffs(journal.snapshot(), journal::readBlob, true)
+                .isEmpty();
+    }
+
+    public List<BestieJournal.Entry> unmatchedWorkerHandoffs(final BestieJournal.Inspection inspection) {
+        return unmatchedWorkerHandoffs(inspection.snapshot(), inspection::readBlob, false);
+    }
+
+    private List<BestieJournal.Entry> unmatchedWorkerHandoffs(
+            final BestieJournal.Snapshot snapshot,
+            final Function<String, byte[]> reader,
+            final boolean administrative) {
+        final var proofs = new HashMap<String, BestieJournal.Entry>();
+        snapshot.entries().stream()
+                .filter(entry -> entry.kind().equals(WORKER_PROOF))
+                .forEach(entry -> proofs.put(entry.entityId(), entry));
         final var closures = new HashMap<String, String>();
         snapshot.entries().stream()
                 .filter(entry -> entry.kind().equals("service-worker-closure"))
                 .forEach(entry -> closures.put(
                         entry.entityId(),
-                        new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.US_ASCII)));
+                        new String(reader.apply(entry.digests().getFirst()), StandardCharsets.US_ASCII)));
         return snapshot.entries().stream()
                 .filter(entry -> entry.kind().equals("service-worker"))
-                .allMatch(entry -> closures.getOrDefault(entry.entityId(), "")
-                        .startsWith(entry.sequence() + "\n" + entry.digests().getFirst() + "\n"));
+                .filter(entry -> !closures.getOrDefault(entry.entityId(), "").startsWith(workerBinding(entry))
+                        && independentProof(snapshot, entry, proofs.get(entry.entityId()), null, null, reader) == null
+                        && !(administrative && LegacyOrphanAbandonment.resolves(mapper, snapshot, reader, entry)))
+                .toList();
+    }
+
+    public enum WorkerEvidenceStatus {
+        HANDOFF_UNVERIFIED,
+        TERMINATION_UNVERIFIED,
+        VERIFIED
+    }
+
+    public record WorkerEvidence(
+            WorkerEvidenceStatus status, Integer exitCode, boolean effectsResolved, String receipt) {}
+
+    public enum WorkerLiveness {
+        LIVE,
+        NOT_OBSERVED,
+        UNVERIFIED
+    }
+
+    public record WorkerProcess(String scope, long pid, Instant start, String digest) {}
+
+    /** A missing legacy record is different from an invalid or contradictory one. */
+    public WorkerProcess exactWorkerProcess(
+            final BestieJournal.Inspection inspection,
+            final BestieJournal.Entry handoff,
+            final String run,
+            final String boot)
+            throws IOException {
+        final var snapshot = inspection.snapshot();
+        final var records = snapshot.entries().stream()
+                .filter(entry ->
+                        entry.kind().equals(WORKER_PROCESS) && entry.entityId().equals(handoff.entityId()))
+                .toList();
+        if (records.isEmpty()) {
+            return null;
+        }
+        final var record = records.getFirst();
+        final var prefix = workerBinding(handoff) + run + "\n" + boot + "\n";
+        final var content = readWorkerRecord(snapshot, record, inspection::readBlob);
+        if (records.size() != 1
+                || record.sequence() <= handoff.sequence()
+                || !workerProcessTransaction(handoff).equals(record.transactionId())
+                || !content.startsWith(prefix)) {
+            throw new IOException("Contradictory worker spawn evidence");
+        }
+        final var fields = content.substring(prefix.length()).split("\n", -1);
+        try {
+            if (fields.length == 3
+                    && WorkerProcessIdentity.SCOPE.matcher(fields[0]).matches()) {
+                final var pid = Integer.parseInt(fields[1]);
+                if (pid > 0) {
+                    return new WorkerProcess(
+                            fields[0],
+                            pid,
+                            Instant.parse(fields[2]),
+                            record.digests().getFirst());
+                }
+            }
+        } catch (final IllegalArgumentException | DateTimeException invalid) {
+            throw new IOException("Invalid worker spawn identity", invalid);
+        }
+        throw new IOException("Invalid worker spawn identity");
+    }
+
+    /** OS observations are not exit, descendant/sandbox cleanup, or effect evidence. */
+    private static final class WorkerProcessIdentity {
+        private static final Pattern SCOPE =
+                Pattern.compile("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/pid:\\[[0-9]{1,20}]");
+        private static final Path PROC = Path.of("/proc");
+
+        private static String capture(final Process child) {
+            try {
+                final var scope = localWorkerScope();
+                if (scope == null || !child.isAlive() || child.pid() <= 0) {
+                    return null;
+                }
+                final var start = child.info().startInstant().orElse(null);
+                return start != null && child.isAlive() ? scope + "\n" + child.pid() + "\n" + start : null;
+            } catch (final SecurityException | UnsupportedOperationException unavailable) {
+                return null;
+            }
+        }
+
+        private static WorkerLiveness observe(final String identity) {
+            final var fields = identity.split("\n", -1);
+            if (fields.length != 3
+                    || !SCOPE.matcher(fields[0]).matches()
+                    || !Objects.equals(fields[0], localWorkerScope())) {
+                return WorkerLiveness.UNVERIFIED;
+            }
+            try {
+                final var pid = Integer.parseInt(fields[1]);
+                if (pid <= 0) {
+                    return WorkerLiveness.UNVERIFIED;
+                }
+                final var start = Instant.parse(fields[2]);
+                final var handle = ProcessHandle.of(pid).orElse(null);
+                if (handle == null) {
+                    return WorkerLiveness.NOT_OBSERVED;
+                }
+                final var observedStart = handle.info().startInstant().orElse(null);
+                if (observedStart == null) {
+                    return WorkerLiveness.UNVERIFIED;
+                }
+                return start.equals(observedStart) && handle.isAlive()
+                        ? WorkerLiveness.LIVE
+                        : WorkerLiveness.NOT_OBSERVED;
+            } catch (final IllegalArgumentException
+                    | DateTimeException
+                    | SecurityException
+                    | UnsupportedOperationException unavailable) {
+                return WorkerLiveness.UNVERIFIED;
+            }
+        }
+
+        private static String scope() {
+            try {
+                // Refuse to mix the Java PID view with a procfs mounted for another PID namespace.
+                if (!Files.readSymbolicLink(PROC.resolve("self"))
+                        .toString()
+                        .equals(Long.toString(ProcessHandle.current().pid()))) {
+                    return null;
+                }
+                final var scope = Files.readString(PROC.resolve("sys/kernel/random/boot_id"))
+                                .strip() + "/" + Files.readSymbolicLink(PROC.resolve("self/ns/pid"));
+                return SCOPE.matcher(scope).matches() ? scope : null;
+            } catch (final IOException | SecurityException | UnsupportedOperationException unavailable) {
+                return null;
+            }
+        }
+    }
+
+    static String localWorkerScope() {
+        return WorkerProcessIdentity.scope();
+    }
+
+    /** A fresh read-only observation, never a substitute for workerEvidence. */
+    public WorkerLiveness workerLiveness(
+            final String run, final String boot, final String attempt, final long generation) {
+        final var snapshot = journal.snapshot();
+        final var handoff = exactWorkerHandoff(snapshot, attempt, generation);
+        if (handoff == null) {
+            return WorkerLiveness.UNVERIFIED;
+        }
+        final var identity = latestWorkerRecord(snapshot, WORKER_PROCESS, attempt);
+        if (identity == null
+                || identity.sequence() <= handoff.sequence()
+                || !workerProcessTransaction(handoff).equals(identity.transactionId())) {
+            return WorkerLiveness.UNVERIFIED;
+        }
+        final var prefix = workerBinding(handoff) + run + "\n" + boot + "\n";
+        final var content = readWorkerRecord(snapshot, identity, journal::readBlob);
+        return content.startsWith(prefix)
+                ? WorkerProcessIdentity.observe(content.substring(prefix.length()))
+                : WorkerLiveness.UNVERIFIED;
+    }
+
+    /** A durable launch-side observation, or an exact qualified closure from an earlier version. */
+    public WorkerEvidence workerEvidence(
+            final String run, final String boot, final String attempt, final long generation) {
+        final var snapshot = journal.snapshot();
+        final var handoff = exactWorkerHandoff(snapshot, attempt, generation);
+        if (handoff == null) {
+            return new WorkerEvidence(WorkerEvidenceStatus.HANDOFF_UNVERIFIED, null, false, null);
+        }
+        final var proof = independentProof(
+                snapshot, handoff, latestWorkerRecord(snapshot, WORKER_PROOF, attempt), run, boot, journal::readBlob);
+        if (proof != null) {
+            return proof;
+        }
+        final var closure = latestWorkerRecord(snapshot, "service-worker-closure", attempt);
+        final var content = readWorkerRecord(snapshot, closure, journal::readBlob);
+        final var prefix = workerBinding(handoff);
+        final var qualified = closure != null && closure.sequence() > handoff.sequence() && content.startsWith(prefix)
+                ? qualifiedEvidence(content.substring(prefix.length()), closure)
+                : null;
+        return qualified != null
+                ? qualified
+                : new WorkerEvidence(WorkerEvidenceStatus.TERMINATION_UNVERIFIED, null, false, null);
+    }
+
+    private BestieJournal.Entry exactWorkerHandoff(
+            final BestieJournal.Snapshot snapshot, final String attempt, final long generation) {
+        final var attempts = snapshot.entries().stream()
+                .filter(entry -> "service-worker".equals(entry.kind()) && attempt.equals(entry.entityId()))
+                .toList();
+        return attempts.size() == 1
+                        && readWorkerRecord(snapshot, attempts.getFirst(), journal::readBlob)
+                                .equals(attempt + "\n" + generation)
+                ? attempts.getFirst()
+                : null;
+    }
+
+    private static String workerProcessTransaction(final BestieJournal.Entry handoff) {
+        return WORKER_PROCESS + "-" + handoff.transactionId();
+    }
+
+    private static BestieJournal.Entry latestWorkerRecord(
+            final BestieJournal.Snapshot snapshot, final String kind, final String attempt) {
+        return snapshot.entries().stream()
+                .filter(entry -> kind.equals(entry.kind()) && attempt.equals(entry.entityId()))
+                .reduce((first, last) -> last)
+                .orElse(null);
+    }
+
+    private WorkerEvidence independentProof(
+            final BestieJournal.Snapshot snapshot,
+            final BestieJournal.Entry handoff,
+            final BestieJournal.Entry proof,
+            final String run,
+            final String boot,
+            final Function<String, byte[]> reader) {
+        if (proof == null
+                || proof.sequence() <= handoff.sequence()
+                || !proof.transactionId().equals(WORKER_PROOF + "-" + handoff.transactionId())) {
+            return null;
+        }
+        final var prefix = workerBinding(handoff);
+        final var content = readWorkerRecord(snapshot, proof, reader);
+        if (!content.startsWith(prefix)) {
+            return null;
+        }
+        final var fields = content.substring(prefix.length()).split("\n", -1);
+        if (fields.length != 3
+                || !workerProofIdentity(fields[0])
+                || !workerProofIdentity(fields[1])
+                || (run != null && !run.equals(fields[0]))
+                || (boot != null && !boot.equals(fields[1]))) {
+            return null;
+        }
+        return qualifiedEvidence(fields[2], proof);
+    }
+
+    private String readWorkerRecord(
+            final BestieJournal.Snapshot snapshot,
+            final BestieJournal.Entry entry,
+            final Function<String, byte[]> reader) {
+        if (entry == null
+                || entry.operation() != BestieJournal.Operation.PUT
+                || entry.digests().size() != 1
+                || snapshot.exclusions().contains(entry.digests().getFirst())) {
+            return "";
+        }
+        return new String(reader.apply(entry.digests().getFirst()), StandardCharsets.US_ASCII);
+    }
+
+    private static String workerBinding(final BestieJournal.Entry handoff) {
+        return handoff.sequence() + "\n" + handoff.digests().getFirst() + "\n";
+    }
+
+    private static boolean workerProofIdentity(final String identity) {
+        return identity != null && identity.matches("[A-Za-z0-9_-]{1,128}");
+    }
+
+    private static WorkerEvidence qualifiedEvidence(final String receipt, final BestieJournal.Entry entry) {
+        final var fields = receipt.split("/", 4);
+        if (fields.length != 4
+                || !"v2".equals(fields[0])
+                || !fields[1].matches("[a-f0-9]{64}")
+                || !fields[2].matches("-?[0-9]{1,10}")
+                || !fields[3].matches("[A-Za-z0-9_.:/-]{1,256}/effects-(resolved|unknown)")) {
+            return null;
+        }
+        try {
+            return new WorkerEvidence(
+                    WorkerEvidenceStatus.VERIFIED,
+                    Integer.valueOf(fields[2]),
+                    fields[3].endsWith("/effects-resolved"),
+                    entry.kind() + ":" + entry.sequence() + ":"
+                            + entry.digests().getFirst());
+        } catch (final NumberFormatException invalid) {
+            return null;
+        }
     }
 
     public boolean workerKnownClosed(final String attempt, final long generation) {
@@ -383,7 +706,28 @@ public final class ServiceAdmissionGate {
             this.handoff = handoff;
         }
 
+        /** Direct child only, under the retained launch admission and before delivering authority. */
+        public void observeSpawn(final String run, final String boot, final Process child) {
+            if (!HELD.get().containsKey(home) || !workerProofIdentity(run) || !workerProofIdentity(boot)) {
+                throw new IllegalStateException("Exact worker launch admission required");
+            }
+            requireOpen();
+            final var identity = WorkerProcessIdentity.capture(child);
+            if (identity != null) {
+                commitReceipt(
+                        handoff,
+                        workerProcessTransaction(handoff),
+                        WORKER_PROCESS,
+                        run + "\n" + boot + "\n" + identity);
+            }
+        }
+
         public void closeVerified(final Supplier<String> verifier) {
+            closeVerified(null, null, verifier);
+        }
+
+        /** Persist a restart-readable observation before projecting ordinary worker closure. */
+        public void closeVerified(final String run, final String boot, final Supplier<String> verifier) {
             try (final var exclusion = exclusive()) {
                 exclusion.verify();
                 final var snapshot = journal.snapshot();
@@ -411,26 +755,19 @@ public final class ServiceAdmissionGate {
                 if (!proof.matches("[A-Za-z0-9_.:/-]{1,1024}")) {
                     throw new IllegalArgumentException("Bounded non-content closure receipt required");
                 }
-                final var content = (handoff.sequence() + "\n"
-                                + handoff.digests().getFirst() + "\n" + proof)
-                        .getBytes(StandardCharsets.US_ASCII);
-                final var transaction = UUID.randomUUID().toString();
-                for (var retry = 0; retry < 32; retry++) {
-                    try {
-                        journal.commit(
-                                transaction,
-                                journal.snapshot().revision(),
-                                "service-worker-closure",
-                                handoff.entityId(),
-                                content);
-                        return;
-                    } catch (final BestieJournal.JournalException conflict) {
-                        if (!"stale-revision".equals(conflict.code())) {
-                            throw conflict;
-                        }
+                if (run != null || boot != null) {
+                    if (!workerProofIdentity(run)
+                            || !workerProofIdentity(boot)
+                            || qualifiedEvidence(proof, handoff) == null) {
+                        throw new IllegalArgumentException("Exact worker termination evidence required");
                     }
+                    commitReceipt(
+                            handoff,
+                            WORKER_PROOF + "-" + handoff.transactionId(),
+                            WORKER_PROOF,
+                            run + "\n" + boot + "\n" + proof);
                 }
-                throw new IllegalStateException("Worker closure receipt busy; handoff remains unresolved");
+                commitReceipt(handoff, UUID.randomUUID().toString(), "service-worker-closure", proof);
             } catch (final IOException failure) {
                 throw new UncheckedIOException(failure);
             }
@@ -438,9 +775,16 @@ public final class ServiceAdmissionGate {
     }
 
     public boolean foregroundClosed() {
+        return foregroundClosed(journal.snapshot(), journal::readBlob);
+    }
+
+    public boolean foregroundClosed(final BestieJournal.Inspection inspection) {
+        return foregroundClosed(inspection.snapshot(), inspection::readBlob);
+    }
+
+    private boolean foregroundClosed(final BestieJournal.Snapshot snapshot, final Function<String, byte[]> reader) {
         final var latest = new HashMap<String, BestieJournal.Entry>();
         final var closures = new HashMap<String, BestieJournal.Entry>();
-        final var snapshot = journal.snapshot();
         snapshot.entries().stream()
                 .filter(entry -> entry.kind().equals("foreground-closure"))
                 .forEach(entry -> closures.put(entry.entityId(), entry));
@@ -449,14 +793,29 @@ public final class ServiceAdmissionGate {
                 .forEach(entry -> latest.put(entry.entityId(), entry));
         return latest.values().stream().allMatch(entry -> {
             final var state = BestieConfigurationDocument.parse(
-                    mapper, new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.UTF_8));
+                    mapper, new String(reader.apply(entry.digests().getFirst()), StandardCharsets.UTF_8));
             final var closure = closures.get(entry.entityId());
             return "closed".equals(state.get("state"))
                     && closure != null
                     && Long.toString(((Number) state.get("generation")).longValue())
-                            .equals(new String(
-                                    journal.readBlob(closure.digests().getFirst()), StandardCharsets.US_ASCII));
+                            .equals(new String(reader.apply(closure.digests().getFirst()), StandardCharsets.US_ASCII));
         });
+    }
+
+    private void commitReceipt(
+            final BestieJournal.Entry handoff, final String transaction, final String kind, final String proof) {
+        final var content = (workerBinding(handoff) + proof).getBytes(StandardCharsets.US_ASCII);
+        for (var retry = 0; retry < 32; retry++) {
+            try {
+                journal.commit(transaction, journal.snapshot().revision(), kind, handoff.entityId(), content);
+                return;
+            } catch (final BestieJournal.JournalException conflict) {
+                if (!"stale-revision".equals(conflict.code())) {
+                    throw conflict;
+                }
+            }
+        }
+        throw new IllegalStateException("Worker receipt busy; handoff remains unresolved");
     }
 
     /** Called after the owning verifier succeeds AND the generation's lifetime owner is released. */

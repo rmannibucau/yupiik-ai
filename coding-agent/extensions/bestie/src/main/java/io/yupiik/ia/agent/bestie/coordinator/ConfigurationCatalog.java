@@ -11,7 +11,9 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService;
 import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
+import io.yupiik.ia.agent.bestie.task.TaskProjectMembership;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -50,7 +52,27 @@ public class ConfigurationCatalog implements Supplier<CoordinatorModels.Catalog>
                     new CoordinatorModels.Automation(
                             digest(json), null, mapper.fromString(AutomationDefinition.class, json)));
         });
-        return new CoordinatorModels.Catalog(resolved.snapshot().revision(), tasks, automations);
+        final var projects = new LinkedHashMap<String, Supplier<Path>>();
+        resolved.settings().projects().forEach((id, project) -> {
+            if (project.path() != null) {
+                projects.put(id, project::directory);
+            }
+        });
+        return new CoordinatorModels.Catalog(
+                resolved.snapshot().revision(),
+                tasks,
+                automations,
+                new TaskProjectMembership(projects, projectAssignments(tasks)));
+    }
+
+    private static Map<String, String> projectAssignments(final Map<String, CoordinatorModels.Task> tasks) {
+        final var assignments = new LinkedHashMap<String, String>();
+        tasks.forEach((id, task) -> {
+            if (task.definition().project() != null) {
+                assignments.put(id, task.definition().project());
+            }
+        });
+        return assignments;
     }
 
     private Object canonical(final Object value) {

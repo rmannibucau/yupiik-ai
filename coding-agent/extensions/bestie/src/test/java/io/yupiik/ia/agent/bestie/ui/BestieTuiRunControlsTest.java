@@ -117,10 +117,52 @@ class BestieTuiRunControlsTest {
         }
     }
 
+    @Test
+    void recoveryCheckNeedsOnlyAnExactHeldAttemptSelectionAndShowsBackendGuidance() throws Exception {
+        try (final var support = new UiTestSupport(home)) {
+            final var generation = Long.toString(Long.MAX_VALUE);
+            final var script = new Script(false, "Check recovery for run item (generation " + generation + ")");
+            final var result = new BestieManagement.Result(
+                    "held",
+                    "Claims remain held.",
+                    Map.of(
+                            "runId",
+                            "item",
+                            "generation",
+                            generation,
+                            "blockers",
+                            List.of("git-effects-unsettled", "report-staging-cleanup-unverified"),
+                            "guidance",
+                            List.of("Use verified Git reconciliation.", "Check report cleanup diagnostics.")));
+            final var command = open(
+                            support,
+                            script,
+                            "runs",
+                            BestieManagement.Action.CHECK_RECOVERY,
+                            Map.of("status", "reconciliation-required", "claimsHeld", true),
+                            generation,
+                            result)
+                    .getFirst();
+            assertNull(script.question);
+            assertEquals(BestieManagement.Action.CHECK_RECOVERY, command.action());
+            assertEquals("item", command.target());
+            assertEquals("observed", command.expectedRevision());
+            assertEquals(generation, command.targetRevision());
+            assertFalse(command.consent());
+            assertTrue(command.input().isEmpty());
+            final var output = script.output.getLast();
+            assertTrue(output.contains("- git-effects-unsettled: Use verified Git reconciliation."), output);
+            assertTrue(
+                    output.contains("- report-staging-cleanup-unverified: Check report cleanup diagnostics."), output);
+            assertTrue(output.contains("This check did not release claims or verify external effects."), output);
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({
         "runs,CANCEL,Cancel run item,Cancellation does not prove remote effects stopped",
         "runs,RESUME,Resume run item [PAID - explicit consent],not a new task run",
+        "runs,ACKNOWLEDGE_UNKNOWN_EFFECTS,Acknowledge unknown effects for run item [changes/deletes data],Owner acknowledgment is not safety evidence",
         "inbox,ACKNOWLEDGE,Mark as read item,does not resolve attention or outcomes",
         "reports,PURGE,Privacy purge report item [changes/deletes data],does not delete external copies"
     })
@@ -148,6 +190,24 @@ class BestieTuiRunControlsTest {
             final String page,
             final BestieManagement.Action action,
             final Map<String, Object> fields) {
+        return open(
+                support,
+                script,
+                page,
+                action,
+                fields,
+                "target-revision",
+                new BestieManagement.Result("recorded", "test fixture", Map.of()));
+    }
+
+    private List<BestieManagement.Command> open(
+            final UiTestSupport support,
+            final Script script,
+            final String page,
+            final BestieManagement.Action action,
+            final Map<String, Object> fields,
+            final String revision,
+            final BestieManagement.Result result) {
         final var commands = new ArrayList<BestieManagement.Command>();
         final var port = new BestieManagement.Port() {
             @Override
@@ -158,7 +218,7 @@ class BestieTuiRunControlsTest {
                         "observed",
                         "available",
                         "",
-                        List.of(new BestieManagement.Row("item", "target-revision", "Item", fields, List.of(action))),
+                        List.of(new BestieManagement.Row("item", revision, "Item", fields, List.of(action))),
                         List.of()));
             }
 
@@ -167,7 +227,7 @@ class BestieTuiRunControlsTest {
                     final BestieManagement.Owner owner, final BestieManagement.Command command) {
                 assertEquals("owner", owner.id());
                 commands.add(command);
-                return completedFuture(new BestieManagement.Result("recorded", "test fixture", Map.of()));
+                return completedFuture(result);
             }
         };
         final var frontend = (ShellFrontend) Proxy.newProxyInstance(
@@ -190,7 +250,8 @@ class BestieTuiRunControlsTest {
                         .action()
                         .open(new ShellEnv(frontend, script, null, null))
                         .toCompletableFuture()
-                        .join();
+                        .join()
+                        .applyTo(frontend);
         assertTrue(script.steps.isEmpty(), script.steps::toString);
         return commands;
     }

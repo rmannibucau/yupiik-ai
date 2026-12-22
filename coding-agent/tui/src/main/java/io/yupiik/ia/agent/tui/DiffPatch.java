@@ -180,6 +180,8 @@ public final class DiffPatch {
                 remove++;
             }
         }
-        return COUNTS.matcher(rows.get(index).text()).replaceFirst("") + " (+" + add + " -" + remove + ")";
+        final var text = rows.get(index).text();
+        // An operation header ends with a filename, not a precomputed hunk count.
+        return (operation ? text : COUNTS.matcher(text).replaceFirst("")) + " (+" + add + " -" + remove + ")";
     }
 }

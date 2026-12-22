@@ -343,6 +343,32 @@ public final class ServiceLifecycle {
     }
 
     private String identity(final String text) {
+        return identity(home, directory, text);
+    }
+
+    static String observedOwnedUnit(final Path home, final Path fragment) throws IOException {
+        final var unit = safe(fragment);
+        final var directory = unit.getParent();
+        if (directory == null || !UNIT.equals(unit.getFileName().toString())) {
+            throw new IOException("Loaded Bestie unit is not an owned installation");
+        }
+        final var metadata = directory.resolve(".bestie-service");
+        ServiceAdmissionGate.privatePath(metadata, true);
+        final var manifest = metadata.resolve("manifest");
+        if (!ServiceAdmissionGate.privatePath(unit, false).isRegularFile()
+                || !ServiceAdmissionGate.privatePath(manifest, false).isRegularFile()
+                || Files.size(unit) > 65536
+                || Files.size(manifest) > 16384) {
+            throw new IOException("Loaded Bestie unit is not an owned installation");
+        }
+        final var expected = identity(home, directory, Files.readString(unit));
+        if (!expected.equals(Files.readString(manifest))) {
+            throw new IOException("Loaded Bestie unit does not match the owned installation for this home");
+        }
+        return expected.lines().skip(3).findFirst().orElseThrow();
+    }
+
+    private static String identity(final Path home, final Path directory, final String text) {
         try {
             return "bestie-user-service-v1\n" + home + "\n" + directory + "\n"
                     + HexFormat.of()

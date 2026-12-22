@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.core.tools.custom;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.configuration.CustomToolConfiguration;
+import io.yupiik.ia.agent.core.sandbox.Sandbox;
 import io.yupiik.ia.agent.core.sandbox.SessionSandbox;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolDiagnosticException;
@@ -22,10 +23,11 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -40,6 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class CustomToolExecutor {
     private static final String INPUT = "CUSTOM_TOOL_INPUT";
     private static final int STDERR_PREFIX_BYTES = 512;
+    private static final long PIPE_GRACE_MILLIS = 200;
     private static final String SNAP_SIGNATURE = "cannot set privileged capabilities: Operation not permitted";
     private final JsonMapper mapper;
     private final ProcessService processes;
@@ -124,8 +127,8 @@ public class CustomToolExecutor {
             if (controllerSandbox == null) {
                 return invoke(builder, config, context, null);
             }
-            try (final var handle = controllerSandbox.launchControllerCommand(builder)) {
-                return invoke(builder, config, context, handle.process());
+            try {
+                return invoke(builder, config, context, controllerSandbox.launchControllerCommand(builder));
             } catch (final IOException failed) {
                 throw failure("INVOCATION_FAILED", "could not launch sandboxed executable");
             }
@@ -145,9 +148,9 @@ public class CustomToolExecutor {
             final ProcessBuilder builder,
             final CustomToolConfiguration config,
             final ToolContext context,
-            final Process sandboxedProcess) {
-        Process process = sandboxedProcess;
-        final var descendants = new HashMap<Long, ProcessHandle>();
+            final Sandbox.Command sandboxed) {
+        Process process = null;
+        final var descendants = new HashSet<ProcessHandle>();
         final var readers = Executors.newVirtualThreadPerTaskExecutor();
         final var overflow = new AtomicBoolean();
         final var bytes = new AtomicLong();
@@ -155,11 +158,13 @@ public class CustomToolExecutor {
         final var stderrPrefix = new ByteArrayOutputStream(Math.min(config.maxOutputBytes(), STDERR_PREFIX_BYTES));
         final var started = nanoTime();
         final var budget = TimeUnit.SECONDS.toNanos(config.timeoutSeconds());
-        try {
-            if (sandboxedProcess == null) {
+        try (sandboxed) {
+            if (sandboxed == null) {
                 process = builder.start();
                 // Retain ownership even if tracking itself fails.
                 processes.track(process);
+            } else {
+                process = sandboxed.process();
             }
             process.getOutputStream().close(); // input is supplied only through the reserved environment variable
             final var running = process;
@@ -182,6 +187,7 @@ public class CustomToolExecutor {
                             STDERR_PREFIX_BYTES),
                     readers);
             final var complete = CompletableFuture.allOf(out, err, process.onExit());
+            var stoppedAfterFailure = false;
             while (true) {
                 checkCancelled(context);
                 if (overflow.get()) {
@@ -190,8 +196,15 @@ public class CustomToolExecutor {
                 if (nanoTime() - started >= budget) {
                     throw failure("TIMEOUT", "process exceeded its execution deadline");
                 }
-                if (sandboxedProcess == null && process.isAlive()) {
-                    process.descendants().forEach(child -> descendants.put(child.pid(), child));
+                if (sandboxed == null) {
+                    if (process.isAlive()) {
+                        sampleDescendants(process.toHandle(), descendants);
+                    } else if (!stoppedAfterFailure && process.exitValue() != 0) {
+                        // Stop known pipe holders now so a failed tool need not wait for its full
+                        // timeout before we can drain and report the real exit status.
+                        stopObservedDescendants(process, descendants);
+                        stoppedAfterFailure = true;
+                    }
                 }
                 try {
                     complete.get(10, TimeUnit.MILLISECONDS);
@@ -253,8 +266,8 @@ public class CustomToolExecutor {
         } catch (final IOException | ExecutionException failed) {
             throw failure("INVOCATION_FAILED", "could not invoke executable or read its output");
         } finally {
-            // The Linux command handle, not ProcessService, owns the namespace and egress teardown.
-            cleanup(sandboxedProcess == null ? process : null, descendants, readers);
+            // The command handle closes first: it owns namespace and egress teardown, not ProcessService.
+            cleanup(process, sandboxed == null, descendants, readers);
         }
     }
 
@@ -307,38 +320,35 @@ public class CustomToolExecutor {
     }
 
     private void cleanup(
-            final Process process, final Map<Long, ProcessHandle> descendants, final ExecutorService readers) {
+            final Process process,
+            final boolean direct,
+            final Set<ProcessHandle> descendants,
+            final ExecutorService readers) {
         // Cleanup may reap even when cancellation arrived as an interrupt. Restore the caller's flag afterwards.
         final var interrupted = Thread.interrupted();
         try {
             // Kill before closing pipes: closing a stream while another thread reads it can otherwise block.
             try {
-                if (process != null) {
-                    processes.dispose(process);
+                if (direct && process != null) {
+                    try {
+                        stopObservedDescendants(process, descendants);
+                    } finally {
+                        processes.dispose(process);
+                    }
                 }
             } finally {
+                // A reparented, unsampled child can still hold a pipe open after disposal.
+                // Never acquire a pipe's read/close lock on the invocation thread.
+                if (process != null) {
+                    Thread.startVirtualThread(() -> close(process.getInputStream()));
+                    Thread.startVirtualThread(() -> close(process.getErrorStream()));
+                    Thread.startVirtualThread(() -> close(process.getOutputStream()));
+                }
+                readers.shutdownNow();
                 try {
-                    for (final var child : descendants.values()) {
-                        if (child.isAlive()) {
-                            child.destroyForcibly();
-                        }
-                    }
-                } finally {
-                    // A reparented, unsampled child can still hold a pipe open after disposal.
-                    // Never acquire a pipe's read/close lock on the invocation thread.
-                    if (process != null) {
-                        final var disposed = process;
-                        Thread.startVirtualThread(() -> close(disposed.getInputStream()));
-                        Thread.startVirtualThread(() -> close(disposed.getErrorStream()));
-                        Thread.startVirtualThread(() -> close(disposed.getOutputStream()));
-                    }
-                    readers.shutdownNow();
-                    try {
-                        // Best effort only: incomplete cleanup must not replace TIMEOUT/CANCELLED.
-                        readers.awaitTermination(200, TimeUnit.MILLISECONDS);
-                    } catch (final InterruptedException cancelled) {
-                        Thread.currentThread().interrupt();
-                    }
+                    readers.awaitTermination(PIPE_GRACE_MILLIS, TimeUnit.MILLISECONDS);
+                } catch (final InterruptedException cancelled) {
+                    Thread.currentThread().interrupt();
                 }
             }
         } finally {
@@ -375,6 +385,33 @@ public class CustomToolExecutor {
             }
         } catch (final IOException failed) {
             throw failure("INVOCATION_FAILED", "could not read process output");
+        }
+    }
+
+    /** Best effort, not containment or evidence that the whole tree is gone. */
+    private void stopObservedDescendants(final Process process, final Set<ProcessHandle> observed) {
+        final var toStop = new HashSet<ProcessHandle>();
+        if (process.isAlive()) {
+            sampleDescendants(process.toHandle(), toStop);
+        }
+        for (final var child : observed) {
+            // A previously observed branch may have reparented and forked since the last poll.
+            if (child.isAlive() && toStop.add(child)) {
+                sampleDescendants(child, toStop);
+            }
+        }
+        observed.addAll(toStop);
+        toStop.forEach(ProcessHandle::destroyForcibly);
+    }
+
+    private void sampleDescendants(final ProcessHandle parent, final Set<ProcessHandle> into) {
+        if (parent.isAlive()) {
+            final var snapshot = parent.descendants().toList();
+            // The enumeration can race an exit and PID reuse. Keep only snapshots taken while
+            // the original handle was still live, and retain handles rather than looking up PIDs.
+            if (parent.isAlive()) {
+                into.addAll(snapshot);
+            }
         }
     }
 

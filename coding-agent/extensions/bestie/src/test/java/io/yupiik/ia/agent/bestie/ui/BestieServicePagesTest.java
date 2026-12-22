@@ -27,6 +27,122 @@ class BestieServicePagesTest {
     private final BestieConfigurationTestSupport configurationSupport = new BestieConfigurationTestSupport();
 
     @Test
+    void protectedWorkspaceAndProspectiveAliasMembership(@TempDir final Path home) throws Exception {
+        final var root = Files.createDirectory(home.resolve("physical-project"));
+        final var alias = Files.createSymbolicLink(home.resolve("project-alias"), root);
+        final var unassigned = Files.createDirectory(home.resolve("unassigned-project"));
+        final var offline = home.resolve("offline-project");
+        final var workspace = Files.createDirectory(root.resolve("existing"));
+        final var retained = Files.writeString(workspace.resolve("keep"), "not migrated or deleted");
+        final var base = home.resolve("configuration.json");
+        Files.writeString(base, """
+                {"bestie":{"projects":{"app":{"path":"%s"},"alias":{"path":"%s"},
+                "unassigned":{"path":"%s"},"offline":{"path":"%s"}},"tasks":{
+                "review":{"project":"app","workspace":{"path":"%s"},"futureField":{"value":42},
+                "independentRuns":true}}}}
+                """.formatted(root, alias, unassigned, offline, workspace));
+        final var config = configurationSupport.service(new BestieProductProfile(
+                home, base, home.resolve("bestie"), home.resolve("bestie/configuration.json")));
+        try (final var services = new UiTestSupport(home)) {
+            final var tasks =
+                    new BestieServicePages(services.mapper(), services.journal()).configuration(config, "tasks");
+            final var owner = new BestieManagement.Owner("owner");
+            final var before = tasks.read(owner, "").toCompletableFuture().join();
+            final var row = before.rows().getFirst();
+            assertEquals("reusable", row.fields().get("workspaceMode"));
+            assertEquals(List.of("alias", "app"), row.fields().get("projectAliases"));
+            assertEquals(true, row.fields().get("permitsIndependentRuns"));
+            assertEquals(List.of("alias", "app", "unassigned"), before.json().get("resolvedProjectIds"));
+            assertFalse(before.json().toString().contains(workspace.toString()));
+            assertFalse(before.json().toString().contains(unassigned.toString()));
+            assertFalse(before.json().toString().contains(offline.toString()));
+            final var draft = object(
+                    config.managementDraft(before.revision(), "tasks", "review").get("definition"));
+            assertFalse(draft.containsKey("workspace"));
+            assertFalse(draft.containsKey("workspaceMode"));
+
+            final var sharing = """
+                    {"bestie":{"tasks":{"new-task":{"project":"alias","enabled":false}}}}
+                    """;
+            final var invalid = assertThrows(
+                    IllegalArgumentException.class, () -> config.validateOverlay(before.revision(), sharing));
+            assertTrue(invalid.getMessage().contains("switch this task to managed or disable independent runs"));
+            assertThrows(IllegalArgumentException.class, () -> config.importOverlay(before.revision(), sharing));
+            assertThrows(IllegalArgumentException.class, () -> config.validateOverlay(before.revision(), """
+                    {"bestie":{"tasks":{"uncertain":{"project":"offline"}}}}
+                    """));
+            assertEquals(before.revision(), config.resolve().snapshot().revision());
+
+            final var disabled = config.setTaskIndependentRuns("off", before.revision(), "review", false);
+            final var offOverlay = config.resolve().overlay();
+            final var offTask =
+                    object(object(object(offOverlay.get("bestie")).get("tasks")).get("review"));
+            final var sharedOverlay = services.mapper()
+                    .toString(Map.of(
+                            "bestie",
+                            Map.of(
+                                    "tasks",
+                                    Map.of(
+                                            "review",
+                                            offTask,
+                                            "new-task",
+                                            Map.of("project", "alias", "enabled", false)))));
+            final var shared = config.importOverlay(disabled.revision(), sharedOverlay);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> config.setTaskIndependentRuns("shared-opt-in", shared.revision(), "review", true));
+            final var sharedRow = tasks.read(owner, "review")
+                    .toCompletableFuture()
+                    .join()
+                    .rows()
+                    .getFirst();
+            assertEquals(List.of("workspace"), sharedRow.fields().get("independentRunsIneligibilityReasons"));
+
+            final var privateAgain =
+                    config.importOverlay(shared.revision(), services.mapper().toString(offOverlay));
+            final var privateRow = tasks.read(owner, "review")
+                    .toCompletableFuture()
+                    .join()
+                    .rows()
+                    .getFirst();
+            assertEquals(List.of(), privateRow.fields().get("independentRunsIneligibilityReasons"));
+            assertEquals(false, privateRow.fields().get("permitsIndependentRuns"));
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> config.editTask(
+                            "stale-mode", shared.revision(), "review", Map.of("workspaceMode", "managed")));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> config.editTask(
+                            "replace-path",
+                            privateAgain.revision(),
+                            "review",
+                            Map.of("workspace", Map.of("path", workspace.toString()))));
+
+            final var sharedAgain = config.importOverlay(privateAgain.revision(), sharedOverlay);
+            config.editTask(
+                    "managed",
+                    sharedAgain.revision(),
+                    "review",
+                    Map.of("project", "app", "workspaceMode", "managed", "independentRuns", true));
+            final var managed = tasks.read(owner, "review")
+                    .toCompletableFuture()
+                    .join()
+                    .rows()
+                    .getFirst();
+            assertEquals("managed", managed.fields().get("workspaceMode"));
+            assertEquals(true, managed.fields().get("permitsIndependentRuns"));
+            final var saved = object(
+                    object(object(config.resolve().effective().get("bestie")).get("tasks"))
+                            .get("review"));
+            assertFalse(saved.containsKey("workspace"));
+            assertFalse(saved.containsKey("workspaceMode"));
+            assertEquals(offTask.get("futureField"), saved.get("futureField"));
+            assertEquals("not migrated or deleted", Files.readString(retained));
+        }
+    }
+
+    @Test
     void configurationWritesUseRealRevisionCheckedIdempotentServiceAndPreserveBase(@TempDir final Path home)
             throws Exception {
         final var base =

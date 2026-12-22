@@ -1894,25 +1894,25 @@ class TuiCommandRenderTest {
                     DiffViewMode.class,
                     List.class);
             overlay.setAccessible(true);
+            final var createdPath = eventWorkdir.resolve("long-directory-name/another-directory-name/created.txt");
+            final var deletedPath = eventWorkdir.resolve("deleted.txt");
             final var files = List.of(
                     new FileMutation(
-                            eventWorkdir.resolve("created.txt"),
-                            FileMutation.Kind.CREATE,
-                            new FileMutation.Content(null, "created-content")),
+                            createdPath, FileMutation.Kind.CREATE, new FileMutation.Content(null, "created-content")),
                     new FileMutation(
-                            eventWorkdir.resolve("deleted.txt"),
-                            FileMutation.Kind.DELETE,
-                            new FileMutation.Content("deleted-content", "")));
+                            deletedPath, FileMutation.Kind.DELETE, new FileMutation.Content("deleted-content", "")));
             state.toolOutputs.recordFiles(1, files, UnaryOperator.identity());
+            final var width = 32;
             final var text = (Text) overlay.invoke(
-                    command, state.toolOutputs.get(1), 100, false, DiffViewMode.SIMPLE, state.toolOutputs.files(1));
-            final var plain = text.lines().stream()
-                    .flatMap(line -> line.spans().stream())
-                    .map(span -> span.content())
-                    .reduce("", String::concat);
-            assertTrue(plain.contains("CREATE"), plain);
-            assertTrue(plain.contains("DELETE"), plain);
-            assertTrue(plain.contains("/dev/null"), plain);
+                    command, state.toolOutputs.get(1), width, false, DiffViewMode.SIMPLE, state.toolOutputs.files(1));
+            final var rows = text.lines().stream()
+                    .map(line ->
+                            line.spans().stream().map(span -> span.content()).reduce("", String::concat))
+                    .toList();
+            final var plain = rows.stream().reduce("", String::concat);
+            assertTrue(rows.stream().anyMatch(row -> row.startsWith("CREATE ") && row.length() == width), plain);
+            assertTrue(plain.contains("CREATE " + createdPath + "--- /dev/null+++ " + createdPath), plain);
+            assertTrue(plain.contains("DELETE " + deletedPath + "--- " + deletedPath + "+++ /dev/null"), plain);
             assertTrue(plain.contains("created-content"), plain);
             assertTrue(plain.contains("deleted-content"), plain);
             assertFalse(plain.contains("requested-only"), plain);
@@ -8406,12 +8406,18 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(new PasteEvent("/subagent-output inline"));
             tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
 
+            final var childSessionId = child.childSessionId();
             shellRegistry.onEvent(
-                    new AgentEvent.ToolStarted("test_tool", "{}", 1L, sessionId, child.id(), name, eventWorkdir));
+                    new AgentEvent.ToolStarted("test_tool", "{}", 1L, childSessionId, child.id(), name, eventWorkdir));
             awaitText("test_tool");
             awaitText(name);
             shellRegistry.onEvent(new AgentEvent.ToolFinished(
-                    "test_tool", "tool result", true, sessionId, child.id(), name, eventWorkdir));
+                    "test_tool", "tool result", true, false, 1L, childSessionId, child.id(), name, eventWorkdir));
+            tuiRef.get().dispatch(MouseEvent.press(MouseButton.LEFT, 2, rowOf("✓ test_tool")));
+            awaitText("full output");
+            awaitText("tool result");
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+            awaitTextGone("full output");
             shellRegistry.onEvent(
                     new AgentEvent.FeedbackStarted("thinking", 1_000L, sessionId, child.id(), name, eventWorkdir));
             shellRegistry.onEvent(

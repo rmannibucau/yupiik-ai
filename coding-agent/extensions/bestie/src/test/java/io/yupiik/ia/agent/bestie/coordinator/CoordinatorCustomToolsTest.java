@@ -936,7 +936,7 @@ class CoordinatorCustomToolsTest {
                 assertTrue(coordinator
                         .acknowledgeUnknownEffects("owner", "before-exit", run.id(), run.generation())
                         .blockers()
-                        .contains("nonzero-worker-exit-unverified"));
+                        .contains("worker-termination-proof-unavailable"));
             }
             assertEquals(
                     "held",

@@ -34,7 +34,8 @@ public final class ServiceControlChannel {
     public enum Operation {
         STATUS("status"),
         DRAIN("drain"),
-        LEARN("learn");
+        LEARN("learn"),
+        RECOVER("recover");
 
         private final String wireValue;
 
@@ -56,6 +57,9 @@ public final class ServiceControlChannel {
         }
     }
 
+    static final int MAX_FRAME_BYTES = 2048;
+    static final int SIGNATURE_BYTES = 65; // Delimiter and hex signature.
+    static final int NONCE_BYTES = 64;
     private static final long TIMEOUT = Duration.ofSeconds(2).toNanos();
     private final SocketChannel channel;
     private long deadline = System.nanoTime() + TIMEOUT;
@@ -72,6 +76,10 @@ public final class ServiceControlChannel {
     /** Only after the challenged LEARN request; the learner retains its own shorter batch deadline. */
     public void awaitLearning() {
         deadline = System.nanoTime() + Duration.ofMinutes(16).toNanos();
+    }
+
+    void awaitRecovery() {
+        deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
     }
 
     public ServiceControlChannel(final SocketChannel channel) throws IOException {
@@ -107,7 +115,7 @@ public final class ServiceControlChannel {
         transfer(size, false);
         size.flip();
         final var length = size.getInt();
-        if (length < 65 || length > 2048) {
+        if (length < SIGNATURE_BYTES || length > MAX_FRAME_BYTES) {
             throw new IOException("Invalid service control frame");
         }
         final var bytes = ByteBuffer.allocate(length);
@@ -132,7 +140,7 @@ public final class ServiceControlChannel {
 
     public void write(final byte[] key, final String body) throws IOException {
         final var bytes = (body + "|" + HexFormat.of().formatHex(proof(key, body))).getBytes(StandardCharsets.US_ASCII);
-        if (bytes.length > 2048) {
+        if (bytes.length > MAX_FRAME_BYTES) {
             throw new IOException("Oversized service control frame");
         }
         final var frame =
@@ -172,7 +180,7 @@ public final class ServiceControlChannel {
     }
 
     public static String nonce() {
-        final var bytes = new byte[32];
+        final var bytes = new byte[NONCE_BYTES / 2];
         new SecureRandom().nextBytes(bytes);
         return HexFormat.of().formatHex(bytes);
     }

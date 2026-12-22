@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.coordinator;
 
+import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import java.util.Objects;
 
 /** A known admission denial. Public diagnostics are constants, never interpolated configuration or exception text. */
@@ -21,7 +22,12 @@ public final class AdmissionRejection extends IllegalArgumentException {
         return reason;
     }
 
+    @JsonModel
     public enum Reason {
+        SERVICE_ADMISSIONS_FENCED(
+                "service-admissions-fenced",
+                "Bestie service admissions are fenced. Check service status and ask the service operator to restore"
+                        + " admission readiness. Refresh before submitting a new run."),
         CONFIGURATION_CHANGED(
                 "configuration-changed", "Reload Bestie configuration and review the task before retrying."),
         AGENT_UNAVAILABLE("agent-unavailable", "Select an agent from the current owner configuration."),
@@ -62,6 +68,8 @@ public final class AdmissionRejection extends IllegalArgumentException {
         WORKSPACE_NOT_ALLOWED(
                 "workspace-not-allowed",
                 "Use an allowed workspace within the selected project, or use a task-managed workspace."),
+        PRIVATE_PROJECT_REQUIRED(
+                "private-project-required", "Use a project private to this task or turn off independent runs."),
         WORKER_NOT_QUALIFIED(
                 "worker-not-qualified", "Review worker sandbox and execution policy readiness before retrying.");
 
@@ -74,6 +82,10 @@ public final class AdmissionRejection extends IllegalArgumentException {
         }
 
         public String code() {
+            return code;
+        }
+
+        public String toJsonString() {
             return code;
         }
 

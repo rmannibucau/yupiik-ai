@@ -544,10 +544,7 @@ public final class BestieGitService implements AutoCloseable {
             for (final var attempt : receipts.keySet()) {
                 drained &= attemptDrained(attempt, receipts);
             }
-            final var complete = drained
-                    && invocations.values().stream().allMatch(Invocation::drained)
-                    && owners.values().stream().allMatch(o -> o.proxy == null || o.proxy.resourcesDrained())
-                    && (!started.get() || (closed.get() && sweep.isTerminated()));
+            final var complete = drained && localResourcesDrained();
             if (complete && closed.get() && fenceCompleted) {
                 // Fencing prevents further allocation. Only redundant local teardown may use this
                 // terminal fact; every resource/effect/authority query still performs its gated join.
@@ -575,6 +572,13 @@ public final class BestieGitService implements AutoCloseable {
             }
             return complete;
         });
+    }
+
+    /** In-memory half of the owner-orphan check; the caller holds the admission gate and inspects durable receipts. */
+    public boolean localResourcesDrained() {
+        return invocations.values().stream().allMatch(Invocation::drained)
+                && owners.values().stream().allMatch(o -> o.proxy == null || o.proxy.resourcesDrained())
+                && (!started.get() || (closed.get() && sweep.isTerminated()));
     }
 
     private Map<String, BestieGitResourceReceipt> resourceReceipts() {

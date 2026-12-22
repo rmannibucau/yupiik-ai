@@ -50,8 +50,8 @@ public class BestieDefinitions {
                             task.modelRef(),
                             task.limits(),
                             Boolean.TRUE.equals(task.independentRuns()),
-                            task.permitsIndependentRuns(),
-                            task.independentRunsIneligibilityReasons());
+                            current.permitsIndependentRuns(entry.getKey(), task),
+                            task.independentRunsIneligibilityReasons(current.privateProject(entry.getKey(), task)));
                 })
                 .toList();
         final var automations = current.automations().entrySet().stream()

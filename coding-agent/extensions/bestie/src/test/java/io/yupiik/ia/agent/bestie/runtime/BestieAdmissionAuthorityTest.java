@@ -980,6 +980,28 @@ class BestieAdmissionAuthorityTest {
     }
 
     @Test
+    void reusableWorkspaceAdmissionUsesCurrentEffectiveMembershipButRevalidationUsesThePin() throws Exception {
+        final var workspace = Files.createDirectory(root.resolve("project/reusable"));
+        final var selected = editTask(json -> json.substring(0, json.length() - 1)
+                + ",\"independentRuns\":true,\"workspace\":{\"path\":\"" + workspace + "\"}}");
+        final var audit = new CoordinatorModels.Task("task-v1", selected);
+        catalog.set(new CoordinatorModels.Catalog("configuration-v1", Map.of("review", audit), Map.of()));
+        final var pin = authority.authorize(catalog.get(), "review", selected, Map.of());
+        assertEquals(List.of("workspace:" + workspace), pin.claims());
+        final var admitted = spec(pin, selected);
+
+        catalog.set(new CoordinatorModels.Catalog(
+                "configuration-v2",
+                Map.of("review", audit, "new-task", new CoordinatorModels.Task("task-v2", task)),
+                Map.of()));
+        final var rejection = assertThrows(
+                AdmissionRejection.class, () -> authority.authorize(catalog.get(), "review", selected, Map.of()));
+        assertEquals(AdmissionRejection.Reason.PRIVATE_PROJECT_REQUIRED, rejection.reason());
+        authority.revalidate(admitted);
+        assertEquals(0, taskClients.get());
+    }
+
+    @Test
     void admissionCreatesPrivateTaskScratchUsableByTheCustomToolSandbox() throws Exception {
         final var tasks = root.resolve("tasks");
         Files.delete(tasks);

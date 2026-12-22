@@ -22,11 +22,16 @@ import io.yupiik.ia.agent.bestie.worker.WorkerCommand;
 import io.yupiik.ia.agent.bestie.worker.WorkerObservationBridge;
 import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
 import io.yupiik.ia.agent.bestie.worker.WorkerRuntime;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.ParameterizedType;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
 import java.util.stream.Stream;
 
@@ -72,6 +77,42 @@ public final class WorkerFixtureModule implements FusionModule {
                             }
                             control.settleRequest(request, 10, 5);
                             control.reserveTool();
+                            if (fixture.equals("interrupted-cleanup")) {
+                                final var run = control.invocationIdentity().run();
+                                final var directory = Path.of(spec.pins().get("fixture-cleanup-directory"));
+                                final var resource = directory.resolve(run + ".open");
+                                final var release = directory.resolve(run + ".release");
+                                final boolean qualified;
+                                try {
+                                    Files.createFile(resource);
+                                    final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+                                    while (!Files.exists(release) && System.nanoTime() < deadline) {
+                                        Thread.sleep(10);
+                                    }
+                                    qualified = Files.readString(release).equals("closed");
+                                    if (qualified) {
+                                        Files.delete(resource);
+                                    }
+                                } catch (final InterruptedException failure) {
+                                    Thread.currentThread().interrupt();
+                                    throw new IllegalStateException("Fixture cleanup failed", failure);
+                                } catch (final IOException failure) {
+                                    throw new UncheckedIOException("Fixture cleanup failed", failure);
+                                }
+                                // Model the interrupt flag left by a failed/cancelled turn after unwind.
+                                Thread.currentThread().interrupt();
+                                if (qualified) {
+                                    resourcesClosed(control, false);
+                                    if (Thread.interrupted()) {
+                                        try {
+                                            Files.createFile(directory.resolve(run + ".interrupt-restored"));
+                                        } catch (final IOException failure) {
+                                            throw new UncheckedIOException(failure);
+                                        }
+                                    }
+                                }
+                                throw new IllegalStateException("Fixture failed without a model result");
+                            }
                             if (fixture.startsWith("report")) {
                                 final var submission =
                                         new io.yupiik.ia.agent.bestie.worker.WorkerReportProtocol.Submission(

@@ -391,6 +391,8 @@ it('prefills the saved recovery policy and changes only its value in the protect
 
 const independentRunsCheckbox = () => [...container.querySelectorAll<HTMLInputElement>('input[type=checkbox]')]
   .find(item => item.closest('label')?.textContent === 'Allow independent future runs')!;
+const saveTaskButton = () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Save task')!;
+const workspaceMode = () => container.querySelector<HTMLSelectElement>('[aria-label="Workspace mode"]')!;
 
 it('keeps independent runs off by default and syncs the checkbox and complete JSON both ways', async () => {
   const view = { ...projection('tasks'), actions: [action('SAVE', true)] };
@@ -427,9 +429,9 @@ it('keeps independent runs off by default and syncs the checkbox and complete JS
 it('uses safe saved eligibility metadata for protected edits and shows the enabled badge in list and detail', async () => {
   const view = projection('tasks');
   const savedDefinition = { independentRuns: true, prompt: 'saved' };
-  view.rows[0].fields = { independentRuns: true, permitsIndependentRuns: true, independentRunsIneligibilityReasons: [], restrictions: '<redacted>' };
+  view.rows[0].fields = { workspaceMode: 'managed', independentRuns: true, permitsIndependentRuns: true, independentRunsIneligibilityReasons: [], restrictions: '<redacted>' };
   view.rows.push({ ...view.rows[0], id: 'hidden-workspace', fields: {
-    independentRuns: false, permitsIndependentRuns: false, independentRunsIneligibilityReasons: ['workspace'], workspace: '<redacted>',
+    independentRuns: false, permitsIndependentRuns: false, independentRunsIneligibilityReasons: ['workspace'], workspace: '<redacted>', workspaceMode: 'reusable',
   } });
   configureWebTransport((async (url) => String(url).endsWith('/draft') ? editDraft(view, { definition: String(url).includes('hidden-workspace') ? {} : savedDefinition })
     : Response.json({ ...view, rows: view.rows.filter(row => !String(url).includes('/tasks/') || String(url).endsWith(`/tasks/${row.id}`)) })) as typeof fetch);
@@ -445,8 +447,164 @@ it('uses safe saved eligibility metadata for protected edits and shows the enabl
   await act(async () => [...container.querySelectorAll('button')].filter(button => button.textContent === 'Inspect task')[1].click());
   await click('Edit task');
   expect(independentRunsCheckbox().disabled).toBe(true);
-  expect(container.textContent).toContain('Use a Bestie-managed workspace');
+  expect(container.textContent).toContain('Select a private project');
   expect(definitionDraft()).toEqual({});
+});
+
+it('looks beyond a task detail, blocks an alias collision with a disabled opted-in reusable task, and permits ordinary sharing', async () => {
+  const view = projection('tasks');
+  const original = { project: 'old', name: 'Moving task' };
+  view.rows[0].fields = { ...original, workspaceMode: 'managed', projectAliases: ['old'], independentRunsIneligibilityReasons: [] };
+  const neighbor = (id: string, fields: Record<string, unknown>) => ({ ...view.rows[0], id, fields, actions: [] });
+  view.rows.push(
+    neighbor('sleeping-task', { project: 'busy', projectAliases: ['busy', 'busy-alias'], enabled: false, workspaceMode: 'reusable', independentRuns: true }),
+    neighbor('ordinary-task', { project: 'ordinary', projectAliases: ['ordinary'], workspaceMode: 'managed', independentRuns: true }),
+    neighbor('removed-task', { status: 'removed-by-overlay', projectAliases: ['ordinary'], workspaceMode: 'reusable', independentRuns: true }),
+  );
+  const commands: Command[] = [];
+  const transport = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') { commands.push(JSON.parse(String(init.body))); return Response.json({ status: 'applied', message: 'Saved' }); }
+    if (url.endsWith('/draft')) { return editDraft(view, { definition: original }); }
+    return Response.json(url.endsWith('/tasks/task') ? { ...view, rows: [view.rows[0]] } : view);
+  });
+  configureWebTransport(transport as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="tasks" initialTarget="task" />));
+  await click('Edit task');
+  expect(transport.mock.calls.map(([url]) => url)).toContain('/api/bestie/tasks');
+  expect(workspaceMode().disabled).toBe(true);
+  expect(container.querySelector('[aria-label="Reusable workspace path"]')).toBeNull();
+  await input('Project', 'busy-alias'); await authorize();
+  expect(container.querySelector('[role=alert]')?.textContent).toContain('sleeping-task');
+  expect(saveTaskButton().disabled).toBe(true);
+  await click('Save task'); expect(commands).toHaveLength(0);
+  await input('Project', 'ordinary');
+  expect(container.querySelector('[role=alert]')).toBeNull();
+  expect(container.querySelector('.bestie-project-notice')?.textContent).toContain('ordinary-task');
+  expect(container.querySelector('.bestie-project-notice')?.textContent).not.toContain('removed-task');
+  await authorize(); await click('Save task');
+  expect(commands).toHaveLength(1);
+  expect(commands[0].input).toEqual({ definition: { ...original, project: 'ordinary' }, preserveHidden: true });
+});
+
+it('recomputes workspace eligibility but keeps other hidden reasons, and sends only the explicit protected mode switch', async () => {
+  const view = projection('tasks');
+  view.rows[0].fields = { project: 'shared', projectAliases: ['shared'], workspace: '<redacted>', workspaceMode: 'reusable',
+    independentRunsIneligibilityReasons: ['workspace', 'conflicts'], conflicts: '<redacted>' };
+  view.rows.push({ ...view.rows[0], id: 'neighbor', fields: { project: 'shared', projectAliases: ['shared'], workspaceMode: 'managed' }, actions: [] });
+  const commands: Command[] = [];
+  configureWebTransport((async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') { commands.push(JSON.parse(String(init.body))); return Response.json({ status: 'applied', message: 'Saved' }); }
+    if (url.endsWith('/draft')) { return editDraft(view, { definition: { project: 'shared' } }); }
+    return Response.json(view);
+  }) as typeof fetch);
+  await mount('tasks'); await click('Edit task');
+  expect(workspaceMode().value).toBe('reusable');
+  expect(definitionDraft()).toEqual({ project: 'shared' });
+  expect(container.textContent).toContain('This project is shared');
+  await input('Project', 'private');
+  expect(container.textContent).not.toContain('This project is shared');
+  expect(container.textContent).toContain('Remove explicit conflict keys');
+  expect(independentRunsCheckbox().disabled).toBe(true);
+  await input('Workspace mode', 'managed');
+  expect(definitionDraft()).toEqual({ project: 'private', workspaceMode: 'managed' });
+  await input('Workspace mode', 'reusable');
+  expect(definitionDraft()).toEqual({ project: 'private' });
+  await input('Workspace mode', 'managed'); await authorize(); await click('Save task');
+  expect(commands).toHaveLength(1);
+  expect(commands[0].input).toEqual({ definition: { project: 'private', workspaceMode: 'managed' }, preserveHidden: true });
+});
+
+it('uses an explicit path for a new reusable workspace and omits the setting when cleared', async () => {
+  const view = { ...projection('tasks'), actions: [action('SAVE', true)], resolvedProjectIds: ['private'] };
+  const commands: Command[] = [];
+  configureWebTransport((async (_url, init) => {
+    if (init?.method !== 'POST') { return Response.json(view); }
+    commands.push(JSON.parse(String(init.body)));
+    return Response.json({ status: 'applied', message: 'Saved' });
+  }) as typeof fetch);
+  await mount('tasks'); await click('New task');
+  expect(workspaceMode().value).toBe('managed');
+  expect(definitionDraft()).toEqual({});
+  await input('Target identity', 'new-task');
+  await input('Workspace mode', 'reusable');
+  expect(definitionDraft()).toEqual({});
+  await input('Reusable workspace path', 'local-work');
+  expect(definitionDraft()).toEqual({ workspace: { path: 'local-work' } });
+  expect(independentRunsCheckbox().disabled).toBe(true);
+  await input('Project', 'private');
+  expect(independentRunsCheckbox().disabled).toBe(false);
+  expect(independentRunsCheckbox().checked).toBe(false);
+  await input('Reusable workspace path', '');
+  expect(definitionDraft()).toEqual({ project: 'private' });
+  await input('Reusable workspace path', 'local-work'); await authorize(); await click('Save task');
+  expect(commands).toHaveLength(1);
+  expect(commands[0].input).toEqual({ definition: { project: 'private', workspace: { path: 'local-work' } } });
+});
+
+it('blocks unresolved unassigned projects without treating picker choices as proof of availability', async () => {
+  const view = { ...projection('tasks'), actions: [action('SAVE', true)], resolvedProjectIds: ['busy', 'unused'] };
+  view.rows[0].fields = { project: 'busy', projectAliases: ['busy'], workspaceMode: 'reusable', independentRuns: true };
+  const commands: Command[] = [];
+  configureWebTransport((async (url, init) => {
+    if (init?.method === 'POST') {
+      commands.push(JSON.parse(String(init.body)));
+      return Response.json({ status: 'applied', message: 'Saved' });
+    }
+    if (String(url).includes('/task-choices')) {
+      return Response.json({ ...view, rows: [{ id: 'project', fields: { values: ['busy', 'offline'] } }] });
+    }
+    return Response.json(view);
+  }) as typeof fetch);
+  await mount('tasks'); await click('New task');
+  await input('Target identity', 'new-task');
+  await input('Project', 'offline'); await authorize();
+  expect(container.querySelector('[role=alert]')?.textContent).toContain('Cannot save this unresolved assignment: task');
+  expect(saveTaskButton().disabled).toBe(true);
+  await click('Save task'); expect(commands).toHaveLength(0);
+  await input('Project', 'unused');
+  await input('Workspace mode', 'reusable'); await input('Reusable workspace path', 'local-work');
+  expect(independentRunsCheckbox().disabled).toBe(false);
+  await act(async () => independentRunsCheckbox().click());
+  await authorize(); await click('Save task');
+  expect(commands).toHaveLength(1);
+  expect(commands[0].input).toEqual({ definition: {
+    project: 'unused', workspace: { path: 'local-work' }, independentRuns: true,
+  } });
+});
+
+it('treats a different unresolved task membership as a reason not to opt into reusable independent runs', async () => {
+  const view = projection('tasks');
+  view.rows[0].fields = { project: 'private', projectAliases: ['private', 'private-alias'], workspaceMode: 'reusable',
+    independentRunsIneligibilityReasons: ['workspace'] };
+  view.rows.push({ ...view.rows[0], id: 'unresolved', fields: { project: '<redacted>', projectAliases: [], projectMembershipUncertain: true }, actions: [] });
+  configureWebTransport((async (url: string) => url.endsWith('/draft') ? editDraft(view, { definition: { project: 'private' } }) : Response.json(view)) as typeof fetch);
+  await mount('tasks'); await click('Edit task');
+  expect(independentRunsCheckbox().disabled).toBe(true);
+  expect(container.textContent).toContain('Another task has an unresolved project');
+  await input('Workspace mode', 'managed');
+  expect(independentRunsCheckbox().disabled).toBe(false);
+  expect(independentRunsCheckbox().checked).toBe(false);
+});
+
+it('does not use a full task list from a different revision to clear a project reassignment', async () => {
+  const view = projection('tasks');
+  const definition = { project: 'old' };
+  view.rows[0].fields = { ...definition, projectAliases: ['old'], workspaceMode: 'managed', independentRunsIneligibilityReasons: [] };
+  const transport = vi.fn(async (url: string, init?: RequestInit) => {
+    expect(init?.method).not.toBe('POST');
+    if (url.endsWith('/draft')) { return editDraft(view, { definition }); }
+    return Response.json(url.endsWith('/tasks') ? { ...view, revision: 'config-8' } : view);
+  });
+  configureWebTransport(transport as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="tasks" initialTarget="task" />));
+  await click('Edit task');
+  await authorize();
+  expect(saveTaskButton().disabled).toBe(false);
+  await input('Project', 'different'); await authorize();
+  expect(container.textContent).toContain('Cancel and refresh before assigning a project');
+  expect(saveTaskButton().disabled).toBe(true);
+  await click('Save task');
+  expect(transport.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
 });
 
 it('duplicates only through an advertised save and accepts a complete new identity without dispatch on edit', async () => {
@@ -610,6 +768,54 @@ it.each([409, 403, 400])('surfaces stale/denied/invalid action %s without silent
   expect(container.textContent).toContain(status === 409 ? 'Revision changed' : 'Unavailable, denied');
   expect(container.textContent).not.toContain('Recover exact request receipt');
   await click('Refresh'); expect(commands).toHaveLength(1);
+});
+
+const fencedTaskRun = () => Response.json({ error: 'admission-rejected', reasonCode: 'service-admissions-fenced',
+  detail: 'Bestie service admissions are fenced. Check service status and ask the service operator to restore admission readiness. Refresh before submitting a new run.',
+}, { status: 400 });
+const requestTaskRun = async () => { await mount('tasks'); await click('Run task (paid)'); await authorize(); await click('Request task run'); };
+const actionReceipt = () => JSON.parse(container.querySelector('details > pre')!.textContent!);
+
+it('shows a typed fenced Run refusal with guidance and the original request ID, without replay', async () => {
+  const commands: Command[] = [];
+  configureWebTransport((async (_url, init) => {
+    if (init?.method !== 'POST') { return Response.json(projection('tasks', [action('RUN', true)])); }
+    commands.push(JSON.parse(String(init.body)));
+    return fencedTaskRun();
+  }) as typeof fetch);
+  await requestTaskRun();
+  expect(container.querySelector('[role=alert]')?.textContent).toContain('Run task request refused. Bestie service admissions are fenced. Check service status');
+  expect(container.textContent).not.toContain('Recover exact request receipt');
+  expect(actionReceipt()).toMatchObject({ requestId: commands[0].requestId, status: 'refused', reasonCode: 'service-admissions-fenced' });
+  await click('Refresh');
+  expect(commands).toHaveLength(1);
+});
+
+it.each([
+  () => Response.json({ error: 'operation-not-applied-or-receipt-required', detail: 'private-value' }, { status: 400 }),
+  () => Response.json({ error: 'admission-rejected', detail: 'private-value' }, { status: 400 }),
+  () => Response.json({ error: 'operation-status-unknown-reload-do-not-replay', detail: 'private-value' }, { status: 503 }),
+  () => Response.json({ message: 'private-value' }),
+  () => { throw new Error('private-value'); },
+])('keeps an unverified Run outcome unknown, including after a refused recovery submission (%#)', async respond => {
+  const bodies: string[] = [];
+  configureWebTransport((async (_url, init) => {
+    if (init?.method !== 'POST') { return Response.json(projection('tasks', [action('RUN', true)])); }
+    bodies.push(String(init.body));
+    return bodies.length === 1 ? respond() : fencedTaskRun();
+  }) as typeof fetch);
+  await requestTaskRun();
+  const requestId = JSON.parse(bodies[0]).requestId;
+  expect(actionReceipt()).toEqual({ requestId, status: 'not-confirmed' });
+  expect(container.querySelector('[role=alert]')?.textContent).toContain('Task run status is unknown');
+  expect(container.textContent).not.toMatch(/private-value|request refused/i);
+  await click('Refresh');
+  expect(bodies).toHaveLength(1);
+  await click('Recover exact request receipt');
+  expect(bodies).toEqual([bodies[0], bodies[0]]);
+  expect(actionReceipt()).toEqual({ requestId, status: 'not-confirmed' });
+  expect(container.querySelector('[role=alert]')?.textContent).toMatch(/recovery submission was refused.*Task run status is unknown/);
+  expect([...container.querySelectorAll('button')].find(button => button.textContent === 'Run task (paid)')?.disabled).toBe(true);
 });
 
 it('recovers a duplicate request receipt with byte-identical authority, revisions, inputs and identity after a lost response', async () => {

@@ -227,6 +227,105 @@ The adapter must not hold a journal/configuration lock that would deadlock the c
 To restart after a clean lifecycle stop, the owner explicitly resumes admissions while the owned unit is inactive, then starts the unit separately.
 If the earlier stop was refused or the unit was accidentally started while fenced, obtain a successful lifecycle stop before attempting resume.
 
+A prior-boot held run can block drain without making whole-service drain a prerequisite for recovering that run.
+With durable exact termination proof or an existing qualified exact closure, startup or the active owner's web or TUI Management can recover that run while the service remains fenced and unclosed, subject to the xref:coordinator.adoc#reconcile[exact-run recovery checks].
+Use the live owner if that hold prevents the drain; offline CLI apply and acknowledgment still require a completed drain.
+Exact-run recovery settles only the verified attempt, whether requested individually or through the web xref:coordinator.adoc#clean-up-held-runs[Clean up held runs] button.
+The fence stays in place because releasing run claims does not establish that the service has drained all other work, handoffs, and resources.
+Neither recovery action certifies lifecycle closure or reopens admissions.
+After recovery, retry the supported stop and drain separately before any resume; if termination evidence is missing, keep the hold and investigate rather than forcing the lifecycle transition.
+
+[#legacy-orphan-abandonment]
+=== Administrative abandonment of a legacy worker with no receipt
+The no-restart worker liveness check alone does not qualify a legacy handoff for same-boot abandonment: missing PID, a service restart, or a checkbox is not proof that the worker and its task resources are gone.
+
+This is a local Unix-owner recovery operation for a sole unmatched first-attempt worker with settled accounting and no unresolved outcome, live resources, foreground, Git, HTTP, or report-cleanup obligations.
+A valid historical custom-tool consumption or launch without an acceptance receipt may have produced external effects; the disposition records external effects as `UNKNOWN`, never as absent, reversed, or resolved.
+Missing or corrupt required evidence is a refusal, not an unknown-effects override.
+It is not task replay, proof of worker exit, cleanup, effect certainty, a lifecycle stop, or permission to admit work.
+When historical process attribution is unavailable, the JVM tool can witness the existing fence *before* an orderly reboot of the Linux host and use the new kernel boot identity to rule out surviving local worker processes, including escaped descendants.
+The host must be the original physical systemd Linux host on which the controller and worker (including custom actions) ran, outside VMs and containers, with cgroup v2 and a supported local filesystem.
+The operator must know that the host and Bestie home remained original and local from the handoff through witness, reboot, and apply: no clones, restores, rollbacks, migration, shared storage, or remote workers.
+Machine and boot IDs cannot prove that history; if you cannot personally attest to it, do not witness or apply.
+A service restart, PID disappearance, container restart, or old reboot without this witness is insufficient.
+
+Stage a matching, verified new JVM fat JAR at a separate path without replacing the active installed launcher.
+Run the following as the existing non-root Bestie home owner with Java 25; the command uses the selected private home directly and does not start a controller.
+
+[source,bash]
+----
+orphan() {
+    "$BESTIE_JAVA" -cp "$BESTIE_FAT_JAR" \
+        io.yupiik.ia.agent.bestie.cli.BestieLegacyOrphanCommand \
+        --home "$YCA_BESTIE_HOME" "$@"
+}
+orphan
+# Copy the exact candidate from the output, including the service generation.
+target=(--service-generation SERVICE_GENERATION --run RUN_ID --run-generation RUN_GENERATION
+        --attempt ATTEMPT_ID --handoff-sequence HANDOFF_SEQUENCE)
+orphan "${target[@]}"                           # Read-only; expect boot-witness-required.
+orphan --action witness "${target[@]}"          # Explicitly records a boot witness only.
+----
+
+. While using the old launcher and before the planned reboot, disable automatic activation of the owned unit (`bestie service control --action disable --apply true`, not `disable --now`).
+  Verify it is disabled and exclude any other activators or operators; do not retry old drain, restart the old service, or use raw stop to bypass the hold.
+. Arrange an orderly reboot of the *host* using normal change control, and verify afterward that the old unit is inactive and was not started again.
+  If the fence changed, stop and inspect again; a stale witness cannot be used.
+  Take the stopped pre-upgrade backup before applying abandonment.
+. Run `orphan "${target[@]}"` again and expect `eligible` with the current fence revision, journal revision, and original handoff digest.
+  Review the unknown effects and irreversible no-replay disposition explicitly and attest to the original physical host and home history; both statements are required and recorded in the audit.
+  A refusal leaves the fence and claims held.
++
+[source,bash]
+----
+orphan --action apply "${target[@]}" \
+    --fence-revision FENCE_REVISION --journal-revision JOURNAL_REVISION \
+    --handoff-digest HANDOFF_DIGEST \
+    --accept abandon-irreversibly-accept-unknown-effects-no-replay \
+    --attest-host same-original-physical-host-no-clones-restores-or-migration
+----
+
+. Expect `abandoned` or `already-abandoned` for an exact retry.
+  The coordinator journal appends one administrative disposition that releases the claims and settles only the exact handoff for newer drain code; it does not append a worker receipt or close or lift the fence.
+  Never start or use the old release for drain after this point; it cannot interpret the disposition.
+. With the old unit still inactive, preview and install the new launcher as an owned replacement using the regular installer, keeping the same home, base configuration, credentials, and unit ownership.
+  Start only the new service while fenced, and use only the new CLI to perform the normal authenticated stop and drain, which still checks service ownership and resources.
+  If any verification fails, leave admissions fenced; do not start an old binary or restore an earlier journal to erase the disposition.
+  Resume and start admissions separately only after a successful new-version stop and explicit operator approval.
+
+If the unit unexpectedly started and rewrote the fence before apply, repeat discovery and investigate before taking a fresh witness; a second host reboot would be required for that fresh fence.
+
+==== Operator-verified cleanup on the same host boot
+
+Use this separate route only if you independently verified that the exact worker, custom tools, descendants (including any that left the unit), and task resources are stopped and cleaned on the original host and home.
+You must accept irreversible abandonment with *unknown external effects* and possible duplicates if equivalent work is later submitted separately; this operation never replays the run.
+Keep admissions fenced, and exclude other operators, restarts, and activators during the operation.
+Use a controller that supports this route, running as the existing non-root owner and authenticated as the current fenced generation of the owned `bestie.service` user unit on the original physical systemd Linux host.
+There is no offline apply or fallback to PID disappearance.
+Bestie independently samples the unit and its stable cgroup v2 identity, requires that its only process is the current controller and that no subgroups exist, and checks recorded worker boot, namespace, PID, and start where available.
+This corroborates current local state only; it cannot establish historical containment, escaped descendants, or external effects.
+An earlier host/boot witness, when present for the exact handoff, must match the current observation.
+Without one, a check cannot establish historical boot continuity or independently establish that this is the original host; do not apply if you cannot independently identify the original physical host and home and verify cleanup there.
+Any competing attempt, control lease, contradictory worker evidence, or unsatisfied accounting or resource obligation blocks the operation.
+If the controller or native evidence is unavailable, leave claims and admissions fenced; the separate boot-witness procedure remains unchanged.
+
+[source,bash]
+----
+orphan --action owner-check --run RUN_ID --run-generation RUN_GENERATION
+orphan --action owner-apply --run RUN_ID --run-generation RUN_GENERATION \
+  --token EXACT_CHECK_TOKEN --accept verified-cleanup-accept-unknown-effects-no-replay
+----
+
+Check is read-only and `eligible` is not a cleanup finding; only apply with the token if you verified cleanup yourself.
+Apply repeats the observations and refuses a stale token; an exact already-recorded request while the original fence is current does not append another disposition.
+If the apply may have been sent but no current authenticated reply can be verified (including during shutdown), the outcome is unknown: inspect the exact run and audit record before any further action; do not resubmit blindly or replay the run.
+The standalone CLI exits with status `3` for an unknown apply outcome.
+The audit records the owner's explicit acceptance and native corroboration with effects `UNKNOWN`.
+It releases the exact orphan's claims without fabricating a worker exit or closure, without stopping the service, and without clearing the fence.
+Use the normal authenticated stop and drain afterward; resume admissions only as a separate explicit decision.
+
+==== Controller lifecycle and drain constraints
+
 The authenticated drain handler commits the shared admission fence before joining the controller iteration, without holding the OS gate while waiting for the iteration lock.
 The iteration join waits at most one second for synchronous maintenance, delivery and idle-learning work to return before coordinator cancellation and resource verification can proceed.
 A busy or interrupted join leaves the generation fenced and unresolved, sends no successful drain receipt, and can be retried explicitly once that work returns.

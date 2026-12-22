@@ -116,6 +116,13 @@ public final class BestieTaskEdit {
             }
         });
         draft.forEach((key, value) -> {
+            if ("workspaceMode".equals(key)) {
+                if (!"managed".equals(value) || task.get("workspace") == null) {
+                    throw withheld();
+                }
+                result.remove("workspace");
+                return;
+            }
             if (DRAFT_TEXT.contains(key)) {
                 if (!(value instanceof String text) || text.isBlank() || HIDDEN.equals(text)) {
                     throw withheld();

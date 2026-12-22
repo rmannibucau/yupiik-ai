@@ -172,13 +172,29 @@ public final class BestieController implements AutoCloseable {
                 throw new IllegalStateException("Controller closed");
             }
             final var owner = coordinator.acquireServingOwnership();
+            coordinator.recoverOrphanedRuns();
             if (!coordinator.serviceGate().state().fenced()) {
                 // Optional history maintenance can hold physical cleanup. Loading current
                 // authority is not optional, and must still fail closed before serving.
                 coordinator.snapshot();
                 startupMaintenance.run();
             }
-            lifecycle.start(owner, this::quiesce, this::learn);
+            lifecycle.start(owner, this::quiesce, this::learn, this::localOwnerRecovery);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private String localOwnerRecovery(final ServiceAdmissionGate.State expected, final String payload)
+            throws IOException {
+        if (!lock.tryLock()) {
+            throw new IOException("Controller iteration remains pending");
+        }
+        try {
+            if (closed) {
+                throw new IOException("Controller closing");
+            }
+            return coordinator.localOwnerRecovery(expected, payload);
         } finally {
             lock.unlock();
         }

@@ -772,6 +772,54 @@ class CustomToolExecutorTest {
         return Stream.of("TIMEOUT", "CANCELLED");
     }
 
+    @Test
+    @Timeout(15)
+    void failedLeaderDoesNotWaitForAnObservedPipeHolder(final JsonMapper mapper) throws IOException {
+        final var ready = root.resolve("failed-child.pid");
+        final var release = root.resolve("release-failed-leader");
+        final var service = new ObservedProcesses();
+        final var observed = new AtomicBoolean();
+        final var ctx = context(
+                () -> {
+                    // Give the executor one full poll with the child still in the tree.
+                    if (ready(ready) && observed.getAndSet(true)) {
+                        try {
+                            Files.writeString(release, "go");
+                        } catch (final IOException failed) {
+                            throw new UncheckedIOException(failed);
+                        }
+                    }
+                    return false;
+                },
+                () -> false);
+        final var config = configuration(
+                List.of(
+                        "-c",
+                        "/bin/sleep 60 & child=$!; printf '%s' \"$child\" > \"$1\"; "
+                                + "while [ ! -f \"$2\" ]; do :; done; exit 7",
+                        "probe",
+                        ready.toString(),
+                        release.toString()),
+                null,
+                EMPTY,
+                60,
+                4096,
+                4096);
+        try {
+            final var executor = new CustomToolExecutor(mapper, service);
+            final var failure = assertFailure("EXIT_NONZERO", () -> executor.execute(config, Map.of(), ctx));
+            assertEquals("EXIT_NONZERO: process exited with status 7", failure.getMessage());
+            assertTreeStopped(service, ready);
+        } finally {
+            if (ready(ready)) {
+                ProcessHandle.of(Long.parseLong(Files.readString(ready))).ifPresent(ProcessHandle::destroyForcibly);
+            }
+            if (service.process != null && service.process.isAlive()) {
+                service.process.toHandle().destroyForcibly();
+            }
+        }
+    }
+
     private static Stream<Boolean> cancellationKinds() {
         return Stream.of(false, true);
     }

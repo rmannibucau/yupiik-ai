@@ -58,7 +58,8 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                                                                 .distinct()
                                                                 .toList()))
                                         .toList(),
-                                view.actions()));
+                                view.actions(),
+                                view.resolvedProjectIds()));
             }
 
             @Override
@@ -121,9 +122,11 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                                         run.claimsHeld()
                                                 ? run.cancelRequested()
                                                         ? List.of(
+                                                                BestieManagement.Action.CHECK_RECOVERY,
                                                                 BestieManagement.Action.RECONCILE,
                                                                 BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS)
                                                         : List.of(
+                                                                BestieManagement.Action.CHECK_RECOVERY,
                                                                 BestieManagement.Action.RECONCILE,
                                                                 BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS,
                                                                 BestieManagement.Action.CANCEL)
@@ -152,31 +155,56 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                 if (generation < 0) {
                     throw new IllegalArgumentException("Invalid run generation");
                 }
-                if (command.action() == BestieManagement.Action.RECONCILE
+                final var checking = command.action() == BestieManagement.Action.CHECK_RECOVERY;
+                if (checking
+                        || command.action() == BestieManagement.Action.RECONCILE
                         || command.action() == BestieManagement.Action.ACKNOWLEDGE_UNKNOWN_EFFECTS) {
-                    final var recovery = command.action() == BestieManagement.Action.RECONCILE
-                            ? coordinator.recoverFailedRun(command.target(), generation, true)
-                            : coordinator.acknowledgeUnknownEffects(
-                                    owner.id(), command.requestId(), command.target(), generation);
+                    final var recovery = coordinator.ownerRecovery(
+                            checking
+                                    ? BestieCoordinator.RecoveryAction.CHECK
+                                    : command.action() == BestieManagement.Action.RECONCILE
+                                            ? BestieCoordinator.RecoveryAction.RELEASE
+                                            : BestieCoordinator.RecoveryAction.ACKNOWLEDGE,
+                            owner.id(),
+                            command.requestId(),
+                            command.target(),
+                            generation);
                     final var message =
                             switch (recovery.status()) {
                                 case "released" ->
-                                    "Run closed as failed; claims released without replay. A queued successor may start immediately.";
-                                case "held" -> "Claims retained: " + String.join(", ", recovery.blockers());
-                                default -> "No change. " + String.join(" ", recovery.guidance());
+                                    checking
+                                            ? "Claims were already released; this check changed nothing."
+                                            : "Run closed as failed; claims released without replay. Service admission controls are unchanged.";
+                                case "ready" ->
+                                    "No blocking condition was reported at check time. Nothing was released; a separate recovery request rechecks the evidence.";
+                                case "held" -> "Claims remain held.";
+                                case "unknown" ->
+                                    "Recovery result unknown. Check this run and generation again before taking action.";
+                                case "blocked-by-claims" ->
+                                    recovery.blockers().contains("claim-holders-truncated")
+                                            ? "Blocked by claims. The holder list is incomplete; refresh the Runs view."
+                                            : "Blocked by claims. Inspect the listed holders.";
+                                default -> "No change.";
                             };
                     final var fields = new LinkedHashMap<String, Object>();
                     fields.put("runId", recovery.runId());
-                    fields.put("generation", recovery.generation());
+                    // A check must round-trip even generations outside JavaScript's safe integer range.
+                    fields.put("generation", checking ? Long.toString(recovery.generation()) : recovery.generation());
                     fields.put("runStatus", recovery.runStatus());
                     fields.put("reason", recovery.reason());
                     fields.put("independentRuns", recovery.independentRuns());
                     fields.put("settlement", recovery.settlement());
                     fields.put("blockers", recovery.blockers());
                     fields.put("guidance", recovery.guidance());
-                    fields.put("blockedBy", claimHolderData(recovery.blockedBy()));
+                    if (!"unknown".equals(recovery.status())
+                            && !(recovery.blockedBy().isEmpty()
+                                    && recovery.blockers().contains("claim-holders-truncated"))) {
+                        fields.put("blockedBy", claimHolderData(recovery.blockedBy()));
+                    }
                     return completedFuture(new BestieManagement.Result(
-                            "released".equals(recovery.status()) ? "recorded" : recovery.status(), message, fields));
+                            !checking && "released".equals(recovery.status()) ? "recorded" : recovery.status(),
+                            message,
+                            fields));
                 }
                 final var run =
                         switch (command.action()) {

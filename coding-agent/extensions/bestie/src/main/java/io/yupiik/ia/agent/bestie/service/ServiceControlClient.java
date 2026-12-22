@@ -28,6 +28,16 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
         return exchange(ServiceControlChannel.Operation.LEARN).learning();
     }
 
+    public String recover(final String payload) throws IOException {
+        return exchange(ServiceControlChannel.Operation.RECOVER, payload).recovery();
+    }
+    /** The recovery payload may have reached the controller, but no current reply was verified. */
+    public static final class RecoveryReplyUnavailable extends IOException {
+        private RecoveryReplyUnavailable(final Exception cause) {
+            super("Current recovery reply unavailable after possible dispatch", cause);
+        }
+    }
+
     @Override
     public ServiceLifecycle.Health observe() {
         try {
@@ -119,6 +129,10 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
     }
 
     private Reply exchange(final ServiceControlChannel.Operation operation) throws IOException {
+        return exchange(operation, null);
+    }
+
+    private Reply exchange(final ServiceControlChannel.Operation operation, final String payload) throws IOException {
         final var directory = gate.home().resolve("state/service");
         ServiceAdmissionGate.privatePath(directory, true);
         final var credential = directory.resolve("key");
@@ -128,13 +142,15 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
         final var socketIdentity =
                 ServiceAdmissionGate.privatePath(socket, false).fileKey();
         final var key = ServiceControlChannel.key(credential);
+        var recoveryMayHaveDispatched = false;
         try (final var channel = ServiceControlChannel.connect(socket)) {
             final var wire = new ServiceControlChannel(channel);
             final var hello = wire.read(key).split(":", -1);
             if (hello.length != 3 || !hello[0].matches("[a-f0-9]{64}")) {
                 throw new IOException("Invalid controller challenge");
             }
-            final var before = gate.state();
+            final var before =
+                    operation == ServiceControlChannel.Operation.RECOVER ? gate.inspectState() : gate.state();
             if (!before.generation().equals(hello[1])
                     || !Long.toString(before.revision()).equals(hello[2])) {
                 throw new IOException("Stale controller generation or revision");
@@ -146,6 +162,11 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
                 wire.awaitDrain();
             } else if (operation == ServiceControlChannel.Operation.LEARN) {
                 wire.awaitLearning();
+            } else if (operation == ServiceControlChannel.Operation.RECOVER) {
+                wire.awaitRecovery();
+                // A failed write does not prove that the controller missed the payload.
+                recoveryMayHaveDispatched = true;
+                wire.write(key, hello[0] + ":" + request + ":" + payload);
             }
             final var reply = wire.read(key).split(":", -1);
             if (reply.length != (operation == ServiceControlChannel.Operation.LEARN ? 10 : 7)
@@ -160,7 +181,7 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
                     || !java.security.MessageDigest.isEqual(key, ServiceControlChannel.key(credential))) {
                 throw new IOException("Revoked, replaced or forged controller proof");
             }
-            final var after = gate.state();
+            final var after = operation == ServiceControlChannel.Operation.RECOVER ? gate.inspectState() : gate.state();
             if (!after.generation().equals(reply[1])
                     || !Long.toString(after.revision()).equals(reply[2])
                     || !Boolean.toString(after.fenced()).equals(reply[5])
@@ -184,16 +205,33 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
                                     .map(value ->
                                             new String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8))
                                     .toList();
-                    return new Reply(after, new BestieLearningService.Tick(calls, reused, reasons));
+                    return new Reply(after, new BestieLearningService.Tick(calls, reused, reasons), null);
                 } catch (final IllegalArgumentException malformed) {
                     throw new IOException("Invalid learning receipt", malformed);
                 }
             }
-            return new Reply(after, null);
-        } catch (final UncheckedIOException failure) {
-            throw failure.getCause();
+            if (operation == ServiceControlChannel.Operation.RECOVER) {
+                if (!after.equals(before)) {
+                    throw new IOException("Recovery controller authority changed");
+                }
+                final var result = wire.read(key);
+                final var prefix = challenge + ":" + request + ":";
+                if (!result.startsWith(prefix) || !after.equals(gate.inspectState())) {
+                    throw new IOException("Recovery controller authority changed");
+                }
+                return new Reply(after, null, result.substring(prefix.length()));
+            }
+            return new Reply(after, null, null);
+        } catch (final IOException | RuntimeException failure) {
+            if (recoveryMayHaveDispatched) {
+                throw new RecoveryReplyUnavailable(failure);
+            }
+            if (failure instanceof UncheckedIOException unchecked) {
+                throw unchecked.getCause();
+            }
+            throw failure;
         }
     }
 
-    private record Reply(ServiceAdmissionGate.State state, BestieLearningService.Tick learning) {}
+    private record Reply(ServiceAdmissionGate.State state, BestieLearningService.Tick learning, String recovery) {}
 }

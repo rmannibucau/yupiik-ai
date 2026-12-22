@@ -43,6 +43,8 @@ public final class BestieOwnerStorageAccounting implements Supplier<Inventory> {
             "service-state",
             "service-worker",
             "service-worker-closure",
+            "service-worker-process",
+            "service-worker-proof",
             "foreground-closure",
             "foreground-transcript-owner",
             "foreground-transcript-time",

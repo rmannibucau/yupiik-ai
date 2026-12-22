@@ -122,6 +122,7 @@ public final class BestieManagement {
         RUN(true, false, true),
         CANCEL(false, false, false),
         RESUME(true, false, false),
+        CHECK_RECOVERY(false, false, false),
         RECONCILE(false, true, false),
         ACKNOWLEDGE_UNKNOWN_EFFECTS(false, true, false),
         ACKNOWLEDGE(false, false, false),
@@ -210,12 +211,29 @@ public final class BestieManagement {
     }
 
     public record View(
-            String page, String revision, String status, String message, List<Row> rows, List<Action> actions) {
+            String page,
+            String revision,
+            String status,
+            String message,
+            List<Row> rows,
+            List<Action> actions,
+            List<String> resolvedProjectIds) {
+        public View(
+                final String page,
+                final String revision,
+                final String status,
+                final String message,
+                final List<Row> rows,
+                final List<Action> actions) {
+            this(page, revision, status, message, rows, actions, null);
+        }
+
         public View {
             final var permitted = allowed(Page.fromId(page));
             bounded(revision);
             rows = List.copyOf(rows);
             actions = List.copyOf(actions);
+            resolvedProjectIds = resolvedProjectIds == null ? null : List.copyOf(resolvedProjectIds);
             if (rows.size() > 1000
                     || !permitted.containsAll(actions)
                     || rows.stream().anyMatch(row -> !permitted.containsAll(row.actions()))) {
@@ -224,7 +242,7 @@ public final class BestieManagement {
         }
 
         public Map<String, Object> json() {
-            return Map.of(
+            final Map<String, Object> json = Map.of(
                     "page",
                     page,
                     "revision",
@@ -249,6 +267,12 @@ public final class BestieManagement {
                             .toList(),
                     "actions",
                     actionJson(actions));
+            if (resolvedProjectIds == null) {
+                return json;
+            }
+            final var withProjects = new LinkedHashMap<>(json);
+            withProjects.put("resolvedProjectIds", resolvedProjectIds);
+            return withProjects;
         }
     }
 
@@ -347,7 +371,13 @@ public final class BestieManagement {
         return switch (page) {
             case TASKS -> Set.of(Action.SAVE, Action.DELETE, Action.RESET, Action.PREVIEW, Action.RUN);
             case AUTOMATIONS -> Set.of(Action.SAVE, Action.DELETE, Action.RESET, Action.PREVIEW);
-            case RUNS -> Set.of(Action.CANCEL, Action.RESUME, Action.RECONCILE, Action.ACKNOWLEDGE_UNKNOWN_EFFECTS);
+            case RUNS ->
+                Set.of(
+                        Action.CANCEL,
+                        Action.RESUME,
+                        Action.CHECK_RECOVERY,
+                        Action.RECONCILE,
+                        Action.ACKNOWLEDGE_UNKNOWN_EFFECTS);
             case INBOX -> Set.of(Action.ACKNOWLEDGE, Action.PURGE);
             case KNOWLEDGE ->
                 Set.of(

@@ -398,6 +398,10 @@ public class WorkerLauncher implements AutoCloseable {
                         children.remove(process, settled);
                     });
             try (final var output = new DataOutputStream(process.getOutputStream())) {
+                // Prelaunch may return a supervisor rather than the worker itself.
+                if (!(ticket.backend instanceof Prelaunch)) {
+                    ticket.handoff.observeSpawn(runId, boot, process);
+                }
                 WorkerProtocol.write(mapper, packet, output);
             }
             return process;
@@ -558,6 +562,11 @@ public class WorkerLauncher implements AutoCloseable {
         });
     }
 
+    /** Read-only veto for administrative recovery while dispatch is excluded by the admission gate. */
+    public boolean noActiveOwnership() {
+        return tickets != null && tickets.isEmpty() && children.isEmpty() && connections.isEmpty();
+    }
+
     private boolean joinClosure(final Ticket ticket) {
         if (ticket.backend == null || ticket.processStart.isEmpty()) {
             return false;
@@ -572,7 +581,7 @@ public class WorkerLauncher implements AutoCloseable {
             return false;
         }
         try {
-            ticket.handoff.closeVerified(() -> {
+            ticket.handoff.closeVerified(ticket.launch.runId(), boot, () -> {
                 try {
                     verifyOwnership();
                 } catch (final IOException revoked) {

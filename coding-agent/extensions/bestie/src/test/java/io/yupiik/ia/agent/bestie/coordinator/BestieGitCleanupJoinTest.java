@@ -38,9 +38,16 @@ class BestieGitCleanupJoinTest {
     Path home;
 
     @ParameterizedTest
-    @ValueSource(strings = {"completed", "waiting", "failed", "cancelled", "unaccepted"})
+    @ValueSource(strings = {"completed", "waiting", "failed", "cancelled", "unaccepted", "orphan-unaccepted"})
     void workerClosureCannotPublishAnOutcomeUntilExactGitCleanupIsDurable(final String mode) throws Exception {
-        try (final var support = new ArtifactTestSupport(home)) {
+        try (final var support = new ArtifactTestSupport(home);
+                final var workers = WorkerLauncher.create(
+                        home.resolve("control"),
+                        support.mapper(),
+                        () -> {
+                            throw new AssertionError("Accepted work must not launch again");
+                        },
+                        TestBestieEmitter.DISCARD)) {
             final var mapper = support.mapper();
             final var clock = Clock.systemUTC();
             final var now = clock.instant();
@@ -103,24 +110,25 @@ class BestieGitCleanupJoinTest {
                     null,
                     null,
                     null);
+            final var unaccepted = mode.endsWith("unaccepted");
             final var accepted = new CoordinatorModels.Run(
                     "run",
                     spec,
                     "manual",
                     "intent",
-                    mode.equals("unaccepted") ? RunStatus.RECONCILIATION_REQUIRED : RunStatus.FINISHING,
+                    unaccepted ? RunStatus.RECONCILIATION_REQUIRED : RunStatus.FINISHING,
                     1,
                     1,
                     true,
-                    mode.equals("cancelled") || mode.equals("unaccepted"),
+                    mode.equals("cancelled") || unaccepted,
                     "attempt",
-                    "old-boot",
+                    mode.equals("unaccepted") ? workers.boot() : "old-boot",
                     123,
                     now.toString(),
                     now.plusSeconds(30).toString(),
                     now.plusSeconds(300).toString(),
                     mode.equals("waiting") ? now.plusSeconds(120).toString() : null,
-                    mode.equals("unaccepted") ? null : outcome,
+                    unaccepted ? null : outcome,
                     Map.of(),
                     null);
             final var identity = new BestieGitSessionBinding.InvocationIdentity(
@@ -173,13 +181,6 @@ class BestieGitCleanupJoinTest {
                             () -> {
                                 throw new AssertionError("Read must not construct publisher");
                             });
-                    final var workers = WorkerLauncher.create(
-                            home.resolve("control"),
-                            mapper,
-                            () -> {
-                                throw new AssertionError("Accepted work must not launch again");
-                            },
-                            TestBestieEmitter.DISCARD);
                     final var owner = new BestieCoordinator(
                             journal,
                             mapper,
@@ -259,13 +260,16 @@ class BestieGitCleanupJoinTest {
                             case "waiting" -> RunStatus.WAITING;
                             case "failed" -> RunStatus.FAILED;
                             case "cancelled", "unaccepted" -> RunStatus.CANCELLED;
+                            case "orphan-unaccepted" -> RunStatus.RECONCILIATION_REQUIRED;
                             default -> RunStatus.SUCCEEDED;
                         },
                         owner.task("run").status());
-                assertEquals(mode.equals("waiting"), owner.task("run").claimsHeld());
+                assertEquals(
+                        mode.equals("waiting") || mode.equals("orphan-unaccepted"),
+                        owner.task("run").claimsHeld());
                 assertTrue(owner.serviceWorkersKnownEmpty());
                 assertEquals(charged, ledger.state("run"));
-                if (!mode.equals("unaccepted")) {
+                if (!unaccepted) {
                     assertEquals(outcome, owner.outcome("run"));
                 }
             }

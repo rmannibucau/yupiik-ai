@@ -61,6 +61,39 @@ class ShellRegistryTest {
     }
 
     @Test
+    void forwardsOnlyVerifiedChildToolEventsToTheParentCallback() {
+        try (final var subagents = new SubagentRegistry(null, null) {
+            @Override
+            public boolean enabled() {
+                return true;
+            }
+        }) {
+            final var parent = new RecordingFrontend();
+            final var unrelated = new RecordingFrontend();
+            final var registry = new ShellRegistry(collecting(null), subagents);
+            final var parentEnv = env(parent, "parent");
+            registry.register(parentEnv);
+            registry.register(env(unrelated, "unrelated"));
+            final var child = subagents.start("parent", "task", "Worker").orElseThrow();
+            final var started = new AgentEvent.ToolStarted(
+                    "test_tool", "{}", 1L, child.childSessionId(), child.id(), "Worker", eventWorkdir);
+
+            registry.onEvent(started);
+            registry.onEvent(
+                    new AgentEvent.ToolStarted("test_tool", "{}", 1L, "unrelated", child.id(), "Worker", eventWorkdir));
+            registry.onEvent(
+                    new AgentEvent.TextDelta("child text", child.childSessionId(), child.id(), "Worker", eventWorkdir));
+            registry.unregister(parentEnv);
+            registry.onEvent(started);
+
+            assertEquals(1, parent.childToolEvents.size());
+            assertSame(started, parent.childToolEvents.getFirst());
+            assertTrue(unrelated.childToolEvents.isEmpty());
+            assertTrue(parent.calls.isEmpty());
+        }
+    }
+
+    @Test
     void registersAndForwardsEventsToTheOwningFrontend() {
         final var frontend = new RecordingFrontend();
         final var registry = new ShellRegistry(collecting(null));
@@ -219,6 +252,12 @@ class ShellRegistryTest {
 
     private static final class RecordingFrontend implements ShellFrontend {
         final List<String> calls = new ArrayList<>();
+        final List<AgentEvent> childToolEvents = new ArrayList<>();
+
+        @Override
+        public void onChildToolEvent(final AgentEvent event) {
+            childToolEvents.add(event);
+        }
 
         @Override
         public void status(final String message) {
