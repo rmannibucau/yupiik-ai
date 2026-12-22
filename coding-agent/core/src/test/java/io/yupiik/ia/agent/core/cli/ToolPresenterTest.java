@@ -250,6 +250,60 @@ class ToolPresenterTest {
     }
 
     @Test
+    void patchSummaryNamesUnifiedUpdatesCreationsAndDeletions() {
+        assertEquals("apply_patch(src/Main.java)", patchSummary("""
+                --- a/src/Main.java
+                +++ b/src/Main.java
+                @@ -1 +1 @@
+                -old
+                +new
+                """));
+        assertEquals("apply_patch(new file.txt, removed.txt)", patchSummary("""
+                --- /dev/null
+                +++ b/new file.txt
+                @@ -0,0 +1 @@
+                +new
+                --- a/removed.txt
+                +++ /dev/null
+                @@ -1 +0,0 @@
+                -old
+                """));
+    }
+
+    @Test
+    void patchSummaryShowsMoveAndLimitsFileList() {
+        assertEquals("apply_patch(src/Old.java -> src/New.java, added.txt, +1 more)", patchSummary("""
+                *** Begin Patch
+                *** Update File: src/Old.java
+                *** Move to: src/New.java
+                @@
+                -old
+                +new
+                *** Add File: added.txt
+                +new
+                *** Delete File: removed.txt
+                *** End Patch
+                """));
+    }
+
+    @Test
+    void patchSummaryFallsBackWhenNoPathsCanBeParsed() {
+        assertEquals("apply_patch(requested patch)", patchSummary("*** Begin Patch\n*** Add File: missing-end.txt"));
+        assertEquals("apply_patch(requested patch)", patchSummary("--- a/missing-destination.txt"));
+        assertEquals("apply_patch(requested patch)", patchSummary("""
+                --- a/overflow.txt
+                +++ b/overflow.txt
+                @@ -99999999999 +1 @@
+                -old
+                +new
+                """));
+    }
+
+    private String patchSummary(final String patch) {
+        return presenter.summarize("apply_patch", mapper.toString(Map.of("patch", patch)));
+    }
+
+    @Test
     void requestedDiffPreservesWhitespaceScopeAndPatchDialects() {
         final var edit = presenter.diff(
                 "edit_file",
