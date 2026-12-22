@@ -654,8 +654,10 @@ class OpenAIDialectTest {
         assertTrue(reqBody.get().contains("\"max_output_tokens\":64"), reqBody.get());
     }
 
-    @Test
-    void responsesDialectRequestsReasoningSummary(final JsonMapper mapper) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void responsesDialectRequestsReasoningSummary(final boolean withExplicitInclude, final JsonMapper mapper)
+            throws Exception {
         server.createContext("/v1/responses", exchange -> {
             reqBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             respond(exchange, 200, "{\"id\":\"r1\",\"model\":\"m\",\"output\":[],\"usage\":{}}");
@@ -665,6 +667,9 @@ class OpenAIDialectTest {
                 mapper,
                 client,
                 ProviderSpec.of("http://localhost:" + server.getAddress().getPort() + "/v1/responses", "sk-test"));
+        final var explicitInclude = withExplicitInclude
+                ? List.of("file_search_call.results", "web_search_call.action.sources")
+                : List.<String>of();
         // reasoningEffort is the 10th component of LlmRequest (before stream/extensions)
         final var request = new LlmRequest(
                 "m",
@@ -679,17 +684,19 @@ class OpenAIDialectTest {
                 "low",
                 false,
                 false,
-                Map.of());
+                withExplicitInclude ? Map.of("include", explicitInclude) : Map.of());
         dialect.chat(request).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        final var body = mapper.fromString(Map.class, reqBody.get());
+        final var reasoning = assertInstanceOf(Map.class, body.get("reasoning"));
         // 'summary' is what makes official OpenAI stream reasoning deltas at all; 'detailed' forces
         // gpt-6*-class backends to actually emit the displayable summary parts
-        assertTrue(reqBody.get().contains("\"summary\":\"detailed\""), reqBody.get());
-        assertTrue(reqBody.get().contains("\"effort\":\"low\""), reqBody.get());
-        // every Responses dialect now requests the opaque encrypted_content blob, so stateless clients can
-        // replay it across turns for reasoning continuity (advisory on backends that do not support it)
-        assertTrue(
-                reqBody.get().contains("\"include\":[\"reasoning.encrypted_content\"]"),
-                "responses must request the replayable encrypted reasoning blob: " + reqBody.get());
+        assertEquals("detailed", reasoning.get("summary"));
+        assertEquals("low", reasoning.get("effort"));
+        assertFalse(reasoning.containsKey("include"), "include must be top-level");
+        final List<?> include = assertInstanceOf(List.class, body.get("include"));
+        assertEquals(explicitInclude.size() + 1, include.size(), reqBody.get());
+        assertTrue(include.contains("reasoning.encrypted_content"), reqBody.get());
+        assertTrue(include.containsAll(explicitInclude), "explicit include values must survive: " + reqBody.get());
     }
 
     @Test

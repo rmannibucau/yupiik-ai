@@ -56,12 +56,12 @@ import java.util.logging.Logger;
 public class OpenAIResponsesDialect extends AbstractDialect {
 
     private static final Logger LOGGER = Logger.getLogger(OpenAIResponsesDialect.class.getName());
+    private static final String ENCRYPTED_REASONING_INCLUDE = "reasoning.encrypted_content";
 
     private volatile Consumer<String> onRawLine;
 
-    // Set once a backend rejects the encrypted-reasoning include (reasoning.include) and a retry without it
-    // succeeded: from then on the dialect stops sending the directive for this provider, so each later request
-    // no longer pays a guaranteed 400 + retry round-trip.
+    // After a successful retry, stop adding the encrypted-reasoning entry to this provider's top-level include.
+    // Caller-supplied include entries are not affected.
     private final AtomicBoolean encryptedReasoningRejected = new AtomicBoolean();
 
     /**
@@ -86,8 +86,7 @@ public class OpenAIResponsesDialect extends AbstractDialect {
      */
     static final String REASONING_ITEMS_KEY = "reasoningItems";
 
-    /** Provider-option key toggling the {@code include:["reasoning.encrypted_content"]} directive (shared by
-     *  every Responses dialect - used by Codex and any Responses gateway that rejects it by default). */
+    /** Provider-option key used by Codex to opt into automatic encrypted-reasoning inclusion. */
     public static final String REASONING_INCLUDE_KEY = "reasoning_include";
 
     /**
@@ -186,12 +185,9 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     }
 
     /**
-     * Whether the reasoning {@code include} directive should request the opaque {@code encrypted_content}
-     * reasoning blob from the backend, so a stateless client can replay it verbatim on later turns for
-     * multi-turn reasoning continuity (decrypted only server-side). Defaults to {@code true}: any
-     * Responses-capable reasoning backend (ChatGPT Codex, Azure AI, gateways) mints the blob when asked
-     * and the directive is advisory on providers that do not support it, so requesting it only adds
-     * continuity where available.
+     * Whether to automatically request the opaque {@code encrypted_content} reasoning blob through
+     * top-level {@code include}, so a stateless client can replay it verbatim on later turns.
+     * Defaults to {@code true}; dialects for stricter backends can opt out.
      *
      * @return {@code true} to request the encrypted reasoning blob.
      */
@@ -200,15 +196,15 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     }
 
     /**
-     * Whether the first attempt of a request should carry the {@code reasoning.include} directive. Memoizes a
-     * backend that rejected the directive (a retry-without-it already succeeded): once {@link
-     * #encryptedReasoningRejected} is set the directive is never sent again for this provider, avoiding the
-     * guaranteed 400 + downgrade retry on every subsequent request.
-     *
-     * @return {@code false} once a {@code reasoning.include} rejection was observed and auto-recovered.
+     * Whether to add an encrypted-reasoning include entry that can be removed on retry.
      */
-    private boolean firstAttemptIncludeEncryptedReasoning() {
-        return !encryptedReasoningRejected.get() && includeEncryptedReasoning();
+    private boolean firstAttemptIncludeEncryptedReasoning(final LlmRequest request) {
+        if (request.reasoningEffort() == null || encryptedReasoningRejected.get() || !includeEncryptedReasoning()) {
+            return false;
+        }
+        final var explicit = request.extensions() == null ? null : request.extensions().get("include");
+        return explicit == null
+                || (explicit instanceof List<?> entries && !entries.contains(ENCRYPTED_REASONING_INCLUDE));
     }
 
     /**
@@ -217,14 +213,10 @@ public class OpenAIResponsesDialect extends AbstractDialect {
      * several backends (notably the ChatGPT Codex {@code /responses} edge) emit an *empty* summary and no
      * {@code response.reasoning_summary_text.delta} events when asked for {@code auto}, so gpt-6* would
      * reason server-side while the client shows no thinking. {@code detailed} forces the backend to stream
-     * the displayable summary parts. When {@link #includeEncryptedReasoning()} is true, also requests the
-     * opaque replayable {@code encrypted_content} blob via {@code include}.
+     * the displayable summary parts.
      */
-    private Map<String, Object> reasoningConfig(final String effort, final boolean includeEncryptedReasoning) {
-        if (!includeEncryptedReasoning) {
-            return Map.of("effort", effort, "summary", "detailed");
-        }
-        return Map.of("effort", effort, "summary", "detailed", "include", List.of("reasoning.encrypted_content"));
+    private Map<String, Object> reasoningConfig(final String effort) {
+        return Map.of("effort", effort, "summary", "detailed");
     }
 
     /**
@@ -255,19 +247,18 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     @Override
     public CompletionStage<LlmResponse> chat(final LlmRequest request, final BooleanSupplier cancelled) {
         try {
-            final var include = firstAttemptIncludeEncryptedReasoning();
+            final var include = firstAttemptIncludeEncryptedReasoning(request);
             final var payload = mapper.toBytes(toWire(request, false, include));
             return post(payload).thenCompose(response -> {
-                if (response.statusCode() == 400
-                        && include
-                        && request.reasoningEffort() != null
-                        && isReasoningIncludeRejectedBody(response.body())) {
+                if (response.statusCode() == 400 && include && isReasoningIncludeRejectedBody(response.body())) {
                     // a gateway rejected the encrypted-reasoning include: downgrade once and resend
                     return post(mapper.toBytes(toWire(request, false, false))).thenCompose(retry -> {
-                        encryptedReasoningRejected.set(true);
                         try {
-                            return CompletableFuture.completedFuture(
-                                    toLlmResponse(asMap(parseResponse(Map.class, retry))));
+                            final var result = toLlmResponse(asMap(parseResponse(Map.class, retry)));
+                            if (retry.statusCode() >= 200 && retry.statusCode() < 300) {
+                                encryptedReasoningRejected.set(true);
+                            }
+                            return CompletableFuture.completedFuture(result);
                         } catch (final LlmResponseParseException e) {
                             return failed(e);
                         }
@@ -288,14 +279,14 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     public CompletionStage<Flow.Publisher<LlmStreamEvent>> stream(
             final LlmRequest request, final BooleanSupplier cancelled) {
         try {
-            final var include = firstAttemptIncludeEncryptedReasoning();
+            final var include = firstAttemptIncludeEncryptedReasoning(request);
             final var payload = mapper.toBytes(toWire(request, true, include));
             return openStream(payload, cancelled).thenCompose(attempt -> {
                 if (attempt.ok()) {
                     return CompletableFuture.completedFuture(
                             Streams.toEvents(attempt.live(), cancelled, mapEventCapture(), () -> null, onRawLine));
                 }
-                if (include && request.reasoningEffort() != null && isReasoningIncludeRejected(attempt)) {
+                if (include && isReasoningIncludeRejected(attempt)) {
                     // a gateway/edge rejected the encrypted-reasoning include: transparently
                     // downgrade once and resend without it (bounded single retry)
                     return retryWithoutEncryptedReasoning(request, true, cancelled)
@@ -329,11 +320,11 @@ public class OpenAIResponsesDialect extends AbstractDialect {
      */
     protected CompletionStage<LlmResponse> assemble(final LlmRequest request, final BooleanSupplier cancelled) {
         try {
-            final var include = firstAttemptIncludeEncryptedReasoning();
+            final var include = firstAttemptIncludeEncryptedReasoning(request);
             final var payload = mapper.toBytes(toWire(request, true, include));
             return openStream(payload, cancelled).thenCompose(attempt -> {
                 if (!attempt.ok()) {
-                    if (include && request.reasoningEffort() != null && isReasoningIncludeRejected(attempt)) {
+                    if (include && isReasoningIncludeRejected(attempt)) {
                         // a strict backend rejected the encrypted-reasoning include: downgrade once and retry
                         return retryWithoutEncryptedReasoning(request, true, cancelled)
                                 .thenCompose(retry -> {
@@ -391,12 +382,10 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     }
 
     /**
-     * True when a failed stream attempt is the OpenAI Responses {@code reasoning.include} unknown-parameter
-     * rejection: some backends (eg. strict Codex/gov edges or Responses-compliant gateways) reject the
-     * {@code include:["reasoning.encrypted_content"]} directive with a 400.
+     * Detects a structured HTTP 400 rejection of the top-level encrypted-reasoning include.
      *
      * @param attempt the failed stream attempt.
-     * @return {@code true} when the error is a {@code reasoning.include} unknown-parameter rejection.
+     * @return {@code true} when the error identifies the include directive or its encrypted-reasoning entry.
      */
     protected boolean isReasoningIncludeRejected(final StreamAttempt attempt) {
         if (attempt.statusCode() != 400 || attempt.errorBody() == null || attempt.errorBody().length == 0) {
@@ -407,11 +396,8 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     }
 
     /**
-     * True when a transparent retry is needed because the request carries the encrypted-reasoning
-     * {@code include} directive and the backend rejected it. The body is deserialized through the
-     * {@code JsonMapper} and the structured {@code error} object inspected ({@code code}, {@code param},
-     * {@code message}); when the body does not parse as the expected shape the rejection is NOT classified
-     * as a {code reasoning.include} one, so the original error surfaces unchanged instead of a wrong retry.
+     * Inspects the structured error for a rejection of top-level {@code include} or its encrypted-reasoning
+     * entry. Also recognizes the legacy {@code reasoning.include} error spelling for gateway compatibility.
      */
     private boolean isReasoningIncludeRejectedBody(final String body) {
         if (body == null) {
@@ -426,13 +412,17 @@ public class OpenAIResponsesDialect extends AbstractDialect {
             if (!(error instanceof Map<?, ?> err)) {
                 return false;
             }
-            final Object code = err.get("code");
-            final Object param = err.get("param");
-            final Object message = err.get("message");
-            final boolean reasoningParam = param != null && "reasoning.include".equals(String.valueOf(param));
-            final boolean unknownReasoningInclude = "unknown_parameter".equals(String.valueOf(code))
-                    && (reasoningParam || String.valueOf(message).contains("reasoning.include"));
-            return reasoningParam || unknownReasoningInclude;
+            final var param = String.valueOf(err.get("param"));
+            final var message = String.valueOf(err.get("message"));
+            return "include".equals(param)
+                    || "reasoning.include".equals(param)
+                    || ENCRYPTED_REASONING_INCLUDE.equals(param)
+                    || (param.startsWith("include[") && message.contains(ENCRYPTED_REASONING_INCLUDE))
+                    || ("unknown_parameter".equals(err.get("code"))
+                            && (message.contains("reasoning.include")
+                                    || message.contains("'include'")
+                                    || message.contains("\"include\"")
+                                    || message.contains("`include`")));
         } catch (final RuntimeException e) {
             // the body is not the expected JSON error shape: report the original error, no silent retry
             return false;
@@ -440,8 +430,8 @@ public class OpenAIResponsesDialect extends AbstractDialect {
     }
 
     /**
-     * Re-encodes a request without the encrypted-reasoning {@code include} directive and resends it once.
-     * Used to self-heal a {@code reasoning.include} rejection transparently.
+     * Resends a request once without the automatically added encrypted-reasoning entry, preserving any
+     * explicit {@code include} entries.
      *
      * @param request the neutral request to re-encode.
      * @param stream {@code true} to produce a streaming retry payload.
@@ -551,11 +541,7 @@ public class OpenAIResponsesDialect extends AbstractDialect {
 
     @Override
     protected byte[] encodeRequest(final LlmRequest request, final boolean stream) {
-        return mapper.toBytes(toWire(request, stream));
-    }
-
-    private ResponsesRequest toWire(final LlmRequest request, final boolean stream) {
-        return toWire(request, stream, includeEncryptedReasoning());
+        return mapper.toBytes(toWire(request, stream, firstAttemptIncludeEncryptedReasoning(request)));
     }
 
     private ResponsesRequest toWire(
@@ -601,12 +587,20 @@ public class OpenAIResponsesDialect extends AbstractDialect {
                         "function", tool.name(), tool.description(), tool.parameters(), tool.strict()));
             }
         }
-        // 'summary' is required by the official API to stream reasoning deltas at all; 'detailed' forces
-        // the backend to actually emit the displayable summary parts (with 'auto' the ChatGPT Codex edge
-        // returns an empty summary and no reasoning deltas, hiding gpt-6* thinking entirely)
-        final var reasoning = request.reasoningEffort() == null
-                ? null
-                : reasoningConfig(request.reasoningEffort(), includeEncryptedReasoning);
+        final var reasoning = request.reasoningEffort() == null ? null : reasoningConfig(request.reasoningEffort());
+        final var extensions = request.extensions() == null ? Map.<String, Object>of() : request.extensions();
+        final Map<String, Object> wireExtensions;
+        if (includeEncryptedReasoning) {
+            final var includes = new ArrayList<>();
+            if (extensions.get("include") instanceof List<?> explicit) {
+                includes.addAll(explicit);
+            }
+            includes.add(ENCRYPTED_REASONING_INCLUDE);
+            wireExtensions = new LinkedHashMap<>(extensions);
+            wireExtensions.put("include", includes);
+        } else {
+            wireExtensions = extensions;
+        }
         return new ResponsesRequest(
                 request.model(),
                 input,
@@ -620,7 +614,7 @@ public class OpenAIResponsesDialect extends AbstractDialect {
                 request.responseFormat(),
                 false,
                 reasoning,
-                request.extensions() == null ? Map.of() : request.extensions());
+                wireExtensions);
     }
 
     /**
