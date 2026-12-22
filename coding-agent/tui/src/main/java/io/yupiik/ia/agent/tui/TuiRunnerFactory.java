@@ -37,6 +37,11 @@ public class TuiRunnerFactory {
      */
     static final String MOUSE_MOTION_DISABLE = "\u001b[?1003l";
 
+    static {
+        // TamboUI manages mode 2027, so skip JLine's redundant probe by default.
+        System.getProperties().putIfAbsent("org.jline.terminal.graphemeCluster", "false");
+    }
+
     public TuiRunner create(final TuiCommand.TuiConf conf) throws Exception {
         return create(conf, false);
     }
