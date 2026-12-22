@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.web;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -43,9 +44,11 @@ import io.yupiik.ia.agent.core.shell.TurnRunner;
 import io.yupiik.ia.agent.core.shell.btw.BtwAnswerer;
 import io.yupiik.ia.agent.core.shell.opendiff.SessionPreview;
 import io.yupiik.ia.agent.core.shell.slash.ShellInputRouting;
+import io.yupiik.ia.agent.web.WebJsonRpc.SessionActivity;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -201,6 +204,34 @@ public class WebSessionManager implements AutoCloseable {
     /** Whether a session is currently driven by the web server. */
     public boolean isAttached(final String sessionId) {
         return sessions.containsKey(sessionId);
+    }
+
+    /** One row per live web session. Child waits and inherited gates belong to the owning session. */
+    public List<SessionActivity> activity() {
+        return sessions.values().stream()
+                .map(WebSession::activity)
+                .filter(row -> row != null)
+                .sorted(Comparator.comparing(SessionActivity::id))
+                .toList();
+    }
+
+    /** ShellRegistry routes by exact session id; child waits also belong on the parent's stream. */
+    public void onChildWaitEvent(@OnEvent final AgentEvent event) {
+        if (!(event instanceof AgentEvent.Pause
+                || event instanceof AgentEvent.TurnDone
+                || event instanceof AgentEvent.TurnCancelled
+                || event instanceof AgentEvent.Error)
+                || event.sessionId() == null
+                || event.subagentId() == null) {
+            return;
+        }
+        final var suffix = "-subagent-" + event.subagentId();
+        if (event.sessionId().endsWith(suffix)) {
+            final var parent = sessions.get(event.sessionId().substring(0, event.sessionId().length() - suffix.length()));
+            if (parent != null && !parent.closed) {
+                parent.frontend().onChildWaitEvent(event);
+            }
+        }
     }
 
     /**
@@ -590,6 +621,7 @@ public class WebSessionManager implements AutoCloseable {
         final var session = sessions.get(sessionId);
         if (session != null) {
             session.cancelled.set(true);
+            session.frontend().clearWaits();
             // unblock any pending picker/approval/ask RPC the turn is awaiting as if the modal
             // was dismissed, so a Stop never leaves the turn hanging on an unanswered modal.
             session.io.cancelAllPending();
@@ -647,14 +679,16 @@ public class WebSessionManager implements AutoCloseable {
     }
 
     /**
-     * Registers before replaying outstanding interactive requests, so a concurrent publication is
-     * delivered live or replayed (possibly both, with the same id). Never attaches another runtime
-     * or broadcasts the replay to other tabs. The caller must enqueue its snapshot first.
+     * Registers and replays live waits, then replays outstanding interactive requests (which may
+     * also have been delivered live with the same id). Never attaches another runtime or broadcasts
+     * the replay to other tabs. The caller must enqueue its snapshot first.
      */
     public void subscribe(final String sessionId, final SseBroker.SseSubscription subscription) {
-        broker.subscribe(sessionId, subscription);
         final var session = sessions.get(sessionId);
-        if (session != null) {
+        if (session == null) {
+            broker.subscribe(sessionId, subscription);
+        } else {
+            session.frontend().subscribe(subscription);
             if (session.selectionWarning != null) {
                 // Creation precedes navigation and the first subscription. A live broadcast would lose this.
                 subscription.push(broker.agentFrame(
@@ -862,6 +896,34 @@ public class WebSessionManager implements AutoCloseable {
             return transcript;
         }
 
+        private WebShellFrontend frontend() {
+            return (WebShellFrontend) env.frontend();
+        }
+
+        private SessionActivity activity() {
+            if (closed) {
+                return null;
+            }
+            final var pending = io.pendingActivity();
+            if (pending == SessionActivity.State.APPROVAL) {
+                return new SessionActivity(sessionId, pending, "Approval required");
+            }
+            if (pending == SessionActivity.State.QUESTION) {
+                return new SessionActivity(sessionId, pending, "Waiting for your answer");
+            }
+            final var wait = frontend().waitMessage();
+            if (wait != null) {
+                return new SessionActivity(sessionId, SessionActivity.State.WAITING, wait);
+            }
+            final var sideQuestion = btw;
+            if (env.session().busy()
+                    || frontend().hasActiveChildren()
+                    || (sideQuestion != null && sideQuestion.running() && !sideQuestion.cancelled().get())) {
+                return new SessionActivity(sessionId, SessionActivity.State.WORKING, "Working");
+            }
+            return null;
+        }
+
         /** The next /btw slot id for this session (monotonic; a new question always supersedes). */
         private long nextBtwId() {
             return btwOrdinal.incrementAndGet();
@@ -918,6 +980,7 @@ public class WebSessionManager implements AutoCloseable {
                 return;
             }
             closed = true;
+            frontend().disposeSession(sessionId);
             registry.unregister(sessionId, env);
             // stop the running turn FIRST: the turn unwinds within ~100ms once the probe reads true
             // (LlmWire.pump polls the probe on every frame and in a 100ms bounded-wait loop), which
@@ -1193,6 +1256,24 @@ public class WebSessionManager implements AutoCloseable {
                         subscription.push(broker.rpcFrame(pending.payload()));
                     }
                 }
+            } finally {
+                pendingLock.unlock();
+            }
+        }
+
+        private SessionActivity.State pendingActivity() {
+            pendingLock.lock();
+            try {
+                SessionActivity.State result = null;
+                for (final var pending : pendingRequests.values()) {
+                    if (!pending.future().isDone()) {
+                        if ("session.approval".equals(pending.payload().get("method"))) {
+                            return SessionActivity.State.APPROVAL;
+                        }
+                        result = SessionActivity.State.QUESTION;
+                    }
+                }
+                return result;
             } finally {
                 pendingLock.unlock();
             }

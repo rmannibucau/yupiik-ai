@@ -93,6 +93,15 @@ class WebApplicationTest {
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, result.statusCode(), result.body());
             assertTrue(result.body().contains("\"result\""), result.body());
+            final var activity = http.send(
+                    HttpRequest.newBuilder(URI.create(base + "api/rpc"))
+                            .header("content-type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(
+                                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"sessions.activity\",\"params\":{}}"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, activity.statusCode(), activity.body());
+            assertTrue(activity.body().contains("\"result\":[]"), activity.body());
         } finally {
             process.destroy();
             if (!process.waitFor(10, TimeUnit.SECONDS)) {

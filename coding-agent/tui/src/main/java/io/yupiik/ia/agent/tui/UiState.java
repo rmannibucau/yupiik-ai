@@ -90,6 +90,7 @@ final class UiState {
     final TuiTranscriptModel model;
     final TuiCommand.ContentLayout contentLayout = new TuiCommand.ContentLayout();
     final Clock clock;
+    final ProviderWaits providerWaits = new ProviderWaits();
     final TextAreaState input = new TextAreaState();
     volatile String sessionId = "";
     /** Per-session services (loop, permissions, todos, usage...) created when the tab opens. */

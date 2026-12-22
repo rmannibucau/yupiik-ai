@@ -777,9 +777,11 @@ public class ChatClient implements AutoCloseable {
             return;
         }
         try {
-            if (event.reason() != null && event.reason().startsWith("concurrency limit")) {
-                target.accept(PauseEvent.retry(event.reason(), 0));
-            } else if (event.attempt() <= 0) {
+            if (event.kind() == io.yupiik.llm.client.PauseEvent.Kind.ADMISSION) {
+                target.accept(new PauseEvent(PauseEvent.Pause.ADMISSION, "Waiting for a provider slot", 0));
+            } else if (event.kind() == io.yupiik.llm.client.PauseEvent.Kind.LIMIT) {
+                target.accept(new PauseEvent(PauseEvent.Pause.LIMIT, event.reason(), 0));
+            } else if (event.kind() == io.yupiik.llm.client.PauseEvent.Kind.THROTTLE) {
                 target.accept(PauseEvent.throttle(
                         "Rate limit reached, waiting ~" + (event.waitMs() / 1000) + "s", event.waitMs()));
             } else {
@@ -793,6 +795,53 @@ public class ChatClient implements AutoCloseable {
             }
         } catch (final RuntimeException e) {
             // listener failures must not break the request
+        }
+    }
+
+    // Admission may complete on a different executor after the caller cancelled. Serialize the
+    // last transition with close so a late callback cannot overwrite the next turn's state.
+    private static final class ProviderWait implements Consumer<PauseEvent>, AutoCloseable {
+        private final String provider;
+        private final Consumer<PauseEvent> listener;
+        private boolean closed;
+        private volatile boolean waiting;
+
+        private ProviderWait(final String provider, final Consumer<PauseEvent> listener) {
+            this.provider = provider;
+            this.listener = listener;
+        }
+
+        @Override
+        public synchronized void accept(final PauseEvent event) {
+            if (closed || listener == null) {
+                return;
+            }
+            if (event.kind() != PauseEvent.Pause.LIMIT) {
+                waiting = event.kind() != PauseEvent.Pause.CLEAR;
+            }
+            try {
+                listener.accept(event.kind() == PauseEvent.Pause.CLEAR || provider == null
+                        ? event
+                        : new PauseEvent(event.kind(), event.message() + " [" + provider + "]", event.durationMs()));
+            } catch (final RuntimeException ignored) {
+                // Feedback must not affect dispatch or stream consumption.
+            }
+        }
+
+        private void admitted() {
+            accept(new PauseEvent(PauseEvent.Pause.RESPONSE, "Waiting for first output", 0));
+        }
+
+        private void clear() {
+            if (waiting) {
+                accept(new PauseEvent(PauseEvent.Pause.CLEAR, "", 0));
+            }
+        }
+
+        @Override
+        public synchronized void close() {
+            clear();
+            closed = true;
         }
     }
 
@@ -3583,16 +3632,16 @@ public class ChatClient implements AutoCloseable {
             final boolean singleAttempt,
             final ProviderObservations.Request observation)
             throws IOException, InterruptedException {
-        final Consumer<LlmStreamEvent> onDeltaSafe = observation.streamListener(onDelta);
         final var settings = request.settings();
         final var provider = provider(settings);
         final var flavor = flavorForRouting(request.settings());
         final var effective = applyClaudeThinking(applyOutputBudget(request, flavor), flavor);
         observation.resolved(providerIdOf(provider), effective.model());
-        final Consumer<io.yupiik.llm.client.PauseEvent> libraryListener =
-                observation.listener(pauseListener == null ? null : event -> onLibraryPause(event, pauseListener));
         final var dialect = dialectClient(flavor, provider, singleAttempt);
-        try {
+        try (final var wait = new ProviderWait(providerIdOf(provider), pauseListener)) {
+            final var onDeltaSafe = observation.streamListener(onDelta, wait::clear);
+            final var libraryListener = observation.listener(
+                    pauseListener == null ? null : event -> onLibraryPause(event, wait), wait::admitted);
             if (effective.context() != null && effective.context().capture() != null) {
                 effective.context().capture().accept(contextPayloadEffective(effective, provider, flavor));
             }

@@ -2,6 +2,7 @@ import { ContextBar, formatQuotaReset, quotaWindowLabel } from '../components/Us
 import { createContext, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router';
 import { SubagentRecentOutput } from '../components/SubagentRecentOutput';
+import { SessionPauseStatus } from '../components/SessionPauseStatus';
 import { rollingTranscript } from '../api/subagentActivity';
 import { ToolCard } from '../components/ToolCard';
 import type { DiffMode } from '../assistant/tools/DiffViewer';
@@ -95,7 +96,7 @@ export function ChatPage({
 }) {
   const { id } = useParams<{ id: string }>();
   const sessionId = id ?? activeSession;
-  const { events, getInlineEvents, activityAgents, connected, bootstrapped, reconnecting, status, moreReplayExists, loadEarlier: loadServerEarlier } =
+  const { events, getInlineEvents, activityAgents, pauses, connected, bootstrapped, reconnecting, status, moreReplayExists, loadEarlier: loadServerEarlier } =
     useSessionStream(sessionId);
   // true while a session page has mounted but its persisted history (the SSE snapshot) has not been
   // delivered yet: the pane is still empty and chat must stay locked so the user never races the
@@ -1112,6 +1113,7 @@ export function ChatPage({
         )}
       </div>
       {/* bottom bar kept for live agent status + feedback (thinking/calling/working spinners) */}
+      <SessionPauseStatus pauses={pauses} />
       <StatusBar status={status} busy={busy} initializing={initializing} btw={btw} onOpenBtw={() => setBtwOpen(true)} onClearBtw={clearBtw} />
       <SessionRequests request={pending} onAnswer={answer} pendingCount={pendingCount} />
       {btwOpen && <BtwModal btw={btw} onClose={() => setBtwOpen(false)} onRetry={retryBtw} />}

@@ -22,5 +22,17 @@ package io.yupiik.llm.client;
  * @param attempt the attempt number that triggered the pause (0 for throttling).
  * @param reason the pause cause, e.g. {@code throttle} or an error message.
  * @param waitMs the duration to wait.
+ * @param kind distinguishes a blocked admission from a learned limit notification.
  */
-public record PauseEvent(int attempt, String reason, long waitMs) {}
+public record PauseEvent(int attempt, String reason, long waitMs, Kind kind) {
+    public enum Kind {
+        ADMISSION,
+        LIMIT,
+        THROTTLE,
+        RETRY
+    }
+
+    public PauseEvent(final int attempt, final String reason, final long waitMs) {
+        this(attempt, reason, waitMs, attempt > 0 ? Kind.RETRY : Kind.THROTTLE);
+    }
+}

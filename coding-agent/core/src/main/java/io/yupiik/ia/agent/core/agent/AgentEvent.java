@@ -546,14 +546,9 @@ public sealed interface AgentEvent {
     }
 
     /**
-     * A transient provider-imposed delay: rate-limit throttling or a retry backoff
-     * surfaced by the chat resilience layer. Unlike {@link Status}, a pause must
-     * never replace the leading agent state (it is a side fact about the current
-     * call, not the turn's state); frontends render it in their trailing
-     * notification slot - the TUI's right-side {@code ⓘ} slot - and the next
-     * pause overwrites it. It is not persisted: like {@link Status} it is
-     * transient feedback, the caller reports the failure itself if retries
-     * eventually exhaust.
+     * Live provider wait for one session and optional child. Each transition replaces the previous
+     * wait until CLEAR, except LIMIT which is informational. Duration is a planned delay, not a TTL.
+     * RESPONSE starts after admission, not when the agent hands off the logical request.
      */
     record Pause(
             Kind kind,
@@ -573,7 +568,15 @@ public sealed interface AgentEvent {
 
         public enum Kind {
             THROTTLE,
-            RETRY
+            RETRY,
+            ADMISSION,
+            LIMIT,
+            RESPONSE,
+            CLEAR;
+
+            public boolean notification() {
+                return this != RESPONSE && this != CLEAR;
+            }
         }
 
         public Pause(

@@ -34,6 +34,10 @@ public record WebEventDto(
         String message,
         Map<String, Object> data) {
 
+    static Map<String, Object> pauseData(final AgentEvent.Pause.Kind kind, final long durationMs) {
+        return Map.of("kind", kind.name(), "durationMs", durationMs, "since", System.currentTimeMillis());
+    }
+
     public static WebEventDto of(final AgentEvent event) {
         return of(event, UnaryOperator.identity());
     }
@@ -83,7 +87,11 @@ public record WebEventDto(
                 event.sessionId(),
                 event.subagentId(),
                 event.subagentName(),
-                event instanceof AgentEvent.ToolFilesChanged t ? displayPolicy.apply(t.name()) : messageOf(event),
+                switch (event) {
+                    case AgentEvent.ToolFilesChanged t -> displayPolicy.apply(t.name());
+                    case AgentEvent.Pause t -> t.message() == null ? null : displayPolicy.apply(t.message());
+                    default -> messageOf(event);
+                },
                 event instanceof AgentEvent.ToolFilesChanged t ? filesData(t, displayPolicy) : dataOf(event));
     }
 
@@ -256,8 +264,7 @@ public record WebEventDto(
                 data.put("totalTokens", t.usage() == null ? 0 : t.usage().totalTokens());
                 yield data;
             }
-            case AgentEvent.Pause t ->
-                Map.of("durationMs", t.durationMs(), "kind", t.kind().name());
+            case AgentEvent.Pause t -> pauseData(t.kind(), t.durationMs());
             case AgentEvent.Notice t -> {
                 final var data = new LinkedHashMap<String, Object>();
                 data.put("level", t.level().name());

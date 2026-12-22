@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { isSubagentFeedback, isSubagentLifecycle, SubagentActivityBuffer, type ActivityAgent } from './subagentActivity';
 import { call, dispatchServerRequest } from './rpc';
+import { SessionPauseBuffer, type SessionPauses } from './sessionPauses';
 import { openSessionEventStream, type SessionEventStream } from './transport';
 
 export type SubagentInvocationState = 'running' | 'continuing' | 'budget_exhausted' | 'succeeded' | 'failed' | 'cancelled' | 'taken_over';
@@ -108,7 +109,7 @@ export function eventKey(ev: WebEvent): string {
  * events with stable IDs keep their natural identity. User submissions/integration have no prompt
  * ID yet, so repeated identical prompts must also be occurrence-scoped rather than lost by text.
  */
-export const STATE_CARRYING = new Set(['title-changed', 'usage-updated', 'turn-metrics', 'status', 'notice', 'btw', 'settings', 'web-command', 'feedback-started', 'user-integrated']);
+export const STATE_CARRYING = new Set(['title-changed', 'usage-updated', 'turn-metrics', 'status', 'notice', 'pause', 'btw', 'settings', 'web-command', 'feedback-started', 'user-integrated']);
 
 function occurrenceScoped(ev: WebEvent): boolean {
   // Child deltas can repeat verbatim (and tool ordinals restart). Raw child feedback is live-only,
@@ -154,6 +155,7 @@ const LIVENESS_STALE_MS = 45_000;
 export function useSessionStream(sessionId: string | undefined) {
   const [events, setEvents] = useState<WebEvent[]>([]);
   const [activityAgents, setActivityAgents] = useState<ActivityAgent[]>([]);
+  const [pauses, setPauses] = useState<SessionPauses>({ waits: [] });
   const [connected, setConnected] = useState(false);
   // whether the persisted history (snapshot frame) has been delivered and seeded into the log.
   // Distinct from `connected`: onopen fires as soon as the socket opens, but the snapshot (loaded
@@ -193,6 +195,7 @@ export function useSessionStream(sessionId: string | undefined) {
     loadEarlierRef.current = async () => {};
     inlineEventsRef.current = () => [];
     setActivityAgents([]);
+    setPauses({ waits: [] });
     if (!sessionId) {
       setEvents([]);
       setConnected(false);
@@ -204,6 +207,7 @@ export function useSessionStream(sessionId: string | undefined) {
     // arrives - the previous session's bootstrapped state must not leak onto it.
     setBootstrapped(false);
     const activity = new SubagentActivityBuffer();
+    const pauseBuffer = new SessionPauseBuffer();
     const history: WebEvent[] = [];
     // Keep references to child frames that have aged out of the parent window. Only inline mode
     // reads this prefix, and it can do so even if enabled after the frames were received.
@@ -228,6 +232,7 @@ export function useSessionStream(sessionId: string | undefined) {
           publishPending = false;
           if (!closed && sessionRef.current === sessionId) {
             setActivityAgents(activity.snapshot());
+            setPauses(pauseBuffer.snapshot());
             const liveWindow = [...history.slice(-TAIL_LIMIT), ...tail];
             const earlierPage = earlier.slice();
             const notInEarlier = (ev: WebEvent) => occurrenceScoped(ev) || !earlierKeys.has(eventKey(ev));
@@ -350,7 +355,10 @@ export function useSessionStream(sessionId: string | undefined) {
       if (closed) return;
       setConnected(false);
       setReconnecting(true);
-      source?.close();
+      streamOpen = false;
+      const previous = source;
+      source = null;
+      previous?.close();
       // backoff retry: 500ms, 1s, 2s, ... capped at 10s
       const delay = Math.min(500 * Math.pow(2, retry), 10_000);
       retry++;
@@ -362,8 +370,10 @@ export function useSessionStream(sessionId: string | undefined) {
       const es = openSessionEventStream(`/api/stream?session=${encodeURIComponent(sessionId)}`);
       source = es;
       streamOpen = false;
+      const isCurrent = () => !closed && source === es && sessionRef.current === sessionId;
 
       es.onopen = () => {
+        if (!isCurrent()) { return; }
         streamOpen = true;
         retry = 0;
         setConnected(true);
@@ -371,20 +381,11 @@ export function useSessionStream(sessionId: string | undefined) {
       };
 
       es.onerror = () => {
-        // the browser EventSource also auto-retries; we track the state so the UI reflects it.
-        streamOpen = false;
-        setConnected(false);
-        setReconnecting(true);
-        es.close();
-        if (closed) return;
-        // backoff retry: 500ms, 1s, 2s, ... capped at 10s
-        const delay = Math.min(500 * Math.pow(2, retry), 10_000);
-        retry++;
-        retryTimer = window.setTimeout(connect, delay);
+        if (source === es) { reconnect(); }
       };
 
       es.addEventListener('snapshot', (ev) => {
-        if (closed || sessionRef.current !== sessionId) {
+        if (!isCurrent()) {
           return;
         }
         try {
@@ -403,6 +404,13 @@ export function useSessionStream(sessionId: string | undefined) {
               data: { level: 'ERROR' },
               message: `snapshot failed: ${snap.snapshotError}`,
             });
+          }
+          if (!snap.snapshotError && Array.isArray(snap.events)) {
+            // Rebuild live waits from this snapshot, not the merged transcript: a wait can
+            // end while disconnected without this browser seeing CLEAR.
+            pauseBuffer.resetWaits();
+            for (const event of snap.events) { pauseBuffer.accept(event); }
+            publish();
           }
           // merge history into the live log: NEVER replace, otherwise a reconnect during a
           // turn drops everything streamed in memory and the pane "refreshes" and loses content.
@@ -429,11 +437,12 @@ export function useSessionStream(sessionId: string | undefined) {
         }
       });
       es.addEventListener('agent', (ev) => {
-        if (closed || sessionRef.current !== sessionId) {
+        if (!isCurrent()) {
           return;
         }
         try {
           const event = JSON.parse((ev as MessageEvent).data) as WebEvent;
+          if (pauseBuffer.accept(event)) { publish(); }
           append(event);
           lastEventAt = Date.now();
           deliveredContent = true;
@@ -442,6 +451,7 @@ export function useSessionStream(sessionId: string | undefined) {
         }
       });
       es.addEventListener('rpc', (ev) => {
+        if (!isCurrent()) { return; }
         try {
           const request = JSON.parse((ev as MessageEvent).data) as {
             jsonrpc: string;
@@ -449,9 +459,7 @@ export function useSessionStream(sessionId: string | undefined) {
             method: string;
             params: Record<string, unknown>;
           };
-          if (!closed) {
-            dispatchServerRequest(request.id, request.method, request.params ?? {}, sessionId);
-          }
+          dispatchServerRequest(request.id, request.method, request.params ?? {}, sessionId);
           lastEventAt = Date.now();
           deliveredContent = true;
         } catch {
@@ -499,6 +507,7 @@ export function useSessionStream(sessionId: string | undefined) {
     events,
     getInlineEvents: inlineEventsRef.current,
     activityAgents,
+    pauses,
     connected,
     bootstrapped,
     reconnecting,

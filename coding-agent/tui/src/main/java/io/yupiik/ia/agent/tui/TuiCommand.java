@@ -1438,8 +1438,8 @@ public class TuiCommand implements Runnable {
                     latch.countDown();
                     return;
                 }
-                state.dirty = true;
                 state.approvals.add(new Approval(title, detail, latch, outcome, btwOrdinal));
+                tabManager.refreshStatus(state);
                 if (notifications != null) {
                     final var runtime = state.runtime();
                     notifications.onApprovalRequired(
@@ -1505,7 +1505,6 @@ public class TuiCommand implements Runnable {
                     latch.countDown();
                     return;
                 }
-                state.dirty = true;
                 final var prompt = new FeedbackPrompt(questions, latch, answers, answered);
                 prompt.btwOrdinal = btwOrdinal;
                 if (state.feedbackPrompt == null) {
@@ -1513,6 +1512,7 @@ public class TuiCommand implements Runnable {
                 } else {
                     state.feedbackQueue.addLast(prompt);
                 }
+                tabManager.refreshStatus(state);
                 if (notifications != null) {
                     final var runtime = state.runtime();
                     notifications.onInputRequired(
@@ -1738,6 +1738,7 @@ public class TuiCommand implements Runnable {
      */
     private void interruptTurn(final UiState state) {
         state.interrupted = true;
+        state.providerWaits.clearWaits();
         closeBtw(state);
         if (subagentRegistry != null && productLifecycle == null) {
             subagentRegistry.cancelByParentSession(state.sessionId);
@@ -1794,6 +1795,15 @@ public class TuiCommand implements Runnable {
     }
 
     private void onEvent(final AgentEvent event, final UiState state) {
+        if (event instanceof AgentEvent.Pause pause) {
+            if (Objects.equals(pause.sessionId(), state.sessionId)) {
+                applyProviderPause(state, pause);
+            }
+            return;
+        }
+        if (Objects.equals(event.sessionId(), state.sessionId)) {
+            updateProviderWait(state, event);
+        }
         if (event.subagentId() != null
                 && !(event instanceof AgentEvent.ToolDiagnostic)
                 && !(event instanceof AgentEvent.SubagentStarted)
@@ -1854,14 +1864,6 @@ public class TuiCommand implements Runnable {
             // stale-read invalidations...): appended to the trailing notification slot instead
             // of replacing the leading agent state, which must stay short and stable
             notify(state, status.message());
-            return;
-        }
-        if (event instanceof AgentEvent.Pause pause) {
-            // transient provider-imposed delay (throttle/retry backoff): trailing right-slot
-            // feedback only - the leading status stays on "thinking"/"working", and the message
-            // stays until the next pause or the TTL expiry. The renderer already adds the ⓘ
-            // glyph and the warning tint to the notification slot.
-            notify(state, pause.message());
             return;
         }
         if (event instanceof AgentEvent.PromptIntegrated) {
@@ -2071,6 +2073,8 @@ public class TuiCommand implements Runnable {
         return state.model.busy()
                 || state.model.runningTool() != null
                 || activeWait(state) != null
+                || state.providerWaits.visible() != null
+                || providerLimitVisibleAt(state, state.lastRenderTick)
                 || state.model.thinkingLength() > 0
                 || !state.pendingPrompts.isEmpty()
                 || !state.initialPrompts.isEmpty()
@@ -2101,6 +2105,43 @@ public class TuiCommand implements Runnable {
             state.dirty = true;
             action.run();
         });
+    }
+
+    private void applyProviderPause(final UiState state, final AgentEvent.Pause pause) {
+        if (state.interrupted
+                && pause.kind() != AgentEvent.Pause.Kind.LIMIT
+                && pause.kind() != AgentEvent.Pause.Kind.CLEAR) {
+            return;
+        }
+        state.providerWaits.accept(pause, state.clock.millis());
+        tabManager.refreshStatus(state);
+    }
+
+    private void updateProviderWait(final UiState state, final AgentEvent event) {
+        final var child = event.subagentId();
+        if (state.providerWaits.waitFor(child) == null) {
+            return;
+        }
+        if (event instanceof AgentEvent.TurnDone
+                || event instanceof AgentEvent.TurnCancelled
+                || event instanceof AgentEvent.Error
+                || event instanceof AgentEvent.SubagentCompleted
+                || (event instanceof AgentEvent.SubagentInvocationChanged changed
+                        && changed.invocationState().phase() >= 2)) {
+            state.providerWaits.clear(child);
+        } else if ((event instanceof AgentEvent.TextDelta text
+                        && text.delta() != null
+                        && !text.delta().isEmpty())
+                || (event instanceof AgentEvent.ThinkingDelta thought
+                        && thought.delta() != null
+                        && !thought.delta().isEmpty())
+                || event instanceof AgentEvent.ToolStarted
+                || event instanceof AgentEvent.LlmRequestCompleted) {
+            state.providerWaits.firstOutput(child);
+        }
+        if (state.providerWaits.waitFor(child) == null) {
+            tabManager.refreshStatus(state);
+        }
     }
 
     private boolean onKey(final Event event, final TuiRunner runner, final UiState state) {
@@ -2501,10 +2542,17 @@ public class TuiCommand implements Runnable {
             state.errorScroll = 0;
             return true;
         }
-        if (key.hasAlt() && key.isCharIgnoreCase('i') && state.lastNotification != null) {
-            state.notificationDetail = state.lastNotification;
-            state.notificationScroll = 0;
-            return true;
+        if (key.hasAlt() && key.isCharIgnoreCase('i')) {
+            final var limit = state.providerWaits.limit();
+            if (limit != null || state.lastNotification != null) {
+                state.notificationDetail = limit == null
+                        ? state.lastNotification
+                        : state.lastNotification == null
+                                ? limit.message()
+                                : state.lastNotification + "\n\n" + limit.message();
+                state.notificationScroll = 0;
+                return true;
+            }
         }
         if (key.hasAlt() && key.isCharIgnoreCase('x') && state.errorDetail != null) {
             clearError(state);
@@ -2903,6 +2951,7 @@ public class TuiCommand implements Runnable {
             return;
         }
         state.interrupted = false;
+        state.providerWaits.clear(null);
         state.input.clear();
         dismissCompletion(state);
         final var completion = new CompletableFuture<Boolean>();
@@ -2914,7 +2963,11 @@ public class TuiCommand implements Runnable {
                 // This is the owner's verified completion, not the earlier TurnDone event.
                 completion.complete(failure == null);
                 runLater(state, () -> {
-                    state.wait = null;
+                    if (state.inFlight == completion) {
+                        state.wait = null;
+                        state.providerWaits.clear(null);
+                        tabManager.refreshStatus(state);
+                    }
                     if (failure != null) {
                         modelError(state, "Session input failed: " + failure.getMessage(), failure);
                     } else {
@@ -2924,6 +2977,7 @@ public class TuiCommand implements Runnable {
             });
         } catch (final RuntimeException failure) {
             completion.complete(false);
+            state.providerWaits.clear(null);
             modelError(state, "Session input failed: " + failure.getMessage(), failure);
         }
     }
@@ -2997,6 +3051,7 @@ public class TuiCommand implements Runnable {
     }
 
     private void startTurn(final UiState state, final String agentName, final String prompt) {
+        state.providerWaits.clear(null);
         state.turnCompleted = false;
         state.inFlight = turnRunner
                 .submit(new TurnRunner.TurnRequest(
@@ -3009,10 +3064,19 @@ public class TuiCommand implements Runnable {
                         () -> state.interrupted,
                         () -> state.pendingPrompts.pollFirst()))
                 .toCompletableFuture();
-        state.inFlight.thenAccept(ran -> {
-            if (ran == null || !ran) {
-                state.wait = null;
-                notify(state, "maven knowledge index still running - prompt not sent");
+        final var inFlight = state.inFlight;
+        inFlight.whenComplete((ran, error) -> {
+            if (!Boolean.TRUE.equals(ran)) {
+                runLater(state, () -> {
+                    if (state.inFlight == inFlight) {
+                        state.wait = null;
+                        state.providerWaits.clear(null);
+                        tabManager.refreshStatus(state);
+                        if (error == null) {
+                            notify(state, "maven knowledge index still running - prompt not sent");
+                        }
+                    }
+                });
             }
         });
     }
@@ -3279,6 +3343,9 @@ public class TuiCommand implements Runnable {
 
     private void syncSession(final UiState state, final boolean fresh) {
         if (productLifecycle != null) {
+            if (!Objects.equals(state.sessionId, state.session.sessionId())) {
+                state.providerWaits.reset();
+            }
             state.sessionId = state.session.sessionId();
             return;
         }
@@ -3286,6 +3353,7 @@ public class TuiCommand implements Runnable {
             final var switched = !state.session.sessionId().equals(state.sessionId);
             state.sessionId = state.session.sessionId();
             if (switched) {
+                state.providerWaits.reset();
                 state.toolOutputs.clear();
                 state.inlineSubagents.clear(Set.of());
                 state.toolOverlay = null;
@@ -4825,7 +4893,8 @@ public class TuiCommand implements Runnable {
         if (state.model.busy()
                 || state.model.runningTool() != null
                 || activeWait(state) != null
-                || state.model.thinkingLength() > 0) {
+                || state.model.thinkingLength() > 0
+                || state.providerWaits.visible() != null) {
             state.spinnerState.advance();
         }
         // thinking timer lifecycle: armed on the first frame with live reasoning and
@@ -5147,7 +5216,7 @@ public class TuiCommand implements Runnable {
 
     /**
      * The tab-bar status icon, most urgent first: a pending approval, an agent
-     * question, a running turn, the last completed turn, then plain ready.
+     * question or input, a provider wait, a running turn, the last completed turn, then plain ready.
      * Symbols come from the {@link Glyphs} catalog so limited terminals can
      * fall back to ASCII ({@code tui.glyphs=ascii}).
      */
@@ -5155,8 +5224,11 @@ public class TuiCommand implements Runnable {
         if (!state.approvals.isEmpty()) {
             return "!";
         }
-        if (state.feedbackPrompt != null) {
+        if (requiresInput(state)) {
             return "?";
+        }
+        if (state.providerWaits.visible() != null) {
+            return glyphs.ascii() ? "~" : "◷";
         }
         if (state.model.busy() || state.wait != null) {
             return glyphs.running();
@@ -5165,6 +5237,15 @@ public class TuiCommand implements Runnable {
             return glyphs.check();
         }
         return "-";
+    }
+
+    private boolean requiresInput(final UiState state) {
+        final var hidden = hiddenInteraction.get();
+        return state.feedbackPrompt != null
+                || state.pendingLine != null
+                || state.picker != null
+                || state.editPlan != null
+                || (hidden != null && hidden.owner() == state);
     }
 
     private String tabTitle(final UiState state) {
@@ -7799,8 +7880,19 @@ public class TuiCommand implements Runnable {
         final var halves = Layout.horizontal()
                 .constraints(Constraint.fill(), Constraint.length(hint.length() + 1))
                 .split(rect);
-        if (state.model.busy()) {
-            if (state.model.runningTool() != null) {
+        final var wait = !state.approvals.isEmpty() || requiresInput(state) ? null : state.providerWaits.visible();
+        if (state.model.busy() || wait != null) {
+            if (wait != null) {
+                final var line = Line.from(Span.styled(
+                        spinnerPrefix(state) + wait.label(state.clock.millis()),
+                        Style.EMPTY.fg(Color.hex(palette.warning()))));
+                frame.renderWidget(
+                        Paragraph.builder()
+                                .text(Text.from(line))
+                                .overflow(Overflow.ELLIPSIS)
+                                .build(),
+                        halves.getFirst());
+            } else if (state.model.runningTool() != null) {
                 final var name = state.model.runningToolCommand() == null
                                 || state.model.runningToolCommand().isBlank()
                         ? state.model.runningTool()
@@ -7827,13 +7919,15 @@ public class TuiCommand implements Runnable {
                                 .build(),
                         halves.getFirst());
             }
-            final var hintLine = Line.from(Span.styled(hint, muted));
-            frame.renderWidget(
-                    Paragraph.builder()
-                            .text(Text.from(hintLine))
-                            .overflow(Overflow.CLIP)
-                            .build(),
-                    halves.get(1));
+            if (state.model.busy()) {
+                final var hintLine = Line.from(Span.styled(hint, muted));
+                frame.renderWidget(
+                        Paragraph.builder()
+                                .text(Text.from(hintLine))
+                                .overflow(Overflow.CLIP)
+                                .build(),
+                        halves.get(1));
+            }
         }
     }
 
@@ -7941,15 +8035,16 @@ public class TuiCommand implements Runnable {
         final var helpText = "  [Alt+?] ";
         final var helpW = Math.min(helpText.length(), Math.max(1, rect.width()));
         final var statusW = Math.max(1, rect.width() - helpW);
-        final var notifW = state.notification == null
-                        || state.notification.isBlank()
-                        || (!state.compactionActive
-                                && System.currentTimeMillis() - state.notificationShownAt > NOTIFICATION_TTL_MS)
-                ? 0
-                : CharWidth.of("  ⓘ " + state.notification);
+        final var notification = !activeError(state) && providerLimitVisibleAt(state, state.clock.millis())
+                ? state.providerWaits.limit().message()
+                : state.compactionActive
+                                || System.currentTimeMillis() - state.notificationShownAt <= NOTIFICATION_TTL_MS
+                        ? state.notification
+                        : null;
+        final var notifW = notification == null || notification.isBlank() ? 0 : CharWidth.of("  ⓘ " + notification);
         final var totalW = new int[] {parts.stream().mapToInt(Span::width).sum()};
         // flexible informational messages (code graph refreshes, clipboard feedback, queue
-        // notices, provider retries...) get priority over the trailing per-turn metrics when
+        // notices, learned limits...) get priority over the trailing per-turn metrics when
         // they contend for the row: a retry/failure notice must never vanish behind metrics.
         // When the notice needs more room than the metrics would, the metrics are clipped and
         // the notice fully shown; the metrics already live in the sidebar, the notice does not.
@@ -7966,7 +8061,7 @@ public class TuiCommand implements Runnable {
             final var notifPrefix = "  ⓘ ";
             final var remaining = statusW - totalW[0] - CharWidth.of(notifPrefix) - 2; // trailing "  "
             parts.add(Span.styled(
-                    notifPrefix + ellipsize(state.notification, Math.max(8, remaining)) + "  ",
+                    notifPrefix + ellipsize(notification, Math.max(8, remaining)) + "  ",
                     Style.EMPTY.fg(Color.hex(notifColor))));
         }
         // errors trail the metrics in error red: clipped with an ellipsis to the remaining row width so
@@ -8488,8 +8583,12 @@ public class TuiCommand implements Runnable {
                     .filter(sub -> sub.id().equals(id))
                     .findFirst()
                     .orElseThrow();
+            final var wait = state.providerWaits.waitFor(id);
             rows.add(
-                    Line.from(Span.styled(child.name() == null || child.name().isBlank() ? id : child.name(), accent)));
+                    wait == null
+                            ? Line.from(Span.styled(
+                                    child.name() == null || child.name().isBlank() ? id : child.name(), accent))
+                            : Line.from(Span.styled(wait.label(state.clock.millis()), muted)));
             final var output = previews.get(id);
             final var count = Math.min(output.size(), budget - rows.size());
             for (int i = output.size() - count; i < output.size(); i++) {
@@ -8582,6 +8681,10 @@ public class TuiCommand implements Runnable {
         if (detail) {
             final var captured = subagentRegistry.transcriptOf(state.subagentsOverlay);
             final var subOpt = subagentRegistry.get(state.subagentsOverlay);
+            final var wait = state.providerWaits.waitFor(state.subagentsOverlay);
+            if (wait != null) {
+                rows.add(Line.from(Span.styled(wait.label(state.clock.millis()), muted)));
+            }
             // a finished sub-agent gets a report card above the live capture: effective model,
             // colored status, artifacts and the final summary rendered as markdown
             if (subOpt.isPresent() && subOpt.get().isDone() && subOpt.get().result() != null) {
@@ -9978,6 +10081,11 @@ public class TuiCommand implements Runnable {
 
     /** Status-strip notifications expire after a few seconds so they don't linger as stale noise. */
     private static final long NOTIFICATION_TTL_MS = 5_000L;
+
+    private static boolean providerLimitVisibleAt(final UiState state, final long now) {
+        final var limit = state.providerWaits.limit();
+        return limit != null && now - limit.shownAt() < NOTIFICATION_TTL_MS;
+    }
 
     /** True while an error recorded via {@link #modelError} is awaiting acknowledgment. */
     private static boolean activeError(final UiState state) {

@@ -92,13 +92,14 @@ class ModelRoundProcessorTest {
             };
             final var observer = new RecordingObserver();
             final var processor = new ModelRoundProcessor(chatClient, configuration, clock);
+            final var pauses = new ArrayList<PauseEvent>();
             final var result = CompletableFuture.supplyAsync(() -> assertThrows(
                     IOException.class,
                     () -> processor.stream(
                             new ChatCompletionRequest("m", List.of(), null, null, null, null, "auto", null, null, null),
                             new Usage[] {Usage.EMPTY},
                             cancelled::get,
-                            pause -> {},
+                            pauses::add,
                             delta -> {},
                             observer)));
             try {
@@ -108,6 +109,9 @@ class ModelRoundProcessorTest {
                 assertEquals("Cancelled", result.get(2, TimeUnit.SECONDS).getMessage());
                 assertEquals(1, clientCalls.get());
                 assertEquals(30000, observer.pausedMs);
+                assertEquals(List.of(PauseEvent.Pause.RETRY, PauseEvent.Pause.CLEAR),
+                        pauses.stream().map(PauseEvent::kind).toList());
+                assertEquals(30000, pauses.getFirst().durationMs());
             } finally {
                 cancelled.set(true);
             }
