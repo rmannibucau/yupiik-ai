@@ -41,6 +41,6 @@ Cross-root checks therefore use separate task identities rather than bypassing t
 Continuation/retry lifetime and cumulative debt checks in ledger tests complement, but do not replace, a production continuation test once termination is qualified.
 Existing factory tests exercise unsupported fallback/subagent configuration rejection and the task-only auxiliary-call restrictions; these are not claims of a qualified paid subagent route.
 
-Daily timezone and request/token ceilings remain immutable once pinned.
-Home currency and daily cash ceiling also remain immutable through the existing pinning API.
-No replacement-policy API or new authority to change them is introduced.
+Daily timezone and home currency remain immutable once pinned.
+Owner request/token and cash ceiling updates append journal policy without amending historical usage, unresolved reservations or per-run prices.
+Model-free tests cover lowering below existing debt, increasing without resetting it, late settlement, rollover, restart and superseded policy replay.

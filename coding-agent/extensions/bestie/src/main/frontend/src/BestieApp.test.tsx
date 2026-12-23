@@ -174,6 +174,42 @@ it('groups every destination once and keeps contextual navigation, active state 
   expect(container.querySelector('h1')?.textContent).toBe('Pair this Bestie origin');
 });
 
+it('retains a pending restore and its unknown outcome when navigating away from Service', async () => {
+  const pending = deferResponse();
+  const requests: string[] = [];
+  const scope = '/api/bestie/service/admissions';
+  const fence = { generation: 'current-generation', revision: '4' };
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (input === '/api/pair') { return Response.json({ accessCapability, refreshToken: initialRefresh }); }
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    requests.push(path);
+    if (path === '/api/bestie/tasks') { return Response.json({ status: 'available', rows: [], actions: [] }); }
+    expect(request.headers.get('authorization')).toBe(`Bearer ${accessCapability}`);
+    expect(request.headers.get('x-bestie-owner-restore')).toBe('1');
+    if (path === `${scope}/check`) { return Response.json({ ...fence, status: 'eligible', reason: 'clean-fence' }); }
+    expect(path).toBe(`${scope}/apply`);
+    return pending.promise;
+  }));
+  await pairExplicitly('/manage/service');
+  await click('Check service status');
+  await click('Restore admissions');
+  await click('Confirm restore admissions');
+  const navigate = (label: string) => act(async () => {
+    [...container.querySelectorAll<HTMLAnchorElement>('nav a')].find(link => link.textContent === label)!.click();
+  });
+  await navigate('Tasks');
+  await navigate('Service');
+  expect(container.textContent).toContain('Waiting for the running service to confirm restoration');
+  await act(async () => pending.resolve(Response.json({ error: 'operation-status-unknown-reload-do-not-replay' }, { status: 503 })));
+  expect(container.textContent).toContain('Restore admissions outcome unknown');
+  await click('Check service status');
+  expect(container.textContent).toContain('not offered for the same fence');
+  expect(requests).toEqual([`${scope}/check`, `${scope}/apply`, '/api/bestie/tasks', `${scope}/check`]);
+  expect(localStorage.length).toBe(1);
+  expect(sessionStorage.length).toBe(0);
+});
+
 function mockHeldCleanup() {
   const pending = deferResponse();
   const writes: string[] = [];

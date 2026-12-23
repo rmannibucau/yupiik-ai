@@ -61,7 +61,8 @@ it.each([
   expect(titles()).toEqual(['sample']);
   await click('Browser Back');
   expect(url()).toBe(`/manage/${page}#q=sample`);
-  expect(container.querySelector<HTMLInputElement>('[aria-label="Search this bounded projection"]')!.value).toBe('sample');
+  expect(container.querySelector<HTMLInputElement>(page === 'runs' ? '[aria-label="Search Runs"]'
+    : '[aria-label="Search this bounded projection"]')!.value).toBe('sample');
   await click('Browser Forward');
   await click('Back to complete bounded list');
   expect(url()).toBe(`/manage/${page}#q=sample`);

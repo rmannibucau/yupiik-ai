@@ -70,6 +70,60 @@ class TurnObservationTest {
     }
 
     @Test
+    void lockFailureKeepsTheSafeReasonAndJournalCallerRatherThanTheLockWrappers() {
+        final var failure = new TestLockFailure();
+        final var journal = "io.yupiik.ia.example.Journal";
+        final var caller = "io.yupiik.ia.example.Records";
+        failure.setStackTrace(new StackTraceElement[] {
+            new StackTraceElement(journal, "acquireWriterLock", "/private/source.java", 1),
+            new StackTraceElement(journal, "locked", "/private/source.java", 2),
+            new StackTraceElement(journal, "readLocked", "/private/source.java", 3),
+            new StackTraceElement(journal, "snapshot", "/private/source.java", 4),
+            new StackTraceElement(caller, "latest", "/private/source.java", 5)
+        });
+        final var result = TurnObservation.runResult(null, "s", null, false, state -> {
+            state.failInternal(failure);
+            return null;
+        });
+        final var reason = "Lock acquisition: OS_DEADLOCK";
+        final var callerFrame = "    at " + caller + ".latest:5";
+        final var type = TestLockFailure.class.getName();
+        assertEquals(TurnObservation.Failure.INTERNAL, result.failure());
+        assertEquals(
+                List.of(
+                        type,
+                        reason,
+                        "    at " + journal + ".acquireWriterLock:1",
+                        "    at " + journal + ".snapshot:4",
+                        callerFrame),
+                result.failureExcerpt());
+        assertEquals(result.failureExcerpt(), TurnFailureExcerpt.validated(result.failureExcerpt()));
+
+        final var nested = new IllegalStateException("private wrapper", failure);
+        nested.setStackTrace(new StackTraceElement[0]);
+        final var nestedExcerpt = TurnFailureExcerpt.capture(nested);
+        assertEquals(
+                List.of("java.lang.IllegalStateException", "Caused by: " + type, reason, callerFrame), nestedExcerpt);
+        assertEquals(nestedExcerpt, TurnFailureExcerpt.validated(nestedExcerpt));
+        assertNull(TurnFailureExcerpt.validated(List.of(type, reason + ": /private/writer.lock")));
+        assertNull(TurnFailureExcerpt.validated(List.of(type, "Lock acquisition: private-token")));
+        assertNull(TurnFailureExcerpt.validated(List.of(type, callerFrame, reason)));
+        assertNull(TurnFailureExcerpt.validated(List.of(type, reason, "Caused by: " + type, reason)));
+    }
+
+    private static final class TestLockFailure extends IllegalStateException
+            implements TurnFailureExcerpt.LockAcquisitionFailure {
+        private TestLockFailure() {
+            super("private provider message");
+        }
+
+        @Override
+        public TurnFailureExcerpt.LockReason lockReason() {
+            return TurnFailureExcerpt.LockReason.OS_DEADLOCK;
+        }
+    }
+
+    @Test
     void pairsResumedTurnsAndUsesExistingTerminalFactsWithoutContent() {
         final var events = new ArrayList<Object>();
         assertEquals("private answer", TurnObservation.run(events::add, "session", null, true, state -> {

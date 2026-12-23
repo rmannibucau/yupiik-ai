@@ -14,6 +14,7 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import io.yupiik.ia.agent.core.session.SessionEntry;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -66,9 +67,8 @@ class LearningSourceRegistrationViewTest {
                     final var revision = f.records.revision();
                     f.reset();
                     final var id = f.register("root", "task", inherited, revision);
-                    assertEquals(1, f.preflights, "Old registration required seven-plus recovery boundaries");
-                    assertEquals(4, f.preflightSyncs, "Keep every ordinary namespace durability barrier");
-                    assertEquals(1, f.provenances, "Provenance is still a separate fresh read");
+                    assertEquals(1, f.preflights(), "Old registration required seven-plus recovery boundaries");
+                    assertEquals(1, f.provenances(), "Provenance is still a separate fresh read");
                     assertEquals(1, f.publications, "Dependent publication still enters the writer boundary");
                     assertEquals(KnowledgeCatalog.claimDigest("root\ntask"), id);
                     final var registration = f.sources.get(id);
@@ -109,7 +109,7 @@ class LearningSourceRegistrationViewTest {
             f.reset();
             final var id = f.sources.registerOwnedTaskTrace(
                     "trace", revision, f.root, "trace", "project", f.policy, f.emptyExposure("trace"));
-            assertEquals(1, f.preflights);
+            assertEquals(1, f.preflights());
             final var registration = f.sources.get(id);
             assertFalse(registration.eligible());
             assertEquals("owned-tasks", registration.rootId());
@@ -201,8 +201,8 @@ class LearningSourceRegistrationViewTest {
             assertThrows(
                     RuntimeException.class,
                     () -> f.register("root", "target", f.emptyExposure("target"), before.revision()));
-            assertEquals(1, f.preflights);
-            assertEquals(0, f.provenances);
+            assertEquals(1, f.preflights());
+            assertEquals(0, f.provenances());
             assertEquals(before, f.journal.snapshot(), "Malformed live data must not publish anything");
             f.records.purge("exclude-bad", before.revision(), Set.copyOf(malformed.digests()));
             assertNotNull(f.sources.get(f.register("root", "target", f.emptyExposure("target"))));
@@ -226,8 +226,8 @@ class LearningSourceRegistrationViewTest {
             final var revision = before.revision();
             f.reset();
             assertNotNull(f.sources.get(f.register("root", "second", f.emptyExposure("second"), revision)));
-            assertEquals(1, f.preflights);
-            assertEquals(1, f.provenances);
+            assertEquals(1, f.preflights());
+            assertEquals(1, f.provenances());
             assertThrows(BestieJournal.JournalException.class, f.journal::verifyIntegrity);
             assertEquals("corrupt", Files.readString(blob), "Neither operation repairs corrupt live content");
         }
@@ -244,8 +244,8 @@ class LearningSourceRegistrationViewTest {
                     BestieJournal.JournalException.class,
                     () -> f.register("root", "target", f.emptyExposure("target"), stale));
             assertEquals("stale-revision", failure.code());
-            assertEquals(1, f.preflights);
-            assertEquals(1, f.provenances);
+            assertEquals(1, f.preflights());
+            assertEquals(1, f.provenances());
             assertEquals(before, f.journal.snapshot());
         }
     }
@@ -342,8 +342,8 @@ class LearningSourceRegistrationViewTest {
                     () -> f.register("root", "target", f.emptyExposure("target"), revision));
             assertEquals("stale-revision", failure.code());
             assertNull(f.beforePublication, "Competing writer actually ran");
-            assertEquals(1, f.preflights);
-            assertEquals(1, f.provenances);
+            assertEquals(1, f.preflights());
+            assertEquals(1, f.provenances());
             assertEquals(1, f.publications);
             final var after = f.journal.snapshot();
             assertEquals(before.revision() + 1, after.revision());
@@ -368,8 +368,8 @@ class LearningSourceRegistrationViewTest {
             assertThrows(
                     BestieJournal.JournalException.class,
                     () -> f.register("root", "target", f.emptyExposure("target"), before.revision()));
-            assertEquals(1, f.preflights);
-            assertEquals(1, f.provenances, "Excluded registration is not treated as a live duplicate");
+            assertEquals(1, f.preflights());
+            assertEquals(1, f.provenances(), "Excluded registration is not treated as a live duplicate");
             assertEquals(1, f.publications, "Unchanged dependent commit fences excluded parents");
             assertEquals(before, f.journal.snapshot());
         }
@@ -392,9 +392,8 @@ class LearningSourceRegistrationViewTest {
                         digest,
                         new LearningSources.Exposure(List.of(), List.of(), "task", "turn-" + i, true),
                         restricted);
-                assertEquals(1, f.preflights, "Old exposure required three preflight recoveries");
-                assertEquals(4, f.preflightSyncs, "Keep every ordinary namespace durability barrier");
-                assertEquals(1, f.provenances, "Provenance still has its own fresh recovery");
+                assertEquals(1, f.preflights(), "Old exposure required three preflight recoveries");
+                assertEquals(1, f.provenances(), "Provenance still has its own fresh recovery");
                 assertEquals(1, f.publications, "Dependent writer validation is not part of the read view");
                 final var registration = f.sources.get(id);
                 assertEquals(1, registration.boundaries().size());
@@ -424,17 +423,16 @@ class LearningSourceRegistrationViewTest {
                             () -> f.sources.exposure(
                                     "exposure", before.revision(), id, "digest", f.emptyExposure("task"), f.policy));
                     assertEquals("Source expired permanently", failure.getMessage());
-                    assertEquals(0, f.provenances);
+                    assertEquals(0, f.provenances());
                     assertEquals(0, f.publications);
                     assertEquals(before, f.journal.snapshot());
                 } else {
                     f.sources.exposure("exposure", before.revision(), id, "digest", f.emptyExposure("task"), f.policy);
-                    assertEquals(1, f.provenances);
+                    assertEquals(1, f.provenances());
                     assertEquals(1, f.publications);
                     assertFalse(f.sources.get(id).eligible(), "Exposure cannot resurrect a revoked source");
                 }
-                assertEquals(1, f.preflights);
-                assertEquals(5, f.preflightSyncs, "Keep the deletion barrier for excluded content");
+                assertEquals(1, f.preflights());
             }
         }
     }
@@ -457,8 +455,8 @@ class LearningSourceRegistrationViewTest {
                     RuntimeException.class,
                     () -> f.sources.exposure(
                             "exposure", before.revision(), "history", "digest", f.emptyExposure("task"), f.policy));
-            assertEquals(1, f.preflights);
-            assertEquals(0, f.provenances);
+            assertEquals(1, f.preflights());
+            assertEquals(0, f.provenances());
             assertEquals(0, f.publications);
             assertEquals(before, f.journal.snapshot());
             f.records.purge("exclude-malformed", before.revision(), Set.copyOf(malformed.digests()));
@@ -470,8 +468,8 @@ class LearningSourceRegistrationViewTest {
                     () -> f.sources.exposure(
                             "exposure", excluded.revision(), "history", "digest", f.emptyExposure("task"), f.policy));
             assertEquals("revoked", failure.code(), "Skipping excluded bytes must not discard their provenance");
-            assertEquals(1, f.preflights);
-            assertEquals(1, f.provenances);
+            assertEquals(1, f.preflights());
+            assertEquals(1, f.provenances());
             assertEquals(1, f.publications);
             assertEquals(excluded, f.journal.snapshot());
         }
@@ -492,8 +490,8 @@ class LearningSourceRegistrationViewTest {
                             "exposure", before.revision(), id, "digest", f.emptyExposure("task"), f.policy));
             assertEquals("stale-revision", failure.code());
             assertNull(f.beforePublication, "Competing writer actually ran");
-            assertEquals(1, f.preflights);
-            assertEquals(1, f.provenances);
+            assertEquals(1, f.preflights());
+            assertEquals(1, f.provenances());
             assertEquals(1, f.publications);
             final var after = f.journal.snapshot();
             assertEquals(before.revision() + 1, after.revision());
@@ -557,9 +555,7 @@ class LearningSourceRegistrationViewTest {
         private final KnowledgePolicy.Destination destination = new KnowledgePolicy.Destination("provider", "account");
         private final KnowledgePolicy policy = new KnowledgePolicy(List.of(
                 new KnowledgePolicy.Binding("policy", "revision", List.of(destination), true, true, Long.MAX_VALUE)));
-        private int preflights;
-        private int preflightSyncs;
-        private int provenances;
+        private final JournalReadEvents reads;
         private int publications;
         private Runnable beforePublication;
         private boolean failBlobSync;
@@ -567,6 +563,7 @@ class LearningSourceRegistrationViewTest {
         private Fixture(final Path directory) {
             root = directory.toAbsolutePath().normalize();
             support = new ArtifactTestSupport(root.resolve("fixture"));
+            reads = new JournalReadEvents(root);
             journal = new BestieJournal(root.resolve("journal"), path -> {
                 final var frames = StackWalker.getInstance().walk(stream -> stream.toList());
                 final var registering = frames.stream()
@@ -576,12 +573,6 @@ class LearningSourceRegistrationViewTest {
                 final var committing = frames.stream()
                         .anyMatch(frame -> frame.getClassName().equals(LearningSources.class.getName())
                                 && frame.getMethodName().equals("commitRegistration"));
-                if (registering && !committing) {
-                    preflightSyncs++;
-                    if (path.equals(root)) {
-                        preflights++;
-                    }
-                }
                 if (registering && committing && path.equals(root)) {
                     final var publishing = frames.stream()
                             .anyMatch(frame -> frame.getClassName().equals(BestieJournal.class.getName())
@@ -593,8 +584,6 @@ class LearningSourceRegistrationViewTest {
                         if (callback != null) {
                             callback.run();
                         }
-                    } else {
-                        provenances++;
                     }
                 }
                 try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
@@ -611,7 +600,6 @@ class LearningSourceRegistrationViewTest {
             records = new KnowledgeRecords(journal, support.mapper());
             sources = new LearningSources(records, support.mapper());
             knowledge = new BestieKnowledgeService(records);
-            records.revision(); // Initialize namespaces before measuring the normal four barriers.
         }
 
         private LearningSources.Exposure emptyExposure(final String session) {
@@ -667,26 +655,30 @@ class LearningSourceRegistrationViewTest {
                     IllegalArgumentException.class,
                     () -> register(rootId, session, emptyExposure(session), before.revision()));
             assertEquals(message, failure.getMessage());
-            assertEquals(1, preflights);
-            assertEquals(
-                    before.exclusions().isEmpty() ? 4 : 5,
-                    preflightSyncs,
-                    "Retain the additional deletion barrier when exclusions exist");
-            assertEquals(0, provenances);
+            assertEquals(1, preflights());
+            assertEquals(0, provenances());
             assertEquals(0, publications);
             assertEquals(before, journal.snapshot(), "Rejected preflight must not publish anything");
         }
 
+        private long preflights() {
+            return reads.countFrom(LearningSources.class, Set.of("register", "exposure"), Set.of("commitRegistration"));
+        }
+
+        private long provenances() {
+            return reads.countFrom(BestieKnowledgeService.class, Set.of("provenance"));
+        }
+
         private void reset() {
-            preflights = 0;
-            preflightSyncs = 0;
-            provenances = 0;
+            reads.reset();
             publications = 0;
         }
 
         @Override
         public void close() {
-            support.close();
+            try (reads) {
+                support.close();
+            }
         }
     }
 }

@@ -28,6 +28,27 @@ import org.junit.jupiter.api.io.TempDir;
 
 class BestieAutomationSummaryTest {
     @Test
+    void onlyAssignedTasksAndInlineActionsCountTowardProjectSharing(@TempDir final Path home) throws Exception {
+        final var base = home.resolve("configuration.json");
+        Files.writeString(base, """
+                {"bestie":{"projects":{"main":{"path":"."}},"tasks":{"owner":{"project":"main"},"draft":{}},"automations":{
+                  "inline":{"action":{"type":"agent-task","project":"main"}},
+                  "reference":{"action":{"type":"agent-task","task":"owner"}},
+                  "draft":{"action":{"type":"agent-task"}}
+                }}}
+                """);
+        try (final var configuration = new BestieConfigurationTestSupport();
+                final var support = new UiTestSupport(home)) {
+            final var config = configuration.service(new BestieProductProfile(
+                    home, base, home.resolve("bestie"), home.resolve("bestie/configuration.json")));
+            final var catalog = new ConfigurationCatalog(config, support.mapper()).get();
+            assertEquals(
+                    Map.of("owner", "main", "automation:inline", "main"),
+                    ConfigurationCatalog.projectAssignments(catalog.tasks(), catalog.automations()));
+        }
+    }
+
+    @Test
     void managedAndReadOnlyViewsRequireMatchingCommittedSchedules(@TempDir final Path home) throws Exception {
         final var base = home.resolve("configuration.json");
         Files.writeString(base, """

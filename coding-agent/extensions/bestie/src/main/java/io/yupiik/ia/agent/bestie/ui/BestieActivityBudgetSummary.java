@@ -758,6 +758,7 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
         Long maxDailyMicros = null;
         String currency = null;
         var moneyKnown = true;
+        var estimatedInDay = false;
         Instant asOf = null;
         for (final var price : prices.values()) {
             if (currency != null && (!currency.equals(price.currency()) || maxDailyMicros != price.daily())) {
@@ -769,13 +770,16 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
         for (final var run : runs) {
             final var price = prices.get(run.id());
             // Money reconciliation requires a price for all historical hard-mode dispatches.
-            if (!run.costBudgetDisabled() && !run.requests().isEmpty() && price == null) {
+            if ((run.estimatedTokenBudget() || !run.costBudgetDisabled())
+                    && !run.requests().isEmpty()
+                    && price == null) {
                 moneyKnown = false;
             }
             for (final var reservation : run.requests()) {
                 if (reservation.day() == null || day.equals(reservation.day()) || !reservation.settled()) {
                     requests.add(1, !reservation.settled());
-                    if (!run.costBudgetDisabled()) {
+                    estimatedInDay |= run.estimatedTokenBudget();
+                    if (!run.observedTokens()) {
                         input.add(reservation.input(), !reservation.settled());
                         output.add(reservation.output(), !reservation.settled());
                         if (price != null) {
@@ -807,9 +811,13 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
                 "requests",
                 requests.view(maxRequests),
                 "inputTokens",
-                input.view(maxInput),
+                estimatedInDay && maxInput != Long.MAX_VALUE
+                        ? unknown("estimated-history-not-a-hard-token-envelope")
+                        : input.view(maxInput),
                 "outputTokens",
-                output.view(maxOutput),
+                estimatedInDay && maxOutput != Long.MAX_VALUE
+                        ? unknown("estimated-history-not-a-hard-token-envelope")
+                        : output.view(maxOutput),
                 "moneyEnvelopeMicros",
                 moneyKnown && maxDailyMicros != null
                         ? money.view(maxDailyMicros)
@@ -824,16 +832,17 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
 
     private Map<String, Object> taskRow(final TaskUsage run, final Price price) {
         final var costBudgetDisabled = run.costBudgetDisabled();
+        final var estimated = run.estimatedTokenBudget();
         final var input = new Totals();
         final var output = new Totals();
         final var money = new Totals();
         for (final var reservation : run.requests()) {
-            if (costBudgetDisabled && !reservation.settled()) {
+            if (run.observedTokens() && !reservation.settled()) {
                 continue; // An open observed-mode request reserves a slot, not tokens.
             }
             input.add(reservation.input(), !reservation.settled());
             output.add(reservation.output(), !reservation.settled());
-            if (!costBudgetDisabled && price != null) {
+            if (!run.observedTokens() && price != null) {
                 money.add(price.envelope(reservation), !reservation.settled());
             }
         }
@@ -843,11 +852,21 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
                 "asOf",
                 run.asOf().toString(),
                 "status",
-                costBudgetDisabled
-                        ? "observed-token-targets-cost-budget-disabled"
-                        : "last-recorded-not-dispatch-permission",
+                estimated
+                        ? "estimated-token-targets-not-hard-ceilings"
+                        : costBudgetDisabled
+                                ? "observed-token-targets-cost-budget-disabled"
+                                : "last-recorded-not-dispatch-permission",
                 "costBudgetDisabled",
                 costBudgetDisabled,
+                "estimatedTokenBudget",
+                estimated,
+                "requestsWithoutObservedUsage",
+                estimated
+                        ? run.requests().stream()
+                                .filter(request -> !request.settled())
+                                .count()
+                        : null,
                 "expiresAt",
                 run.expiresAt(),
                 "expired",
@@ -871,17 +890,19 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
                 "remainingRequests",
                 Math.max(0, run.maxRequests() - run.requests().size()),
                 "inputTokens",
-                costBudgetDisabled ? input.observedView(run.maxInput()) : input.view(run.maxInput()),
+                run.observedTokens() ? input.observedView(run.maxInput()) : input.view(run.maxInput()),
                 "outputTokens",
-                costBudgetDisabled ? output.observedView(run.maxOutput()) : output.view(run.maxOutput()),
+                run.observedTokens() ? output.observedView(run.maxOutput()) : output.view(run.maxOutput()),
                 "moneyEnvelopeMicros",
-                costBudgetDisabled
-                        ? unknown("cost-budget-disabled-not-a-charge-receipt")
-                        : price == null ? unknown("missing-pinned-price-envelope") : money.view(price.run()),
+                estimated
+                        ? unknown("estimated-tokens-not-a-monetary-reservation")
+                        : costBudgetDisabled
+                                ? unknown("cost-budget-disabled-not-a-charge-receipt")
+                                : price == null ? unknown("missing-pinned-price-envelope") : money.view(price.run()),
                 "currency",
-                costBudgetDisabled || price == null ? null : price.currency(),
+                run.observedTokens() || price == null ? null : price.currency(),
                 "priceValidUntil",
-                costBudgetDisabled || price == null ? null : price.validUntil());
+                run.observedTokens() || price == null ? null : price.validUntil());
     }
 
     private Price price(final byte[] bytes) {
@@ -907,11 +928,11 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
         }
     }
 
-    // RunBudgetLedger v3 is implicitly hard mode; v4 adds the cost-budget flag after the limits.
+    // RunBudgetLedger v3 is implicitly hard mode; v4 adds the cost-budget flag, v5 denotes estimates.
     private TaskUsage task(final byte[] bytes, final String entity) {
         try (final var input = data(bytes)) {
             final var version = input.readInt();
-            if (version != 3 && version != 4) {
+            if (version < 3 || version > 5) {
                 throw new IllegalStateException("unsupported-accounting-version");
             }
             input.readUTF(); // Operation binding.
@@ -925,7 +946,7 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
             final var maxInput = nonnegative(input.readLong());
             final var maxOutput = nonnegative(input.readLong());
             final var maxTools = nonnegative(input.readLong());
-            final var costBudgetDisabled = version == 4 && accountingFlag(input);
+            final var costBudgetDisabled = version >= 4 && accountingFlag(input);
             final var invocations = nonnegative(input.readInt());
             final var tools = nonnegative(input.readLong());
             final var count = input.readInt();
@@ -956,6 +977,7 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
                     maxOutput,
                     maxTools,
                     costBudgetDisabled,
+                    version == 5,
                     invocations,
                     tools,
                     requests,
@@ -977,11 +999,16 @@ public final class BestieActivityBudgetSummary implements Supplier<Map<String, O
             long maxOutput,
             long maxTools,
             boolean costBudgetDisabled,
+            boolean estimatedTokenBudget,
             long invocations,
             long tools,
             List<RequestUsage> requests,
             LocalDate day,
-            Instant asOf) {}
+            Instant asOf) {
+        private boolean observedTokens() {
+            return costBudgetDisabled || estimatedTokenBudget;
+        }
+    }
 
     private final class Metadata {
         private final BestieJournal.Inspection inspection;

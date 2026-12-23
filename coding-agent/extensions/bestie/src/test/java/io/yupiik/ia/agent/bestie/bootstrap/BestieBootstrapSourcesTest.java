@@ -42,10 +42,13 @@ class BestieBootstrapSourcesTest {
         final var home = Files.createDirectory(directory.resolve("bestie"));
         Files.writeString(
                 home.resolve("configuration.json"), "{\"provider\":{\"baseUrl\":\"https://overlay.invalid/v1\"}}");
+        // Keep startup independent of the suite's build-directory scratch setting.
+        final var scratch = directory.resolve("scratch").toString();
         final var args = new ArgsConfigSource(List.of(
                 "--storageHome", directory.resolve("ordinary").toString(),
                 "--configuration-json", base.toString(),
-                "--bestie-home", home.toString()));
+                "--bestie-home", home.toString(),
+                "--bestie-execution-tempRoot", scratch));
         try (final var container = ConfiguringContainer.of()
                         .register(new ProvidedInstanceBean<>(DefaultScoped.class, ArgsConfigSource.class, () -> args))
                         .start();
@@ -56,6 +59,7 @@ class BestieBootstrapSourcesTest {
             assertEquals(
                     "https://overlay.invalid/v1",
                     values.get("yca.provider.baseUrl").orElseThrow());
+            assertEquals(scratch, values.get("yca.bestie.execution.tempRoot").orElseThrow());
             assertEquals(base.resolve("scratch").toString(), merged.instance().get("yca.bestie.execution.tempRoot"));
         }
     }

@@ -11,6 +11,7 @@ import io.yupiik.ia.agent.bestie.connection.ManagedHttpsPolicy;
 import io.yupiik.ia.agent.bestie.connection.ManagedHttpsStatusTool;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.execution.BestieScratch;
+import io.yupiik.ia.agent.bestie.execution.BestieTaskSpending;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeAdapter;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
@@ -195,11 +196,17 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         final var content = spec.pins().get(WorkerSessionPin.KEY);
         require(content != null && content.getBytes(StandardCharsets.UTF_8).length <= 512 * 1024, "runtime pin");
         final var pin = mapper.fromString(WorkerSessionPin.class, content);
+        final var estimated = spec.task().usesEstimatedTokens();
         require(
-                spec.budget() == null || spec.budget().costBudgetDisabled() == pin.costBudgetDisabled(),
+                spec.budget() == null
+                        || (spec.budget().costBudgetDisabled() == pin.costBudgetDisabled()
+                                && spec.budget().estimatedTokenBudget() == estimated),
                 "worker accounting pin changed");
         require(
-                pin.costBudgetDisabled() || pin.countOnly() || qualification != null,
+                !estimated || (!pin.countOnly() && !spec.pins().containsKey(BestieTaskSpending.PIN)),
+                "estimated tokens cannot support a free-route contract or monetary reservation");
+        require(
+                estimated || pin.costBudgetDisabled() || pin.countOnly() || qualification != null,
                 "unsupported-capability: exact worker route qualification unavailable");
         require(
                 BestieConfigurationFingerprint.workerRuntimeDigest(mapper, configuration)
@@ -561,9 +568,19 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
     public AgentWorkerRuntime.Scope openTask(
             final RunSpec spec, final WorkerControl control, final BestieTaskSessions taskSessions) {
         Objects.requireNonNull(taskSessions);
-        require(!control.cancelled(), "revoked worker");
-        // Admission preflight is not a receipt: qualify again before consuming the worker.
-        final var pin = preflight(spec);
+        // Authority/pin validation owns no task resources. Do not extend this catch over the
+        // command-backend probe or scope assembly: they acquire resources that need their own proof.
+        final WorkerSessionPin pin;
+        try {
+            require(!control.cancelled(), "revoked worker");
+            pin = revalidateAuthority(spec);
+        } catch (final RuntimeException failure) {
+            control.startupFailedBeforeTask(failure);
+            throw failure;
+        }
+        if (pin.tools().contains("bash")) {
+            qualifyCommandBackend(spec, pin);
+        }
         require(used.compareAndSet(false, true), "fresh worker process required");
         return assembleSession(spec, pin, control, taskSessions);
     }
@@ -574,7 +591,13 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             final WorkerControl control,
             final BestieTaskSessions taskSessions) {
         final var budget = new WorkerDispatchBudget(
-                provider(pin.providerId()), pin, control, knowledge::checkActive, qualification);
+                provider(pin.providerId()),
+                pin,
+                control,
+                knowledge::checkActive,
+                qualification,
+                false,
+                spec.task().usesEstimatedTokens());
         final var toolEvidence = new TaskToolEvidence();
         final var taskClient = client.forTask(budget);
         final var clientClosed = new AtomicBoolean();
@@ -586,7 +609,7 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 && !spec.task().restrictions().gitGrants().isEmpty();
         final var gitClose = new java.util.concurrent.atomic.AtomicReference<Runnable>(() -> {});
         try {
-            compaction = openCompaction(pin, control);
+            compaction = openCompaction(pin, control, spec.task().usesEstimatedTokens());
             final var selectedCompaction = compaction;
             control.onCancellation(() -> {
                 output.close();
@@ -741,7 +764,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
         }
     }
 
-    private TaskCompaction openCompaction(final WorkerSessionPin pin, final WorkerControl control) {
+    private TaskCompaction openCompaction(
+            final WorkerSessionPin pin, final WorkerControl control, final boolean estimatedTokenBudget) {
         if (pin.compactionModel() == null) {
             return null;
         }
@@ -755,7 +779,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
                 control,
                 () -> require(knowledge.permitsCompaction(destination), "compaction disclosure revoked"),
                 qualification,
-                true);
+                true,
+                estimatedTokenBudget);
         return new TaskCompaction(
                 new CompactionCoordinator.TaskSummarizer(
                         client.forTask(budget), new ChatSettings(pin.providerId(), pin.compactionModel(), null, null)),
@@ -1101,12 +1126,8 @@ public final class BestieWorkerSessionFactory implements AgentWorkerRuntime.Qual
             // An advertised but unused capability creates no effects; actual unsupported tool
             // bodies retain their unresolved debt through this same mandatory evidence binding.
             // Exact offline Bash may retire only its own successful command-owner receipt.
-            // Boundary quiescence/terminal closure, usage and publication proof remain independent.
-            return terminationQualified()
-                    && toolEvidence.snapshot().drained()
-                    && output.resolved()
-                    && budget.resolved()
-                    && (compaction == null || compaction.budget().resolved());
+            // Missing provider usage leaves the durable reservation charged; it is not tool/effect debt.
+            return terminationQualified() && toolEvidence.snapshot().drained() && output.resolved();
         }
 
         @Override

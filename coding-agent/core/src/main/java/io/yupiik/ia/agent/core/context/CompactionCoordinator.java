@@ -1706,7 +1706,8 @@ public class CompactionCoordinator {
                                     pause -> {
                                         if (!quiet) {
                                             emit(new AgentEvent.Pause(
-                                                    AgentEvent.Pause.Kind.valueOf(pause.kind().name()),
+                                                    AgentEvent.Pause.Kind.valueOf(
+                                                            pause.kind().name()),
                                                     label + ": " + pause.message(),
                                                     pause.durationMs(),
                                                     sessionId,

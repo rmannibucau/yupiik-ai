@@ -820,9 +820,11 @@ public class ChatClient implements AutoCloseable {
                 waiting = event.kind() != PauseEvent.Pause.CLEAR;
             }
             try {
-                listener.accept(event.kind() == PauseEvent.Pause.CLEAR || provider == null
-                        ? event
-                        : new PauseEvent(event.kind(), event.message() + " [" + provider + "]", event.durationMs()));
+                listener.accept(
+                        event.kind() == PauseEvent.Pause.CLEAR || provider == null
+                                ? event
+                                : new PauseEvent(
+                                        event.kind(), event.message() + " [" + provider + "]", event.durationMs()));
             } catch (final RuntimeException ignored) {
                 // Feedback must not affect dispatch or stream consumption.
             }
@@ -2434,6 +2436,8 @@ public class ChatClient implements AutoCloseable {
             taskDispatch.observeUsage(operation.get(), usage);
             if (flavor == ApiFlavor.COMPLETIONS && plainTaskReceipt(receipt.get(), usage, bounded.maxTokens())) {
                 taskDispatch.settle(operation.get(), usage);
+            } else if (detailedTaskReceipt(receipt.get(), flavor, usage, bounded.maxTokens())) {
+                taskDispatch.settleDetailedUsage(operation.get(), usage);
             }
         }
         return repairToolCalls(LlmWire.toChatResult(response), bounded, provider);
@@ -2443,12 +2447,7 @@ public class ChatClient implements AutoCloseable {
             final String body, final io.yupiik.llm.client.model.Usage usage, final int output) {
         try {
             final Map<?, ?> response = mapper.fromString(Map.class, body);
-            return response.get("choices") instanceof List<?> choices
-                    && !choices.isEmpty()
-                    && choices.stream()
-                            .allMatch(choice -> choice instanceof Map<?, ?> item
-                                    && ("stop".equals(item.get("finish_reason"))
-                                            || "tool_calls".equals(item.get("finish_reason"))))
+            return taskCompletionFinished(response)
                     && response.get("usage") instanceof Map<?, ?> counters
                     && counters.keySet().equals(Set.of("prompt_tokens", "completion_tokens", "total_tokens"))
                     && taskCounter(counters.get("total_tokens"))
@@ -2460,6 +2459,73 @@ public class ChatClient implements AutoCloseable {
         } catch (final RuntimeException invalid) {
             return false;
         }
+    }
+
+    private boolean detailedTaskReceipt(
+            final String body, final ApiFlavor flavor, final io.yupiik.llm.client.model.Usage usage, final int output) {
+        if (usage.contextInput() < usage.promptTokens()
+                || usage.contextInput() > taskDispatch.inputLimit()
+                || usage.completionTokens() > output
+                || usage.totalTokens() == null
+                || usage.totalTokens() < usage.promptTokens()
+                || usage.totalTokens() - usage.promptTokens() != usage.completionTokens()
+                || (flavor != ApiFlavor.COMPLETIONS && flavor != ApiFlavor.ANTHROPIC)) {
+            return false;
+        }
+        try {
+            final Map<?, ?> response = mapper.fromString(Map.class, body);
+            if (!(response.get("usage") instanceof Map<?, ?> counters)) {
+                return false;
+            }
+            if (flavor == ApiFlavor.COMPLETIONS) {
+                return taskCompletionFinished(response)
+                        && Set.of(
+                                        "prompt_tokens",
+                                        "completion_tokens",
+                                        "total_tokens",
+                                        "prompt_tokens_details",
+                                        "completion_tokens_details")
+                                .containsAll(counters.keySet())
+                        && taskCounter(counters.get("prompt_tokens"))
+                        && taskCounter(counters.get("completion_tokens"))
+                        && taskCounter(counters.get("total_tokens"))
+                        && taskBreakdown(counters, "prompt_tokens_details", "cached_tokens")
+                        && taskBreakdown(counters, "completion_tokens_details", "reasoning_tokens");
+            }
+            return ("end_turn".equals(response.get("stop_reason")) || "tool_use".equals(response.get("stop_reason")))
+                    && Set.of(
+                                    "input_tokens",
+                                    "output_tokens",
+                                    "cache_read_input_tokens",
+                                    "cache_creation_input_tokens",
+                                    "output_tokens_details")
+                            .containsAll(counters.keySet())
+                    && taskCounter(counters.get("input_tokens"))
+                    && taskCounter(counters.get("output_tokens"))
+                    && (!counters.containsKey("cache_read_input_tokens")
+                            || taskCounter(counters.get("cache_read_input_tokens")))
+                    && (!counters.containsKey("cache_creation_input_tokens")
+                            || taskCounter(counters.get("cache_creation_input_tokens")))
+                    && taskBreakdown(counters, "output_tokens_details", "thinking_tokens");
+        } catch (final RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    private boolean taskCompletionFinished(final Map<?, ?> response) {
+        return response.get("choices") instanceof List<?> choices
+                && !choices.isEmpty()
+                && choices.stream()
+                        .allMatch(choice -> choice instanceof Map<?, ?> item
+                                && ("stop".equals(item.get("finish_reason"))
+                                        || "tool_calls".equals(item.get("finish_reason"))));
+    }
+
+    private boolean taskBreakdown(final Map<?, ?> counters, final String field, final String counter) {
+        return !counters.containsKey(field)
+                || (counters.get(field) instanceof Map<?, ?> details
+                        && details.keySet().equals(Set.of(counter))
+                        && taskCounter(details.get(counter)));
     }
 
     private void renderTaskHeaders(

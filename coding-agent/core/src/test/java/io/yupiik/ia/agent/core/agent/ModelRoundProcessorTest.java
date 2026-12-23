@@ -109,7 +109,8 @@ class ModelRoundProcessorTest {
                 assertEquals("Cancelled", result.get(2, TimeUnit.SECONDS).getMessage());
                 assertEquals(1, clientCalls.get());
                 assertEquals(30000, observer.pausedMs);
-                assertEquals(List.of(PauseEvent.Pause.RETRY, PauseEvent.Pause.CLEAR),
+                assertEquals(
+                        List.of(PauseEvent.Pause.RETRY, PauseEvent.Pause.CLEAR),
                         pauses.stream().map(PauseEvent::kind).toList());
                 assertEquals(30000, pauses.getFirst().durationMs());
             } finally {

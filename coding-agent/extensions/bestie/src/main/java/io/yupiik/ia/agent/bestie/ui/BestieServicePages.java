@@ -15,11 +15,13 @@ import io.yupiik.ia.agent.bestie.configuration.BestieTaskEdit;
 import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Catalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Observation;
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunView;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.management.BestieActivity;
 import io.yupiik.ia.agent.bestie.management.BestieDefinitions;
 import io.yupiik.ia.agent.bestie.management.BestieRuns;
+import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.report.ReportHttpService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.schedule.AutomationDefinition.Trigger;
@@ -73,6 +75,12 @@ public final class BestieServicePages {
             }
 
             @Override
+            public CompletionStage<BestieManagement.View> runsByLogCorrelation(
+                    final BestieManagement.Owner owner, final String correlationId) {
+                return completedFuture(runView(service.runsByLogCorrelation(correlationId)));
+            }
+
+            @Override
             public CompletionStage<BestieManagement.Result> mutate(
                     final BestieManagement.Owner owner, final BestieManagement.Command command) {
                 throw new BestieManagement.UnavailableException();
@@ -87,14 +95,14 @@ public final class BestieServicePages {
                         run.id(),
                         revision,
                         run.taskId() == null ? run.id() : run.taskId(),
-                        withFailure(data(run), run.failure()),
+                        runFields(run, data(run)),
                         List.of()))
                 .toList();
         return new BestieManagement.View(
                 "runs",
                 revision,
                 snapshot.recorded() ? "last-recorded" : "unavailable",
-                "Last committed observations only (maximum 1000). No controller liveness or worker"
+                "Last committed observations only. Recent lists show at most 1000 runs. No controller liveness or worker"
                         + " termination evidence. Missing state is unknown, not idle. Runtime actions require"
                         + " the authenticated coordinator owner.",
                 rows,
@@ -418,6 +426,12 @@ public final class BestieServicePages {
                 });
     }
 
+    static Map<String, Object> runFields(final RunView run, final Map<String, Object> fields) {
+        final var result = new LinkedHashMap<>(withFailure(fields, run.failure()));
+        result.put("logCorrelationId", BestieEvents.id(run.id()));
+        return result;
+    }
+
     static Map<String, Object> withFailure(final Map<String, Object> fields, final TaskFailure failure) {
         if (failure == null) {
             return fields;
@@ -687,6 +701,14 @@ public final class BestieServicePages {
                         bestie.put("inheritance", inheritance);
                         bestie.put(page, definitions);
                         overlay.put("bestie", bestie);
+                        if (page.equals("tasks") && command.action() == BestieManagement.Action.DELETE) {
+                            configurationWrite(() -> service.deleteTask(
+                                    command.requestId(),
+                                    command.expectedRevision(),
+                                    mapper.toString(overlay),
+                                    command.target()));
+                            return done("Task removed. Cleanup queued for its runs; active or protected data is held.");
+                        }
                         final var saved = importOverlay(
                                 service, command.requestId(), command.expectedRevision(), mapper.toString(overlay));
                         if (page.equals("tasks") && command.action() == BestieManagement.Action.SAVE) {

@@ -33,19 +33,20 @@ public final class BestieRoutineMaintenance implements Runnable {
     private final Clock clock;
     private final Supplier<RetentionRules> rules;
     private final ReentrantLock lock = new ReentrantLock();
-    private final BestieRetentionPass runPass = new BestieRetentionPass();
+    private final TaskRunCleanup cleanup;
     private final BestieRetentionPass taskExpiry = new BestieRetentionPass();
     private final BestieRetentionPass foregroundExpiry = new BestieRetentionPass();
     private final BestieRetentionPass taskCompression = new BestieRetentionPass();
     private final BestieRetentionPass foregroundCompression = new BestieRetentionPass();
     private final List<BestieRetentionPass> passes =
-            List.of(runPass, taskExpiry, foregroundExpiry, taskCompression, foregroundCompression);
+            List.of(taskExpiry, foregroundExpiry, taskCompression, foregroundCompression);
     private Instant completed;
     private Instant deadline = Instant.MIN;
     private Instant heldUntil = Instant.MIN;
     private Instant storageDue = Instant.MIN;
     private Instant compactionDue = Instant.MIN;
     private Instant reportDue = Instant.MAX;
+    private ReportRevisions sweptReports;
     private Instant batchDue = Instant.MAX;
     private BestieJournal.Snapshot swept;
     private Duration sweptAge;
@@ -59,6 +60,19 @@ public final class BestieRoutineMaintenance implements Runnable {
             final BestieForegroundSessionRetention foreground,
             final Clock clock,
             final Supplier<RetentionRules> rules) {
+        this(journal, reports, runs, sessions, foreground, clock, rules, null);
+    }
+
+    public BestieRoutineMaintenance(
+            final BestieJournal journal,
+            final ReportService reports,
+            final BestieRunRetention runs,
+            final BestieTaskSessionRetention sessions,
+            final BestieForegroundSessionRetention foreground,
+            final Clock clock,
+            final Supplier<RetentionRules> rules,
+            final TaskRunCleanup cleanup) {
+        this.cleanup = cleanup;
         this.journal = Objects.requireNonNull(journal);
         this.reports = Objects.requireNonNull(reports);
         this.runs = Objects.requireNonNull(runs);
@@ -113,25 +127,31 @@ public final class BestieRoutineMaintenance implements Runnable {
             final var hasCoordinatorHistory = hasCoordinatorHistory(before);
             if (hasCoordinatorHistory) {
                 if (!now.isBefore(compactionDue)) {
+                    if (before.entries().stream()
+                            .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
+                                    && BestieJournal.TERMINAL_ARCHIVE_KIND.equals(entry.kind()))) {
+                        runs.reclaimTerminalArchives(currentRules);
+                    }
                     compactHistory();
                 }
             } else {
                 compactionDue = Instant.MIN;
             }
-            final var reportsReady = changed || !now.isBefore(reportDue);
+            final var reportRevisions = reportRevisions(before);
+            final var reportsReady = retrying
+                    || !age.equals(sweptAge)
+                    || !reportRevisions.equals(sweptReports)
+                    || !now.isBefore(reportDue);
             final var storageReady = changed || !now.isBefore(storageDue);
             final var batchReady = changed || !now.isBefore(batchDue);
             final var ownersReady = batchReady || passes.stream().anyMatch(pass -> !now.isBefore(pass.expiry()));
             if (reportsReady) {
-                reports.retain();
-                reportDue = hasLiveReport(before) ? observeReportDeadline(now) : Instant.MAX;
+                sweepReports(reportRevisions, now);
             }
             if (ownersReady) {
-                if (ready(runPass, now, changed, batchReady)) {
-                    runs.maintain(currentRules, 128, runPass);
-                }
+                final var pending = cleanup != null && resumeCleanup(before, currentRules);
                 maintainSessions(before, currentRules, now, changed, batchReady);
-                if (passes.stream().anyMatch(BestieRetentionPass::pending)) {
+                if (pending || passes.stream().anyMatch(BestieRetentionPass::pending)) {
                     batchDue = batchReady ? now.plus(INTERVAL) : earlier(batchDue, now.plus(INTERVAL));
                 } else {
                     batchDue = Instant.MAX;
@@ -175,6 +195,15 @@ public final class BestieRoutineMaintenance implements Runnable {
         }
     }
 
+    private boolean resumeCleanup(final BestieJournal.Snapshot before, final RetentionRules currentRules) {
+        try {
+            return cleanup.resume(before, currentRules);
+        } catch (final RuntimeException failure) {
+            LOGGER.warning("TASK_RETENTION_HELD: owner cleanup deferred");
+            return true;
+        }
+    }
+
     private void sweepStorage(final RetentionRules currentRules, final Instant now) {
         try {
             // Unjournaled preparations still need periodic reconciliation.
@@ -192,8 +221,48 @@ public final class BestieRoutineMaintenance implements Runnable {
         storageDue = now.plus(INTERVAL);
     }
 
+    private void sweepReports(final ReportRevisions revisions, final Instant now) {
+        sweptReports = revisions;
+        if (revisions.lastPut() == 0) {
+            reportDue = Instant.MAX;
+            return;
+        }
+        try {
+            // Excluded reports can still have an interrupted projection cleanup to finish.
+            reports.retain();
+            reportDue = earlier(observeReportDeadline(now), now.plus(PREPARATION_INTERVAL));
+        } catch (final BestieJournal.JournalException failure) {
+            if (!maintenanceHold(failure)
+                    && !"observability-failed".equals(failure.code())
+                    && !"stale-revision".equals(failure.code())) {
+                throw failure;
+            }
+            LOGGER.warning("REPORT_RETENTION_HELD: report cleanup deferred");
+            reportDue = now.plus(INTERVAL);
+        }
+    }
+
+    private ReportRevisions reportRevisions(final BestieJournal.Snapshot snapshot) {
+        long lastPut = 0;
+        int excluded = 0;
+        for (final var entry : snapshot.entries()) {
+            if (entry.operation() == BestieJournal.Operation.PUT && "report".equals(entry.kind())) {
+                lastPut = entry.sequence();
+                if (snapshot.exclusions().contains(entry.digests().getFirst())) {
+                    excluded++;
+                }
+            }
+        }
+        return new ReportRevisions(lastPut, excluded);
+    }
+
+    private record ReportRevisions(long lastPut, int excluded) {}
+
     private boolean maintenanceHold(final BestieJournal.JournalException failure) {
-        return "not-ready".equals(failure.code()) || "reconciliation-required".equals(failure.code());
+        return switch (failure.code()) {
+            case "not-ready", "reconciliation-required", "capacity-exhausted" -> true;
+            default -> false;
+        };
     }
 
     private void compactHistory() {
@@ -220,7 +289,7 @@ public final class BestieRoutineMaintenance implements Runnable {
             return journal.inspect(inspection -> reports.planRetention(inspection, now).claims().stream()
                     .filter(claim -> claim.expiresAt() != null)
                     .map(claim -> Instant.parse(claim.expiresAt()))
-                    .filter(expiry -> expiry.isAfter(now))
+                    .map(expiry -> expiry.isAfter(now) ? expiry : now.plus(INTERVAL))
                     .reduce(Instant.MAX, BestieRoutineMaintenance::earlier));
         } catch (final BestieJournal.JournalException unavailable) {
             // The read-only hint is bounded independently of the authoritative sweep.
@@ -228,18 +297,11 @@ public final class BestieRoutineMaintenance implements Runnable {
         }
     }
 
-    private boolean hasLiveReport(final BestieJournal.Snapshot snapshot) {
-        return snapshot.entries().stream()
-                .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
-                        && entry.kind().equals("report")
-                        && !snapshot.exclusions().contains(entry.digests().getFirst()));
-    }
-
     private boolean hasCoordinatorHistory(final BestieJournal.Snapshot snapshot) {
         return snapshot.entries().stream()
                 .anyMatch(entry -> entry.operation() == BestieJournal.Operation.PUT
-                        && "coordinator".equals(entry.kind())
-                        && "runtime".equals(entry.entityId())
+                        && (("coordinator".equals(entry.kind()) && "runtime".equals(entry.entityId()))
+                                || BestieJournal.TERMINAL_ARCHIVE_KIND.equals(entry.kind()))
                         && !snapshot.exclusions().contains(entry.digests().getFirst()));
     }
 

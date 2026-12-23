@@ -15,8 +15,8 @@
  */
 package io.yupiik.ia.agent.tui;
 
-import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
 import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import java.util.List;

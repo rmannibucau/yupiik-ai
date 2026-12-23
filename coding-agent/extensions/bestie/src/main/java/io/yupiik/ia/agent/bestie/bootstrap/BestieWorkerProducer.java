@@ -73,6 +73,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -130,6 +131,13 @@ public class BestieWorkerProducer {
                         final var execution = resolved.settings().execution();
                         final var session = mapper.fromString(
                                 WorkerSessionPin.class, admitted.content().get(WorkerSessionPin.KEY));
+                        if (task.usesEstimatedTokens()) {
+                            require(!session.countOnly(), "Estimated tokens are not a free request-count policy");
+                            require(
+                                    execution == null || execution.money() == null,
+                                    "Estimated tokens cannot support a monetary reservation");
+                            return new Pin(admitted.bindings(), content, admitted.claims());
+                        }
                         if (session.costBudgetDisabled()) {
                             return new Pin(admitted.bindings(), content, admitted.claims());
                         }
@@ -159,8 +167,10 @@ public class BestieWorkerProducer {
                     }
                     try (final var configuration = container.lookup(BestieConfigurationService.class)) {
                         require(
-                                ownerRuntimeRevision(configuration.instance().resolve(), mapper)
-                                        .equals(spec.pins().get(OWNER_RUNTIME_PIN)),
+                                matchesOwnerRuntime(
+                                        configuration.instance().resolve(),
+                                        mapper,
+                                        spec.pins().get(OWNER_RUNTIME_PIN)),
                                 "Pinned owner runtime inputs changed or unavailable");
                     }
                     final var retained = spec.pins().get(BestieTaskSpending.PIN);
@@ -180,7 +190,8 @@ public class BestieWorkerProducer {
                                     session.providerDigest(),
                                     clock.instance());
                             require(
-                                    current.equals(mapper.fromString(RunBudgetLedger.MonetaryLimits.class, retained)),
+                                    BestieTaskSpending.sameRunPrice(
+                                            current, mapper.fromString(RunBudgetLedger.MonetaryLimits.class, retained)),
                                     "Pinned monetary policy changed");
                         }
                     }
@@ -191,14 +202,34 @@ public class BestieWorkerProducer {
     }
 
     private String ownerRuntimeRevision(final BestieConfigurationService.Resolved resolved, final JsonMapper mapper) {
+        return ownerRuntimeRevision(resolved, mapper, false);
+    }
+
+    private boolean matchesOwnerRuntime(
+            final BestieConfigurationService.Resolved resolved, final JsonMapper mapper, final String retained) {
+        return ownerRuntimeRevision(resolved, mapper).equals(retained)
+                || ownerRuntimeRevision(resolved, mapper, true).equals(retained);
+    }
+
+    private String ownerRuntimeRevision(
+            final BestieConfigurationService.Resolved resolved, final JsonMapper mapper, final boolean legacy) {
         // Core's startup configuration source is immutable. Check its live owner inputs too,
         // so file edits to agents, providers, permissions, sandbox or other runtime settings
         // cannot hide behind the retained runtime instance's unchanged configuration digest.
         // Bestie definitions/policies are validated separately against the admitted task.
         final var runtime = new HashMap<>(resolved.effective());
         runtime.remove("bestie");
-        final var execution =
-                object(resolved.effective().getOrDefault("bestie", Map.of())).getOrDefault("execution", Map.of());
+        final var execution = new HashMap<>(object(
+                object(resolved.effective().getOrDefault("bestie", Map.of())).getOrDefault("execution", Map.of())));
+        if (!legacy) {
+            // These ceilings are enforced from the latest journal policy, not from retained runs.
+            execution.remove("dailyLimits");
+            if (execution.get("money") instanceof Map<?, ?>) {
+                final var money = new HashMap<>(object(execution.get("money")));
+                money.remove("maxDailyMicros");
+                execution.put("money", money);
+            }
+        }
         final var inputs = new HashMap<String, Object>(Map.of("runtime", runtime, "execution", execution));
         if (!resolved.settings().providerOverrides().isEmpty()) {
             inputs.put("providerOverrides", resolved.settings().providerOverrides());
@@ -340,22 +371,36 @@ public class BestieWorkerProducer {
                 final var execution = object(bestie.getOrDefault("execution", Map.of()));
                 final var overrides = object(execution.getOrDefault("dailyLimits", Map.of()));
                 final var configured = resolved.settings().execution().dailyLimits();
+                final var money = resolved.settings().execution().money();
                 daily = new RunBudgetLedger(journal.instance(), clock.instance())
-                        .resolveDailyLimits(
-                                "task-daily-policy-v1",
-                                pinned -> new RunBudgetLedger.DailyLimits(
-                                        pinned == null || overrides.containsKey("timezone")
-                                                ? configured.timezone()
-                                                : pinned.timezone(),
-                                        pinned == null || overrides.containsKey("maxRequests")
-                                                ? configured.maxRequests()
-                                                : pinned.maxRequests(),
-                                        pinned == null || overrides.containsKey("maxInputTokens")
-                                                ? configured.maxInputTokens()
-                                                : pinned.maxInputTokens(),
-                                        pinned == null || overrides.containsKey("maxOutputTokens")
-                                                ? configured.maxOutputTokens()
-                                                : pinned.maxOutputTokens()));
+                        .configureDailyLimits(
+                                "task-daily-" + UUID.randomUUID(),
+                                pinned -> {
+                                    require(
+                                            configuration
+                                                    .instance()
+                                                    .resolve()
+                                                    .snapshot()
+                                                    .revision()
+                                                    .equals(resolved.snapshot().revision()),
+                                            "configuration changed during daily accounting policy update");
+                                    return new RunBudgetLedger.DailyLimits(
+                                            pinned == null || overrides.containsKey("timezone")
+                                                    ? configured.timezone()
+                                                    : pinned.timezone(),
+                                            pinned == null || overrides.containsKey("maxRequests")
+                                                    ? configured.maxRequests()
+                                                    : pinned.maxRequests(),
+                                            pinned == null || overrides.containsKey("maxInputTokens")
+                                                    ? configured.maxInputTokens()
+                                                    : pinned.maxInputTokens(),
+                                            pinned == null || overrides.containsKey("maxOutputTokens")
+                                                    ? configured.maxOutputTokens()
+                                                    : pinned.maxOutputTokens());
+                                },
+                                money == null
+                                        ? null
+                                        : new RunBudgetLedger.DailyMoney(money.currency(), money.maxDailyMicros()));
             }
             try (final var providers = container.lookup(ProviderManager.class);
                     final var knowledge = container.lookup(BestieKnowledgeService.class);

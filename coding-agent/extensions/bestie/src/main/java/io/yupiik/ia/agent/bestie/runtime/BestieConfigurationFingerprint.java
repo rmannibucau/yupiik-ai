@@ -42,12 +42,15 @@ public final class BestieConfigurationFingerprint {
         }
     }
 
-    /** Custom executable configuration is controller-only, separately pinned by BestieCustomTools. */
+    /** Custom executables have a separate pin; presentation settings have no worker authority. */
     public static String workerRuntimeDigest(final JsonMapper mapper, final Object configuration) {
         final var value = mapper.fromString(Object.class, mapper.toString(configuration));
         if (value instanceof Map<?, ?> source) {
             final var root = new TreeMap<String, Object>();
             source.forEach((key, item) -> root.put((String) key, item));
+            // Deliberately keep all other fields (including providers, logging, secrets, hooks,
+            // sandbox, and permissions) by default. New settings remain pinned until reviewed.
+            root.keySet().removeAll(List.of("labels", "maxLineLength", "metrics", "prompt", "view"));
             if (root.get("tools") instanceof Map<?, ?> sourceTools) {
                 final var tools = new TreeMap<String, Object>();
                 sourceTools.forEach((key, item) -> tools.put((String) key, item));

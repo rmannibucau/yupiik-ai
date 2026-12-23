@@ -28,6 +28,10 @@ An access request never executes or retries Bash or any other operation: after r
 Filesystem and network grants do not establish trust in an external integration.
 
 Java `webfetch` and `websearch` use a sandbox-bound transport that connects to validated public DNS addresses, preserves TLS hostname authentication and checks authorization and destinations again on every redirect.
+`webfetch` rejects URL user info and HTTPS-to-HTTP redirects and follows at most five redirects within one request timeout budget.
+It does not send shared HTTP headers, cookies, or origin authentication.
+Outside the sandbox, it retains the configured HTTP proxy and TLS settings and checks that every hop resolves locally to public addresses before sending.
+That check is best effort: the HTTP client or proxy can resolve the hostname again, so it does not provide the sandbox's DNS pinning or egress guarantees.
 This applies to those adapted calls, not to arbitrary controller or integration networking.
 Unadapted built-in tools, including skills, Maven knowledge, codegraph and memory writes, are blocked by default while sandboxed unless explicitly trusted as described below.
 Configured and client-supplied MCP servers are trusted by default, without extra sandbox configuration; ordinary tool permissions still apply.

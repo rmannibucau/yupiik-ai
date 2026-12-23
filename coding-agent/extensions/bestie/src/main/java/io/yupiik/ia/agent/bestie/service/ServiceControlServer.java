@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.service;
 import static java.util.stream.Collectors.joining;
 
 import io.yupiik.ia.agent.bestie.learning.BestieLearningService;
+import io.yupiik.ia.agent.bestie.service.ServiceControlChannel.RestorationOutcome;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.StandardProtocolFamily;
@@ -28,6 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Logger;
 
@@ -50,9 +52,14 @@ public final class ServiceControlServer implements AutoCloseable {
     private Object directoryIdentity;
     private Object keyIdentity;
     private Object socketIdentity;
+    private Object gateIdentity;
     private Runnable quiesce;
     private LearningBatch learning;
     private Recovery recovery;
+    private BooleanSupplier restorationReady;
+    private final ReentrantLock stopBoundary = new ReentrantLock();
+    // Guarded by the admission lease. Never cleared, including after a partial/failed drain.
+    private boolean drainStarted;
     private volatile boolean closed;
 
     public ServiceControlServer(
@@ -110,6 +117,15 @@ public final class ServiceControlServer implements AutoCloseable {
             final Runnable quiesce,
             final LearningBatch learning,
             final Recovery recovery) {
+        start(controllerIdentity, quiesce, learning, recovery, () -> false);
+    }
+
+    public void start(
+            final String controllerIdentity,
+            final Runnable quiesce,
+            final LearningBatch learning,
+            final Recovery recovery,
+            final BooleanSupplier restorationReady) {
         if (closed || server != null) {
             throw new IllegalStateException("Service control already started or closed");
         }
@@ -118,8 +134,10 @@ public final class ServiceControlServer implements AutoCloseable {
             this.quiesce = java.util.Objects.requireNonNull(quiesce);
             this.learning = java.util.Objects.requireNonNull(learning);
             this.recovery = recovery;
+            this.restorationReady = java.util.Objects.requireNonNull(restorationReady);
             ownership.verify();
             final var previous = gate.state();
+            drainStarted = previous.closed(); // Do not repurpose an existing stop receipt.
             generation = controllerIdentity;
             final var directory = gate.home().resolve("state/service");
             final var credential = directory.resolve("key");
@@ -145,6 +163,9 @@ public final class ServiceControlServer implements AutoCloseable {
                     ServiceAdmissionGate.privatePath(directory, true).fileKey();
             keyIdentity = ServiceAdmissionGate.privatePath(credential, false).fileKey();
             socketIdentity = ServiceAdmissionGate.privatePath(socket, false).fileKey();
+            gateIdentity = ServiceAdmissionGate.privatePath(directory.resolve("gate.lock"), false)
+                    .fileKey();
+            ignored.verify();
             gate.publish(generation, previous.fenced(), previous.request(), false);
             io = Executors.newVirtualThreadPerTaskExecutor();
             io.submit(this::accept);
@@ -204,6 +225,7 @@ public final class ServiceControlServer implements AutoCloseable {
             final ServiceAdmissionGate.State response;
             BestieLearningService.Tick result = null;
             String recoveryResult = null;
+            String restorationResult = null;
             final var operation = ServiceControlChannel.Operation.fromWire(request[5]);
             if (operation == ServiceControlChannel.Operation.DRAIN) {
                 wire.awaitDrain();
@@ -219,6 +241,7 @@ public final class ServiceControlServer implements AutoCloseable {
                         return;
                     }
                     drainStage = "publish-admission-fence";
+                    drainStarted = true;
                     gate.publish(generation, true, request[3], false);
                     drainStage = "release-initial-admission-gate";
                 }
@@ -279,6 +302,17 @@ public final class ServiceControlServer implements AutoCloseable {
                 if (!response.equals(before)) {
                     return;
                 }
+            } else if (operation.restoration()) {
+                wire.awaitRecovery();
+                final var apply = operation == ServiceControlChannel.Operation.RESTORE_APPLY;
+                final var payload = apply ? wire.read(key) : "";
+                final var prefix = challenge + ":" + request[3] + ":";
+                if (apply && !payload.startsWith(prefix)) {
+                    return;
+                }
+                final var restoration = restore(before, apply, apply ? payload.substring(prefix.length()) : "");
+                response = restoration.state();
+                restorationResult = restoration.outcome().reason();
             } else {
                 verifySource();
                 response = gate.state();
@@ -291,7 +325,8 @@ public final class ServiceControlServer implements AutoCloseable {
                     challenge + ":" + generation + ":" + response.revision() + ":" + request[3] + ":"
                             + request[4] + ":"
                             + response.fenced() + ":" + response.closed()
-                            + (result == null ? "" : ":" + encodeLearning(result)));
+                            + (result == null ? "" : ":" + encodeLearning(result))
+                            + (restorationResult == null ? "" : ":" + restorationResult));
             if (recoveryResult != null) {
                 wire.write(key, request[4] + ":" + request[3] + ":" + recoveryResult);
             }
@@ -306,6 +341,51 @@ public final class ServiceControlServer implements AutoCloseable {
             capacity.release();
         }
     }
+
+    private Restoration restore(final ServiceAdmissionGate.State expected, final boolean apply, final String consent)
+            throws IOException {
+        try (final var lease = gate.tryExclusiveExisting()) {
+            lease.verify();
+            verifySource();
+            if (!gateIdentity.equals(
+                    ServiceAdmissionGate.privatePath(gate.home().resolve("state/service/gate.lock"), false)
+                            .fileKey())) {
+                throw new IOException("Revoked restoration exclusion inode");
+            }
+            if (!expected.equals(gate.inspectState())) {
+                throw new IOException("Admission authority changed during restoration");
+            }
+            if (apply
+                    && !ServiceControlClient.restorationConsent(
+                                    expected.generation(),
+                                    Long.toString(expected.revision()),
+                                    ServiceControlClient.RESTORE_ACCEPTANCE)
+                            .equals(consent)) {
+                return new Restoration(expected, RestorationOutcome.STALE);
+            }
+            if (drainStarted || expected.closed()) {
+                return new Restoration(expected, RestorationOutcome.DRAIN_STARTED);
+            }
+            if (!expected.fenced()) {
+                return new Restoration(expected, RestorationOutcome.ALREADY_OPEN);
+            }
+            if (!gate.restorationResourcesClosed() || !restorationReady.getAsBoolean()) {
+                return new Restoration(expected, RestorationOutcome.RESOURCES_UNCONFIRMED);
+            }
+            stopBoundary.lock();
+            try {
+                lease.verify();
+                verifySource();
+                return apply
+                        ? new Restoration(gate.restoreAdmissions(expected), RestorationOutcome.RESTORED)
+                        : new Restoration(expected, RestorationOutcome.ELIGIBLE);
+            } finally {
+                stopBoundary.unlock();
+            }
+        }
+    }
+
+    private record Restoration(ServiceAdmissionGate.State state, RestorationOutcome outcome) {}
 
     private static void logDrainFailure(final String stage) {
         LOGGER.warning(() -> "Bestie authenticated service drain did not complete: " + stage);
@@ -350,7 +430,7 @@ public final class ServiceControlServer implements AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
+        beginClose();
         IOException failure = null;
         try {
             if (server != null) {
@@ -388,5 +468,14 @@ public final class ServiceControlServer implements AutoCloseable {
             throw new UncheckedIOException(failure);
         }
         // Names and durable fence/uncertainty survive. A lost listener is not closure evidence.
+    }
+
+    void beginClose() {
+        stopBoundary.lock();
+        try {
+            closed = true;
+        } finally {
+            stopBoundary.unlock();
+        }
     }
 }

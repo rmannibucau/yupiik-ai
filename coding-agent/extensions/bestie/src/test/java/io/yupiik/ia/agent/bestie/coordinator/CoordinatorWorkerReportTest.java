@@ -151,6 +151,34 @@ class CoordinatorWorkerReportTest {
     }
 
     @Test
+    void rejectedReportWarningIdentifiesThePublicationFailureWithoutLoggingSubmissionContent() throws Exception {
+        try (final var h = new Harness(directory, "receipt");
+                final var warnings = new CoordinatorWarningCapture()) {
+            final var worker = h.startReceipt("one");
+            final var submission = new WorkerReportProtocol.Submission(
+                    "private-submission-id",
+                    "private-report-body".repeat(300),
+                    "Private title",
+                    "Private summary",
+                    60000L);
+            final var reply = h.send(worker, WorkerReportProtocol.OPERATION, null, submission);
+            assertTrue(reply.allowed(), reply::code);
+            assertEquals(WorkerReportProtocol.Status.REJECTED, reply.report().status());
+            assertEquals("report-too-large", reply.report().failureCode());
+
+            final var warning = warnings.only("REPORT_PUBLICATION_FAILED");
+            assertTrue(warning.contains("run=" + worker.runId() + " generation=1"));
+            assertTrue(warning.contains("status=REJECTED code=report-too-large phase=PUBLICATION"));
+            assertTrue(warning.contains("publication limits"));
+            for (final var privateValue :
+                    List.of(submission.id(), "private-report-body", submission.title(), submission.summary())) {
+                assertFalse(warning.contains(privateValue));
+            }
+            assertEquals(RunStatus.SUCCEEDED, h.completeReceipt(worker).status());
+        }
+    }
+
+    @Test
     void requiredReportUsesDurableCurrentInvocationReceiptsNotWorkerSuccessClaims() throws Exception {
         try (final var missing = new Harness(Files.createDirectory(directory.resolve("missing")), "missing", true)) {
             final var before = missing.support.journal().snapshot().revision();
@@ -164,7 +192,8 @@ class CoordinatorWorkerReportTest {
         }
         for (final var foreignReport : List.of(false, true)) {
             final var root = Files.createDirectory(directory.resolve(foreignReport ? "foreign" : "unsubmitted"));
-            try (final var h = new Harness(root, "receipt", true)) {
+            try (final var h = new Harness(root, "receipt", true);
+                    final var warnings = new CoordinatorWarningCapture()) {
                 if (foreignReport) {
                     final var foreign = h.executeReceipt("foreign", true);
                     assertEquals(1, h.budget.references(foreign.id()).size());
@@ -174,6 +203,9 @@ class CoordinatorWorkerReportTest {
                 assertEquals(
                         "required-report-unavailable",
                         h.coordinator.outcome(run.id()).reason());
+                final var warning = warnings.only("REQUIRED_REPORT_UNAVAILABLE");
+                assertTrue(warning.contains("run=" + run.id() + " generation=1"));
+                assertTrue(warning.contains("no durable report was found for this invocation"));
                 assertEquals(foreignReport ? 1 : 0, h.reports.list().size());
                 assertTrue(h.budget.references(run.id()).isEmpty());
                 assertFalse(run.claimsHeld());
@@ -189,7 +221,15 @@ class CoordinatorWorkerReportTest {
             Files.setPosixFilePermissions(directory.resolve("home"), PosixFilePermissions.fromString("rwx------"));
             Files.setPosixFilePermissions(obstruction.getParent(), PosixFilePermissions.fromString("rwx------"));
             final var worker = h.startReceipt("one");
-            final var publication = h.publish(worker);
+            final WorkerProtocol.ReportResult publication;
+            try (final var warnings = new CoordinatorWarningCapture()) {
+                publication = h.publish(worker);
+                final var warning = warnings.only("REPORT_PROJECTION_UNAVAILABLE");
+                assertTrue(warning.contains("status=COMMITTED code=projection-pending"));
+                assertTrue(warning.contains("do not rerun the task"));
+                assertFalse(warning.contains(obstruction.toString()));
+                assertFalse(warning.contains(publication.report().reportId()));
+            }
             assertFalse(publication.projectionReady());
             assertEquals(publication.report(), h.publish(worker).report());
             final var run = h.completeReceipt(worker);

@@ -54,6 +54,17 @@ class BestieScratchStartupTest {
         final var root = Path.of(configuredRoot).toAbsolutePath().normalize();
         assertEquals("bestie-work-dir-test", root.getFileName().toString());
         assertEquals("target", root.getParent().getFileName().toString());
+        final var ordinaryRoot = Path.of(System.getProperty("java.io.tmpdir")).resolve("yca-work");
+        if (root.startsWith(ordinaryRoot)) {
+            // A checkout inside ordinary agent scratch must fail closed even under Surefire.
+            final var failure = assertThrows(IllegalArgumentException.class, () -> {
+                try (final var container = start(Map.of("yca.bestie.execution.tempRoot", root.toString()), true)) {
+                    throw new AssertionError("Startup unexpectedly succeeded: " + container);
+                }
+            });
+            assertTrue(failure.getMessage().contains("separate from " + ordinaryRoot));
+            return;
+        }
         assumeTrue(Files.getFileStore(root.getParent()).supportsFileAttributeView("posix"));
         try (final var container = start(Map.of("yca.bestie.execution.tempRoot", root.toString()), true);
                 final var scratch = container.lookup(BestieScratch.class)) {

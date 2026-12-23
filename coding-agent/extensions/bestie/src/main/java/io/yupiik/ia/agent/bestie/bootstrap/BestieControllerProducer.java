@@ -26,6 +26,7 @@ import io.yupiik.ia.agent.bestie.git.BestieGitPolicy;
 import io.yupiik.ia.agent.bestie.git.BestieGitPublicationLedger;
 import io.yupiik.ia.agent.bestie.git.BestieGitPublisher;
 import io.yupiik.ia.agent.bestie.git.BestieGitService;
+import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningLifecycle;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningSchedule;
@@ -33,6 +34,7 @@ import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.runtime.BestieCustomTools;
+import io.yupiik.ia.agent.bestie.runtime.BestieOwnedSessionPurge;
 import io.yupiik.ia.agent.bestie.runtime.BestieWorkerCredentials;
 import io.yupiik.ia.agent.bestie.secrets.BestieVaultConfiguration;
 import io.yupiik.ia.agent.bestie.service.BestieController;
@@ -44,6 +46,7 @@ import io.yupiik.ia.agent.bestie.service.BestieRunRetention;
 import io.yupiik.ia.agent.bestie.service.BestieTaskSessionRetention;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.service.ServiceControlServer;
+import io.yupiik.ia.agent.bestie.service.TaskRunCleanup;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
@@ -70,6 +73,8 @@ import javax.net.ssl.SSLContext;
 /** Lazy composition only. Inspection never starts the control socket, scheduler or a worker. */
 @DefaultScoped
 public class BestieControllerProducer {
+    private static final String MAX_WORKERS = "yca.bestie.controller.maxWorkers";
+
     /** Forward only the vault policy and trusted credential-file locator, never its contents or ambient environment. */
     public static List<String> workerCommand(final BestieProductProfile profile, final Configuration configuration) {
         final var command = new ArrayList<>(workerCommand(profile));
@@ -224,7 +229,17 @@ public class BestieControllerProducer {
             final BestieCoordinator.ReportFactory reports,
             final BestieGitService git,
             final BestieCustomTools customTools,
+            final Configuration configuration,
             final Emitter emitter) {
+        final int maxWorkers;
+        try {
+            maxWorkers = configuration.get(MAX_WORKERS).map(Integer::parseInt).orElse(1);
+        } catch (final NumberFormatException invalid) {
+            throw new IllegalArgumentException(MAX_WORKERS + " must be an integer from 1 to 128");
+        }
+        if (maxWorkers < 1 || maxWorkers > 128) {
+            throw new IllegalArgumentException(MAX_WORKERS + " must be an integer from 1 to 128");
+        }
         return new BestieCoordinator(
                 journal,
                 mapper,
@@ -233,7 +248,7 @@ public class BestieControllerProducer {
                 authority,
                 workers,
                 new ResultSanitizer(new PersistentContentSecrets(secrets)),
-                1,
+                maxWorkers,
                 1000,
                 reports,
                 git,
@@ -296,12 +311,27 @@ public class BestieControllerProducer {
             final BestieTaskSessionRetention sessions,
             final BestieForegroundSessionRetention foreground,
             final Clock clock,
+            final JsonMapper mapper,
+            final BestieCoordinator coordinator,
+            final InboxService inbox,
+            final BestieOwnedSessionPurge transcripts,
             final BestieConfigurationService configuration) {
-        return new BestieRoutineMaintenance(journal, reports, runs, sessions, foreground, clock, () -> {
-            final var retention = configuration.resolve().settings().retention();
-            return new RetentionRules(
-                    retention == null ? RetentionRules.DEFAULT_MAX_AGE : Duration.parse(retention.maxAge()));
-        });
+        return new BestieRoutineMaintenance(
+                journal,
+                reports,
+                runs,
+                sessions,
+                foreground,
+                clock,
+                () -> {
+                    final var retention = configuration.resolve().settings().retention();
+                    return retention == null
+                            ? RetentionRules.defaults()
+                            : new RetentionRules(
+                                    Duration.parse(retention.maxAge()),
+                                    retention.maxSnapshotsInspectedPerRunPerCycle());
+                },
+                new TaskRunCleanup(journal, mapper, runs, coordinator, reports, inbox, transcripts));
     }
 
     @Bean

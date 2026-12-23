@@ -20,21 +20,19 @@ import io.yupiik.fusion.framework.api.event.Emitter;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -130,15 +128,10 @@ class RunStatusTest {
 
     @Test
     void cancellationReceiptReplayUsesOneFreshPrivacyAwareRecovery() throws Exception {
-        try (final var json = new Json()) {
-            final var syncs = new AtomicInteger();
+        try (final var json = new Json();
+                final var reads = new JournalReadEvents(root)) {
             final var directory = root.resolve("journal");
-            final var journal = new BestieJournal(directory, path -> {
-                syncs.incrementAndGet();
-                try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                    channel.force(true);
-                }
-            });
+            final var journal = new BestieJournal(directory);
             seed(journal, json.mapper, run(json.mapper, RunStatus.SUCCEEDED));
             try (final var coordinator = coordinator(journal, json.mapper)) {
                 final var cancelled = coordinator.cancel("cli", "cancel", "run", 7);
@@ -148,9 +141,9 @@ class RunStatusTest {
                 final var fence =
                         journal.commit("privacy", unrelated.sequence(), "run-privacy-fence", "run", new byte[] {2});
 
-                syncs.set(0);
+                reads.reset();
                 final var replay = coordinator.cancel("cli", "cancel", "run", 7);
-                assertEquals(4, syncs.get(), "One recovery retains all four namespace syncs");
+                assertEquals(1, reads.count(), "Replay uses one fresh journal observation");
                 assertEquals(RunStatus.SUCCEEDED, replay.status());
                 assertTrue(replay.cancelRequested(), "Replay must observe a fence written after cancellation");
                 assertEquals(fence.sequence(), journal.snapshot().revision());

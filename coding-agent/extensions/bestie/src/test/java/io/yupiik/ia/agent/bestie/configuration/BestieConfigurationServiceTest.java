@@ -242,6 +242,30 @@ class BestieConfigurationServiceTest {
     }
 
     @Test
+    void rejectsRemovingAnInheritedTaskStillReferencedByAnAutomation() throws Exception {
+        final var service = service();
+        Files.writeString(directory.resolve("configuration.json"), """
+                {"bestie":{
+                  "tasks":{"review":{"name":"Review"}},
+                  "automations":{"nightly":{"action":{"type":"agent-task","task":"review"}}}
+                }}
+                """);
+        final var revision = service.resolve().snapshot().revision();
+        final var broken = """
+                {"bestie":{"inheritance":{"removeTaskIds":["review"]}}}
+                """;
+        final var issue = assertThrows(
+                BestieConfigurationService.TaskPolicyException.class, () -> service.validateOverlay(revision, broken));
+        assertEquals("Automation nightly must reference a configured task.", issue.getMessage());
+        assertThrows(
+                BestieConfigurationService.TaskPolicyException.class, () -> service.importOverlay(revision, broken));
+        assertEquals(revision, service.resolve().snapshot().revision());
+        service.importOverlay(revision, """
+                {"bestie":{"inheritance":{"removeTaskIds":["review"],"removeAutomationIds":["nightly"]}}}
+                """);
+    }
+
+    @Test
     void resetDefinitionAlsoClearsItsRemovalMarker() throws Exception {
         final var service = service();
         Files.writeString(

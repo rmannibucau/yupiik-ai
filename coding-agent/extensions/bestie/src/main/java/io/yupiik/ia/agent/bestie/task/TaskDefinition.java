@@ -343,6 +343,10 @@ public record TaskDefinition(
         return permitsIndependentRuns(false);
     }
 
+    public boolean usesEstimatedTokens() {
+        return limits != null && Boolean.TRUE.equals(limits.estimatedTokenBudget());
+    }
+
     public boolean permitsIndependentRuns(final boolean privateProject) {
         return Boolean.TRUE.equals(independentRuns)
                 && independentRunsIneligibilityReasons(privateProject).isEmpty();
@@ -569,14 +573,16 @@ public record TaskDefinition(
 
             @Property(
                     defaultValue = "50000000L",
-                    documentation = "Run-wide input token ceiling. Free request-count mode requires Long.MAX_VALUE"
-                            + " to opt out of hard token enforcement.")
+                    documentation =
+                            "Run-wide input token ceiling (a target in estimated mode). Free request-count mode requires Long.MAX_VALUE"
+                                    + " to opt out of hard token enforcement.")
             Long maxInputTokens,
 
             @Property(
                     defaultValue = "1000000L",
-                    documentation = "Run-wide output token ceiling. Free request-count mode requires Long.MAX_VALUE"
-                            + " to opt out of hard token enforcement.")
+                    documentation =
+                            "Run-wide output token ceiling (a target in estimated mode). Free request-count mode requires Long.MAX_VALUE"
+                                    + " to opt out of hard token enforcement.")
             Long maxOutputTokens,
 
             @Property(
@@ -592,12 +598,40 @@ public record TaskDefinition(
             @Property(
                     defaultValue = DEFAULT_ARTIFACT_BYTES + "L",
                     documentation = "Maximum artifact bytes allowed for the run.")
-            Long maxArtifactBytes) {
+            Long maxArtifactBytes,
+
+            @Property(
+                    documentation = "Use provider-reported token targets instead of strict token reservations."
+                            + " Requires no hard daily token or monetary ceiling.")
+            Boolean estimatedTokenBudget) {
         public Limits {
             maxDuration = maxDuration == null ? "PT1H" : maxDuration;
             maxRequests = maxRequests == null ? 48L : maxRequests;
             maxInputTokens = maxInputTokens == null ? 50_000_000L : maxInputTokens;
             maxOutputTokens = maxOutputTokens == null ? 1_000_000L : maxOutputTokens;
+        }
+
+        public Limits(
+                final String maxDuration,
+                final String maxInvocationDuration,
+                final Long maxModelRoundsPerInvocation,
+                final Long maxRequests,
+                final Long maxInputTokens,
+                final Long maxOutputTokens,
+                final Long maxToolCalls,
+                final Long maxResultBytes,
+                final Long maxArtifactBytes) {
+            this(
+                    maxDuration,
+                    maxInvocationDuration,
+                    maxModelRoundsPerInvocation,
+                    maxRequests,
+                    maxInputTokens,
+                    maxOutputTokens,
+                    maxToolCalls,
+                    maxResultBytes,
+                    maxArtifactBytes,
+                    null);
         }
 
         static Limits forTask(final Limits declared) {
@@ -623,7 +657,8 @@ public record TaskDefinition(
                     limits.maxOutputTokens,
                     limits.maxToolCalls == null ? DEFAULT_TOOL_CALLS : limits.maxToolCalls,
                     limits.maxResultBytes == null ? DEFAULT_RESULT_BYTES : limits.maxResultBytes,
-                    limits.maxArtifactBytes == null ? DEFAULT_ARTIFACT_BYTES : limits.maxArtifactBytes);
+                    limits.maxArtifactBytes == null ? DEFAULT_ARTIFACT_BYTES : limits.maxArtifactBytes,
+                    limits.estimatedTokenBudget);
         }
 
         private static String defaultInvocationDuration(final String lifetime) {

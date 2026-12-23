@@ -1012,11 +1012,17 @@ class BestieWorkerSessionFactoryTest {
             assertTrue(
                     scope.terminationQualified(),
                     "returned local write bodies do not imply unresolved process termination");
+            if ("read".equals(toolName)) {
+                assertFalse(
+                        assertInstanceOf(WorkerDispatchBudget.class, dispatch.get())
+                                .resolved(),
+                        "The request without usage must retain its accounting debt");
+            }
             assertEquals(
-                    Set.of("write_file", "edit_file", "apply_patch").contains(toolName) || !invokeTool,
+                    !"webfetch".equals(toolName) || !invokeTool,
                     scope.effectsResolved(),
-                    "Completed local writes and unused capabilities do not create network effect debt; "
-                            + "missing usage and actual ambiguous operations retain debt");
+                    "Only the invoked unsupported network tool leaves effect debt in these cases; "
+                            + "missing usage is separate accounting debt");
         });
     }
 
@@ -1972,6 +1978,13 @@ class BestieWorkerSessionFactoryTest {
         assertTrue(assertThrows(IllegalArgumentException.class, () -> denied.preflight(spec(pin, task(pin.tools()))))
                 .getMessage()
                 .contains("exact worker route qualification unavailable"));
+        final var estimated = mapper.fromString(TaskDefinition.class, """
+                {"agent":"reviewer","project":"project","mode":"BUILD","modelRef":"$p/m","fallbackModelRefs":[],
+                 "restrictions":{"tools":["check_subagents"],"integrations":[],"credentials":[]},
+                 "limits":{"estimatedTokenBudget":true,"maxModelRoundsPerInvocation":2,"maxToolCalls":20}}
+                """).withDefaultLimits();
+        assertTrue(estimated.usesEstimatedTokens());
+        assertPreflight(denied, spec(pin, estimated), pin);
     }
 
     @Test

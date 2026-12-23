@@ -664,8 +664,8 @@ It replaces the shared client's default Chrome identity for that provider's LLM 
 Provider headers do not reach OAuth login, token exchange or refresh calls to `auth.openai.com`.
 If an edge resets the token-exchange POST and needs the Codex identity there too, set `user-agent` in `yca.httpClient.headers`.
 
-WARNING: Global HTTP headers affect every shared-client request, including all providers and webfetch.
-A global `user-agent` is always respected, never overridden; omitting it keeps the default Chrome value.
+WARNING: Global HTTP headers affect shared-client requests, including all providers, but `webfetch` does not use them.
+For shared-client requests, a global `user-agent` is always respected, never overridden; omitting it keeps the default Chrome value.
 
 == Related configuration guides
 

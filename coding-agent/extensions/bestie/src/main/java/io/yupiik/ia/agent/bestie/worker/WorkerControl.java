@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.worker;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding.InvocationIdentity;
+import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget.ReservationDenied;
 import io.yupiik.ia.agent.core.sandbox.TaskGitCapability;
 import java.io.DataInputStream;
@@ -49,6 +50,17 @@ public final class WorkerControl implements AutoCloseable {
     // Another parallel tool must never borrow this invocation's charged reservation.
     private final ThreadLocal<String> toolReservation = new ThreadLocal<>();
     private volatile boolean completed;
+    private WorkerObservationBridge observations;
+
+    void observeWith(final WorkerObservationBridge bridge) {
+        observations = bridge;
+    }
+
+    public void observeTurn(final TurnObservation.Result result) {
+        if (observations != null) {
+            observations.failedTurn(result);
+        }
+    }
 
     public WorkerControl(final JsonMapper mapper, final WorkerProtocol.Launch launch, final Clock clock) {
         this.mapper = mapper;
@@ -206,6 +218,23 @@ public final class WorkerControl implements AutoCloseable {
     public void complete(final WorkerProtocol.Completion completion) {
         exchange(WorkerProtocol.Operation.COMPLETE, null, 0, 0, completion);
         heartbeat.shutdownNow();
+    }
+
+    // Shared only with the launcher; not a session ID and never an input from the model.
+    static final String STARTUP_SCOPE = "startup-no-task";
+
+    /** Only report a startup failure from before any task resource or dispatch could be opened. */
+    public void startupFailedBeforeTask(final RuntimeException failure) {
+        try {
+            exchange(
+                    WorkerProtocol.Operation.RESOURCES_CLOSED,
+                    STARTUP_SCOPE,
+                    0,
+                    0,
+                    new WorkerProtocol.Completion(null, java.util.Map.of(), true, true));
+        } catch (final RuntimeException unavailable) {
+            failure.addSuppressed(unavailable);
+        }
     }
 
     /** Only the trusted runtime calls this after closing its actual qualified scope. No model fields. */

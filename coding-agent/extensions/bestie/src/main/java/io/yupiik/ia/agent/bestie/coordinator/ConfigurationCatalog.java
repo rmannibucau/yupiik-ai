@@ -62,14 +62,25 @@ public class ConfigurationCatalog implements Supplier<CoordinatorModels.Catalog>
                 resolved.snapshot().revision(),
                 tasks,
                 automations,
-                new TaskProjectMembership(projects, projectAssignments(tasks)));
+                new TaskProjectMembership(projects, projectAssignments(tasks, automations)));
     }
 
-    private static Map<String, String> projectAssignments(final Map<String, CoordinatorModels.Task> tasks) {
+    public static Map<String, String> projectAssignments(
+            final Map<String, CoordinatorModels.Task> tasks,
+            final Map<String, CoordinatorModels.Automation> automations) {
         final var assignments = new LinkedHashMap<String, String>();
         tasks.forEach((id, task) -> {
             if (task.definition().project() != null) {
                 assignments.put(id, task.definition().project());
+            }
+        });
+        automations.forEach((id, automation) -> {
+            final var action = automation.definition().action();
+            if (action != null
+                    && "agent-task".equals(action.type())
+                    && action.task() == null
+                    && action.project() != null) {
+                assignments.put("automation:" + id, action.project());
             }
         });
         return assignments;

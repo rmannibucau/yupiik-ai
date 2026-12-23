@@ -71,6 +71,20 @@ public final class BestieOwnedSessionPurge {
         }
     }
 
+    /** A run can settle before any task session was created. Never infer absence from an incomplete selection. */
+    public void cleanupTask(final String id, final String specification) {
+        exclusive(() -> {
+            if (records
+                    .readEntries("task-transcript-owner", BestieTaskTranscriptPurge.Ownership.class)
+                    .values()
+                    .stream()
+                    .anyMatch(owner -> specification.equals(owner.invocation()))) {
+                requireTaskComplete(KnowledgeCatalog.claimDigest("task-cleanup:" + id), selectTask(specification));
+            }
+            return null;
+        });
+    }
+
     /** Freeze owner identities, not an early digest boundary of a still-live writer. No mutation. */
     public TaskSelection selectTask(final String specification) {
         final var owners = records.readEntries("task-transcript-owner", BestieTaskTranscriptPurge.Ownership.class);

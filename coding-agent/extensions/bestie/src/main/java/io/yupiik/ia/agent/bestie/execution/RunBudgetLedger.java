@@ -84,7 +84,8 @@ public final class RunBudgetLedger {
             if (!clock.instant().isBefore(expiry(limits.validUntil()))) {
                 throw failure("expired", "Price qualification expired");
             }
-            if (dailyLimits(snapshot) == null) {
+            final var daily = dailyPolicy(snapshot);
+            if (daily == null) {
                 throw failure("not-ready", "Pin the daily accounting timezone before monetary limits");
             }
             final var policies = monetaryLimits(snapshot);
@@ -92,15 +93,16 @@ public final class RunBudgetLedger {
             if (previous != null && !previous.equals(limits)) {
                 throw failure("invalid-definition", "An admitted monetary envelope cannot be replaced");
             }
-            if (previous == null
-                    && latest(snapshot, runId) != null
-                    && !latest(snapshot, runId).requests().isEmpty()) {
+            final var run = latest(snapshot, runId);
+            if (run != null && run.limits().estimatedTokenBudget()) {
+                throw failure("invalid-definition", "Estimated tokens cannot support a monetary reservation");
+            }
+            if (previous == null && run != null && !run.requests().isEmpty()) {
                 throw failure("reconciliation-required", "Cannot invent a price for historical dispatches");
             }
-            if (policies.values().stream()
-                    .anyMatch(policy -> !policy.currency().equals(limits.currency())
-                            || policy.maxDailyMicros() != limits.maxDailyMicros())) {
-                throw failure("invalid-definition", "Home-wide monetary currency and daily ceiling are immutable");
+            final var cash = dailyMoney(daily, policies);
+            if (previous == null && cash != null && !cash.equals(dailyMoney(limits))) {
+                throw failure("invalid-definition", "Monetary envelope does not match the current daily policy");
             }
             try {
                 journal.commit(requestId, snapshot.revision(), MONEY_KIND, runId, bytes);
@@ -120,23 +122,42 @@ public final class RunBudgetLedger {
      * Existing undated reservations are conservatively charged every day, including settled usage.
      */
     public void pinDailyLimits(final String requestId, final DailyLimits limits) {
-        pinDailyLimits(requestId, ignored -> limits, false);
+        writeDailyPolicy(requestId, ignored -> limits, null, false, true);
     }
 
     /** Resolves defaults against the policy in the same journal snapshot used for pinning. */
     public DailyLimits resolveDailyLimits(final String requestId, final UnaryOperator<DailyLimits> policy) {
-        return pinDailyLimits(requestId, policy, true);
+        return writeDailyPolicy(requestId, policy, null, false, false);
     }
 
-    private DailyLimits pinDailyLimits(
-            final String requestId, final UnaryOperator<DailyLimits> policy, final boolean reusePinned) {
+    /**
+     * Applies trusted owner ceilings without modifying dates, usage, reservations or admitted prices.
+     * An omitted cash ceiling retains existing monetary authority. The resolver may run again on
+     * contention and must not apply superseded owner configuration.
+     */
+    public DailyLimits configureDailyLimits(
+            final String requestId, final UnaryOperator<DailyLimits> policy, final DailyMoney money) {
+        return writeDailyPolicy(requestId, policy, money, true, false);
+    }
+
+    private DailyLimits writeDailyPolicy(
+            final String requestId,
+            final UnaryOperator<DailyLimits> policy,
+            final DailyMoney money,
+            final boolean allowChange,
+            final boolean recordUnchanged) {
         id(requestId);
+        if (money != null
+                && (money.currency() == null
+                        || !CURRENCY.matcher(money.currency()).matches()
+                        || money.maxMicros() < 0)) {
+            throw failure("invalid-definition", "An explicit currency and nonnegative daily cash limit are required");
+        }
         for (int attempt = 0; attempt < 32; attempt++) {
             final var snapshot = journal.snapshot();
-            final var previous = dailyLimits(snapshot);
-            final var limits = policy.apply(previous);
+            final var previous = dailyPolicy(snapshot);
+            final var limits = policy.apply(previous == null ? null : previous.limits());
             validateDailyLimits(limits);
-            final var bytes = encodeDaily(limits);
             final var receipt = snapshot.entries().stream()
                     .filter(entry -> entry.transactionId().equals(requestId))
                     .findFirst()
@@ -144,22 +165,35 @@ public final class RunBudgetLedger {
             if (receipt != null) {
                 if (!receipt.kind().equals(DAILY_KIND)
                         || !receipt.entityId().equals("tasks")
-                        || !Arrays.equals(
-                                bytes, journal.readBlob(receipt.digests().getFirst()))) {
+                        || receipt.operation() != BestieJournal.Operation.PUT) {
                     throw failure("invalid-definition", "Daily policy identity was reused");
                 }
+                final var recorded =
+                        decodeDaily(journal.readBlob(receipt.digests().getFirst()));
+                if (!recorded.limits().equals(limits) || (money != null && !money.equals(recorded.money()))) {
+                    throw failure("invalid-definition", "Daily policy identity was reused");
+                }
+                return previous.limits(); // A replay cannot reinstall a superseded policy.
+            }
+            if (previous != null
+                    && (!previous.limits().timezone().equals(limits.timezone())
+                            || (!allowChange && !previous.limits().equals(limits)))) {
+                throw failure("invalid-definition", "The daily timezone or immutable pin cannot be replaced");
+            }
+            final var storedMoney = previous == null ? null : previous.money();
+            final var next = new DailyPolicy(limits, money == null ? storedMoney : money);
+            if (!recordUnchanged && next.equals(previous)) {
                 return limits;
             }
-            if (previous != null) {
-                if (!previous.equals(limits)) {
-                    throw failure("invalid-definition", "The pinned daily budget cannot be replaced");
-                }
-                if (reusePinned) {
-                    return previous;
+            if (money != null) {
+                final var priorMoney =
+                        storedMoney == null ? dailyMoney(previous, monetaryLimits(snapshot)) : storedMoney;
+                if (priorMoney != null && !priorMoney.currency().equals(money.currency())) {
+                    throw failure("invalid-definition", "The daily accounting currency cannot be replaced");
                 }
             }
             try {
-                journal.commit(requestId, snapshot.revision(), DAILY_KIND, "tasks", bytes);
+                journal.commit(requestId, snapshot.revision(), DAILY_KIND, "tasks", encodeDaily(next));
                 return limits;
             } catch (final BestieJournal.JournalException exception) {
                 if (!exception.code().equals("stale-revision")) {
@@ -191,7 +225,8 @@ public final class RunBudgetLedger {
                 + ", maxInvocations=" + limits.maxInvocations() + ", maxRequests=" + limits.maxRequests()
                 + ", maxInputTokens=" + limits.maxInputTokens() + ", maxOutputTokens=" + limits.maxOutputTokens()
                 + ", maxToolCalls=" + limits.maxToolCalls()
-                + (limits.costBudgetDisabled() ? ", costBudgetDisabled=true]" : "]");
+                + (limits.costBudgetDisabled() ? ", costBudgetDisabled=true" : "")
+                + (limits.estimatedTokenBudget() ? ", estimatedTokenBudget=true" : "") + "]";
         return update(requestId, runId, binding, current -> {
             if (current != null) {
                 if (!current.limits().equals(limits)) {
@@ -249,7 +284,7 @@ public final class RunBudgetLedger {
                         1L,
                         "Request limit exhausted");
             }
-            if (current.limits().costBudgetDisabled()) {
+            if (current.limits().observedTokens()) {
                 if (inputTokens != 0 || outputTokens != 0) {
                     throw failure("invalid-definition", "Observed mode reserves request slots only");
                 }
@@ -296,7 +331,7 @@ public final class RunBudgetLedger {
                     final var previous = current.requests().get(operationId);
                     if (actualInputTokens < 0
                             || actualOutputTokens < 0
-                            || (!current.limits().costBudgetDisabled()
+                            || (!current.limits().observedTokens()
                                     && (actualInputTokens > previous.inputTokens()
                                             || actualOutputTokens > previous.outputTokens()))) {
                         throw failure("reconciliation-required", "Usage is outside its reserved envelope");
@@ -403,7 +438,14 @@ public final class RunBudgetLedger {
             if (stored != null) {
                 dates.putAll(stored.dates());
             }
-            final var policy = dailyLimits(snapshot);
+            final var daily = dailyPolicy(snapshot);
+            final var policy = daily == null ? null : daily.limits();
+            if (next.limits().estimatedTokenBudget()
+                    && (current == null
+                            || next.invocations() > current.invocations()
+                            || next.requests().size() > current.requests().size())) {
+                checkEstimatedPolicy(snapshot, daily);
+            }
             LocalDate day = stored == null ? null : stored.day();
             final var now = clock.instant();
             Instant observedAt = stored == null ? null : stored.observedAt();
@@ -427,11 +469,16 @@ public final class RunBudgetLedger {
                     }
                 }
                 if (added != null) {
-                    enforceDaily(policy, runs, day, added, next.limits().costBudgetDisabled());
-                    enforceMoney(snapshot, runs, day, runId, added);
-                    if (observedAt != null && now.isBefore(observedAt)) {
+                    enforceDaily(policy, runs, day, added, next.limits().observedTokens());
+                    final var effectiveNow = observedAt != null && now.isBefore(observedAt) ? observedAt : now;
+                    if (effectiveNow.isAfter(now.plusSeconds(60))) {
                         throw failure("not-ready", "Accounting clock moved backwards; no new dispatch permitted");
                     }
+                    // Charge the latest observed day and never revive expired run or price authority.
+                    if (!effectiveNow.isBefore(expiry(next.limits().expiresAt()))) {
+                        throw failure("expired", "Run lifetime budget ended");
+                    }
+                    enforceMoney(snapshot, daily, runs, day, runId, added, effectiveNow);
                 }
             }
             if (observedAt == null || now.isAfter(observedAt)) {
@@ -448,6 +495,19 @@ public final class RunBudgetLedger {
             }
         }
         throw failure("not-ready", "Concurrent state writers prevented a bounded accounting update");
+    }
+
+    private void checkEstimatedPolicy(final BestieJournal.Snapshot snapshot, final DailyPolicy daily) {
+        if (daily == null
+                || hasHardDailyTokens(daily.limits())
+                || dailyMoney(daily, monetaryLimits(snapshot)) != null) {
+            throw failure(
+                    "unsupported-capability", "Estimated token budgets require no hard daily token or cash ceiling");
+        }
+    }
+
+    private static boolean hasHardDailyTokens(final DailyLimits limits) {
+        return limits.maxInputTokens() != Long.MAX_VALUE || limits.maxOutputTokens() != Long.MAX_VALUE;
     }
 
     private State latest(final BestieJournal.Snapshot snapshot, final String runId) {
@@ -485,7 +545,7 @@ public final class RunBudgetLedger {
             final Map<String, Stored> runs,
             final LocalDate day,
             final Reservation requested,
-            final boolean costBudgetDisabled) {
+            final boolean observedTokens) {
         Long requests = 0L;
         Long input = 0L;
         Long output = 0L;
@@ -495,7 +555,12 @@ public final class RunBudgetLedger {
                 final var date = run.dates().get(entry.getKey());
                 if (date == null || date.equals(day) || !reservation.settled()) {
                     requests = add(requests, 1L);
-                    if (!run.state().limits().costBudgetDisabled()) {
+                    if (run.state().limits().estimatedTokenBudget() && hasHardDailyTokens(limits)) {
+                        throw failure(
+                                "reconciliation-required",
+                                "Estimated usage cannot be charged against a hard daily token ceiling");
+                    }
+                    if (!run.state().limits().observedTokens()) {
                         input = add(input, reservation.inputTokens());
                         output = add(output, reservation.outputTokens());
                     }
@@ -509,33 +574,36 @@ public final class RunBudgetLedger {
                 "daily-input-token-limit",
                 input,
                 limits.maxInputTokens(),
-                costBudgetDisabled ? 0L : requested.inputTokens(),
+                observedTokens ? 0L : requested.inputTokens(),
                 exhausted,
                 overflow);
         enforceLimit(
                 "daily-output-token-limit",
                 output,
                 limits.maxOutputTokens(),
-                costBudgetDisabled ? 0L : requested.outputTokens(),
+                observedTokens ? 0L : requested.outputTokens(),
                 exhausted,
                 overflow);
     }
 
     private void enforceMoney(
             final BestieJournal.Snapshot snapshot,
+            final DailyPolicy dailyPolicy,
             final Map<String, Stored> runs,
             final LocalDate day,
             final String dispatchRun,
-            final Reservation requested) {
+            final Reservation requested,
+            final Instant effectiveNow) {
         if (runs.get(dispatchRun).state().limits().costBudgetDisabled()) {
             return;
         }
         final var policies = monetaryLimits(snapshot);
-        if (policies.isEmpty()) {
+        final var cash = dailyMoney(dailyPolicy, policies);
+        if (cash == null) {
             return; // Legacy token-only accounting is not a claim of monetary qualification.
         }
         final var dispatched = policies.get(dispatchRun);
-        if (dispatched == null || !clock.instant().isBefore(expiry(dispatched.validUntil()))) {
+        if (dispatched == null || !effectiveNow.isBefore(expiry(dispatched.validUntil()))) {
             throw failure("not-ready", "A current pinned price qualification is required before dispatch");
         }
         final var requestedMicros = cost(requested, dispatched);
@@ -544,7 +612,8 @@ public final class RunBudgetLedger {
         for (final var entry : runs.entrySet()) {
             final var run = entry.getValue();
             final var dispatch = entry.getKey().equals(dispatchRun);
-            if (run.state().limits().costBudgetDisabled()
+            if ((run.state().limits().costBudgetDisabled()
+                            && !run.state().limits().estimatedTokenBudget())
                     || (!dispatch && run.state().requests().isEmpty())) {
                 continue;
             }
@@ -573,7 +642,7 @@ public final class RunBudgetLedger {
         enforceLimit(
                 "daily-money-limit",
                 daily,
-                dispatched.maxDailyMicros(),
+                cash.maxMicros(),
                 requestedMicros,
                 "Cross-run daily monetary budget exhausted",
                 overflow);
@@ -614,7 +683,7 @@ public final class RunBudgetLedger {
         Long input = 0L;
         Long output = 0L;
         for (final var reservation : state.requests().values()) {
-            if (!state.limits().costBudgetDisabled() || reservation.settled()) {
+            if (!state.limits().observedTokens() || reservation.settled()) {
                 input = add(input, reservation.inputTokens());
                 output = add(output, reservation.outputTokens());
             }
@@ -623,7 +692,7 @@ public final class RunBudgetLedger {
     }
 
     private static void enforceObservedTargets(final State state) {
-        if (state.limits().costBudgetDisabled()) {
+        if (state.limits().observedTokens()) {
             final var used = tokenUsage(state);
             final var message = "Observed usage reached a cumulative token target";
             if (targetReached(used.input(), state.limits().maxInputTokens())) {
@@ -692,15 +761,43 @@ public final class RunBudgetLedger {
         return policies;
     }
 
-    private byte[] encodeDaily(final DailyLimits limits) {
+    private static DailyMoney dailyMoney(final MonetaryLimits limits) {
+        return new DailyMoney(limits.currency(), limits.maxDailyMicros());
+    }
+
+    private static DailyMoney dailyMoney(final DailyPolicy daily, final Map<String, MonetaryLimits> prices) {
+        // Version-one homes derived their daily cash ceiling from the immutable run price pins.
+        final var explicit = daily == null ? null : daily.money();
+        final var active = explicit != null
+                ? explicit
+                : prices.values().stream()
+                        .findFirst()
+                        .map(RunBudgetLedger::dailyMoney)
+                        .orElse(null);
+        if (active != null
+                && prices.values().stream()
+                        .anyMatch(price -> !active.currency().equals(price.currency())
+                                || (explicit == null && active.maxMicros() != price.maxDailyMicros()))) {
+            throw failure("reconciliation-required", "Conflicting historical daily cash policy");
+        }
+        return active;
+    }
+
+    private byte[] encodeDaily(final DailyPolicy policy) {
         try {
             final var bytes = new ByteArrayOutputStream();
             try (final var output = new DataOutputStream(bytes)) {
-                output.writeInt(1);
+                final var limits = policy.limits();
+                final var cash = policy.money();
+                output.writeInt(cash == null ? 1 : 2);
                 output.writeUTF(limits.timezone());
                 output.writeLong(limits.maxRequests());
                 output.writeLong(limits.maxInputTokens());
                 output.writeLong(limits.maxOutputTokens());
+                if (cash != null) {
+                    output.writeUTF(cash.currency());
+                    output.writeLong(cash.maxMicros());
+                }
             }
             return bytes.toByteArray();
         } catch (final IOException exception) {
@@ -708,27 +805,32 @@ public final class RunBudgetLedger {
         }
     }
 
-    private DailyLimits dailyLimits(final BestieJournal.Snapshot snapshot) {
+    private DailyPolicy dailyPolicy(final BestieJournal.Snapshot snapshot) {
         for (final var entry : snapshot.entries().reversed()) {
-            if (entry.operation() == BestieJournal.Operation.PUT && entry.kind().equals(DAILY_KIND)) {
-                try (final var input = new DataInputStream(new ByteArrayInputStream(
-                        journal.readBlob(entry.digests().getFirst())))) {
-                    if (input.readInt() != 1) {
-                        throw failure("reconciliation-required", "Unsupported daily accounting version");
-                    }
-                    final var limits =
-                            new DailyLimits(input.readUTF(), input.readLong(), input.readLong(), input.readLong());
-                    if (input.read() != -1) {
-                        throw failure("reconciliation-required", "Unexpected daily accounting content");
-                    }
-                    return limits;
-                } catch (final IOException exception) {
-                    throw new BestieJournal.JournalException(
-                            "reconciliation-required", "Unreadable daily policy", exception);
-                }
+            if (entry.operation() == BestieJournal.Operation.PUT
+                    && entry.kind().equals(DAILY_KIND)
+                    && entry.entityId().equals("tasks")) {
+                return decodeDaily(journal.readBlob(entry.digests().getFirst()));
             }
         }
         return null;
+    }
+
+    private DailyPolicy decodeDaily(final byte[] content) {
+        try (final var input = new DataInputStream(new ByteArrayInputStream(content))) {
+            final var version = input.readInt();
+            if (version != 1 && version != 2) {
+                throw failure("reconciliation-required", "Unsupported daily accounting version");
+            }
+            final var limits = new DailyLimits(input.readUTF(), input.readLong(), input.readLong(), input.readLong());
+            final var cash = version == 2 ? new DailyMoney(input.readUTF(), input.readLong()) : null;
+            if (input.read() != -1) {
+                throw failure("reconciliation-required", "Unexpected daily accounting content");
+            }
+            return new DailyPolicy(limits, cash);
+        } catch (final IOException exception) {
+            throw new BestieJournal.JournalException("reconciliation-required", "Unreadable daily policy", exception);
+        }
     }
 
     private void available(final State state) {
@@ -764,7 +866,7 @@ public final class RunBudgetLedger {
         try {
             final var bytes = new ByteArrayOutputStream();
             try (final var output = new DataOutputStream(bytes)) {
-                output.writeInt(4);
+                output.writeInt(state.limits().estimatedTokenBudget() ? 5 : 4);
                 output.writeUTF(binding);
                 output.writeUTF(state.runId());
                 output.writeUTF(Instant.parse(state.limits().expiresAt()).toString());
@@ -801,7 +903,7 @@ public final class RunBudgetLedger {
     private static Stored decodeStored(final byte[] bytes) {
         try (final var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
             final var version = input.readInt();
-            if (version != 3 && version != 4) {
+            if (version < 3 || version > 5) {
                 throw failure("reconciliation-required", "Unsupported accounting version");
             }
             input.readUTF();
@@ -813,7 +915,8 @@ public final class RunBudgetLedger {
                     input.readLong(),
                     input.readLong(),
                     input.readLong(),
-                    version >= 4 && input.readBoolean());
+                    version >= 4 && input.readBoolean(),
+                    version == 5);
             final var invocations = input.readInt();
             final var tools = input.readLong();
             final var count = input.readInt();
@@ -866,7 +969,7 @@ public final class RunBudgetLedger {
     private String binding(final byte[] bytes) {
         try (final var input = new DataInputStream(new ByteArrayInputStream(bytes))) {
             final var version = input.readInt();
-            if (version != 3 && version != 4) {
+            if (version < 3 || version > 5) {
                 throw failure("reconciliation-required", "Unsupported accounting version");
             }
             return input.readUTF();
@@ -919,6 +1022,10 @@ public final class RunBudgetLedger {
 
     private record Stored(State state, Map<String, LocalDate> dates, LocalDate day, Instant observedAt) {}
 
+    private record DailyPolicy(DailyLimits limits, DailyMoney money) {}
+
+    public record DailyMoney(String currency, long maxMicros) {}
+
     @JsonModel
     public record DailyLimits(String timezone, long maxRequests, long maxInputTokens, long maxOutputTokens) {}
 
@@ -939,7 +1046,31 @@ public final class RunBudgetLedger {
             long maxInputTokens,
             long maxOutputTokens,
             long maxToolCalls,
-            boolean costBudgetDisabled) {
+            boolean costBudgetDisabled,
+            boolean estimatedTokenBudget) {
+        public Limits(
+                final String expiresAt,
+                final int maxInvocations,
+                final int maxRequests,
+                final long maxInputTokens,
+                final long maxOutputTokens,
+                final long maxToolCalls,
+                final boolean costBudgetDisabled) {
+            this(
+                    expiresAt,
+                    maxInvocations,
+                    maxRequests,
+                    maxInputTokens,
+                    maxOutputTokens,
+                    maxToolCalls,
+                    costBudgetDisabled,
+                    false);
+        }
+
+        public boolean observedTokens() {
+            return costBudgetDisabled || estimatedTokenBudget;
+        }
+
         public Limits(
                 final String expiresAt,
                 final int maxInvocations,

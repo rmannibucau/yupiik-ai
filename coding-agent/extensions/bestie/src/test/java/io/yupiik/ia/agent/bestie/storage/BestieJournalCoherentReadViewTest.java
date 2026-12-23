@@ -79,7 +79,7 @@ class BestieJournalCoherentReadViewTest {
     @Test
     void ownsMetadataAndBytesAndKeepsExcludedIdentities(@TempDir final Path directory) throws Exception {
         final var syncs = new AtomicInteger();
-        final var root = directory.resolve("journal");
+        final var root = directory.toRealPath().resolve("journal");
         final var journal = new BestieJournal(root, path -> {
             syncs.incrementAndGet();
             try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
@@ -91,7 +91,7 @@ class BestieJournalCoherentReadViewTest {
         journal.commit("c", 2, "other", "c", new byte[] {5});
         syncs.set(0);
         final var view = journal.readView(Set.of("selected-a", "selected-b"));
-        assertEquals(4, syncs.get(), "One ordinary locked recovery, with all namespace forces");
+        assertEquals(2, syncs.get(), "The changed journal gets one namespace acknowledgement");
         assertEquals(3, view.snapshot().revision());
         assertEquals(List.of(a, b), List.copyOf(view.content().keySet()));
         view.content().get(a)[0] = 99;

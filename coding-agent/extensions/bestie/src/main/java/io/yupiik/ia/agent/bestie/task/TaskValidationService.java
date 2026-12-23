@@ -141,7 +141,17 @@ public class TaskValidationService {
                         .equals(task.modelRef().substring(0, task.modelRef().indexOf('/')))) {
             warnings.add(new Warning("model", "compactionModelRef", "cross-provider-compaction"));
         }
-        for (final var ref : normalized) {
+        warnings.addAll(validateKnowledgeReferences(normalized, bindings));
+        validateKnowledge(task.knowledge(), bindings);
+        final var resolved = validateInputs(task.inputs(), values);
+        return new ValidatedTask(task, normalized, resolved, warnings);
+    }
+
+    /** Recheck a validated task's references against a new availability observation. */
+    public List<Warning> validateKnowledgeReferences(
+            final List<TaskDefinition.Reference> references, final Bindings bindings) {
+        final var warnings = new ArrayList<Warning>();
+        for (final var ref : references) {
             final var actual = bindings.knowledge().get(ref.id());
             if (actual != null && !ref.kind().equals(actual.kind())) {
                 throw invalid("knowledge.references.kind");
@@ -165,9 +175,7 @@ public class TaskValidationService {
                 warnings.add(new Warning(ref.kind(), ref.id(), code));
             }
         }
-        validateKnowledge(task.knowledge(), bindings);
-        final var resolved = validateInputs(task.inputs(), values);
-        return new ValidatedTask(task, normalized, resolved, warnings);
+        return List.copyOf(warnings);
     }
 
     public static boolean isExactModelRef(final String value) {

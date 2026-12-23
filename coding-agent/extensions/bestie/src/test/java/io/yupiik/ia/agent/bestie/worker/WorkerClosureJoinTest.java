@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.worker;
 
 import static io.yupiik.ia.agent.bestie.worker.WorkerClosureAssertions.assertDrainRefusedWithFence;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
@@ -26,6 +27,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -41,6 +43,93 @@ import org.junit.jupiter.params.provider.ValueSource;
 class WorkerClosureJoinTest {
     @TempDir
     private Path home;
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void nativeContainmentDrainsDescendantsAfterTheStarterHasExited() throws Exception {
+        Files.createDirectories(home.resolve("state/journal"));
+        final var domain = LocalWorkerContainment.create(home);
+        assumeTrue(domain != null, "Requires a writable delegated cgroup v2 with cgroup.kill");
+        try {
+            final var child =
+                    WorkerProcessSupervisor.start(domain.command(List.of("/bin/sh", "-c", "/bin/sleep 60 &")));
+            try {
+                assertTrue(child.waitFor(5, TimeUnit.SECONDS));
+                assertEquals(0, child.exitValue());
+                final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!domain.drain() && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertTrue(LocalWorkerContainment.recover(home, domain.binding(), true));
+                domain.removeEmpty();
+                assertFalse(
+                        LocalWorkerContainment.recover(home, domain.binding(), true),
+                        "Disappearance of the bound inode is not a same-boot drain receipt");
+            } finally {
+                child.destroyForcibly();
+                domain.drain();
+            }
+        } finally {
+            domain.removeEmpty();
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void restartJoinsPersistedScopeButDoesNotInventExitOrEffectEvidence() throws Exception {
+        try (final var support = new ArtifactTestSupport(home)) {
+            final var prior = new ServiceAdmissionGate(home, support.journal(), support.mapper());
+            final var child = new ProcessBuilder("/bin/sleep", "60").start();
+            try {
+                final var handoff = prior.admitted(() -> {
+                    final var exact = prior.workerHandoff("attempt", 1);
+                    exact.observeSpawn("run", "prior-boot", child);
+                    return exact;
+                });
+                handoff.recordScope("run", "prior-boot", false, () -> {});
+                prior.workerHandoff("unqualified", 1);
+                final var current = new ServiceAdmissionGate(home, support.journal(), support.mapper());
+                try (final var launcher = WorkerLauncher.create(
+                        home.resolve("control"), support.mapper(), List.of("/bin/false"), TestBestieEmitter.DISCARD)) {
+                    launcher.start(this::allowed, ignored -> {}, current);
+                    assertFalse(current.workerKnownClosed("attempt", 1));
+                    child.destroyForcibly();
+                    assertTrue(child.waitFor(5, TimeUnit.SECONDS));
+                    launcher.reconcileClosures();
+                    final var drain = current.workerLocalDrain("run", "prior-boot", "attempt", 1);
+                    assertTrue(drain.processesDrained());
+                    assertTrue(drain.resourcesDrained());
+                    assertFalse(drain.effectsResolved());
+                    assertTrue(current.workerKnownClosed("attempt", 1));
+                    assertNull(current.workerExitCode("attempt", 1));
+                    assertFalse(current.workerLocalDrain("other", "prior-boot", "attempt", 1)
+                            .resourcesDrained());
+                    assertFalse(current.workersKnownEmpty(), "An unrelated handoff still owns its own debt");
+                    final var revision = support.journal().snapshot().revision();
+                    launcher.reconcileClosures();
+                    assertEquals(revision, support.journal().snapshot().revision());
+                }
+            } finally {
+                child.destroyForcibly();
+                assertTrue(child.waitFor(5, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void processOnlyReceiptCannotClearWorkerOrEffectDebt() throws Exception {
+        try (final var support = new ArtifactTestSupport(home)) {
+            final var gate = new ServiceAdmissionGate(home, support.journal(), support.mapper());
+            gate.workerHandoff("attempt", 1).recordProcessDrain("run", "boot", () -> {});
+            final var proof = gate.workerLocalDrain("run", "boot", "attempt", 1);
+            assertTrue(proof.processesDrained());
+            assertFalse(proof.resourcesDrained());
+            assertFalse(proof.effectsResolved());
+            assertFalse(gate.workerKnownClosed("attempt", 1));
+            assertFalse(gate.workersKnownEmpty());
+        }
+    }
 
     @Test
     @EnabledOnOs(OS.LINUX)
@@ -251,6 +340,43 @@ class WorkerClosureJoinTest {
             assertFalse(gate.workersKnownEmpty());
             assertFalse(gate.workerEffectsResolved("attempt", 1));
             assertEquals(0, closureCount(support));
+        }
+    }
+
+    @Test
+    void independentBackendCanCloseAnAbruptExitWithoutResolvingEffects() throws Exception {
+        Files.createFile(home.resolve("resource"));
+        final var cleanup = new AtomicBoolean();
+        try (final var support = new ArtifactTestSupport(home);
+                final var workers = WorkerLauncher.create(
+                        home.resolve("control"),
+                        support.mapper(),
+                        () -> WorkerClosureProcess.command(home, "status-only"),
+                        launch -> new WorkerLauncher.BackendClosure() {
+                            @Override
+                            public String verifyClosed(final WorkerLauncher.WorkerIdentity identity) {
+                                throw new AssertionError("No authenticated runtime cleanup was sent");
+                            }
+
+                            @Override
+                            public String verifyAbruptlyClosed(final WorkerLauncher.WorkerIdentity identity) {
+                                assertEquals(launch, identity.launch());
+                                assertEquals("abrupt-exit", identity.scope());
+                                return cleanup.get() ? "fixture-cleanup" : null;
+                            }
+                        },
+                        TestBestieEmitter.DISCARD)) {
+            final var gate = new ServiceAdmissionGate(home, support.journal(), support.mapper());
+            workers.start(this::allowed);
+            final var process = workers.launch("run", "attempt", 1, 0, gate);
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            workers.onExit().get(10, TimeUnit.SECONDS);
+            assertFalse(gate.workersKnownEmpty());
+            cleanup.set(true);
+            awaitClosed(workers, gate);
+            assertEquals(process.exitValue(), gate.workerExitCode("attempt", 1));
+            assertFalse(gate.workerEffectsResolved("attempt", 1));
+            assertEquals(1, closureCount(support));
         }
     }
 

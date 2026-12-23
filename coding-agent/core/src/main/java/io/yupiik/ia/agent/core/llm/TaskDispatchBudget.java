@@ -66,4 +66,8 @@ public interface TaskDispatchBudget {
      * Counters are provider reports, not independently verified billing evidence.
      */
     void settle(String operation, Usage usage);
+
+    /** Receives a validated wire breakdown. The default retains the reservation; settlement requires
+     * a per-attempt qualification proving that the ledger's rates and units cover the complete bill. */
+    default void settleDetailedUsage(final String operation, final Usage usage) {}
 }

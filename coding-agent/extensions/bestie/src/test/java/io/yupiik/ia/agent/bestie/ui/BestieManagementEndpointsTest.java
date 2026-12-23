@@ -20,6 +20,7 @@ import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationTestSupport;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
 import io.yupiik.ia.agent.bestie.management.BestieRuns;
+import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.service.ServiceControlServer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
@@ -53,6 +54,175 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BestieManagementEndpointsTest {
+    @Test
+    void logCorrelationLookupIsExactAndRequiresManagementAccess(@TempDir final Path home) {
+        try (final var support = new UiTestSupport(home);
+                final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage"))) {
+            final var correlation = BestieEvents.id("retained-run");
+            final var lookups = new AtomicInteger();
+            final var runs = new BestieManagement.Port() {
+                @Override
+                public CompletionStage<BestieManagement.View> read(
+                        final BestieManagement.Owner owner, final String id) {
+                    return fail("A correlation is not a raw run ID");
+                }
+
+                @Override
+                public CompletionStage<BestieManagement.View> runsByLogCorrelation(
+                        final BestieManagement.Owner owner, final String id) {
+                    lookups.incrementAndGet();
+                    assertEquals(correlation, id);
+                    return CompletableFuture.completedFuture(new BestieManagement.View(
+                            "runs",
+                            "2",
+                            "last-recorded",
+                            "Recorded only",
+                            List.of(new BestieManagement.Row(
+                                    "retained-run", "1", "Retained run", Map.of("logCorrelationId", id), List.of())),
+                            List.of()));
+                }
+
+                @Override
+                public CompletionStage<BestieManagement.Result> mutate(
+                        final BestieManagement.Owner owner, final BestieManagement.Command command) {
+                    return fail("A correlation lookup is read-only");
+                }
+            };
+            final var endpoint = new BestieManagementEndpoints(
+                            new BestieManagement(Map.of("runs", runs)),
+                            capabilities,
+                            new BestieManagement.Owner("owner"),
+                            support.mapper())
+                    .endpoints()
+                    .getFirst();
+            final var token = "Bearer " + capabilities.pair(capabilities.createPairing());
+            assertEquals(
+                    401,
+                    endpoint.handle(correlationRequest(correlation, "invalid"))
+                            .toCompletableFuture()
+                            .join()
+                            .status());
+            assertEquals(
+                    400,
+                    endpoint.handle(correlationRequest(correlation.substring(0, 63), token))
+                            .toCompletableFuture()
+                            .join()
+                            .status());
+            assertEquals(0, lookups.get());
+            assertEquals(
+                    200,
+                    endpoint.handle(correlationRequest(correlation, token))
+                            .toCompletableFuture()
+                            .join()
+                            .status());
+            assertEquals(
+                    200,
+                    endpoint.handle(correlationRequest("run=" + correlation, token))
+                            .toCompletableFuture()
+                            .join()
+                            .status());
+            assertEquals(2, lookups.get());
+        }
+    }
+
+    private Request correlationRequest(final String correlation, final String token) {
+        return (Request) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] {Request.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "method" -> "GET";
+                    case "path" -> "/api/bestie/runs/correlation/" + correlation;
+                    case "query" -> "";
+                    case "header" -> "authorization".equals(args[0]) ? token : null;
+                    default -> throw new AssertionError(method.getName());
+                });
+    }
+
+    @Test
+    void restoresAdmissionsOnlyWithManagementAuthorityAndExactConsent(@TempDir final Path home) throws Exception {
+        final var route = "/api/bestie/service/admissions/";
+        try (final var support = new UiTestSupport(home);
+                final var capabilities = new BestieAccessCapabilities(support.clock(), Set.of("manage", "configure"));
+                final var client = HttpClient.newHttpClient()) {
+            final var journal = new BestieJournal(home.resolve("state/journal"));
+            final var gate = new ServiceAdmissionGate(home, journal, support.mapper());
+            try (final var lease = gate.exclusive()) {
+                lease.verify();
+                gate.publish("old", true, "request", false);
+            }
+            final var endpoint = new BestieManagementEndpoints(
+                    new BestieManagement(Map.of()),
+                    new BestieManagement.Owner("owner"),
+                    support.mapper(),
+                    null,
+                    capabilities::permits,
+                    capabilities::revoke,
+                    () -> home);
+            final var security = new BestieWebSecurity(capabilities, endpoint.endpoints(), support.mapper());
+            final var port = new AtomicInteger();
+            final var dispatcher =
+                    new WebEndpointDispatcher(security.endpoints(), "127.0.0.1", Optional.of(security), port::get);
+            try (final var controller = new ServiceControlServer(gate, () -> fail("must not drain"), () -> true);
+                    final var server = new JreHttpServer(
+                            new JreHttpServerConfiguration("127.0.0.1", 0, true), List.of(dispatcher))) {
+                controller.start("live", () -> {}, current -> fail("must not learn"), null, () -> true);
+                server.start();
+                port.set(server.port());
+                final var origin = "http://127.0.0.1:" + server.port();
+                final var pair = capabilities.exchange(capabilities.createConfigurationPairing());
+                final var access = pair.accessCapability();
+                final var header = "x-bestie-owner-restore";
+                assertEquals(
+                        403,
+                        send(client, origin, route + "check", access, "{}", "http://127.0.0.1:1", header)
+                                .statusCode());
+                assertEquals(
+                        401,
+                        send(client, origin, route + "check", pair.configurationCapability(), "{}", origin, header)
+                                .statusCode());
+                assertEquals(
+                        400,
+                        send(client, origin, route + "check", access, "{}", origin)
+                                .statusCode());
+                assertEquals(
+                        405,
+                        send(client, origin, route + "check", access, null, origin, header)
+                                .statusCode());
+                final var check = send(client, origin, route + "check", access, "{}", origin, header);
+                assertEquals(200, check.statusCode(), check.body());
+                final var candidate = parse(support.mapper(), check.body());
+                assertEquals("eligible", candidate.get("status"));
+                assertEquals("live", candidate.get("generation"));
+                final var fence = gate.state();
+                final var apply = """
+                        {"generation":"live","revision":"%s","acceptance":"restore-admissions-no-replay"}
+                        """.formatted(candidate.get("revision"));
+                assertEquals(
+                        400,
+                        send(
+                                        client,
+                                        origin,
+                                        route + "apply",
+                                        access,
+                                        apply.replace("restore-admissions-no-replay", "yes"),
+                                        origin,
+                                        header)
+                                .statusCode());
+                assertEquals(fence, gate.state());
+                final var restored = send(client, origin, route + "apply", access, apply, origin, header);
+                assertEquals(200, restored.statusCode(), restored.body());
+                assertEquals(
+                        "restored", parse(support.mapper(), restored.body()).get("status"));
+                final var after = gate.state();
+                assertFalse(after.fenced());
+                assertEquals(fence.generation(), after.generation());
+                final var replay = send(client, origin, route + "apply", access, apply, origin, header);
+                assertEquals("blocked", parse(support.mapper(), replay.body()).get("status"));
+                assertEquals(after, gate.state());
+            }
+        }
+    }
+
     @Test
     void ownerUnblockRequiresExactOriginManagementAuthorityAndConfirmation(@TempDir final Path home) throws Exception {
         try (final var support = new UiTestSupport(home);
@@ -866,9 +1036,21 @@ class BestieManagementEndpointsTest {
             final String origin,
             final boolean ownerUnblockHeader)
             throws Exception {
+        return send(client, base, path, token, body, origin, ownerUnblockHeader ? "x-bestie-owner-unblock" : null);
+    }
+
+    private HttpResponse<String> send(
+            final HttpClient client,
+            final String base,
+            final String path,
+            final String token,
+            final String body,
+            final String origin,
+            final String ownerHeader)
+            throws Exception {
         final var request = HttpRequest.newBuilder(URI.create(base + path));
-        if (ownerUnblockHeader) {
-            request.header("x-bestie-owner-unblock", "1");
+        if (ownerHeader != null) {
+            request.header(ownerHeader, "1");
         }
         if (token != null) {
             request.header("authorization", "Bearer " + token);

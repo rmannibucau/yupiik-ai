@@ -209,12 +209,16 @@ class ChatClientMidStreamTest {
                         assertEquals(List.of(PauseEvent.Pause.RESPONSE), first);
                         next = CompletableFuture.supplyAsync(() -> {
                             try {
-                                return client.stream(request(), p -> {
-                                    second.add(p.kind());
-                                    if (p.kind() == PauseEvent.Pause.ADMISSION) {
-                                        queued.countDown();
-                                    }
-                                }, event -> {}, () -> false);
+                                return client.stream(
+                                        request(),
+                                        p -> {
+                                            second.add(p.kind());
+                                            if (p.kind() == PauseEvent.Pause.ADMISSION) {
+                                                queued.countDown();
+                                            }
+                                        },
+                                        event -> {},
+                                        () -> false);
                             } catch (final Exception e) {
                                 throw new RuntimeException(e);
                             }

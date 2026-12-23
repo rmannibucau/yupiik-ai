@@ -43,7 +43,7 @@ class BestieConfigurationFingerprintTest {
     private Path home;
 
     @Test
-    void workerMaskRetainsDefaultIdentityAndExcludesOnlyCustomDefinitions() {
+    void workerMaskExcludesPresentationAndCustomDefinitionsButRetainsToolPolicy() {
         try (final var container = ConfiguringContainer.of()
                         .register(
                                 new FingerprintConfiguration(BestieAdmissionTestDefaults.configuration(home, Map.of())))
@@ -53,9 +53,7 @@ class BestieConfigurationFingerprintTest {
             final var json = mapper.instance();
             final var defaults = configuration.instance();
             assertTrue(defaults.tools().custom().isEmpty());
-            assertEquals(
-                    BestieConfigurationFingerprint.digest(json, defaults),
-                    BestieConfigurationFingerprint.workerRuntimeDigest(json, defaults));
+            final var workerDigest = BestieConfigurationFingerprint.workerRuntimeDigest(json, defaults);
 
             final var document = new LinkedHashMap<>(object(json.fromString(Object.class, json.toString(defaults))));
             final var tools = new LinkedHashMap<>(object(document.get("tools")));
@@ -73,18 +71,15 @@ class BestieConfigurationFingerprintTest {
                             "environment",
                             Map.of("set", Map.of("TOKEN", "private-token")))));
             document.put("tools", tools);
+            document.put("maxLineLength", 1234);
             final var secret = json.fromString(CodingAgentConfiguration.class, json.toString(document));
             assertNotEquals(
                     BestieConfigurationFingerprint.digest(json, defaults),
                     BestieConfigurationFingerprint.digest(json, secret));
-            assertEquals(
-                    BestieConfigurationFingerprint.digest(json, defaults),
-                    BestieConfigurationFingerprint.workerRuntimeDigest(json, secret));
-            tools.put("custom", List.of());
-            final var masked = json.fromString(CodingAgentConfiguration.class, json.toString(document));
-            assertEquals(
-                    BestieConfigurationFingerprint.digest(json, masked),
-                    BestieConfigurationFingerprint.workerRuntimeDigest(json, secret));
+            assertEquals(workerDigest, BestieConfigurationFingerprint.workerRuntimeDigest(json, secret));
+            tools.put("parallelReadonly", !defaults.tools().parallelReadonly());
+            final var changed = json.fromString(CodingAgentConfiguration.class, json.toString(document));
+            assertNotEquals(workerDigest, BestieConfigurationFingerprint.workerRuntimeDigest(json, changed));
         }
     }
 
@@ -251,7 +246,7 @@ class BestieConfigurationFingerprintTest {
                         .start();
                 final var configuration = container.lookup(CodingAgentConfiguration.class);
                 final var mapper = container.lookup(JsonMapper.class)) {
-            return BestieConfigurationFingerprint.digest(mapper.instance(), configuration.instance());
+            return BestieConfigurationFingerprint.workerRuntimeDigest(mapper.instance(), configuration.instance());
         }
     }
 

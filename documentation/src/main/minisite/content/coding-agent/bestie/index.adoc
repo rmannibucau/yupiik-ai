@@ -261,10 +261,10 @@ This is not actual-browser isolation or full foreground chat qualification.
 
 == Daily task ceilings and storage observations
 
-Paid task admission requires an explicit `bestie.execution.dailyLimits` object containing `timezone`, `maxRequests`, `maxInputTokens` and `maxOutputTokens`.
+`bestie.execution.dailyLimits` sets `timezone`, `maxRequests`, `maxInputTokens` and `maxOutputTokens` for task workers; missing fields use defaults on first pin and retain their values thereafter.
 The home-wide task policy is pinned before worker authority is resolved and shares the coordinator's journal-backed logical-run ledger.
 Reservations enforce both ceilings atomically before dispatch; uncertain usage remains charged across restarts and day rollover, and clock rollback cannot reopen an earlier allowance.
-The pinned policy is immutable through this API; changing its timezone or ceilings is rejected rather than silently resetting accounting.
+The pinned timezone cannot change, but explicit owner edits to ceilings take effect without resetting accounting.
 These are request/token ceilings, not a qualified monetary spending limit or a per-external-effect cap.
 Learning retains its separate spending authority and accounting.
 
@@ -440,7 +440,7 @@ Unknown requests retain their reservation across restart, midnight and continuat
 Only complete trusted usage receipts settle reservations; this is accounting, not worker execution authority.
 The worker composition joins transport-boundary request reservations, leases, cancellation, generation fencing and conservative uncertain-usage settlement for its qualified route.
 Production worker admission pins home-wide daily request/input/output ceilings through the same ledger, using an immutable timezone and retaining unsettled reservations across day rollover.
-Changing that pinned policy is rejected rather than resetting prior consumption; these ceilings do not establish provider framing, billing or price qualification.
+Ceiling edits retain prior consumption and live reservations; these ceilings do not establish provider framing, billing or price qualification.
 
 `BestieController.tick()` explicitly joins one coordinator iteration to a bounded, fair batch of durable inbox delivery attempts.
 Delivery observes committed run state and has a separate result from execution; failure or a lost response does not rerun a worker, release claims, change acknowledgments or reset usage.

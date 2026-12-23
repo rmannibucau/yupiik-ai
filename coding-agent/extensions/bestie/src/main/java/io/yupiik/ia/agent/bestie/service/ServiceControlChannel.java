@@ -35,7 +35,9 @@ public final class ServiceControlChannel {
         STATUS("status"),
         DRAIN("drain"),
         LEARN("learn"),
-        RECOVER("recover");
+        RECOVER("recover"),
+        RESTORE_CHECK("restore-check"),
+        RESTORE_APPLY("restore-apply");
 
         private final String wireValue;
 
@@ -47,6 +49,10 @@ public final class ServiceControlChannel {
             return wireValue;
         }
 
+        boolean restoration() {
+            return this == RESTORE_CHECK || this == RESTORE_APPLY;
+        }
+
         public static Operation fromWire(final String value) {
             for (final var operation : values()) {
                 if (operation.wireValue.equals(value)) {
@@ -54,6 +60,40 @@ public final class ServiceControlChannel {
                 }
             }
             throw new IllegalArgumentException("Unknown service control operation");
+        }
+    }
+
+    enum RestorationOutcome {
+        RESTORED("restored", "admissions-restored"),
+        ELIGIBLE("eligible", "clean-fence"),
+        STALE("blocked", "stale-fence-or-consent"),
+        DRAIN_STARTED("blocked", "drain-started"),
+        ALREADY_OPEN("blocked", "admissions-already-open"),
+        RESOURCES_UNCONFIRMED("blocked", "resources-unconfirmed-or-controller-busy");
+
+        private final String status;
+        private final String reason;
+
+        RestorationOutcome(final String status, final String reason) {
+            this.status = status;
+            this.reason = reason;
+        }
+
+        String status() {
+            return status;
+        }
+
+        String reason() {
+            return reason;
+        }
+
+        static RestorationOutcome fromWire(final String value) throws IOException {
+            for (final var outcome : values()) {
+                if (outcome.reason.equals(value)) {
+                    return outcome;
+                }
+            }
+            throw new IOException("Unrecognized admission restoration receipt");
         }
     }
 

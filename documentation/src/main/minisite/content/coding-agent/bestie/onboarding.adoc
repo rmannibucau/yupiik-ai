@@ -167,12 +167,16 @@ See xref:foreground-integration.adoc[foreground integration] for the tool and sa
 Turn a useful procedure into a xref:custom-tasks.adoc#automate[saved task], with its own execution policy, workspace, route and finite budget.
 Review and run it manually first, inspect the outcome, and enable a schedule only as a separate decision.
 Foreground project access does not authorize background execution.
+A reusable workspace is eligible for independent runs only in a private project: another task assigned to the same physical root or an overlapping parent or child root makes it shared, even when the project IDs differ.
+Inline automation tasks count as assignments too.
+An unassigned task does not share a project, but if Bestie cannot resolve an explicitly assigned project, it cannot establish that the workspace is private.
 
 === Inspect saved tasks and validate permissions
 
 Use `bestie tasks list` for optional local inspection, not activation.
 Run `bestie config validate` after configuring a provider and saving tasks, with the same Bestie home, base configuration and overrides used to start Bestie.
-It checks the configuration already loaded for that invocation, including the default model, saved task routes and existing task scratch permissions, without making provider requests or starting tasks.
+It checks the configuration already loaded for that invocation, including the default model, saved task routes, project and execution-policy references, automation task references, and existing task scratch permissions, without making provider requests or starting tasks.
+When removing or renaming an inherited task, project, or execution policy, update or remove its dependents in the same configuration change; Bestie's editor and import reject dangling references in the merged result.
 It exits nonzero on errors, and a pass does not verify provider authentication, connectivity, or whether previously blocked runs can be retried.
 
 Bestie creates new task scratch directories under `$YCA_BESTIE_HOME/tasks` with mode `0700`.

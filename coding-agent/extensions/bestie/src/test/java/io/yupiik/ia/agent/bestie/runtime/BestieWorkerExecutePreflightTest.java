@@ -272,7 +272,7 @@ class BestieWorkerExecutePreflightTest {
                     "m",
                     provider.baseUrl(),
                     BestieConfigurationFingerprint.digest(mapper, provider),
-                    BestieConfigurationFingerprint.digest(mapper, configuration),
+                    BestieConfigurationFingerprint.workerRuntimeDigest(mapper, configuration),
                     "pinned system",
                     "pinned agent",
                     root.resolve("task").toString(),

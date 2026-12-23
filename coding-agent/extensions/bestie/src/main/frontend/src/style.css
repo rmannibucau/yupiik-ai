@@ -143,6 +143,10 @@
 .bestie-muted { color: var(--yca-muted); }
 .bestie-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .bestie-actions button { margin: 0; }
+.bestie-log-correlation { align-items: flex-end; }
+.bestie-page .bestie-log-correlation > label { max-inline-size: 100%; min-inline-size: 0; margin: 0; }
+.bestie-log-correlation > button { padding-block: .45rem; }
+.bestie-log-correlation > [role=status] { flex-basis: 100%; }
 .bestie-secrets .bestie-primary { border-color: var(--yca-accent); background: var(--yca-accent-soft); }
 .bestie-secrets .bestie-danger { border-color: var(--yca-error); color: var(--yca-error); background: var(--yca-error-soft); }
 .bestie-secret-entry { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem 1rem; padding-block: .75rem; }

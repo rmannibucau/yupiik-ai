@@ -18,6 +18,7 @@ import io.yupiik.fusion.json.pretty.PrettyJsonMapper;
 import io.yupiik.ia.agent.bestie.bootstrap.BestieProductProfile;
 import io.yupiik.ia.agent.bestie.learning.BestieLearningSettings;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
+import io.yupiik.ia.agent.bestie.service.TaskRunCleanup;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.bestie.task.TaskProjectMembership;
@@ -569,8 +570,18 @@ public class BestieConfigurationService {
     }
 
     private void validateTaskPolicies(final RuntimeProjection projection) {
-        final var tasks = object(
-                object(projection.document().getOrDefault("bestie", Map.of())).getOrDefault("tasks", Map.of()));
+        final var bestie = object(projection.document().getOrDefault("bestie", Map.of()));
+        final var tasks = object(bestie.getOrDefault("tasks", Map.of()));
+        final var automations = object(bestie.getOrDefault("automations", Map.of()));
+        final var issues = BestieTaskReferences.issues(
+                tasks,
+                automations,
+                object(bestie.getOrDefault("projects", Map.of())),
+                object(bestie.getOrDefault("executionPolicies", Map.of())),
+                false);
+        if (!issues.isEmpty()) {
+            throw new TaskPolicyException(String.join(" ", issues));
+        }
         if (tasks.values().stream()
                 .noneMatch(value -> Boolean.TRUE.equals(object(value).get("independentRuns")))) {
             return;
@@ -581,7 +592,16 @@ public class BestieConfigurationService {
             if (fields.get("project") instanceof String project) {
                 assignments.put(id, project);
             } else if (fields.get("project") != null) {
-                assignments.put(id, ""); // A malformed assignment cannot prove distinct membership.
+                assignments.put(id, ""); // Malformed is not equivalent to unassigned.
+            }
+        });
+        automations.forEach((id, value) -> {
+            if (value instanceof Map<?, ?> automation
+                    && automation.get("action") instanceof Map<?, ?> action
+                    && "agent-task".equals(action.get("type"))
+                    && action.get("task") == null
+                    && action.get("project") != null) {
+                assignments.put("automation:" + id, action.get("project") instanceof String project ? project : "");
             }
         });
         final var projects = new LinkedHashMap<String, Supplier<Path>>();
@@ -637,6 +657,18 @@ public class BestieConfigurationService {
         final var fingerprint = hash(mapper.toString(parsed) + '\n');
         return mutateOverlay(
                 requestId, expectedRevision, "overlayImport", fingerprint, current -> configurationText(parsed));
+    }
+
+    public Snapshot deleteTask(
+            final String requestId, final String revision, final String candidate, final String task) {
+        final var parsed = documents.parse(candidate);
+        return mutateOverlay(
+                requestId,
+                revision,
+                "taskDeletion",
+                hash(task + '\n' + mapper.toString(parsed)),
+                current -> configurationText(parsed),
+                task);
     }
 
     /** A revision-bound editor projection, separate from ordinary redacted observations. */
@@ -752,6 +784,16 @@ public class BestieConfigurationService {
             final String fingerprintKey,
             final String fingerprint,
             final Function<Documents, String> candidate) {
+        return mutateOverlay(requestId, expectedRevision, fingerprintKey, fingerprint, candidate, null);
+    }
+
+    private Snapshot mutateOverlay(
+            final String requestId,
+            final String expectedRevision,
+            final String fingerprintKey,
+            final String fingerprint,
+            final Function<Documents, String> candidate,
+            final String deletedTask) {
         if (requestId == null || requestId.isBlank() || requestId.length() > 256) {
             throw new IllegalArgumentException("A bounded mutation request identity is required");
         }
@@ -787,6 +829,14 @@ public class BestieConfigurationService {
             intent.put("beforeOverlay", identity(current.overlay()));
             intent.put("afterOverlay", hash(encoded));
             intent.put(fingerprintKey, fingerprint);
+            if (deletedTask != null) {
+                final var effective = merger.merge(current.effectiveBase(documents), documents.parse(encoded));
+                if (object(object(effective.getOrDefault("bestie", Map.of())).getOrDefault("tasks", Map.of()))
+                        .containsKey(deletedTask)) {
+                    throw new IllegalArgumentException("Task deletion did not remove the selected definition");
+                }
+                intent.put("cleanupSequence", TaskRunCleanup.prepareDeletion(journal, mapper, identity, deletedTask));
+            }
             commitMutation(journal, "ci-" + identity, "config-intent", identity, intent);
             files.publish(current, current.withOverlay(encoded));
             commitMutation(journal, "cr-" + identity, "config-result", identity, Map.of("status", "applied"));

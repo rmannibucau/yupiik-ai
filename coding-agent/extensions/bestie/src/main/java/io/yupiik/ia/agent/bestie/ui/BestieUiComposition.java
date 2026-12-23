@@ -113,7 +113,7 @@ public final class BestieUiComposition {
         final var pages = new LinkedHashMap<String, BestieManagement.Port>();
         pages.put("tasks", services.definitions(definitions, "tasks"));
         pages.put("automations", services.definitions(definitions, "automations"));
-        pages.put("runs", services.runs(runs));
+        pages.put("runs", new BestiePendingRunRetention(journal, mapper, services.runs(runs), diagnostics));
         pages.put("settings", services.readOnly(services.configuration(configuration, "settings")));
         pages.put("inbox", services.readOnly(services.inbox(inbox)));
         // Unsupported adapters stay unavailable, never prevent safe inspection of other pages
@@ -152,7 +152,13 @@ public final class BestieUiComposition {
                 coordinator.map(value -> value.automations(automations)).orElse(automations));
         pages.put(
                 "runs",
-                coordinator.map(Coordinator::runs).orElseGet(() -> services.runs(new BestieRuns(journal, mapper))));
+                new BestiePendingRunRetention(
+                        journal,
+                        mapper,
+                        coordinator
+                                .map(Coordinator::runs)
+                                .orElseGet(() -> services.runs(new BestieRuns(journal, mapper))),
+                        diagnostics));
         knowledge.ifPresent(value -> pages.put("knowledge", value));
         pages.put("settings", services.configuration(configuration, "settings"));
         pages.put("inbox", services.inbox(inbox));
@@ -206,7 +212,7 @@ public final class BestieUiComposition {
         final var pages = new LinkedHashMap<String, BestieManagement.Port>();
         pages.put("tasks", coordinator.tasks(services.configuration(configuration, "tasks")));
         pages.put("automations", coordinator.automations(services.configuration(configuration, "automations")));
-        pages.put("runs", coordinator.runs());
+        pages.put("runs", new BestiePendingRunRetention(journal, mapper, coordinator.runs(), diagnostics));
         if (knowledge != null) {
             pages.put("knowledge", knowledge);
         }

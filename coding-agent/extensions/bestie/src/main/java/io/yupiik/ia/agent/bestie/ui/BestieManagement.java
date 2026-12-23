@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.ui;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.freeze;
 import static io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument.object;
 
+import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -107,6 +108,10 @@ public final class BestieManagement {
         CompletionStage<View> read(Owner owner, String target);
 
         default CompletionStage<View> latestRunForTask(final Owner owner, final String taskId) {
+            throw new UnavailableException();
+        }
+
+        default CompletionStage<View> runsByLogCorrelation(final Owner owner, final String correlationId) {
             throw new UnavailableException();
         }
 
@@ -360,6 +365,24 @@ public final class BestieManagement {
             throw new UnavailableException();
         }
         return port.latestRunForTask(owner, taskId);
+    }
+
+    public CompletionStage<View> runsByLogCorrelation(final Owner owner, final String correlationId) {
+        Objects.requireNonNull(owner);
+        if (!CoordinatorRecords.isLogCorrelationId(correlationId)) {
+            throw new IllegalArgumentException("Exact log correlation ID required");
+        }
+        final var port = ports.get(Page.RUNS.id());
+        if (port == null) {
+            return read(owner, Page.RUNS.id(), ""); // Standard unavailable projection.
+        }
+        return port.runsByLogCorrelation(owner, correlationId);
+    }
+
+    static String logCorrelationId(final String input) {
+        final var text = input.strip();
+        final var candidate = text.startsWith("run=") ? text.substring(4) : text;
+        return CoordinatorRecords.isLogCorrelationId(candidate) ? candidate : "";
     }
 
     public static Set<Action> allowed(final String page) {

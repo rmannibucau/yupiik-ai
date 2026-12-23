@@ -10,7 +10,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import java.nio.channels.FileChannel;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,7 +19,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,33 +34,35 @@ class ServiceAdmissionGateCoherentReadTest {
     private Path journalPath;
     private BestieJournal journal;
     private ServiceAdmissionGate gate;
-    private final AtomicInteger syncs = new AtomicInteger();
+    private JournalReadEvents reads;
 
     @BeforeEach
     void open() {
         json = new ArtifactTestSupport(root.resolve("mapper"));
         final var home = root.resolve("home");
         journalPath = home.resolve("state/journal");
-        journal = new BestieJournal(journalPath, path -> {
-            syncs.incrementAndGet();
-            try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                channel.force(true);
-            }
-        });
+        reads = new JournalReadEvents(root);
+        journal = new BestieJournal(journalPath);
         gate = new ServiceAdmissionGate(home, journal, json.mapper());
         journal.snapshot(); // Provision before counting ordinary read boundaries.
     }
 
     @AfterEach
     void close() {
-        json.close();
+        try {
+            json.close();
+        } finally {
+            if (reads != null) {
+                reads.close();
+            }
+        }
     }
 
     @Test
     void absentLiveAndFencedStatesUseOneOrdinaryReadInsteadOfTwo() {
-        syncs.set(0);
+        reads.reset();
         assertEquals(new ServiceAdmissionGate.State(0, "", false, "", false), gate.state());
-        assertEquals(4, syncs.get(), "Absent state retains all ordinary namespace barriers");
+        assertEquals(1, reads.count(), "Absent state still requires a journal read");
 
         for (final var expected : List.of(
                 new ServiceAdmissionGate.State(1, "live", false, "", false),
@@ -72,18 +73,18 @@ class ServiceAdmissionGateCoherentReadTest {
             put("service-control", body);
 
             // Execute the previous snapshot + readBlob pattern as the operation-count baseline.
-            syncs.set(0);
+            reads.reset();
             final var latest = journal.snapshot().entries().stream()
                     .filter(entry -> entry.kind().equals("service-control"))
                     .max(Comparator.comparingLong(BestieJournal.Entry::sequence))
                     .orElseThrow();
             assertEquals(body, new String(journal.readBlob(latest.digests().getFirst()), StandardCharsets.US_ASCII));
-            assertEquals(8, syncs.get(), "Previous two ordinary locked recoveries");
+            assertEquals(2, reads.count(), "Previous two ordinary locked reads");
 
             for (var call = 0; call < 2; call++) {
-                syncs.set(0);
+                reads.reset();
                 assertEquals(expected, gate.state());
-                assertEquals(4, syncs.get(), "Each call freshly retains one complete set of namespace barriers");
+                assertEquals(1, reads.count(), "Each call takes a fresh locked read");
             }
         }
     }
@@ -101,9 +102,9 @@ class ServiceAdmissionGateCoherentReadTest {
                 "other",
                 bytes("second\ntrue\nstop\ntrue"));
         put("unselected", "later unrelated content");
-        syncs.set(0);
+        reads.reset();
         assertEquals(new ServiceAdmissionGate.State(fenced.sequence(), "second", true, "stop", true), gate.state());
-        assertEquals(4, syncs.get());
+        assertEquals(1, reads.count());
     }
 
     @Test

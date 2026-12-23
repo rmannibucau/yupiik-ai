@@ -21,23 +21,30 @@ import static io.yupiik.ia.agent.core.tools.ToolArgs.optInt;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.httpclient.core.ExtendedHttpClient;
 import io.yupiik.htmltomarkdown.HtmlLightParser;
+import io.yupiik.ia.agent.core.sandbox.SandboxDestinations;
 import io.yupiik.ia.agent.core.sandbox.SandboxHttpTransport;
 import io.yupiik.ia.agent.core.tools.EmbeddedTool;
 import io.yupiik.ia.agent.core.tools.Schemas;
 import io.yupiik.ia.agent.core.tools.ToolCategory;
 import io.yupiik.ia.agent.core.tools.ToolContext;
 import io.yupiik.ia.agent.core.tools.ToolResult;
+import java.io.IOException;
+import java.net.Authenticator;
 import java.net.InetAddress;
+import java.net.PasswordAuthentication;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -49,6 +56,7 @@ public class WebFetchTool implements EmbeddedTool {
 
     private static final int MAX_BYTES = 10_000_000;
     private static final int MAX_OUTPUT = 60_000;
+    private static final int MAX_REDIRECTS = 5;
 
     private final ExtendedHttpClient client;
     private final HtmlLightParser htmlParser;
@@ -95,81 +103,244 @@ public class WebFetchTool implements EmbeddedTool {
             return ToolResult.error("url is required");
         }
         final var format = optFormat(arg(args, "format"));
-        final var timeout = (int) Math.max(1, optInt(args, "timeout_seconds", 30));
+        final var timeout = Math.clamp(optInt(args, "timeout_seconds", 30), 1, Integer.MAX_VALUE);
         final URI uri;
         try {
-            uri = URI.create(url);
+            uri = withoutFragment(URI.create(url));
         } catch (final IllegalArgumentException e) {
-            return ToolResult.error("Invalid URL: " + url);
+            return ToolResult.error("Invalid URL");
         }
-        if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme())) {
-            return ToolResult.error("Only http/https URLs are supported");
+        final var invalid = invalidDestination(uri);
+        if (invalid != null) {
+            return ToolResult.error(invalid);
         }
-        final var ssrf = context.sandbox().enabled() ? null : ssrfError(uri);
-        if (ssrf != null) {
-            return ToolResult.error(ssrf);
+        if (cancelled(context)) {
+            return ToolResult.error("Interrupted while fetching URL");
         }
-        final var request = HttpRequest.newBuilder()
-                .uri(uri)
-                .timeout(Duration.ofSeconds(timeout))
-                .header("accept", "text/html,application/xhtml+xml,text/plain,application/json,*/*;q=0.8")
-                .GET()
-                .build();
-        try (final var transport = context.sandbox().enabled()
-                ? new SandboxHttpTransport(
-                        context.sandbox(), () -> context.isCancelled() || context.isCallCancelled(), MAX_BYTES)
-                : null) {
-            // the request is polled in small slices so a turn cancellation surfaces promptly
-            // instead of waiting for the whole fetch (which can take up to the timeout)
-            final var future = (transport == null ? client : transport)
-                    .sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
-            final var deadline = System.nanoTime() + Duration.ofSeconds(timeout).toNanos();
-            while (true) {
-                if (context.isCancelled() || context.isCallCancelled()) {
-                    future.cancel(true);
-                    return ToolResult.error("Interrupted while fetching " + url);
+        final var sandboxed = context.sandbox().enabled();
+        final var deadline = System.nanoTime() + Duration.ofSeconds(timeout).toNanos();
+        try {
+            if (sandboxed) {
+                // This transport owns authorization, DNS pinning and redirect validation in the sandbox.
+                try (final var transport =
+                        new SandboxHttpTransport(context.sandbox(), () -> cancelled(context), MAX_BYTES)) {
+                    return render(
+                            exchange(transport, uri, HttpResponse.BodyHandlers.ofByteArray(), context, deadline),
+                            format);
                 }
-                final var remaining = deadline - System.nanoTime();
-                if (remaining <= 0) {
-                    future.cancel(true);
-                    return ToolResult.error("Timed out fetching " + url);
-                }
-                try {
-                    final var response =
-                            future.get(Math.min(100, Math.max(1, remaining / 1_000_000)), TimeUnit.MILLISECONDS);
-                    if (response.statusCode() >= 400) {
-                        return ToolResult.error("HTTP " + response.statusCode() + " for " + url);
-                    }
-                    final var body = decode(response);
-                    final var contentType =
-                            response.headers().firstValue("content-type").orElse("text/html");
-                    final String out;
-                    if ("html".equals(format)) {
-                        out = body;
-                    } else if (!isHtml(contentType) && "text".equals(format)) {
-                        out = body.strip();
-                    } else if (!isHtml(contentType)) {
-                        out = body.strip();
-                    } else if ("text".equals(format)) {
-                        out = htmlParser.toText(body);
-                    } else {
-                        out = htmlParser.toMarkdown(body);
-                    }
-                    return ToolResult.ok(cap(out, MAX_OUTPUT));
-                } catch (final TimeoutException e) {
-                    // keep polling the cancellation flag until the deadline
-                }
+            }
+            // Bypass shared request listeners: any configured header name could carry a credential.
+            final var base = client.delegate();
+            if (base.followRedirects() == HttpClient.Redirect.NEVER
+                    && base.cookieHandler().isEmpty()
+                    && base.authenticator().isEmpty()) {
+                return fetch(base, uri, format, context, deadline);
+            }
+            try (final var transport = isolatedTransport(base)) {
+                return fetch(transport, uri, format, context, deadline);
             }
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            return ToolResult.error("Interrupted while fetching " + url);
+            return ToolResult.error("Interrupted while fetching URL");
+        } catch (final CancellationException e) {
+            return ToolResult.error("Interrupted while fetching URL");
         } catch (final Exception e) {
-            if (context.isCancelled() || Thread.currentThread().isInterrupted()) {
-                return ToolResult.error("Interrupted while fetching " + url);
+            if (cancelled(context)) {
+                return ToolResult.error("Interrupted while fetching URL");
             }
             final var failure = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
-            return ToolResult.error("Cannot fetch " + url + ": " + failure.getMessage());
+            if (failure instanceof HttpTimeoutException || deadline - System.nanoTime() <= 0) {
+                return ToolResult.error("Timed out fetching URL");
+            }
+            // Preserve sandbox policy and framing diagnostics, but never echo supplied URLs or Location values.
+            if (sandboxed && (failure instanceof SecurityException || failure instanceof IOException)) {
+                return ToolResult.error("Cannot fetch URL: " + failure.getMessage());
+            }
+            return ToolResult.error("Cannot fetch URL");
         }
+    }
+
+    private static HttpClient isolatedTransport(final HttpClient base) {
+        final var builder = HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .version(base.version())
+                .sslContext(base.sslContext())
+                .sslParameters(base.sslParameters());
+        base.connectTimeout().ifPresent(builder::connectTimeout);
+        base.executor().ifPresent(builder::executor);
+        base.proxy().ifPresent(builder::proxy);
+        base.authenticator()
+                .ifPresent(authenticator -> builder.authenticator(new Authenticator() {
+                    @Override
+                    protected PasswordAuthentication getPasswordAuthentication() {
+                        if (getRequestorType() != RequestorType.PROXY) {
+                            return null;
+                        }
+                        return authenticator.requestPasswordAuthenticationInstance(
+                                getRequestingHost(),
+                                getRequestingSite(),
+                                getRequestingPort(),
+                                getRequestingProtocol(),
+                                getRequestingPrompt(),
+                                getRequestingScheme(),
+                                getRequestingURL(),
+                                getRequestorType());
+                    }
+                }));
+        return builder.build();
+    }
+
+    private ToolResult fetch(
+            final HttpClient transport,
+            final URI initial,
+            final String format,
+            final ToolContext context,
+            final long deadline)
+            throws InterruptedException, ExecutionException, HttpTimeoutException {
+        var uri = initial;
+        for (var redirects = 0; ; redirects++) {
+            remaining(context, deadline);
+            final var blocked = ssrfError(uri);
+            if (blocked != null) {
+                return ToolResult.error(blocked);
+            }
+            final var response = exchange(
+                    transport,
+                    uri,
+                    info -> isRedirect(info.statusCode())
+                            ? HttpResponse.BodySubscribers.replacing(new byte[0])
+                            : HttpResponse.BodySubscribers.ofByteArray(),
+                    context,
+                    deadline);
+            // JDK responses can have a previous response for proxy authentication, not just for redirects.
+            if (!uri.equals(response.uri())) {
+                return ToolResult.error("Unexpected HTTP redirect by transport");
+            }
+            if (!isRedirect(response.statusCode())) {
+                return render(response, format);
+            }
+            if (redirects >= MAX_REDIRECTS) {
+                return ToolResult.error("Too many HTTP redirects (maximum " + MAX_REDIRECTS + ")");
+            }
+            final var locations = response.headers().allValues("location");
+            if (locations.size() != 1 || locations.getFirst().isBlank()) {
+                return ToolResult.error("HTTP redirect requires exactly one non-empty Location");
+            }
+            final URI next;
+            try {
+                final var location = URI.create(locations.getFirst());
+                // URI.resolve treats query-only references like a relative path (dropping the last path segment).
+                next = locations.getFirst().startsWith("?")
+                        ? URI.create(uri.getScheme() + "://" + uri.getRawAuthority() + uri.getRawPath() + location)
+                        : uri.resolve(location);
+            } catch (final IllegalArgumentException e) {
+                return ToolResult.error("Invalid HTTP redirect Location");
+            }
+            final var invalid = invalidDestination(next);
+            if (invalid != null) {
+                return ToolResult.error("Invalid HTTP redirect destination: " + invalid);
+            }
+            if ("https".equalsIgnoreCase(uri.getScheme()) && "http".equalsIgnoreCase(next.getScheme())) {
+                return ToolResult.error("Refusing HTTPS downgrade redirect");
+            }
+            uri = withoutFragment(next);
+        }
+    }
+
+    private static HttpResponse<byte[]> exchange(
+            final HttpClient transport,
+            final URI uri,
+            final HttpResponse.BodyHandler<byte[]> handler,
+            final ToolContext context,
+            final long deadline)
+            throws InterruptedException, ExecutionException, HttpTimeoutException {
+        final var request = HttpRequest.newBuilder(uri)
+                .timeout(Duration.ofNanos(remaining(context, deadline)))
+                .header("accept", "text/html,application/xhtml+xml,text/plain,application/json,*/*;q=0.8")
+                .GET()
+                .build();
+        final var future = transport.sendAsync(request, handler);
+        try {
+            while (true) {
+                try {
+                    return future.get(Math.min(100_000_000L, remaining(context, deadline)), TimeUnit.NANOSECONDS);
+                } catch (final TimeoutException e) {
+                    // Poll cancellation while waiting for the current hop.
+                }
+            }
+        } finally {
+            future.cancel(true);
+        }
+    }
+
+    private static boolean cancelled(final ToolContext context) {
+        return context.isCancelled()
+                || context.isCallCancelled()
+                || Thread.currentThread().isInterrupted();
+    }
+
+    private static long remaining(final ToolContext context, final long deadline) throws HttpTimeoutException {
+        if (cancelled(context)) {
+            throw new CancellationException();
+        }
+        final var remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+            throw new HttpTimeoutException("Fetch deadline expired");
+        }
+        return remaining;
+    }
+
+    private static boolean isRedirect(final int status) {
+        return switch (status) {
+            case 301, 302, 303, 307, 308 -> true;
+            default -> false;
+        };
+    }
+
+    private static URI withoutFragment(final URI uri) {
+        if (uri.getRawFragment() == null) {
+            return uri;
+        }
+        final var value = uri.toString();
+        return URI.create(value.substring(0, value.indexOf('#')));
+    }
+
+    private static String invalidDestination(final URI uri) {
+        if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme())) {
+            return "Only http/https URLs are supported";
+        }
+        if (uri.getHost() == null) {
+            return "URL has no valid host";
+        }
+        if (uri.getRawUserInfo() != null) {
+            return "URL must not contain user info";
+        }
+        if (uri.getPort() == 0 || uri.getPort() > 65535) {
+            return "Invalid URL port";
+        }
+        return null;
+    }
+
+    private ToolResult render(final HttpResponse<byte[]> response, final String format) {
+        if (response.statusCode() >= 400) {
+            return ToolResult.error("HTTP " + response.statusCode() + " while fetching URL");
+        }
+        if (isRedirect(response.statusCode())) {
+            return ToolResult.error("HTTP redirect missing Location");
+        }
+        final var body = decode(response);
+        final var contentType = response.headers().firstValue("content-type").orElse("text/html");
+        final String out;
+        if ("html".equals(format)) {
+            out = body;
+        } else if (!isHtml(contentType)) {
+            out = body.strip();
+        } else if ("text".equals(format)) {
+            out = htmlParser.toText(body);
+        } else {
+            out = htmlParser.toMarkdown(body);
+        }
+        return ToolResult.ok(cap(out, MAX_OUTPUT));
     }
 
     private static String optFormat(final String raw) {
@@ -186,25 +357,19 @@ public class WebFetchTool implements EmbeddedTool {
     /**
      * SSRF guard: rejects URLs whose host resolves (partly or fully) to a loopback, link-local,
      * private or otherwise non-routable address - the classic metadata-service (169.254.169.254)
-     * and localhost pivot. This is only a best-effort check for unsandboxed use: the client may
-     * resolve again or follow redirects. Sandboxed use uses SandboxHttpTransport instead.
+     * and localhost pivot. This is only a best-effort check for unsandboxed use: the client or
+     * configured proxy may resolve again. Sandboxed use pins DNS in SandboxHttpTransport instead.
      */
-    static String ssrfError(final URI uri) {
-        if (uri.getHost() == null) {
-            return "URL has no host: " + uri;
-        }
+    private static String ssrfError(final URI uri) {
         final InetAddress[] resolved;
         try {
             resolved = InetAddress.getAllByName(uri.getHost());
         } catch (final UnknownHostException e) {
-            return "Cannot resolve host " + uri.getHost();
+            return "Cannot resolve URL host";
         }
         for (final var address : resolved) {
-            if (address.isLoopbackAddress()
-                    || address.isLinkLocalAddress()
-                    || address.isSiteLocalAddress()
-                    || address.isAnyLocalAddress()) {
-                return "Refusing to fetch non-routable address " + address.getHostAddress() + " for " + uri;
+            if (!SandboxDestinations.isPublic(address)) {
+                return "Refusing to fetch non-routable address " + address.getHostAddress();
             }
         }
         return null;

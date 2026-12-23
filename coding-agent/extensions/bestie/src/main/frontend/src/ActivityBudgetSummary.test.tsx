@@ -65,6 +65,14 @@ it('renders recorded budgets, qualifiers and pending metadata without computing 
   expect(section.querySelector('img')).toBeNull();
 });
 
+it('shows estimated token targets rather than hard reservation headroom', async () => {
+  const section = await display({ tasks: { status: 'last-recorded', runs: [{ runId: 'estimated', estimatedTokenBudget: true,
+    requestsWithoutObservedUsage: 2, inputTokens: { observed: 110, target: 100 }, outputTokens: { observed: 10, target: 50 } }] } });
+  expect(section.textContent).toContain('Estimated token targets are not hard ceilings. Requests without observed usage: 2. No monetary reservation.');
+  expect(section.textContent).toContain('inputTokens: observed 110; target 100.');
+  expect(section.textContent).not.toContain('inputTokens: consumed');
+});
+
 it('keeps unavailable accounting and concurrency unknown rather than showing zero availability', async () => {
   const section = await display({ status: 'partial', learning: { status: 'unknown', reasons: ['metadata-unavailable'] },
     tasks: { status: 'unknown', reasons: ['home-daily-policy-not-pinned'] }, schedules: { status: 'unknown' } });

@@ -53,6 +53,7 @@ public final class BestieTaskEdit {
                             "maxRequests",
                             "maxInputTokens",
                             "maxOutputTokens",
+                            "estimatedTokenBudget",
                             "maxToolCalls",
                             "maxResultBytes",
                             "maxArtifactBytes"),

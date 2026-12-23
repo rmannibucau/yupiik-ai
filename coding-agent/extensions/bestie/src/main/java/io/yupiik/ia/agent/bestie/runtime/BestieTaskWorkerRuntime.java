@@ -52,6 +52,8 @@ public final class BestieTaskWorkerRuntime implements WorkerRuntime {
                                 scope.sessionId(),
                                 control::cancelled,
                                 turn);
+                // Revocation and scope cleanup can both prevent the completion from reaching the owner.
+                control.observeTurn(answer);
                 requireActive(control);
                 completion = switch (answer.outcome()) {
                     case FAILED -> turnFailure(answer, spec.task().limits().maxResultBytes());

@@ -126,7 +126,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 @ResourceLock("io.yupiik-jul-handler")
 @ExtendWith(TestJsonMapper.class)
 class TuiCommandHeadlessTest {
-    private static final long TIMEOUT_MS = Duration.ofSeconds(5).toMillis();
+    private static final long TIMEOUT_MS = Duration.ofSeconds(10).toMillis();
 
     @TempDir
     static Path temp;

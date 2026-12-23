@@ -10,9 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -32,6 +34,32 @@ class BestieServeWakeTest {
     Path root;
 
     @Test
+    void liveAdmissionChangeWakesIdleController() throws Exception {
+        final var journalPath = root.resolve("journal");
+        final var journal = new BestieJournal(journalPath);
+        final var wake = new BestieServeWake(
+                List.of(root.resolve("config"), journalPath.resolve("journal.bin"), journalPath.resolve("blobs")),
+                journal::snapshot);
+        journal.commit(
+                "fence",
+                0,
+                "service-control",
+                "home",
+                "owner\ntrue\nprevious-fence\nfalse".getBytes(StandardCharsets.US_ASCII));
+        final var observed = new ArrayList<Long>();
+        final Supplier<Instant> tick = () -> {
+            observed.add(journal.snapshot().revision());
+            return Instant.MAX;
+        };
+        wake.poll(Instant.EPOCH, 0, tick);
+        wake.poll(Instant.EPOCH, 1, tick);
+        journal.commit(
+                "restore", 1, "service-control", "home", "owner\nfalse\n\nfalse".getBytes(StandardCharsets.US_ASCII));
+        wake.poll(Instant.EPOCH, 2, tick);
+        assertEquals(List.of(1L, 2L), observed);
+    }
+
+    @Test
     void crossProcessJournalAppendSkipsOnlyValidatedDiagnostics() throws Exception {
         final var journal = new BestieJournal(root.resolve("journal"));
         journal.commit("root", 0, "test-source", "one", new byte[] {1});
@@ -44,6 +72,7 @@ class BestieServeWakeTest {
             return Instant.MAX;
         };
         wake.poll(Instant.EPOCH, 0, tick);
+        journal.commit("diagnostic-source", 1, DiagnosticService.RUN_DIAGNOSTIC_SOURCE, "one", new byte[] {0});
         appendInChild("diagnostic");
         wake.poll(Instant.EPOCH, 1, tick);
         assertEquals(1, calls.get(), "Valid diagnostic lineage and PUT do not wake dispatch");
@@ -95,6 +124,38 @@ class BestieServeWakeTest {
                     new byte[] {(byte) (state.revision() + 1)},
                     Set.of(state.entries().getFirst().digests().getFirst()));
         }
+    }
+
+    @Test
+    void retryableFailuresForceFullTickOnNextPollWithoutAnotherEdit() throws Exception {
+        final var file = root.resolve("config");
+        final var journal = new BestieJournal(root.resolve("journal"));
+        final var reads = new AtomicInteger();
+        final var wake = new BestieServeWake(
+                List.of(file, root.resolve("journal/journal.bin"), root.resolve("journal/blobs")), () -> {
+                    if (reads.incrementAndGet() == 2) {
+                        throw new BestieJournal.JournalException("not-ready", "transient read failure");
+                    }
+                    return journal.snapshot();
+                });
+        final var changes = new ArrayList<Boolean>();
+        final BestieServeWake.Tick tick = (changed, fallback) -> {
+            changes.add(changed);
+            if (changes.size() == 2) {
+                throw new BestieJournal.JournalException("stale-revision", "transient write conflict");
+            }
+            return Instant.MAX;
+        };
+        wake.poll(Instant.EPOCH, 0, tick);
+        Files.writeString(file, "{}");
+        wake.poll(Instant.EPOCH, 1, tick);
+        assertEquals(List.of(true), changes, "Do not tick through an unavailable validation read");
+        wake.poll(Instant.EPOCH, 2, tick);
+        assertEquals(List.of(true, true), changes);
+        wake.poll(Instant.EPOCH, 3, tick);
+        assertEquals(List.of(true, true, true), changes, "A failure must not consume the full wake");
+        wake.poll(Instant.EPOCH, 4, tick);
+        assertEquals(3, changes.size(), "Successful recovery restores idle behavior");
     }
 
     @Test

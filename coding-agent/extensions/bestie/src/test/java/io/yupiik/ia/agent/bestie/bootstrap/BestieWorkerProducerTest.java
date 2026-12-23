@@ -1241,7 +1241,18 @@ class BestieWorkerProducerTest {
                             daily,
                             "\"execution\":{\"dailyLimits\":{\"maxRequests\":%d}},".formatted(pinned.maxRequests())));
             authorize.run();
-            Files.writeString(file, original);
+            Files.writeString(file, original.replace(daily, "\"execution\":{\"dailyLimits\":{\"maxRequests\":2}},"));
+            authorize.run();
+            assertEquals(
+                    new DailyLimits(pinned.timezone(), 2, pinned.maxInputTokens(), pinned.maxOutputTokens()),
+                    ledger.resolveDailyLimits("check-edited", current -> current));
+            Files.writeString(file, omitted);
+            authorize.run();
+            assertEquals(
+                    2,
+                    ledger.resolveDailyLimits("check-omitted", current -> current)
+                            .maxRequests());
+            Files.writeString(file, original.replace(daily, daily.replace("UTC", "Asia/Tokyo")));
             assertEquals(
                     "invalid-definition",
                     assertThrows(BestieJournal.JournalException.class, authorize::run)
@@ -1522,14 +1533,13 @@ class BestieWorkerProducerTest {
                 }
                 now.set(Instant.parse(waiting.nextEligible()));
                 if (edit.equals("malformed")) {
-                    assertThrows(RuntimeException.class, coordinator::tick);
+                    // Manual resume still fails closed and leaves WAITING untouched. The tick
+                    // below must stay live and record the due continuation's revalidation denial.
                     assertThrows(
                             RuntimeException.class,
                             () -> coordinator.resume("cli", "resume", id, waiting.generation()));
                     assertEquals(waiting, coordinator.task(id));
                     assertEquals(usage, ledger.state(id));
-                    assertEquals(1, launches.get(), "Malformed catalog must not relaunch the worker");
-                    return;
                 }
                 if (edit.equals("manual-pause")) {
                     final var resumed = coordinator.resume("cli", "resume", id, waiting.generation());
@@ -1562,6 +1572,7 @@ class BestieWorkerProducerTest {
                     assertEquals(1, afterScheduleCheck.size(), "No new occurrence from paused/removed schedule");
                     assertEquals(2, launches.get());
                 } else {
+                    assertEquals(1, continued.size(), "Denied continuation must not admit another run");
                     final var blocked = continued.getFirst();
                     assertEquals(id, blocked.id());
                     assertEquals(RunStatus.BLOCKED, blocked.status());

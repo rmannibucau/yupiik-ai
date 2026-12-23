@@ -8,6 +8,7 @@ package io.yupiik.ia.agent.bestie.configuration;
 
 import io.yupiik.fusion.framework.build.api.configuration.Property;
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
+import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 
 @JsonModel
 public record BestieRetentionConfiguration(
@@ -33,8 +34,18 @@ public record BestieRetentionConfiguration(
         BestieResourceRetentionConfiguration proposals,
 
         @Property(documentation = "Retention settings for backups. The age limit defaults to retention.maxAge.")
-        BestieResourceRetentionConfiguration backups) {
+        BestieResourceRetentionConfiguration backups,
+
+        @Property(
+                defaultValue = "" + RetentionRules.DEFAULT_MAX_SNAPSHOTS_INSPECTED_PER_RUN_PER_CYCLE,
+                documentation =
+                        "Distinct historical snapshots inspected per retired run per maintenance turn"
+                                + " (1-64, default 8). Smaller pages shorten journal lock holds. Cleanup resumes on later turns.")
+        Integer maxSnapshotsInspectedPerRunPerCycle) {
     public BestieRetentionConfiguration {
         maxAge = maxAge == null ? "P7D" : maxAge;
+        maxSnapshotsInspectedPerRunPerCycle = maxSnapshotsInspectedPerRunPerCycle == null
+                ? RetentionRules.DEFAULT_MAX_SNAPSHOTS_INSPECTED_PER_RUN_PER_CYCLE
+                : RetentionRules.validateMaxSnapshotsInspectedPerRunPerCycle(maxSnapshotsInspectedPerRunPerCycle);
     }
 }

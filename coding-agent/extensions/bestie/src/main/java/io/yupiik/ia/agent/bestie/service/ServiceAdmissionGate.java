@@ -10,6 +10,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationDocument;
 import io.yupiik.ia.agent.bestie.coordinator.LegacyOrphanAbandonment;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.worker.LocalWorkerContainment;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
@@ -42,6 +43,10 @@ import java.util.regex.Pattern;
 public final class ServiceAdmissionGate {
     private static final String WORKER_PROOF = "service-worker-proof";
     private static final String WORKER_PROCESS = "service-worker-process";
+    private static final String WORKER_CONTAINMENT = "service-worker-containment";
+    private static final String WORKER_GRANT = "service-worker-grant";
+    private static final String WORKER_SCOPE = "service-worker-scope";
+    private static final String WORKER_LOCAL_DRAIN = "service-worker-local-drain";
     /** Runtime authority carries the same home gate through the existing canonical access binding. */
     public interface Bound {
         ServiceAdmissionGate serviceGate();
@@ -54,6 +59,7 @@ public final class ServiceAdmissionGate {
     private final BestieJournal journal;
     private final JsonMapper mapper;
     private final AtomicInteger ownerCursor = new AtomicInteger();
+    private final AtomicInteger workerRecoveryCursor = new AtomicInteger();
 
     public ServiceAdmissionGate(final Path home, final BestieJournal journal, final JsonMapper mapper) {
         this.mapper = Objects.requireNonNull(mapper);
@@ -297,6 +303,21 @@ public final class ServiceAdmissionGate {
         }
     }
 
+    /** Live restoration is not offline resume: retain the verified controller's generation. */
+    State restoreAdmissions(final State expected) {
+        verifyHeld();
+        if (!expected.fenced() || expected.closed() || !expected.equals(state()) || !restorationResourcesClosed()) {
+            throw new IllegalStateException("Unresolved or revoked admission fence");
+        }
+        return publish(expected.generation(), false, "", false);
+    }
+
+    boolean restorationResourcesClosed() {
+        verifyHeld();
+        return journal.inspect(inspection -> foregroundClosed(inspection)
+                && unmatchedWorkerHandoffs(inspection).isEmpty());
+    }
+
     /** Conservatively retained before Process.start, including ambiguous launches and direct-child exit. */
     public WorkerHandoff workerHandoff(final String attempt, final long generation) {
         return admitted(() -> {
@@ -331,8 +352,9 @@ public final class ServiceAdmissionGate {
                 .isEmpty();
     }
 
+    /** Orphan discovery and eligibility use the same validated disposition filtering as drain. */
     public List<BestieJournal.Entry> unmatchedWorkerHandoffs(final BestieJournal.Inspection inspection) {
-        return unmatchedWorkerHandoffs(inspection.snapshot(), inspection::readBlob, false);
+        return unmatchedWorkerHandoffs(inspection.snapshot(), inspection::readBlob, true);
     }
 
     private List<BestieJournal.Entry> unmatchedWorkerHandoffs(
@@ -340,9 +362,13 @@ public final class ServiceAdmissionGate {
             final Function<String, byte[]> reader,
             final boolean administrative) {
         final var proofs = new HashMap<String, BestieJournal.Entry>();
+        final var local = new HashMap<String, BestieJournal.Entry>();
         snapshot.entries().stream()
                 .filter(entry -> entry.kind().equals(WORKER_PROOF))
                 .forEach(entry -> proofs.put(entry.entityId(), entry));
+        snapshot.entries().stream()
+                .filter(entry -> entry.kind().equals(WORKER_LOCAL_DRAIN))
+                .forEach(entry -> local.put(entry.entityId(), entry));
         final var closures = new HashMap<String, String>();
         snapshot.entries().stream()
                 .filter(entry -> entry.kind().equals("service-worker-closure"))
@@ -353,6 +379,8 @@ public final class ServiceAdmissionGate {
                 .filter(entry -> entry.kind().equals("service-worker"))
                 .filter(entry -> !closures.getOrDefault(entry.entityId(), "").startsWith(workerBinding(entry))
                         && independentProof(snapshot, entry, proofs.get(entry.entityId()), null, null, reader) == null
+                        && !localDrain(snapshot, entry, local.get(entry.entityId()), null, null, reader)
+                                .resourcesDrained()
                         && !(administrative && LegacyOrphanAbandonment.resolves(mapper, snapshot, reader, entry)))
                 .toList();
     }
@@ -365,6 +393,143 @@ public final class ServiceAdmissionGate {
 
     public record WorkerEvidence(
             WorkerEvidenceStatus status, Integer exitCode, boolean effectsResolved, String receipt) {}
+
+    /** Independent of exit status. Process-only proof does not discharge worker/task resource debt. */
+    public record WorkerLocalDrain(boolean processesDrained, boolean resourcesDrained, boolean effectsResolved) {
+        private static final WorkerLocalDrain UNKNOWN = new WorkerLocalDrain(false, false, false);
+    }
+
+    public WorkerLocalDrain workerLocalDrain(
+            final String run, final String boot, final String attempt, final long generation) {
+        if (!workerProofIdentity(run) || !workerProofIdentity(boot) || attempt == null) {
+            return WorkerLocalDrain.UNKNOWN;
+        }
+        final var snapshot = journal.snapshot();
+        final var handoff = exactWorkerHandoff(snapshot, attempt, generation);
+        return handoff == null
+                ? WorkerLocalDrain.UNKNOWN
+                : localDrain(
+                        snapshot,
+                        handoff,
+                        latestWorkerRecord(snapshot, WORKER_LOCAL_DRAIN, attempt),
+                        run,
+                        boot,
+                        journal::readBlob);
+    }
+
+    private WorkerLocalDrain localDrain(
+            final BestieJournal.Snapshot snapshot,
+            final BestieJournal.Entry handoff,
+            final BestieJournal.Entry record,
+            final String run,
+            final String boot,
+            final Function<String, byte[]> reader) {
+        final var fields = localRecord(snapshot, handoff, record, WORKER_LOCAL_DRAIN, reader)
+                .split("\n", -1);
+        if (fields.length != 3
+                || !workerProofIdentity(fields[0])
+                || !workerProofIdentity(fields[1])
+                || (run != null && !run.equals(fields[0]))
+                || (boot != null && !boot.equals(fields[1]))) {
+            return WorkerLocalDrain.UNKNOWN;
+        }
+        return switch (fields[2]) {
+            case "processes-only" -> new WorkerLocalDrain(true, false, false);
+            case "resources-only" -> new WorkerLocalDrain(true, true, false);
+            case "resources-and-effects" -> new WorkerLocalDrain(true, true, true);
+            default -> WorkerLocalDrain.UNKNOWN;
+        };
+    }
+
+    private String localRecord(
+            final BestieJournal.Snapshot snapshot,
+            final BestieJournal.Entry handoff,
+            final BestieJournal.Entry record,
+            final String kind,
+            final Function<String, byte[]> reader) {
+        if (record == null
+                || record.sequence() <= handoff.sequence()
+                || !localTransaction(handoff, kind).equals(record.transactionId())) {
+            return "";
+        }
+        final var prefix = workerBinding(handoff);
+        final var content = readWorkerRecord(snapshot, record, reader);
+        return content.startsWith(prefix) ? content.substring(prefix.length()) : "";
+    }
+
+    private static String localTransaction(final BestieJournal.Entry handoff, final String kind) {
+        return kind + "-" + handoff.transactionId();
+    }
+
+    /** Explicit serving maintenance only. Never called by read-only observations or offline clients. */
+    public void recoverLocalWorkers(final String currentBoot, final Runnable verifyController) {
+        try (final var exclusion = tryExclusive()) {
+            exclusion.verify();
+            verifyController.run();
+            final var snapshot = journal.snapshot();
+            final var candidates = unmatchedWorkerHandoffs(snapshot, journal::readBlob, false);
+            if (candidates.isEmpty()) {
+                return;
+            }
+            final var start = Math.floorMod(workerRecoveryCursor.getAndAdd(8), candidates.size());
+            for (var index = 0; index < Math.min(8, candidates.size()); index++) {
+                final var handoff = candidates.get((start + index) % candidates.size());
+                final var attempt = handoff.entityId();
+                if (latestWorkerRecord(snapshot, WORKER_LOCAL_DRAIN, attempt) != null) {
+                    continue;
+                }
+                final var containmentRecord = latestWorkerRecord(snapshot, WORKER_CONTAINMENT, attempt);
+                final var containment =
+                        localRecord(snapshot, handoff, containmentRecord, WORKER_CONTAINMENT, journal::readBlob);
+                if (containmentRecord != null && containment.isEmpty()) {
+                    continue;
+                }
+                final var scope = localRecord(
+                        snapshot,
+                        handoff,
+                        latestWorkerRecord(snapshot, WORKER_SCOPE, attempt),
+                        WORKER_SCOPE,
+                        journal::readBlob);
+                final var binding = (containment.isEmpty() ? scope : containment).split("\n", 3);
+                if (binding.length != 3
+                        || !workerProofIdentity(binding[0])
+                        || !workerProofIdentity(binding[1])
+                        || currentBoot.equals(binding[1])) {
+                    continue;
+                }
+                final var prefix = binding[0] + "\n" + binding[1] + "\n";
+                final var spawn = localRecord(
+                        snapshot,
+                        handoff,
+                        latestWorkerRecord(snapshot, WORKER_PROCESS, attempt),
+                        WORKER_PROCESS,
+                        journal::readBlob);
+                final var gone = spawn.startsWith(prefix)
+                        && WorkerProcessIdentity.observe(spawn.substring(prefix.length()))
+                                == WorkerLiveness.NOT_OBSERVED;
+                final var domain = containment.startsWith(prefix) ? containment.substring(prefix.length()) : null;
+                if (domain == null ? !gone : !LocalWorkerContainment.recover(home, domain, gone)) {
+                    continue;
+                }
+                final var grant = latestWorkerRecord(snapshot, WORKER_GRANT, attempt);
+                final var evidence = scope.equals(prefix + "effects-resolved")
+                        ? "resources-and-effects"
+                        : scope.equals(prefix + "effects-unknown")
+                                        || (scope.isEmpty() && domain != null && grant == null)
+                                ? "resources-only"
+                                : "processes-only";
+                exclusion.verify();
+                verifyController.run();
+                commitReceipt(
+                        handoff, localTransaction(handoff, WORKER_LOCAL_DRAIN), WORKER_LOCAL_DRAIN, prefix + evidence);
+                if (domain != null) {
+                    LocalWorkerContainment.removeEmpty(domain);
+                }
+            }
+        } catch (final IOException | RuntimeException unavailable) {
+            // Contended gate, missing/corrupt observations, or revoked ownership never clear debt.
+        }
+    }
 
     public enum WorkerLiveness {
         LIVE,
@@ -628,6 +793,31 @@ public final class ServiceAdmissionGate {
         }
     }
 
+    /** A launch-side non-start receipt frees execution capacity, not accounting or effect claims. */
+    public boolean workerNeverStarted(
+            final String run, final String boot, final String attempt, final long generation) {
+        if (!workerProofIdentity(run) || !workerProofIdentity(boot)) {
+            return false;
+        }
+        final var snapshot = journal.snapshot();
+        final var handoff = exactWorkerHandoff(snapshot, attempt, generation);
+        if (handoff == null) {
+            return false;
+        }
+        final var closure = latestWorkerRecord(snapshot, "service-worker-closure", attempt);
+        return closure != null
+                && closure.sequence() > handoff.sequence()
+                && readWorkerRecord(snapshot, closure, journal::readBlob)
+                        .equals(workerBinding(handoff) + neverStartedReceipt(run, boot));
+    }
+
+    private static String neverStartedReceipt(final String run, final String boot) {
+        if (!workerProofIdentity(run) || !workerProofIdentity(boot)) {
+            throw new IllegalArgumentException("Exact worker launch identity required");
+        }
+        return "never-started/" + run + "/" + boot;
+    }
+
     public boolean workerKnownClosed(final String attempt, final long generation) {
         final var snapshot = journal.snapshot();
         final var handoff = snapshot.entries().stream()
@@ -641,14 +831,23 @@ public final class ServiceAdmissionGate {
                                 journal.readBlob(handoff.digests().getFirst()), StandardCharsets.US_ASCII))) {
             return false;
         }
-        return snapshot.entries().stream()
-                .filter(entry -> entry.kind().equals("service-worker-closure")
-                        && entry.entityId().equals(attempt))
-                .reduce((first, last) -> last)
-                .map(entry -> new String(journal.readBlob(entry.digests().getFirst()), StandardCharsets.US_ASCII)
-                        .startsWith(
-                                handoff.sequence() + "\n" + handoff.digests().getFirst() + "\n"))
-                .orElse(false);
+        return localDrain(
+                                snapshot,
+                                handoff,
+                                latestWorkerRecord(snapshot, WORKER_LOCAL_DRAIN, attempt),
+                                null,
+                                null,
+                                journal::readBlob)
+                        .resourcesDrained()
+                || snapshot.entries().stream()
+                        .filter(entry -> entry.kind().equals("service-worker-closure")
+                                && entry.entityId().equals(attempt))
+                        .reduce((first, last) -> last)
+                        .map(entry -> new String(
+                                        journal.readBlob(entry.digests().getFirst()), StandardCharsets.US_ASCII)
+                                .startsWith(handoff.sequence() + "\n"
+                                        + handoff.digests().getFirst() + "\n"))
+                        .orElse(false);
     }
     /** Exact launcher-observed exit joined with cleanup. Legacy receipts deliberately remain unknown. */
     public Integer workerExitCode(final String attempt, final long generation) {
@@ -685,7 +884,20 @@ public final class ServiceAdmissionGate {
         if (!workerKnownClosed(attempt, generation)) {
             return false;
         }
-        return journal.snapshot().entries().stream()
+        final var snapshot = journal.snapshot();
+        final var handoff = exactWorkerHandoff(snapshot, attempt, generation);
+        if (handoff != null
+                && localDrain(
+                                snapshot,
+                                handoff,
+                                latestWorkerRecord(snapshot, WORKER_LOCAL_DRAIN, attempt),
+                                null,
+                                null,
+                                journal::readBlob)
+                        .effectsResolved()) {
+            return true;
+        }
+        return snapshot.entries().stream()
                 .filter(entry -> entry.kind().equals("service-worker-closure")
                         && entry.entityId().equals(attempt))
                 .reduce((first, last) -> last)
@@ -706,6 +918,51 @@ public final class ServiceAdmissionGate {
             this.handoff = handoff;
         }
 
+        public void bindContainment(final String run, final String boot, final String binding) {
+            if (!HELD.get().containsKey(home)) {
+                throw new IllegalStateException("Exact worker launch admission required");
+            }
+            requireOpen();
+            writeLocal(WORKER_CONTAINMENT, run, boot, binding);
+        }
+
+        /** Must commit before an allowed registration is written to the worker. */
+        public void recordGrant(final String run, final String boot, final Runnable verifyController) {
+            recordLocal(WORKER_GRANT, run, boot, "granted", verifyController);
+        }
+
+        /** Called only for an authenticated runtime scope closure (not for an exit or controller reply). */
+        public void recordScope(
+                final String run, final String boot, final boolean effects, final Runnable verifyController) {
+            recordLocal(WORKER_SCOPE, run, boot, effects ? "effects-resolved" : "effects-unknown", verifyController);
+        }
+
+        public void recordProcessDrain(final String run, final String boot, final Runnable verifyController) {
+            recordLocal(WORKER_LOCAL_DRAIN, run, boot, "processes-only", verifyController);
+        }
+
+        private void recordLocal(
+                final String kind,
+                final String run,
+                final String boot,
+                final String value,
+                final Runnable verifyController) {
+            try (final var exclusion = exclusive()) {
+                exclusion.verify();
+                verifyController.run();
+                writeLocal(kind, run, boot, value);
+            } catch (final IOException revoked) {
+                throw new UncheckedIOException(revoked);
+            }
+        }
+
+        private void writeLocal(final String kind, final String run, final String boot, final String value) {
+            if (!workerProofIdentity(run) || !workerProofIdentity(boot)) {
+                throw new IllegalArgumentException("Exact worker launch identity required");
+            }
+            commitReceipt(handoff, localTransaction(handoff, kind), kind, run + "\n" + boot + "\n" + value);
+        }
+
         /** Direct child only, under the retained launch admission and before delivering authority. */
         public void observeSpawn(final String run, final String boot, final Process child) {
             if (!HELD.get().containsKey(home) || !workerProofIdentity(run) || !workerProofIdentity(boot)) {
@@ -720,6 +977,11 @@ public final class ServiceAdmissionGate {
                         WORKER_PROCESS,
                         run + "\n" + boot + "\n" + identity);
             }
+        }
+
+        /** Only the retained launcher capability can attest that start never created a process. */
+        public void closeNeverStarted(final String run, final String boot) {
+            closeVerified(() -> neverStartedReceipt(run, boot));
         }
 
         public void closeVerified(final Supplier<String> verifier) {

@@ -6,6 +6,7 @@
  */
 package io.yupiik.ia.agent.bestie.cli;
 
+import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -31,6 +32,7 @@ final class BestieServeWake {
     private Instant lastWall;
     private Instant due;
     private long checkedAt;
+    private boolean retry;
 
     BestieServeWake(final List<Path> paths) {
         this(paths, null);
@@ -52,11 +54,26 @@ final class BestieServeWake {
     }
 
     void poll(final Instant now, final long monotonic, final Tick tick) {
+        try {
+            pollOnce(now, monotonic, tick);
+            retry = false;
+        } catch (final BestieJournal.JournalException failure) {
+            if (!"stale-revision".equals(failure.code()) && !"not-ready".equals(failure.code())) {
+                throw failure;
+            }
+            // Return to the serve wait, then re-enter through normal recovery. Never retry an
+            // individual write or trust a wake hint from the interrupted iteration.
+            retry = true;
+            validated = null;
+        }
+    }
+
+    private void pollOnce(final Instant now, final long monotonic, final Tick tick) {
         final var current = probe();
         final var previousWall = lastWall;
         lastWall = now;
         final var changed = current.isEmpty() || !current.get().equals(observed);
-        final var refresh = due == null || now.isBefore(previousWall);
+        final var refresh = retry || due == null || now.isBefore(previousWall);
         final var required = refresh || !now.isBefore(due);
         final var fallback = monotonic - checkedAt >= RECHECK_NANOS;
         if (changed || required || fallback) {
@@ -73,7 +90,8 @@ final class BestieServeWake {
                     && current.isPresent()
                     && sameJournalGrowth(current.get())
                     && validated != null
-                    && BestieJournal.onlyAppendedKinds(before, validated, Set.of("diagnostic"))
+                    && BestieJournal.onlyAppendedKinds(
+                            before, validated, Set.of("diagnostic", DiagnosticService.RUN_DIAGNOSTIC_SOURCE))
                     && current.equals(probe());
             // Remember only the pre-tick hint: a concurrent append or a commit made by the tick
             // must still be observable on the next probe, even if it followed the tick's last read.

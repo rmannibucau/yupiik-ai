@@ -19,10 +19,12 @@ import io.yupiik.ia.agent.bestie.configuration.BestieConfigurationService.TaskPo
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.OwnerOrphanRecovery;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
+import io.yupiik.ia.agent.bestie.service.ServiceControlClient;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.web.BestieAccessCapabilities;
 import io.yupiik.ia.agent.bestie.web.BestieWebSecurity;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -136,6 +138,12 @@ public final class BestieManagementEndpoints {
                 revoke.accept(request.header("authorization"));
                 return completedFuture(response(200, Map.of("status", "revoked")));
             }
+            if (path.length == 3
+                    && "service".equals(path[0])
+                    && "admissions".equals(path[1])
+                    && ("check".equals(path[2]) || "apply".equals(path[2]))) {
+                return ownerRestore(request, "apply".equals(path[2]));
+            }
             if (!BestieManagement.PAGES.contains(path[0])) {
                 return completedFuture(error(404, "not-found"));
             }
@@ -163,6 +171,14 @@ public final class BestieManagementEndpoints {
                         permits.test(request.header("authorization"), "manage")
                                 ? response(200, value)
                                 : error(401, "unauthorized"));
+            }
+            if (path.length == 3
+                    && "runs".equals(path[0])
+                    && "correlation".equals(path[1])
+                    && "GET".equals(request.method())) {
+                return management
+                        .runsByLogCorrelation(owner, BestieManagement.logCorrelationId(path[2]))
+                        .handle((view, failure) -> failure == null ? response(200, view.json()) : failure(failure));
             }
             if ((path.length == 1 || path.length == 2) && request.method().equals("GET")) {
                 return management
@@ -207,6 +223,63 @@ public final class BestieManagementEndpoints {
         } catch (final RuntimeException failure) {
             return completedFuture(failure(failure));
         }
+    }
+
+    private CompletionStage<Response> ownerRestore(final Request request, final boolean apply) {
+        if (!"POST".equals(request.method())) {
+            return completedFuture(error(405, "method-not-allowed"));
+        }
+        if (!"1".equals(request.header("x-bestie-owner-restore"))) {
+            return completedFuture(error(400, "owner-restore-header-required"));
+        }
+        if (ownerHome == null) {
+            return completedFuture(error(503, "owner-restore-unavailable"));
+        }
+        return body(request)
+                .thenApply(text -> {
+                    if (!permits.test(request.header("authorization"), "manage")) {
+                        return error(401, "unauthorized");
+                    }
+                    final var data = parse(mapper, text);
+                    if (!data.keySet().equals(apply ? Set.of("generation", "revision", "acceptance") : Set.of())
+                            || (apply
+                                    && (!(data.get("generation") instanceof String)
+                                            || !(data.get("revision") instanceof String)
+                                            || !ServiceControlClient.RESTORE_ACCEPTANCE.equals(
+                                                    data.get("acceptance"))))) {
+                        return error(400, "invalid-owner-restore-confirmation");
+                    }
+                    try {
+                        final var home = ownerHome.get().toAbsolutePath().normalize();
+                        ServiceAdmissionGate.privatePath(home, true);
+                        final var client = new ServiceControlClient(new ServiceAdmissionGate(
+                                home, new BestieJournal(home.resolve("state/journal")), mapper));
+                        final var result = apply
+                                ? client.restoreAdmissions(
+                                        (String) data.get("generation"),
+                                        (String) data.get("revision"),
+                                        ServiceControlClient.RESTORE_ACCEPTANCE)
+                                : client.checkRestoration();
+                        return response(
+                                200,
+                                Map.of(
+                                        "status",
+                                        result.status(),
+                                        "reason",
+                                        result.reason(),
+                                        "generation",
+                                        result.generation(),
+                                        "revision",
+                                        result.revision()));
+                    } catch (final ServiceControlClient.RestorationReplyUnavailable unknown) {
+                        return error(503, "operation-status-unknown-reload-do-not-replay");
+                    } catch (final IllegalArgumentException invalid) {
+                        return error(400, "invalid-owner-restore-confirmation");
+                    } catch (final IOException | RuntimeException unavailable) {
+                        return error(503, "owner-restore-unavailable");
+                    }
+                })
+                .exceptionally(this::failure);
     }
 
     private CompletionStage<Response> ownerUnblock(final Request request, final String run, final boolean apply) {

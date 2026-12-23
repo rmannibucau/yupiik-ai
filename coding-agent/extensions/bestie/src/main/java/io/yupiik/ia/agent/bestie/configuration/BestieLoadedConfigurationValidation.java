@@ -63,9 +63,11 @@ public final class BestieLoadedConfigurationValidation {
         final var tasks = section(bestie, "tasks", issues);
         final var policies = section(bestie, "executionPolicies", issues);
         final var projects = section(bestie, "projects", issues);
+        final var automations = section(bestie, "automations", issues);
+        issues.addAll(BestieTaskReferences.issues(tasks, automations, projects, policies, true));
         tasks.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
             final var id = entry.getKey();
-            if (!id.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")) {
+            if (!BestieTaskReferences.validId(id)) {
                 issues.add("A saved task has an invalid ID; expected 1–64 letters, digits, underscores or hyphens.");
                 return;
             }
@@ -89,20 +91,14 @@ public final class BestieLoadedConfigurationValidation {
                             || fallbacks.stream().anyMatch(ref -> !validRoute(available, ref)))) {
                 issues.add(label + " has an invalid or unavailable fallback model route.");
             }
-            if (!(task.get("project") instanceof String project) || !projects.containsKey(project)) {
-                issues.add(label + " must reference a configured project.");
-            }
-            if (!(task.get("executionPolicy") instanceof String policy) || !policies.containsKey(policy)) {
-                issues.add(label + " must reference a configured execution policy.");
-            }
         });
-        if (section(bestie, "automations", issues).values().stream()
+        if (automations.values().stream()
                 .anyMatch(definition -> definition instanceof Map<?, ?> automation
                         && automation.get("action") instanceof Map<?, ?> action
                         && !validOptionalCompactionRoute(available, action.get("compactionModelRef")))) {
             issues.add("An inline automation task has an invalid or unavailable compactionModelRef.");
         }
-        return List.copyOf(issues);
+        return issues.stream().distinct().toList();
     }
 
     private boolean validOptionalCompactionRoute(final List<ProviderConfiguration> providers, final Object value) {

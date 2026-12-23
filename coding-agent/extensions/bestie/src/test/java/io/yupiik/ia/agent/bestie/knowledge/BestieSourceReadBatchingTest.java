@@ -12,16 +12,14 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import java.nio.channels.FileChannel;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -31,41 +29,39 @@ class BestieSourceReadBatchingTest {
 
     @Test
     void allAndGetUseOneReadBoundaryRegardlessOfRegistrationHistory() throws Exception {
-        try (final var support = new ArtifactTestSupport(temporary)) {
-            final var barriers = new AtomicInteger();
-            final var journal = countedJournal(barriers);
+        try (final var support = new ArtifactTestSupport(temporary);
+                final var reads = new JournalReadEvents(temporary)) {
+            final var journal = support.journal();
             final var records = new KnowledgeRecords(journal, support.mapper());
             final var sources = new LearningSources(records, support.mapper());
             records.commit("first", 0, "learning-source", "a", registration("a", "first"));
-            final var oneRead = oneRead(journal, barriers);
-            barriers.set(0);
+            reads.reset();
             assertEquals("first", sources.all().getFirst().authorizationRevision());
-            assertEquals(oneRead, barriers.get());
+            assertEquals(1, reads.count());
             for (var i = 0; i < 8; i++) {
                 records.commit("history-" + i, records.revision(), "learning-source", "a", registration("a", "v" + i));
             }
             records.commit("b", records.revision(), "learning-source", "b", registration("b", "1"));
-            barriers.set(0);
+            reads.reset();
             assertEquals(2, sources.all().size());
-            assertEquals(oneRead, barriers.get(), "Registration growth must not add read boundaries");
+            assertEquals(1, reads.count(), "Registration growth must not add read boundaries");
             records.commit("expiry", records.revision(), "learning-source-expired", "a", Map.of("sourceId", "a"));
             final var revocation = records.commit(
                     "revocation", records.revision(), "learning-source-revocation", "b", Map.of("sourceId", "b"));
             // Metadata fences survive exclusion of the marker's content, just as before batching.
             journal.purge("purge-marker", records.revision(), Set.copyOf(revocation.digests()));
-            final var purgedRead = oneRead(journal, barriers);
-            barriers.set(0);
+            reads.reset();
             final var all = sources.all();
-            assertEquals(purgedRead, barriers.get());
+            assertEquals(1, reads.count());
             assertEquals(
                     List.of("a", "b"),
                     all.stream().map(LearningSources.Registration::id).toList());
             assertEquals("v7", all.getFirst().authorizationRevision());
             assertTrue(all.stream().noneMatch(LearningSources.Registration::eligible));
             assertThrows(UnsupportedOperationException.class, all::clear);
-            barriers.set(0);
+            reads.reset();
             assertFalse(sources.get("b").eligible());
-            assertEquals(purgedRead, barriers.get());
+            assertEquals(1, reads.count());
             assertTrue(sources.expired("a"));
             assertNull(sources.get("unknown"));
         }
@@ -104,24 +100,23 @@ class BestieSourceReadBatchingTest {
 
     @Test
     void provenanceUsesOneCoherentBoundaryAndRetainsExcludedSourceAndWitnessLineage() throws Exception {
-        try (final var support = new ArtifactTestSupport(temporary)) {
-            final var barriers = new AtomicInteger();
-            final var journal = countedJournal(barriers);
+        try (final var support = new ArtifactTestSupport(temporary);
+                final var reads = new JournalReadEvents(temporary)) {
+            final var journal = support.journal();
             final var records = new KnowledgeRecords(journal, support.mapper());
             final var knowledge = new BestieKnowledgeService(records);
             final var source = records.commit("source", 0, "learning-source", "source", registration("source", "1"));
             final var old = witnessedPublication(records, "old");
-            final var oneRead = oneRead(journal, barriers);
-            barriers.set(0);
+            reads.reset();
             assertEquals(Set.copyOf(old.digests()), knowledge.provenance(Set.of(documentId("old") + "@1"), Set.of()));
-            assertEquals(oneRead, barriers.get());
+            assertEquals(1, reads.count());
             for (var i = 0; i < 8; i++) {
                 KnowledgePublicationTestSupport.publish(
                         records, "publication-" + i, "p" + i, publication("p" + i), Set.of());
             }
-            barriers.set(0);
+            reads.reset();
             assertEquals(Set.copyOf(old.digests()), knowledge.provenance(Set.of(documentId("old")), Set.of()));
-            assertEquals(oneRead, barriers.get(), "Publication growth must not add read boundaries");
+            assertEquals(1, reads.count(), "Publication growth must not add read boundaries");
             journal.purge("purge-old", records.revision(), Set.copyOf(old.digests()));
             journal.purge("purge-source", records.revision(), Set.copyOf(source.digests()));
             journal.checkpoint();
@@ -131,13 +126,11 @@ class BestieSourceReadBatchingTest {
             final var expected = new HashSet<>(old.digests());
             expected.addAll(source.digests());
             expected.addAll(last.digests());
-            final var purgedRead = oneRead(journal, barriers);
-            barriers.set(0);
+            reads.reset();
             final var parents =
                     knowledge.provenance(Set.of(documentId("old") + "@2", documentId("last")), Set.of("source"));
             assertEquals(expected, parents);
-            assertEquals(
-                    purgedRead, barriers.get(), "No per-publication recovery, including the final live publication");
+            assertEquals(1, reads.count(), "No per-publication recovery, including the final live publication");
             assertThrows(UnsupportedOperationException.class, parents::clear);
             final var restarted = new BestieKnowledgeService(writer);
             assertEquals(
@@ -282,23 +275,6 @@ class BestieSourceReadBatchingTest {
                 code,
                 assertThrows(BestieJournal.JournalException.class, () -> knowledge.provenance(Set.of(), Set.of()))
                         .code());
-    }
-
-    private BestieJournal countedJournal(final AtomicInteger barriers) throws Exception {
-        return new BestieJournal(temporary.toRealPath().resolve("journal"), path -> {
-            barriers.incrementAndGet();
-            try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                channel.force(true);
-            }
-        });
-    }
-
-    private int oneRead(final BestieJournal journal, final AtomicInteger barriers) {
-        barriers.set(0);
-        journal.snapshot();
-        final var count = barriers.get();
-        assertTrue(count > 0);
-        return count;
     }
 
     private KnowledgePolicy policy() {

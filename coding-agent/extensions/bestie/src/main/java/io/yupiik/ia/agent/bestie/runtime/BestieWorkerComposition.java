@@ -152,9 +152,15 @@ public final class BestieWorkerComposition implements WorkerRuntime {
     @Override
     public WorkerProtocol.Completion execute(
             final RunSpec spec, final Map<String, String> checkpoints, final WorkerControl control) {
-        require(!control.cancelled(), "revoked worker");
         require(executed.compareAndSet(false, true), "fresh worker process required");
-        final var factory = sessionFactory(spec);
+        final BestieWorkerSessionFactory factory;
+        try {
+            require(!control.cancelled(), "revoked worker");
+            factory = sessionFactory(spec);
+        } catch (final RuntimeException failure) {
+            control.startupFailedBeforeTask(failure);
+            throw failure;
+        }
         return new BestieTaskWorkerRuntime((run, authority) -> factory.openTask(run, authority, taskSessions), mapper)
                 .execute(spec, checkpoints, control);
     }

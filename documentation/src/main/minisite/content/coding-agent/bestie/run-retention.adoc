@@ -1,11 +1,19 @@
 = Bestie run-content retention
 
 The controller owns a `BestieRunRetention` instance through `BestieControllerProducer`.
-Before coordinator dispatch, `BestieRoutineMaintenance` invokes bounded run-content maintenance alongside the existing report and backup sweeps.
-The controller runs a full sweep on its first maintenance pass and reconciles hourly when idle.
-Changes to the journal or retention ceiling, pending batches, and earlier expiry deadlines can trigger a sweep sooner.
-The one-minute daemon recovery check remains independent of this housekeeping schedule.
-A failed sweep is not acknowledged and prevents that controller iteration from dispatching new work.
+Only a new admission for the same task or explicit task deletion in Management queues whole-run cleanup.
+The admission cutoff is the first terminal transition plus the configured age, compared with the admission time, not the later maintenance time.
+For example, with `PT48H`, a Monday run completed at 09:10 is not eligible at Wednesday's 09:00 admission but is eligible on Thursday at 09:00.
+Idle tasks may retain their history indefinitely; report access expiry, session housekeeping, archive replay expiry and backup sweeps are independent.
+Deleting a task selects its existing runs regardless of age but does not stop running work or release holds.
+Maintenance resumes committed selections after restart, without executing the task again.
+Each selected owner gets one history page per turn so a large history cannot monopolize cleanup.
+The cursor is advisory: after restart, journal exclusions prevent already removed snapshots from being processed again.
+For eligible superseded v2 snapshots, cleanup preserves safety records before revoking the source and controlled backups.
+Unknown ownership, unresolved staging, independent references and unverified mixed snapshots remain on hold.
+Runs shows pending retention evidence for visible candidates, not a guarantee of erasure.
+Cleanup removes eligible run content, owned transcript content, reports, inbox items and dependent diagnostics; safety history and replay receipts are not erased by this operation.
+Expired reports are omitted from Management unless an unfinished privacy request needs attention.
 Construction and read-only inspection do not start maintenance, workers, or provider calls.
 
 == Authoritative age and holds
@@ -23,14 +31,15 @@ Excluded or unreadable delivery versions are not evidence of successful terminal
 Admitted policy and content pins, idempotency receipts, schedules, typed outcome dispositions, references, and independent accounting/safety receipts are not disposable content.
 Worker-authored outcome reasons and evidence annotations are content, not independent safety receipts.
 For new `TURN_INTERNAL` failures, *Runs > Inspect run* can show a short exception excerpt: the exception type, up to three Bestie/YCA frames, and up to two causes with one frame each.
-The excerpt does not contain exception messages, filenames, or worker stderr.
+Journal writer lock acquisition failures include a controlled reason code and caller context, not exception messages, filenames, or worker stderr.
+Paste a full log correlation ID or `run=<value>` in Runs to find a retained run outside the recent list.
 It follows run-content retention; the failure code and phase remain available after the excerpt is removed.
 
 The default global ordinary run-content ceiling is seven days from the committed terminal transition.
 Trusted owner configuration may select a different global ceiling; a resource-specific age can only inherit or shorten that ceiling, and a persisted expiry is never extended by a later ceiling increase.
 Each selection considers at most 128 expired candidates, including held candidates, within at most 1000 retention identities.
 An advisory rotating cursor prevents old held candidates from permanently starving later candidates; restarting merely repeats safe checks.
-Admission stops at the protected 1000-run envelope rather than evicting safety receipts or dropping terminal identities.
+The hot coordinator envelope holds at most 1000 runs, or the configured lower run limit, and can free a slot only by safely archiving a terminal owner.
 
 == Separated content and physical reclamation
 
@@ -89,6 +98,45 @@ This is qualified disposable-content reclamation and historical inline migration
 
 Holds without a typed release remain conservative, including ambiguous references and historical run-addressed pin/hold/effect records.
 Delivery debt can therefore retain content past seven days, and a full protected metadata envelope requires explicit reconciliation rather than automatic eviction.
+
+== Terminal archives and idempotency receipts
+
+At hot-state capacity, a coordinator write may roll over one eligible terminal owner; if that does not make enough room, admission fails rather than evicting authority.
+Rollover writes a terminal archive before the revision-checked removal of its owner from hot coordinator state.
+While the owner is still present, the archive is only a preparation and does not answer admission or control replays.
+Rollover requires an expired durable fence, qualified content isolation, no remaining live run-content or historical transfer blobs for the owner, and fresh checks for delivery, accounting, pins, reports, references, claims and pending schedule occurrences.
+After rollover, inspection and matching idempotency retries use the newest archive PUT for that owner; a changed binding is still rejected.
+An unavailable newest archive is not permission to retry the work or fall back to an older preparation.
+
+The controller can reclaim a superseded preparation only for an already retired owner, after the earlier of the persisted expiry and the current run-content ceiling, and only if the durable redaction fence is present.
+Both archives must round-trip without losing any fields, contain no disposable run content, and match the run and terminal identity exactly.
+The newest archive must preserve every receipt key and full binding from the older preparation, including any effects acknowledgment.
+Live owners, pending schedule occurrences, accounting and delivery debt, report references, run-addressed holds, pins, unrecognized archive schemas, and unresolved aliases or dependencies block deletion.
+A qualified source and its controlled backups are excluded before files are unlinked; checkpoints keep the original transaction receipts and exclusions.
+Cleanup reports the bytes of uniquely deleted blob files, not estimates of packed parts or logical JSON size.
+
+The periodic pass examines at most 32 archive candidates and deletes at most 32 unique blobs, including dependent backups, per invocation, separately from the run-content batch.
+An advisory rotating position allows later candidates to be considered when earlier ones are held.
+If the combined terminal archive and report PUT history exceeds 10000 entries, this pass holds rather than doing unbounded qualification.
+
+The newest replay payload can expire once 30 days have elapsed from the committed terminal transition, not from rollover, and the ordinary content expiry and durable fence are in place.
+Shortening ordinary retention does not shorten this replay window.
+Expiry requires the owner to remain retired, a fully understood source with matching terminal identity, no live run-content or historical transfer for that owner, and fresh checks for the same delivery, accounting, report, reference, pin, schedule, and safety holds as preparation cleanup.
+Unknown aliases and dependents hold expiry; byte-identical preparations for the same owner and controlled backups may be excluded with the source.
+Each pass replaces at most one latest payload; it may instead reclaim superseded preparations.
+Distinct older preparations not reclaimed before expiry are not replay fallbacks and can remain as protected history.
+
+The journal durably publishes a non-replay tombstone before excluding the source and unlinking its files.
+The tombstone records only a format version, the source digest for interrupted cleanup, and the consumed admission and control receipt keys, with the owner in the journal entry.
+It does not retain the run view, receipt bindings, admitted specification, or effects acknowledgment payload.
+Independent accounting and safety records are not modified by this expiry.
+Inspection and reuse of a consumed key return `receipt-expired`, even for a changed binding; a consumed control key cannot be reused on another run.
+The tombstone remains authoritative after restart and clock rollback; if cleanup stops after tombstone publication but before purge intent, the next attempt rechecks age and holds before deleting the payload.
+A missing, excluded, or unrecognized newest receipt or tombstone is not evidence that an affected key is new, and older preparations never take its place.
+
+Lossless packing can share admitted specification bytes across archives and coordinator history without changing any original digest or binding.
+These are batch and hot-state bounds, not a constant-size journal guarantee: durable tombstones, unique historical receipts, and deliberate exclusions grow until the journal's storage or checkpoint ceiling is reached.
+At that ceiling, the service fails closed instead of silently forgetting keys and potentially replaying work.
 
 == Daemon transcript compression
 

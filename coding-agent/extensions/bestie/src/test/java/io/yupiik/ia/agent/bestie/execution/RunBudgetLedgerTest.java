@@ -38,6 +38,88 @@ class RunBudgetLedgerTest {
     private final Instant now = Instant.parse("2026-11-26T23:59:30Z");
 
     @Test
+    void estimatedTargetsKeepRequestSlotsAndSurviveRestartWithoutInventingUsage() {
+        final var home = directory.resolve("estimated");
+        final var clock = Clock.fixed(now, ZoneOffset.UTC);
+        final var ledger = new RunBudgetLedger(new BestieJournal(home), clock);
+        ledger.pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 2, Long.MAX_VALUE, Long.MAX_VALUE));
+        final var limits = new RunBudgetLedger.Limits(now.plusSeconds(60).toString(), 2, 4, 10, 10, 1, false, true);
+        ledger.open("open", "estimated", limits);
+        ledger.beginInvocation("invocation", "estimated");
+        assertThrows(
+                BestieJournal.JournalException.class,
+                () -> ledger.reserveRequest("invent", "estimated", "invented", 1, 0));
+        ledger.reserveRequest("first", "estimated", "unknown", 0, 0);
+        ledger.reserveRequest("second", "estimated", "observed", 0, 0);
+        final var restored = new RunBudgetLedger(new BestieJournal(home), clock);
+        assertEquals(limits, restored.open("open", "estimated", limits).limits());
+        assertEquals(
+                new RunBudgetLedger.Reservation(0, 0, false),
+                restored.state("estimated").requests().get("unknown"));
+        assertEquals(
+                "daily-request-limit",
+                assertThrows(
+                                RunBudgetLedger.BudgetDenied.class,
+                                () -> restored.reserveRequest("third", "estimated", "third", 0, 0))
+                        .limit());
+        restored.settleRequest("receipt", "estimated", "observed", 11, 2);
+        assertFalse(restored.state("estimated").tokenBudgetRemaining());
+        assertThrows(BestieJournal.JournalException.class, () -> restored.beginInvocation("next", "estimated"));
+    }
+
+    @Test
+    void estimatedAccountingNeverBypassesNewOrExistingHardCeilings() {
+        final var clock = Clock.fixed(now, ZoneOffset.UTC);
+        final var ledger = new RunBudgetLedger(new BestieJournal(directory.resolve("estimated-policy")), clock);
+        final var expires = now.plusSeconds(60).toString();
+        final var estimated = new RunBudgetLedger.Limits(expires, 2, 4, 10, 10, 1, false, true);
+        final var strict = new RunBudgetLedger.Limits(expires, 2, 4, 10, 10, 1);
+        final var hardDaily = new RunBudgetLedger.DailyLimits("UTC", 10, 100, Long.MAX_VALUE);
+        final var noTokenCeiling = new RunBudgetLedger.DailyLimits("UTC", 10, Long.MAX_VALUE, Long.MAX_VALUE);
+        ledger.pinDailyLimits("daily", hardDaily);
+        assertEquals(
+                "unsupported-capability",
+                assertThrows(BestieJournal.JournalException.class, () -> ledger.open("open", "estimated", estimated))
+                        .code());
+        ledger.configureDailyLimits("relax", old -> noTokenCeiling, null);
+        ledger.open("open", "estimated", estimated);
+        assertThrows(BestieJournal.JournalException.class, () -> ledger.open("switch", "estimated", strict));
+        ledger.beginInvocation("invocation", "estimated");
+        ledger.reserveRequest("first", "estimated", "first", 0, 0);
+        ledger.configureDailyLimits("tighten", old -> hardDaily, null);
+        assertEquals(
+                "unsupported-capability",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> ledger.reserveRequest("next", "estimated", "next", 0, 0))
+                        .code());
+        ledger.settleRequest("receipt", "estimated", "first", 8, 2);
+        ledger.open("strict-open", "strict", strict);
+        ledger.beginInvocation("strict-invoke", "strict");
+        assertEquals(
+                "reconciliation-required",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> ledger.reserveRequest("strict-request", "strict", "strict", 1, 1))
+                        .code());
+        ledger.configureDailyLimits("cash", old -> noTokenCeiling, new RunBudgetLedger.DailyMoney("USD", 10));
+        ledger.pinMonetaryLimits(
+                "strict-price", "strict", new RunBudgetLedger.MonetaryLimits("USD", 10, 10, 1, expires, "qualified"));
+        assertEquals(
+                "unsupported-capability",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> ledger.reserveRequest("next", "estimated", "next", 0, 0))
+                        .code());
+        assertEquals(
+                "reconciliation-required",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> ledger.reserveRequest("strict-request", "strict", "strict", 1, 1))
+                        .code());
+    }
+
+    @Test
     void softObservationsSurviveReloadAndStopSubsequentWorkWithoutConsumingHardDailyBudgets() {
         final var home = directory.resolve("soft-state");
         final var clock = Clock.fixed(now, ZoneOffset.UTC);
@@ -447,6 +529,24 @@ class RunBudgetLedgerTest {
             reservations += ledger.state("r" + i).requests().size();
         }
         assertEquals(5, reservations);
+    }
+
+    @Test
+    void dailyCeilingEditsChargeHistoricalRequestsAndTokens() {
+        final var ledger = dailyLedger(now, "UTC", 3, 100, 50);
+        openDailyRun(ledger, "a");
+        openDailyRun(ledger, "b");
+        ledger.reserveRequest("reserve-a", "a", "op", 80, 40);
+        ledger.configureDailyLimits("lower", current -> new RunBudgetLedger.DailyLimits("UTC", 1, 50, 20), null);
+        final var restarted =
+                new RunBudgetLedger(new BestieJournal(directory.resolve("state")), Clock.fixed(now, ZoneOffset.UTC));
+        assertDailyDenied(restarted, "b", 0, 0);
+        restarted.settleRequest("settle-a", "a", "op", 20, 10);
+        assertDailyDenied(restarted, "b", 0, 0); // Settlement does not refund the request.
+        restarted.configureDailyLimits("raise", current -> new RunBudgetLedger.DailyLimits("UTC", 2, 50, 20), null);
+        assertDailyDenied(restarted, "b", 31, 0);
+        assertDailyDenied(restarted, "b", 0, 11);
+        restarted.reserveRequest("reserve-b", "b", "op", 30, 10);
     }
 
     @Test

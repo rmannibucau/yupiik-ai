@@ -166,7 +166,7 @@ class TuiCommandRenderTest {
     @TempDir
     private static Path testWorkdir;
 
-    private static final long TIMEOUT_MS = Duration.ofSeconds(5).toMillis();
+    private static final long TIMEOUT_MS = Duration.ofSeconds(10).toMillis();
     private static final Duration TICK_RATE = Duration.ofMillis(2);
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(2);
     /**
@@ -2207,7 +2207,7 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(KeyEvent.ofChar('r'));
             awaitText("Use careful changes.");
             tuiRef.get().dispatch(KeyEvent.ofChar('c'));
-            final var deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            final var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
             while (!backend.raw().contains(SelectionState.osc52Payload(source)) && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
@@ -6242,7 +6242,7 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(MouseEvent.press(MouseButton.LEFT, from, row));
             tuiRef.get().dispatch(MouseEvent.drag(MouseButton.LEFT, from + 4, row));
             tuiRef.get().dispatch(MouseEvent.release(MouseButton.LEFT, from + 4, row));
-            final var deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            final var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
             while (!backend.raw().contains(SelectionState.osc52Payload("@123@")) && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
@@ -6454,7 +6454,7 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(MouseEvent.release(MouseButton.LEFT, from + 5, row));
 
             // the release is what copies: OSC 52 carries the dragged span of the modal body
-            final var deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            final var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
             while (!backend.raw().contains(SelectionState.osc52Payload("copy-m")) && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }

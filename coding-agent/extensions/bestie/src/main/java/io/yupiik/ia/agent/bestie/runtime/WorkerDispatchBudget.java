@@ -28,6 +28,7 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
     private final Accounting accounting;
     private final Runnable authorizeDispatch;
     private final WorkerRouteQualification qualification;
+    private final boolean observedTokens;
     private final Map<String, WorkerRouteQualification.Bounds> pending = new ConcurrentHashMap<>();
     private final Set<String> countAttempts = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean countAccountingUncertain = new AtomicBoolean();
@@ -64,6 +65,17 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
             final Runnable authorizeDispatch,
             final WorkerRouteQualification qualification,
             final boolean compaction) {
+        this(provider, pin, control, authorizeDispatch, qualification, compaction, false);
+    }
+
+    WorkerDispatchBudget(
+            final ProviderConfiguration provider,
+            final WorkerSessionPin pin,
+            final WorkerControl control,
+            final Runnable authorizeDispatch,
+            final WorkerRouteQualification qualification,
+            final boolean compaction,
+            final boolean estimatedTokenBudget) {
         this(
                 provider,
                 pin,
@@ -106,7 +118,8 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
                 },
                 authorizeDispatch,
                 qualification,
-                compaction);
+                compaction,
+                estimatedTokenBudget);
     }
 
     /** Trusted accounting boundary; production uses the authenticated WorkerControl constructor. */
@@ -139,16 +152,31 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
             final Runnable authorizeDispatch,
             final WorkerRouteQualification qualification,
             final boolean compaction) {
+        this(provider, pin, accounting, authorizeDispatch, qualification, compaction, false);
+    }
+
+    WorkerDispatchBudget(
+            final ProviderConfiguration provider,
+            final WorkerSessionPin pin,
+            final Accounting accounting,
+            final Runnable authorizeDispatch,
+            final WorkerRouteQualification qualification,
+            final boolean compaction,
+            final boolean estimatedTokenBudget) {
         this.provider = Objects.requireNonNull(provider);
         this.pin = Objects.requireNonNull(pin);
         this.model = Objects.requireNonNull(compaction ? pin.compactionModel() : pin.model());
         this.accounting = Objects.requireNonNull(accounting);
         this.authorizeDispatch = Objects.requireNonNull(authorizeDispatch);
         this.qualification = qualification;
+        this.observedTokens = pin.costBudgetDisabled() || estimatedTokenBudget;
         if (pin.inputUpperBound() <= 0 || pin.outputUpperBound() <= 0) {
             throw new IllegalArgumentException("Positive dispatch bounds required");
         }
         if (pin.countOnly()) {
+            if (estimatedTokenBudget) {
+                throw new IllegalArgumentException("Estimated tokens are not a free request-count policy");
+            }
             pin.requestPolicy().checkRoute(provider, model);
         }
     }
@@ -160,7 +188,7 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
 
     @Override
     public void observeUsage(final String operation, final Usage usage) {
-        if (!pin.costBudgetDisabled()) {
+        if (!observedTokens) {
             return;
         }
         settlementLock.lock();
@@ -188,7 +216,7 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
     @Override
     public long inputLimit() {
         // Conservative transport byte ceiling only; this number never establishes a token bound.
-        return pin.costBudgetDisabled()
+        return observedTokens
                 ? 16L * 1024 * 1024
                 : pin.countOnly() ? pin.requestPolicy().maxRequestBytes() : pin.inputUpperBound();
     }
@@ -211,7 +239,7 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
             final ApiFlavor flavor,
             final byte[] body) {
         checkActive();
-        if ((!pin.costBudgetDisabled() && !pin.countOnly() && qualification == null)
+        if ((!observedTokens && !pin.countOnly() && qualification == null)
                 || body == null
                 || body.length == 0
                 || body.length > inputLimit()) {
@@ -229,7 +257,7 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
                 || Boolean.TRUE.equals(request.stream())) {
             throw new IllegalStateException("unsupported-capability: unpinned provider attempt");
         }
-        if (pin.costBudgetDisabled()) {
+        if (observedTokens) {
             return reserveObserved();
         }
         if (pin.countOnly()) {
@@ -253,12 +281,24 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
 
     @Override
     public void settle(final String operation, final Usage usage) {
-        if (pin.costBudgetDisabled()) {
+        settle(operation, usage, false);
+    }
+
+    @Override
+    public void settleDetailedUsage(final String operation, final Usage usage) {
+        settle(operation, usage, true);
+    }
+
+    private void settle(final String operation, final Usage usage, final boolean detailedWireReceipt) {
+        if (observedTokens) {
             return; // Soft usage is recorded by observeUsage, never settled as a hard reservation.
         }
         settlementLock.lock();
         try {
             if (pin.countOnly()) {
+                if (detailedWireReceipt) {
+                    return;
+                }
                 if (operation == null || !countAttempts.remove(operation)) {
                     throw new IllegalStateException("Unknown or already observed provider attempt");
                 }
@@ -270,9 +310,13 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
             if (bounds == null) {
                 throw new IllegalStateException("Unknown or already settled provider attempt");
             }
+            final var aggregate = bounds.settlement() == WorkerRouteQualification.Settlement.COMPLETE_AGGREGATE_TOTAL;
+            if (detailedWireReceipt && !aggregate) {
+                return; // No per-attempt price qualification for this breakdown. Keep the reservation.
+            }
             // The library's core/UI Usage mapper fills absent counters with zero. Never use that mapper here.
             // Per-attempt qualification must establish that these counters cover the entire bill.
-            if (bounds.settlement() != WorkerRouteQualification.Settlement.COMPLETE_PLAIN_TEXT_TOTAL
+            if (bounds.settlement() == WorkerRouteQualification.Settlement.RETAIN_MAXIMUM_DEBT
                     || usage == null
                     || usage.promptTokens() == null
                     || usage.completionTokens() == null
@@ -285,9 +329,12 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
                     || usage.completionTokens() > bounds.outputTokens()
                     || usage.contextInput() < 0
                     || usage.contextInput() > bounds.inputTokens()
-                    || usage.cacheRead() != 0
-                    || usage.cacheWrite() != 0
-                    || usage.reasoning() != 0) {
+                    || (aggregate
+                            ? !consistentBreakdown(usage)
+                            : usage.contextInput() != usage.promptTokens().longValue()
+                                    || usage.cacheRead() != 0
+                                    || usage.cacheWrite() != 0
+                                    || usage.reasoning() != 0)) {
                 throw new IllegalStateException("Unqualified provider usage receipt; reservation retained");
             }
             accounting.settle(
@@ -296,6 +343,21 @@ public final class WorkerDispatchBudget implements TaskDispatchBudget {
         } finally {
             settlementLock.unlock();
         }
+    }
+
+    private static boolean consistentBreakdown(final Usage usage) {
+        final var context = usage.contextInput();
+        final var prompt = usage.promptTokens();
+        final var read = usage.cacheRead();
+        final var write = usage.cacheWrite();
+        return context >= prompt
+                && read >= 0
+                && write >= 0
+                && usage.reasoning() >= 0
+                && usage.reasoning() <= usage.completionTokens()
+                && read <= context
+                && write <= context - read
+                && (context == prompt || context - read - write == prompt);
     }
 
     public void tool() {

@@ -312,7 +312,13 @@ class WebSessionManagerFeedbackGateTest {
         final var response = live.getLast();
         frontend.onEvent(new AgentEvent.SubagentStarted("private task", "s1", "child", "private name", workdir));
         final var queued = new AgentEvent.Pause(
-                Kind.ADMISSION, "Queued for fictional provider", 0, "s1-subagent-child", "child", "private name", workdir);
+                Kind.ADMISSION,
+                "Queued for fictional provider",
+                0,
+                "s1-subagent-child",
+                "child",
+                "private name",
+                workdir);
         manager.onChildWaitEvent(queued);
         final var child = live.getLast();
         assertEquals("child", child.subagentId());
@@ -324,7 +330,8 @@ class WebSessionManagerFeedbackGateTest {
 
         frontend.onEvent(new AgentEvent.Pause(Kind.CLEAR, "", 0, "s1", workdir));
         assertEquals(List.of(child), reconnect("s1"));
-        frontend.onEvent(new AgentEvent.SubagentCompleted("private result", true, "s1", "child", "private name", workdir));
+        frontend.onEvent(
+                new AgentEvent.SubagentCompleted("private result", true, "s1", "child", "private name", workdir));
         manager.onChildWaitEvent(queued); // late child progress cannot restore a completed wait
         assertTrue(reconnect("s1").isEmpty());
         assertTrue(manager.activity().isEmpty());
@@ -349,7 +356,8 @@ class WebSessionManagerFeedbackGateTest {
     private WebEventDto agentFrame(final byte[] bytes) {
         final var frame = new String(bytes, StandardCharsets.UTF_8);
         assertTrue(frame.startsWith("event: agent\ndata: "), frame);
-        return mapper.fromString(WebEventDto.class, frame.substring(frame.indexOf("data:") + 5).strip());
+        return mapper.fromString(
+                WebEventDto.class, frame.substring(frame.indexOf("data:") + 5).strip());
     }
 
     @Test

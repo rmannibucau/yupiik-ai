@@ -59,7 +59,7 @@ if (( threads < 1 )); then
   threads=1
 fi
 build=(env -u SSH_AUTH_SOCK HOME="$scratch/home" TMPDIR="$tmp" XDG_CONFIG_HOME="$scratch/home/config"
-  XDG_RUNTIME_DIR="$scratch" GIT_TERMINAL_PROMPT=0 mvn -B -ntp -Dmaven.build.cache.enabled=false
+  XDG_RUNTIME_DIR="$scratch" GIT_TERMINAL_PROMPT=0 mvn -B -ntp -e -Dmaven.build.cache.enabled=false
   "-Dmaven.repo.local=$HOME/.m2/repository" "-T${threads}")
 "${build[@]}" "-DargLine=-Duser.home=$scratch/home -Djava.io.tmpdir=$tmp" clean install
 for module in "$YCA" "$NOTIFICATIONS" "$HELPER"; do

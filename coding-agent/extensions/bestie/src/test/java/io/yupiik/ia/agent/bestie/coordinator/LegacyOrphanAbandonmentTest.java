@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -121,6 +122,54 @@ class LegacyOrphanAbandonmentTest {
                 assertNull(commit.runs().get(RUN).outcome());
                 return null;
             });
+        }
+    }
+
+    @Test
+    void priorValidatedDispositionDoesNotBlockNextOrphan(@TempDir final Path home) throws Exception {
+        try (final var fixture = new Fixture(home)) {
+            final var operation = fixture.operation;
+            final var gate = fixture.gate;
+            final LegacyOrphanAbandonment.CleanupVerifier corroborated = (target, spawn) -> CLEANUP;
+            fixture.support.clock().set(fixture.support.clock().millis() + 61_000);
+            final var firstFence = gate.state();
+            final var firstToken = operation
+                    .operatorCleanup(firstFence, RUN, 1, null, corroborated)
+                    .get("token")
+                    .toString();
+            assertEquals(
+                    "abandoned",
+                    operation
+                            .operatorCleanup(firstFence, RUN, 1, firstToken, corroborated)
+                            .get("status"));
+            assertTrue(gate.workersKnownEmpty());
+
+            final ServiceAdmissionGate.State closed;
+            try (final var exclusion = gate.exclusive()) {
+                exclusion.verify();
+                closed = gate.publish(firstFence.generation(), true, firstFence.request(), true);
+            }
+            gate.resume(closed.revision(), closed.generation());
+            final var nextRun = "b".repeat(64);
+            final var nextAttempt = "next-attempt";
+            final var handoff = fixture.addOrphan(nextRun, nextAttempt);
+            final var nextGeneration = gate.state().generation();
+            final ServiceAdmissionGate.State nextFence;
+            try (final var exclusion = gate.exclusive()) {
+                exclusion.verify();
+                nextFence = gate.publish(nextGeneration, true, "next-request", false);
+            }
+            fixture.support.clock().set(fixture.support.clock().millis() + 61_000);
+            final var next = new Selection(nextGeneration, nextRun, 1, nextAttempt, handoff.sequence());
+            final var before = fixture.journal.snapshot();
+            assertFalse(gate.workersKnownEmpty());
+            assertEquals(List.of(next), operation.discover().candidates());
+            assertEquals(
+                    "eligible",
+                    operation
+                            .operatorCleanup(nextFence, nextRun, 1, null, corroborated)
+                            .get("status"));
+            assertEquals(before, fixture.journal.snapshot());
         }
     }
 
@@ -309,6 +358,18 @@ class LegacyOrphanAbandonmentTest {
             support = new ArtifactTestSupport(home);
             journal = new BestieJournal(home.resolve("state/journal"));
             gate = new ServiceAdmissionGate(home, journal, support.mapper());
+            final var handoff = addOrphan(RUN, ATTEMPT);
+            handoffDigest = handoff.digests().getFirst();
+            selection = new Selection("service", RUN, 1, ATTEMPT, handoff.sequence());
+            try (final var lease = gate.exclusive()) {
+                lease.verify();
+                gate.publish("service", true, "request", false);
+            }
+            operation =
+                    new LegacyOrphanAbandonment(journal, gate, support.mapper(), support.clock(), target -> boot.get());
+        }
+
+        private BestieJournal.Entry addOrphan(final String runId, final String attempt) {
             final var now = support.clock().instant();
             final var expires = now.plusSeconds(60).toString();
             final var budget = new RunBudgetLedger.Limits(expires, 2, 2, 10, 10, 2);
@@ -326,7 +387,7 @@ class LegacyOrphanAbandonmentTest {
                     "run",
                     "prompt");
             final var run = new Run(
-                    RUN,
+                    runId,
                     spec,
                     "manual",
                     "intent",
@@ -335,7 +396,7 @@ class LegacyOrphanAbandonmentTest {
                     1,
                     true,
                     true,
-                    ATTEMPT,
+                    attempt,
                     "boot",
                     123,
                     now.toString(),
@@ -346,26 +407,22 @@ class LegacyOrphanAbandonmentTest {
                     Map.of(),
                     "service-drain-termination-unconfirmed");
             final var ledger = new RunBudgetLedger(journal, support.clock());
-            ledger.open("budget", RUN, budget);
-            ledger.beginInvocation("invocation", RUN);
-            gate.workerHandoff(ATTEMPT, 1);
+            ledger.open("budget-" + attempt, runId, budget);
+            ledger.beginInvocation("invocation-" + attempt, runId);
+            gate.workerHandoff(attempt, 1);
             final var handoff = journal.snapshot().entries().getLast();
-            handoffDigest = handoff.digests().getFirst();
-            selection = new Selection("service", RUN, 1, ATTEMPT, handoff.sequence());
+            final var prior = new CoordinatorRecords(journal, support.mapper()).read();
+            final var runs = new HashMap<>(prior.state().runs());
+            runs.put(runId, run);
             journal.commit(
-                    "run-state",
+                    "run-state-" + attempt,
                     journal.snapshot().revision(),
                     "coordinator",
                     "runtime",
                     support.mapper()
                             .toBytes(new SeparatedCommit(
-                                    Map.of(RUN, run), Map.of(), Map.of(), Map.of(), Map.of(), Set.of(), 2)));
-            try (final var lease = gate.exclusive()) {
-                lease.verify();
-                gate.publish("service", true, "request", false);
-            }
-            operation =
-                    new LegacyOrphanAbandonment(journal, gate, support.mapper(), support.clock(), target -> boot.get());
+                                    runs, Map.of(), Map.of(), prior.terminals(), Map.of(), Set.of(), 2)));
+            return handoff;
         }
 
         private Approval approval(final String acceptance) {

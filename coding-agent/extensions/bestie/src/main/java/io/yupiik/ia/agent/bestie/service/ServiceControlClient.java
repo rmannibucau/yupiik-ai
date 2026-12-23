@@ -7,6 +7,7 @@
 package io.yupiik.ia.agent.bestie.service;
 
 import io.yupiik.ia.agent.bestie.learning.BestieLearningService;
+import io.yupiik.ia.agent.bestie.service.ServiceControlChannel.RestorationOutcome;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -17,6 +18,7 @@ import java.util.List;
 
 /** Model-free reader/client. Construction and missing-peer inspection neither provision nor listen. */
 public final class ServiceControlClient implements ServiceLifecycle.DrainController, ServiceLifecycle.HealthProbe {
+    public static final String RESTORE_ACCEPTANCE = "restore-admissions-no-replay";
     private final ServiceAdmissionGate gate;
 
     public ServiceControlClient(final ServiceAdmissionGate gate) {
@@ -29,8 +31,47 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
     }
 
     public String recover(final String payload) throws IOException {
-        return exchange(ServiceControlChannel.Operation.RECOVER, payload).recovery();
+        return exchange(ServiceControlChannel.Operation.RECOVER, payload).payload();
     }
+
+    public Restoration checkRestoration() throws IOException {
+        return restoration(exchange(ServiceControlChannel.Operation.RESTORE_CHECK));
+    }
+
+    public Restoration restoreAdmissions(final String generation, final String revision, final String acceptance)
+            throws IOException {
+        if (!generation.matches("[A-Za-z0-9_-]{1,64}")
+                || !revision.matches("[1-9][0-9]{0,18}")
+                || Long.parseLong(revision) <= 0
+                || !RESTORE_ACCEPTANCE.equals(acceptance)) {
+            throw new IllegalArgumentException("Invalid admission restoration confirmation");
+        }
+        return restoration(exchange(
+                ServiceControlChannel.Operation.RESTORE_APPLY, restorationConsent(generation, revision, acceptance)));
+    }
+
+    static String restorationConsent(final String generation, final String revision, final String acceptance) {
+        return generation + ":" + revision + ":" + acceptance;
+    }
+
+    private Restoration restoration(final Reply reply) throws IOException {
+        final var outcome = RestorationOutcome.fromWire(reply.payload());
+        return new Restoration(
+                outcome.status(),
+                outcome.reason(),
+                reply.state().generation(),
+                Long.toString(reply.state().revision()));
+    }
+
+    public record Restoration(String status, String reason, String generation, String revision) {}
+
+    /** The restoration may have committed; never redispatch on loss of its current reply. */
+    public static final class RestorationReplyUnavailable extends IOException {
+        private RestorationReplyUnavailable(final Exception cause) {
+            super("Current admission restoration reply unavailable after possible dispatch", cause);
+        }
+    }
+
     /** The recovery payload may have reached the controller, but no current reply was verified. */
     public static final class RecoveryReplyUnavailable extends IOException {
         private RecoveryReplyUnavailable(final Exception cause) {
@@ -143,14 +184,15 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
                 ServiceAdmissionGate.privatePath(socket, false).fileKey();
         final var key = ServiceControlChannel.key(credential);
         var recoveryMayHaveDispatched = false;
+        var restorationMayHaveDispatched = false;
         try (final var channel = ServiceControlChannel.connect(socket)) {
             final var wire = new ServiceControlChannel(channel);
             final var hello = wire.read(key).split(":", -1);
             if (hello.length != 3 || !hello[0].matches("[a-f0-9]{64}")) {
                 throw new IOException("Invalid controller challenge");
             }
-            final var before =
-                    operation == ServiceControlChannel.Operation.RECOVER ? gate.inspectState() : gate.state();
+            final var inspect = operation == ServiceControlChannel.Operation.RECOVER || operation.restoration();
+            final var before = inspect ? gate.inspectState() : gate.state();
             if (!before.generation().equals(hello[1])
                     || !Long.toString(before.revision()).equals(hello[2])) {
                 throw new IOException("Stale controller generation or revision");
@@ -167,9 +209,18 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
                 // A failed write does not prove that the controller missed the payload.
                 recoveryMayHaveDispatched = true;
                 wire.write(key, hello[0] + ":" + request + ":" + payload);
+            } else if (operation.restoration()) {
+                wire.awaitRecovery();
+                if (operation == ServiceControlChannel.Operation.RESTORE_APPLY) {
+                    restorationMayHaveDispatched = true;
+                    wire.write(key, hello[0] + ":" + request + ":" + payload);
+                }
             }
             final var reply = wire.read(key).split(":", -1);
-            if (reply.length != (operation == ServiceControlChannel.Operation.LEARN ? 10 : 7)
+            if (reply.length
+                            != (operation == ServiceControlChannel.Operation.LEARN
+                                    ? 10
+                                    : operation.restoration() ? 8 : 7)
                     || !hello[0].equals(reply[0])
                     || !hello[1].equals(reply[1])
                     || !request.equals(reply[3])
@@ -181,7 +232,7 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
                     || !java.security.MessageDigest.isEqual(key, ServiceControlChannel.key(credential))) {
                 throw new IOException("Revoked, replaced or forged controller proof");
             }
-            final var after = operation == ServiceControlChannel.Operation.RECOVER ? gate.inspectState() : gate.state();
+            final var after = inspect ? gate.inspectState() : gate.state();
             if (!after.generation().equals(reply[1])
                     || !Long.toString(after.revision()).equals(reply[2])
                     || !Boolean.toString(after.fenced()).equals(reply[5])
@@ -221,8 +272,34 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
                 }
                 return new Reply(after, null, result.substring(prefix.length()));
             }
+            if (operation.restoration()) {
+                final var valid =
+                        switch (RestorationOutcome.fromWire(reply[7])) {
+                            case RESTORED ->
+                                operation == ServiceControlChannel.Operation.RESTORE_APPLY
+                                        && before.fenced()
+                                        && !before.closed()
+                                        && !after.fenced()
+                                        && !after.closed()
+                                        && after.request().isEmpty()
+                                        && after.revision() > before.revision();
+                            case ELIGIBLE ->
+                                operation == ServiceControlChannel.Operation.RESTORE_CHECK
+                                        && before.fenced()
+                                        && !before.closed()
+                                        && after.equals(before);
+                            case STALE, DRAIN_STARTED, ALREADY_OPEN, RESOURCES_UNCONFIRMED -> after.equals(before);
+                        };
+                if (!valid) {
+                    throw new IOException("Unverified admission restoration receipt");
+                }
+                return new Reply(after, null, reply[7]);
+            }
             return new Reply(after, null, null);
         } catch (final IOException | RuntimeException failure) {
+            if (restorationMayHaveDispatched) {
+                throw new RestorationReplyUnavailable(failure);
+            }
             if (recoveryMayHaveDispatched) {
                 throw new RecoveryReplyUnavailable(failure);
             }
@@ -233,5 +310,5 @@ public final class ServiceControlClient implements ServiceLifecycle.DrainControl
         }
     }
 
-    private record Reply(ServiceAdmissionGate.State state, BestieLearningService.Tick learning, String recovery) {}
+    private record Reply(ServiceAdmissionGate.State state, BestieLearningService.Tick learning, String payload) {}
 }

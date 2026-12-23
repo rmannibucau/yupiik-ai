@@ -11,10 +11,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Commit;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Run;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger.Limits;
+import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import io.yupiik.ia.agent.bestie.task.TaskFailure;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import java.nio.channels.FileChannel;
@@ -27,7 +29,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -84,6 +85,22 @@ class CoordinatorRecordsReadViewTest {
             assertEquals(
                     "run-0", records.observeRuns("run-0", 1).runs().getFirst().id());
             assertTrue(records.observeRuns("missing", 1).runs().isEmpty());
+            final var correlation = BestieEvents.id("run-0");
+            final var correlated = records.runsByLogCorrelation(correlation);
+            assertEquals(recent.revision(), correlated.revision());
+            assertEquals(
+                    List.of("run-0"),
+                    correlated.runs().stream()
+                            .map(CoordinatorModels.RunView::id)
+                            .toList());
+            assertThrows(IllegalArgumentException.class, () -> records.runsByLogCorrelation(correlation.substring(1)));
+            assertTrue(records.runsByLogCorrelation(BestieEvents.id("missing"))
+                    .runs()
+                    .isEmpty());
+            assertTrue(records.runsByLogCorrelation(BestieEvents.id("b"))
+                    .runs()
+                    .getFirst()
+                    .cancelRequested());
             assertEquals(
                     "run-1",
                     records.latestRunForTask("old-task").runs().getFirst().id());
@@ -94,7 +111,8 @@ class CoordinatorRecordsReadViewTest {
 
     @Test
     void queuedCancellationReusesValidatedPublisherInputsButStillCommitsFresh(@TempDir final Path directory) {
-        try (final var support = new ArtifactTestSupport(directory.resolve("codecs"))) {
+        try (final var support = new ArtifactTestSupport(directory.resolve("codecs"));
+                final var reads = new JournalReadEvents(directory)) {
             final var journalDirectory = directory.resolve("runs");
             final var blobs = journalDirectory.resolve("blobs");
             final var parts = journalDirectory.resolve("coordinator-parts");
@@ -128,19 +146,31 @@ class CoordinatorRecordsReadViewTest {
                     assertThrows(BestieJournal.JournalException.class, () -> records.publish(observed, next))
                             .code());
 
-            syncs.clear();
+            reads.reset();
             final var fresh = records.readForPublish();
-            final var recoverySyncs = List.copyOf(syncs);
+            assertEquals(1, reads.count(), "Publisher inputs use one journal observation");
             final var redacted = fresh.loaded().state().runs().get(previous.id());
             assertNull(redacted.outcome().summary());
+            reads.reset();
             syncs.clear();
             records.publish(fresh, next);
-            // The fresh commit recovers once and installs one literal envelope.
-            final var expectedSyncs = new ArrayList<>(recoverySyncs);
-            expectedSyncs.add(blobs);
+            assertEquals(0, reads.count(), "Publication reuses the validated inputs");
+            // Writer entry syncs the journal parent, then the blob directory, lock and journal names.
+            // A single literal envelope is installed before packing.
             // Packing syncs the parts and their parent, then both sides of the replacement rename.
-            expectedSyncs.addAll(List.of(parts, journalDirectory, blobs, parts));
-            assertEquals(expectedSyncs, syncs, "No extra publisher recovery or run-content publication");
+            assertEquals(
+                    List.of(
+                            directory,
+                            journalDirectory,
+                            journalDirectory,
+                            journalDirectory,
+                            blobs,
+                            parts,
+                            journalDirectory,
+                            blobs,
+                            parts),
+                    syncs,
+                    "One writer commit with no run-content publication");
             final var saved = records.read();
             assertEquals(fresh.loaded().revision() + 1, saved.revision());
             assertEquals(
@@ -154,15 +184,10 @@ class CoordinatorRecordsReadViewTest {
 
     @Test
     void oneRecoveryReconstructsSeparatedRunsAndRetentionRegardlessOfRunCount(@TempDir final Path directory) {
-        try (final var support = new ArtifactTestSupport(directory.resolve("codecs"))) {
+        try (final var support = new ArtifactTestSupport(directory.resolve("codecs"));
+                final var reads = new JournalReadEvents(directory)) {
             for (final var size : List.of(1, 8)) {
-                final var syncs = new AtomicInteger();
-                final var journal = new BestieJournal(directory.resolve("runs-" + size), path -> {
-                    syncs.incrementAndGet();
-                    try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                        channel.force(true);
-                    }
-                });
+                final var journal = new BestieJournal(directory.resolve("runs-" + size));
                 final var records = new CoordinatorRecords(journal, support.mapper());
                 final var runs = new HashMap<String, Run>();
                 final var terminals = new HashMap<String, CoordinatorModels.TerminalTransition>();
@@ -189,9 +214,9 @@ class CoordinatorRecordsReadViewTest {
                     assertTrue(run.checkpoints().isEmpty());
                 });
                 for (var attempt = 0; attempt < 2; attempt++) {
-                    syncs.set(0);
+                    reads.reset();
                     final var loaded = records.read();
-                    assertEquals(4, syncs.get(), "One recovery retains all four namespace syncs for " + size + " runs");
+                    assertEquals(1, reads.count(), "One journal observation for " + size + " runs");
                     assertEquals(snapshot.revision(), loaded.revision());
                     assertTrue(loaded.recorded());
                     assertEquals(runs, loaded.state().runs());
@@ -264,6 +289,10 @@ class CoordinatorRecordsReadViewTest {
                     json.get("workerOutcome"));
             assertNull(records.observeRuns("", 1).runs().getFirst().workerOutcome());
             assertNull(records.latestRunForTask("task").runs().getFirst().workerOutcome());
+            assertNull(records.runsByLogCorrelation(BestieEvents.id(run.id()))
+                    .runs()
+                    .getFirst()
+                    .workerOutcome());
 
             // A committed routine fence hides prose even while the old bytes are still present.
             retain(support, journal, run.id(), true, "1970-01-01T00:00:02Z");
@@ -331,6 +360,7 @@ class CoordinatorRecordsReadViewTest {
             publish(records, journal, run);
             final var original = records.read();
             assertEquals(run, original.state().runs().get(run.id()));
+            assertNotNull(run.outcome().failureExcerpt());
             assertEquals(
                     run.outcome().failureExcerpt(),
                     new CoordinatorRecords(journal, support.mapper())
@@ -561,7 +591,11 @@ class CoordinatorRecordsReadViewTest {
                         "next-evaluation",
                         status == RunStatus.FAILED ? TaskFailure.TURN_INTERNAL : null,
                         status == RunStatus.FAILED
-                                ? List.of("java.lang.IllegalStateException", "Caused by: java.io.IOException")
+                                ? List.of(
+                                        "io.yupiik.ia.agent.bestie.storage.BestieJournal$WriterLockException",
+                                        "Lock acquisition: OS_DEADLOCK",
+                                        "    at io.yupiik.ia.agent.bestie.storage.BestieJournal.snapshot:550",
+                                        "    at io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords.observeRuns:1000")
                                 : null),
                 Map.of("checkpoint", "checkpoint body " + id),
                 "trusted disposition");

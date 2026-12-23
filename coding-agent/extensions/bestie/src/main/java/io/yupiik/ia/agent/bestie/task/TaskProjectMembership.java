@@ -43,7 +43,10 @@ public final class TaskProjectMembership {
         return root != null
                 && assignments.entrySet().stream()
                         .filter(entry -> !entry.getKey().equals(taskId))
-                        .noneMatch(entry -> unresolved(entry.getValue()) || root.equals(roots.get(entry.getValue())));
+                        .noneMatch(entry -> {
+                            final var other = roots.get(entry.getValue());
+                            return other == null || root.startsWith(other) || other.startsWith(root);
+                        });
     }
 
     public boolean unresolved(final String project) {

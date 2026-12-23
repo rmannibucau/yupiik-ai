@@ -13,9 +13,11 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords.ContentRetention
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorRecords.ContentRetentions;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.inbox.InboxService;
+import io.yupiik.ia.agent.bestie.report.ReportService;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.RetentionAccounting;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
+import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -27,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -62,6 +65,9 @@ public final class BestieRunRetention {
     private static final Set<String> RETENTION_KINDS = Set.of("run-retention");
     private static final Set<String> MAINTENANCE_KINDS =
             Set.of("run-retention", "inbox-content", RunBudgetLedger.stateKind());
+    private static final Set<String> RUN_CONTENT_KINDS = Set.of("run-content", "coordinator-retention-content");
+    private static final int ARCHIVE_BATCH = 32;
+    private static final int ARCHIVE_METADATA_LIMIT = 10000;
     private final BestieJournal journal;
     private final JsonMapper mapper;
     private final CoordinatorRecords records;
@@ -69,6 +75,7 @@ public final class BestieRunRetention {
     private final int maxRecords;
     // Advisory fairness only; restart repeats checks and never grants authority from this cursor.
     private final AtomicInteger selectionOffset = new AtomicInteger();
+    private final AtomicInteger archiveOffset = new AtomicInteger();
 
     public BestieRunRetention(
             final BestieJournal journal, final JsonMapper mapper, final Clock clock, final int maxRecords) {
@@ -124,10 +131,11 @@ public final class BestieRunRetention {
                     "Terminal retention identity was reused");
             return expectedRevision;
         }
-        // Fences are safety receipts, not an evictable LRU. Full means stop affected admission.
-        require(metadata.size() < maxRecords, "capacity-exhausted", "Terminal retention receipts are full");
-        metadata.put(runId, next);
-        return write(expectedRevision, metadata);
+        require(
+                activeRecords(loaded, metadata) < maxRecords,
+                "capacity-exhausted",
+                "Terminal retention receipts are full");
+        return write(expectedRevision, Map.of(runId, next));
     }
 
     /** Controller-owned bounded maintenance. Legacy unknown transition times are never backfilled. */
@@ -141,8 +149,9 @@ public final class BestieRunRetention {
         final var initial = observe(MAINTENANCE_KINDS, -1);
         final var loaded = initial.loaded();
         final var metadata = retention(initial.snapshot(), initial::read);
-        boolean changed = false;
-        for (final var entry : loaded.terminals().entrySet()) {
+        var active = activeRecords(loaded, metadata);
+        final var imported = new HashMap<String, ContentRetention>();
+        for (final var entry : new TreeMap<>(loaded.terminals()).entrySet()) {
             final var run = loaded.state().runs().get(entry.getKey());
             final var terminal = entry.getValue();
             final var previous = metadata.get(entry.getKey());
@@ -152,20 +161,473 @@ public final class BestieRunRetention {
                                     && previous.terminalAt().equals(terminal.terminalAt()),
                     "reconciliation-required",
                     "Terminal retention identity changed");
-            if (previous != null || !safe(run) || run.generation() != terminal.generation()) {
+            if (previous != null || active >= maxRecords || !safe(run) || run.generation() != terminal.generation()) {
                 continue;
             }
-            require(metadata.size() < maxRecords, "capacity-exhausted", "Terminal retention receipts are full");
             final var time = Instant.parse(terminal.terminalAt());
             final var expiry = expiry(rules, time, null);
-            metadata.put(
+            imported.put(
                     entry.getKey(), new ContentRetention(terminal.generation(), terminal.terminalAt(), expiry, false));
-            changed = true;
+            active++;
         }
         // A metadata import changes the revision; do not rebase onto an intervening writer.
-        final var current =
-                changed ? observe(MAINTENANCE_KINDS, write(initial.snapshot().revision(), metadata)) : initial;
+        final var current = imported.isEmpty()
+                ? initial
+                : observe(MAINTENANCE_KINDS, write(initial.snapshot().revision(), imported));
         return retain(rules, holds(current).runs()::contains, maxRuns, true, current, pass);
+    }
+
+    private long activeRecords(final CoordinatorRecords.Loaded loaded, final Map<String, ContentRetention> metadata) {
+        return loaded.state().runs().keySet().stream()
+                .filter(metadata::containsKey)
+                .count();
+    }
+
+    /**
+     * Fence and reclaim disposable content for the supplied task's current, isolated terminal runs.
+     * Returns only unheld owners with a matching durable fence and no live run-content PUTs, including
+     * owners already in that state. Explicit task deletion waives the age gate, not the safety holds.
+     * This bounded pass is not retirement authority; the caller must revalidate at the revision used
+     * to retire an owner. Lost journal races fail with stale-revision, without rebasing.
+     */
+    public Set<String> expireTask(
+            final String taskId, final Set<String> candidates, final RetentionRules rules, final boolean deletion) {
+        require(taskId != null && !taskId.isBlank(), "invalid-definition", "Task identity is required");
+        Objects.requireNonNull(rules);
+        final var requested = Set.copyOf(candidates);
+        if (requested.isEmpty()) {
+            return Set.of();
+        }
+
+        var current = observe(MAINTENANCE_KINDS, -1);
+        final var metadata = retention(current.snapshot(), current::read);
+        final var eligible = taskCandidates(current, taskId, requested, rules, deletion, metadata);
+        final var fences = new HashMap<String, ContentRetention>();
+        var active = activeRecords(current.loaded(), metadata);
+        for (final var entry : new TreeMap<>(eligible).entrySet()) {
+            final var id = entry.getKey();
+            final var value = entry.getValue();
+            if (value.redacted()) {
+                continue;
+            }
+            if (!metadata.containsKey(id)) {
+                if (active >= maxRecords) {
+                    eligible.remove(id);
+                    continue;
+                }
+                active++;
+            }
+            fences.put(id, new ContentRetention(value.generation(), value.terminalAt(), value.expiresAt(), true));
+        }
+        if (eligible.isEmpty()) {
+            return Set.of();
+        }
+        if (!fences.isEmpty()) {
+            current = observe(MAINTENANCE_KINDS, write(current.snapshot().revision(), fences));
+        }
+        var qualified = fencedTaskCandidates(current, taskId, eligible.keySet(), rules, deletion);
+        final var targets = new ArrayList<BestieJournal.RetentionTarget>();
+        for (final var entry : current.snapshot().entries()) {
+            final var fence = qualified.get(entry.entityId());
+            if (fence != null && RUN_CONTENT_KINDS.contains(entry.kind()) && livePut(current.snapshot(), entry)) {
+                final var terminalAt = Instant.parse(fence.terminalAt());
+                final var expiry = Instant.parse(fence.expiresAt());
+                targets.add(new BestieJournal.RetentionTarget(
+                        entry.transactionId(),
+                        RetentionRules.Category.ROUTINE_HISTORY,
+                        terminalAt,
+                        Duration.between(terminalAt, expiry),
+                        expiry,
+                        false,
+                        false));
+            }
+        }
+        if (!targets.isEmpty() && targets.size() <= 10000) {
+            final var cleanup = journal.retainRunContent(
+                    UUID.randomUUID().toString(),
+                    current.snapshot().revision(),
+                    rules,
+                    clock.instant(),
+                    targets,
+                    256,
+                    deletion);
+            current = observe(MAINTENANCE_KINDS, cleanup.revision());
+            qualified = fencedTaskCandidates(current, taskId, qualified.keySet(), rules, deletion);
+        }
+        for (final var entry : current.snapshot().entries()) {
+            if (RUN_CONTENT_KINDS.contains(entry.kind()) && livePut(current.snapshot(), entry)) {
+                qualified.remove(entry.entityId());
+            }
+        }
+        return Set.copyOf(qualified.keySet());
+    }
+
+    private Map<String, ContentRetention> fencedTaskCandidates(
+            final Observation observation,
+            final String taskId,
+            final Set<String> candidates,
+            final RetentionRules rules,
+            final boolean deletion) {
+        final var eligible = taskCandidates(
+                observation, taskId, candidates, rules, deletion, retention(observation.snapshot(), observation::read));
+        eligible.values().removeIf(value -> !value.redacted());
+        return eligible;
+    }
+
+    private Map<String, ContentRetention> taskCandidates(
+            final Observation observation,
+            final String taskId,
+            final Set<String> candidates,
+            final RetentionRules rules,
+            final boolean deletion,
+            final Map<String, ContentRetention> metadata) {
+        final var eligible = new HashMap<String, ContentRetention>();
+        final var loaded = observation.loaded();
+        final var state = loaded.state();
+        final var now = clock.instant();
+        final var pending = new HashSet<String>();
+        state.schedules().values().forEach(schedule -> {
+            if (schedule.pendingOccurrence() != null) {
+                pending.add(schedule.pendingOccurrence());
+            }
+        });
+        for (final var id : candidates) {
+            final var run = state.runs().get(id);
+            final var terminal = loaded.terminals().get(id);
+            final var previous = metadata.get(id);
+            if (!safe(run)
+                    || !id.equals(run.id())
+                    || !taskId.equals(run.spec().taskId())
+                    || !loaded.isolatedRuns().contains(id)
+                    || pending.contains(run.intent())
+                    || terminal == null
+                    || terminal.generation() != run.generation()
+                    || (previous != null
+                            && (previous.generation() != terminal.generation()
+                                    || !previous.terminalAt().equals(terminal.terminalAt())))) {
+                continue;
+            }
+            final var ceiling = Instant.parse(expiry(rules, Instant.parse(terminal.terminalAt()), null));
+            final var admitted = previous == null ? ceiling : Instant.parse(previous.expiresAt());
+            final var deadline = ceiling.isBefore(admitted) ? ceiling : admitted;
+            if (deletion || !now.isBefore(deadline)) {
+                eligible.put(
+                        id,
+                        new ContentRetention(
+                                terminal.generation(),
+                                terminal.terminalAt(),
+                                deadline.toString(),
+                                previous != null && previous.redacted()));
+            }
+        }
+        if (eligible.isEmpty()) {
+            return eligible;
+        }
+        eligible.keySet().removeAll(holds(observation).runs());
+        if (eligible.isEmpty()) {
+            return eligible;
+        }
+        return journal.readSelected(Set.of("coordinator", "report"), (snapshot, read) -> {
+            require(
+                    snapshot.revision() == observation.snapshot().revision(),
+                    "stale-revision",
+                    "Retirement inputs changed");
+            final var source = snapshot.entries().reversed().stream()
+                    .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                            && entry.kind().equals("coordinator"))
+                    .findFirst()
+                    .orElseThrow();
+            final var raw = read.apply(source.digests().getFirst());
+            final var decoded = mapper.fromBytes(CoordinatorRecords.SeparatedCommit.class, raw);
+            final var referenced = reportOwners(snapshot, read);
+            if (!canonicalCoordinator(raw).equals(canonicalCoordinator(mapper.toBytes(decoded)))
+                    || referenced == null) {
+                eligible.clear();
+            } else if (!deletion) {
+                eligible.keySet().removeAll(referenced);
+            }
+            return eligible;
+        });
+    }
+
+    /** The hot coordinator may retire at most one fully retained owner at this exact revision. */
+    public String rolloverCandidate(final long expectedRevision, final Predicate<String> freesCapacity) {
+        return rolloverCandidate(expectedRevision, freesCapacity, false);
+    }
+
+    public String rolloverCandidate(
+            final long expectedRevision, final Predicate<String> freesCapacity, final boolean deletion) {
+        final var observation = observe(MAINTENANCE_KINDS, expectedRevision);
+        final var snapshot = observation.snapshot();
+        final var loaded = observation.loaded();
+        final var metadata = retention(snapshot, observation::read);
+        final var held = new HashSet<>(holds(observation).runs());
+        final var now = clock.instant();
+        for (final var entry : snapshot.entries()) {
+            if (livePut(snapshot, entry) && RUN_CONTENT_KINDS.contains(entry.kind())) {
+                held.add(entry.entityId());
+            }
+        }
+        final var candidates = loaded.isolatedRuns().stream()
+                .filter(id -> !held.contains(id) && freesCapacity.test(id))
+                .filter(id -> {
+                    final var run = loaded.state().runs().get(id);
+                    final var terminal = loaded.terminals().get(id);
+                    final var fence = metadata.get(id);
+                    return safe(run)
+                            && terminal != null
+                            && fence != null
+                            && fence.redacted()
+                            && terminal.generation() == run.generation()
+                            && fence.generation() == terminal.generation()
+                            && fence.terminalAt().equals(terminal.terminalAt())
+                            && (deletion || !now.isBefore(Instant.parse(fence.expiresAt())))
+                            && loaded.state().schedules().values().stream()
+                                    .noneMatch(schedule -> schedule.pendingOccurrence() != null
+                                            && schedule.pendingOccurrence().equals(run.intent()));
+                })
+                .sorted(Comparator.<String, Instant>comparing(
+                                id -> Instant.parse(metadata.get(id).terminalAt()))
+                        .thenComparing(Comparator.naturalOrder()))
+                .toList();
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        return journal.readSelected(Set.of("coordinator", "report"), (current, read) -> {
+            require(current.revision() == expectedRevision, "stale-revision", "Report references changed");
+            final var source = current.entries().reversed().stream()
+                    .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                            && entry.kind().equals("coordinator"))
+                    .findFirst()
+                    .orElseThrow();
+            final var raw = read.apply(source.digests().getFirst());
+            final var state = mapper.fromBytes(CoordinatorRecords.SeparatedCommit.class, raw);
+            if (!canonicalCoordinator(raw).equals(canonicalCoordinator(mapper.toBytes(state)))) {
+                return null;
+            }
+            final var referenced = reportOwners(current, read);
+            return referenced == null
+                    ? null
+                    : candidates.stream()
+                            .filter(id -> !referenced.contains(id))
+                            .findFirst()
+                            .orElse(null);
+        });
+    }
+
+    private Set<String> reportOwners(final BestieJournal.Snapshot snapshot, final Function<String, byte[]> read) {
+        final var referenced = new HashSet<String>();
+        for (final var entry : snapshot.entries()) {
+            if (!livePut(snapshot, entry) || !entry.kind().equals("report")) {
+                continue;
+            }
+            try {
+                final var envelope = ByteBuffer.wrap(read.apply(entry.digests().getFirst()));
+                final var length = envelope.getInt();
+                if (length < 1 || length > 16384 || length > envelope.remaining()) {
+                    return null;
+                }
+                final var bytes = new byte[length];
+                envelope.get(bytes);
+                final var report = mapper.fromBytes(ReportService.Metadata.class, bytes);
+                if (!entry.entityId().equals(report.reportId()) || report.publishedBytes() != envelope.remaining()) {
+                    return null;
+                }
+                referenced.add(Objects.requireNonNull(report.context().runId()));
+            } catch (final RuntimeException unavailable) {
+                return null; // Unreadable report ownership is not proof of no reference.
+            }
+        }
+        return referenced;
+    }
+
+    /** Reclaim redundant preparations or replace one expired replay payload per pass. */
+    public BestieJournal.CleanupResult reclaimTerminalArchives(final RetentionRules rules) {
+        final var observation = observe(MAINTENANCE_KINDS, -1);
+        final var snapshot = observation.snapshot();
+        final var archiveKind = BestieJournal.TERMINAL_ARCHIVE_KIND;
+        final var latest = new HashMap<String, BestieJournal.Entry>();
+        final var predecessors = new HashMap<String, BestieJournal.Entry>();
+        final var candidates = new ArrayList<BestieJournal.Entry>();
+        final var anchors = new ArrayList<BestieJournal.Entry>();
+        int examined = 0;
+        for (final var entry : snapshot.entries().reversed()) {
+            if (entry.operation() != BestieJournal.Operation.PUT) {
+                continue;
+            }
+            if ((entry.kind().equals(archiveKind) || entry.kind().equals("report"))
+                    && ++examined > ARCHIVE_METADATA_LIMIT) {
+                return new BestieJournal.CleanupResult(snapshot.revision(), Set.of(), Set.of(), 0);
+            }
+            if (entry.kind().equals(archiveKind)) {
+                final var owner = entry.entityId();
+                final var anchor = latest.putIfAbsent(owner, entry) == null;
+                if (!anchor) {
+                    predecessors.putIfAbsent(owner, entry);
+                }
+                if (livePut(snapshot, entry)) {
+                    (anchor ? anchors : candidates).add(entry);
+                }
+            }
+        }
+        candidates.addAll(anchors);
+        if (candidates.isEmpty()) {
+            return new BestieJournal.CleanupResult(snapshot.revision(), Set.of(), Set.of(), 0);
+        }
+        final var state = observation.loaded().state();
+        final var index = holdIndex(snapshot, state.runs());
+        final var metadata = retention(snapshot, observation::read);
+        final var usage = new RunBudgetLedger(journal, clock).projectStates(snapshot, observation::read);
+        final var hotReceiptOwners = new HashSet<String>();
+        state.receipts().values().forEach(receipt -> hotReceiptOwners.add(receipt.runId()));
+        final var now = clock.instant();
+        final var offset = Math.floorMod(archiveOffset.get(), candidates.size());
+        final var count = Math.min(ARCHIVE_BATCH, candidates.size());
+        final var qualified = journal.readSelected(Set.of(archiveKind, "coordinator", "report"), (current, read) -> {
+            require(current.revision() == snapshot.revision(), "stale-revision", "Terminal archive inputs changed");
+            final Set<BestieJournal.Entry> selected = new HashSet<>();
+            ReplayExpiry expiry = null;
+            final var authority = current.entries().reversed().stream()
+                    .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                            && entry.kind().equals("coordinator")
+                            && entry.entityId().equals("runtime"))
+                    .findFirst()
+                    .orElse(null);
+            if (authority == null || !livePut(current, authority)) {
+                return new ArchiveCandidates(selected, null);
+            }
+            final var raw = read.apply(authority.digests().getFirst());
+            final var decoded = mapper.fromBytes(CoordinatorRecords.SeparatedCommit.class, raw);
+            if (!Integer.valueOf(2).equals(decoded.contentVersion())
+                    || !canonicalCoordinator(raw).equals(canonicalCoordinator(mapper.toBytes(decoded)))) {
+                return new ArchiveCandidates(selected, null);
+            }
+            final var reports = reportOwners(current, read);
+            if (reports == null) {
+                return new ArchiveCandidates(selected, null);
+            }
+            for (int i = 0; i < count; i++) {
+                final var entry = candidates.get((offset + i) % candidates.size());
+                final var owner = entry.entityId();
+                final var anchor = latest.get(owner);
+                final var fence = metadata.get(owner);
+                if (state.runs().containsKey(owner)
+                        || hotReceiptOwners.contains(owner)
+                        || index.pins().contains(owner)
+                        || index.journalHolds().contains(owner)
+                        || reports.contains(owner)
+                        || !livePut(current, anchor)
+                        || fence == null
+                        || !fence.redacted()
+                        || (now.isBefore(Instant.parse(fence.expiresAt()))
+                                && now.isBefore(Instant.parse(expiry(rules, Instant.parse(fence.terminalAt()), null))))
+                        || unsettled(usage.apply(owner))) {
+                    continue;
+                }
+                final var anchorBytes = read.apply(anchor.digests().getFirst());
+                final CoordinatorRecords.TerminalReplayTombstone tombstone;
+                try {
+                    tombstone = records.terminalReplayTombstone(owner, anchorBytes);
+                } catch (final RuntimeException unknown) {
+                    continue; // An unsupported successor is not evidence that the source can be removed.
+                }
+                final var source = tombstone == null ? anchor : predecessors.get(owner);
+                if (source == null
+                        || !livePut(current, source)
+                        || (tombstone != null
+                                && !tombstone
+                                        .sourceDigest()
+                                        .equals(source.digests().getFirst()))) {
+                    continue;
+                }
+                final var retained = records.qualifiedTerminalArchive(
+                        owner,
+                        source.equals(anchor)
+                                ? anchorBytes
+                                : read.apply(source.digests().getFirst()));
+                if (retained == null) {
+                    continue;
+                }
+                final var run = retained.runs().get(owner);
+                final var terminal = retained.terminals().get(owner);
+                if (terminal.generation() == fence.generation()
+                        && terminal.terminalAt().equals(fence.terminalAt())
+                        && !hasReferences(run)
+                        && state.schedules().values().stream()
+                                .noneMatch(schedule -> schedule.pendingOccurrence() != null
+                                        && schedule.pendingOccurrence().equals(run.intent()))
+                        && delivered(snapshot, index, observation::read, run, () -> null)) {
+                    if (entry.equals(anchor)) {
+                        if (expiry == null
+                                && !now.isBefore(
+                                        Instant.parse(terminal.terminalAt()).plus(RetentionRules.TERMINAL_REPLAY_AGE))
+                                && current.entries().stream()
+                                        .noneMatch(content -> livePut(current, content)
+                                                && RUN_CONTENT_KINDS.contains(content.kind())
+                                                && owner.equals(content.entityId()))) {
+                            final var replacement = new CoordinatorRecords.TerminalReplayTombstone(
+                                    1,
+                                    source.digests().getFirst(),
+                                    retained.receipts().keySet().stream()
+                                            .sorted()
+                                            .toList());
+                            if (tombstone == null || tombstone.equals(replacement)) {
+                                expiry = new ReplayExpiry(
+                                        offset + i,
+                                        source,
+                                        tombstone == null ? mapper.toBytes(replacement) : anchorBytes);
+                            }
+                        }
+                    } else if (tombstone == null) {
+                        final var old = records.qualifiedTerminalArchive(
+                                owner, read.apply(entry.digests().getFirst()));
+                        if (old != null
+                                && retained.runs().equals(old.runs())
+                                && retained.terminals().equals(old.terminals())
+                                && retained.receipts()
+                                        .entrySet()
+                                        .containsAll(old.receipts().entrySet())) {
+                            selected.add(entry);
+                        }
+                    }
+                }
+            }
+            return new ArchiveCandidates(selected, expiry);
+        });
+        var result = qualified.preparations().isEmpty()
+                ? new BestieJournal.CleanupResult(snapshot.revision(), Set.of(), Set.of(), 0)
+                : journal.reclaimTerminalPreparations(snapshot.revision(), qualified.preparations());
+        final var expiry = qualified.expiry();
+        int nextOffset = offset + count;
+        if (result.deleted().isEmpty() && expiry != null) {
+            final var expired = journal.expireTerminalReplay(snapshot.revision(), expiry.source(), expiry.tombstone());
+            final var blocked = new HashSet<>(result.blocked());
+            blocked.addAll(expired.blocked());
+            blocked.removeAll(expired.deleted());
+            result = new BestieJournal.CleanupResult(
+                    expired.revision(), expired.deleted(), blocked, expired.deletedBytes());
+            nextOffset = expiry.position() + 1; // A blocked latest payload must not starve others in its window.
+        }
+        // Deleting shrinks the list. Revisit the window once after a successful deletion.
+        archiveOffset.set(result.deleted().isEmpty() ? nextOffset : offset);
+        return result;
+    }
+
+    private record ReplayExpiry(int position, BestieJournal.Entry source, byte[] tombstone) {}
+
+    private record ArchiveCandidates(Set<BestieJournal.Entry> preparations, ReplayExpiry expiry) {}
+
+    private Map<?, ?> canonicalCoordinator(final byte[] bytes) {
+        final var value = new HashMap<>((Map<?, ?>) mapper.fromBytes(Object.class, bytes));
+        if (value.get("isolatedRuns") instanceof List<?> ids && ids.stream().allMatch(String.class::isInstance)) {
+            // Set iteration order can differ between a writer and a restarted controller.
+            final Map<Object, Object> canonical = new HashMap<>(value);
+            canonical.put(
+                    "isolatedRuns",
+                    ids.stream().map(String.class::cast).sorted().toList());
+            return canonical;
+        }
+        return value;
     }
 
     /** No status-only safety: claims, unsettled accounting, references and delivery debt remain held. */
@@ -288,8 +750,11 @@ public final class BestieRunRetention {
         final var now = clock.instant();
         int fenced = 0;
         int blocked = 0;
-        boolean changed = false;
+        final var updates = new HashMap<String, ContentRetention>();
         for (final var entry : Map.copyOf(metadata).entrySet()) {
+            if (!loaded.state().runs().containsKey(entry.getKey())) {
+                continue; // Historical receipts still fence old content, but do not consume sweep slots.
+            }
             final var value = entry.getValue();
             final var admitted = Instant.parse(value.expiresAt());
             if (value.redacted()) {
@@ -305,10 +770,10 @@ public final class BestieRunRetention {
                 pass.wakeBy(expiry);
             }
             if (lowered.isBefore(admitted)) {
-                metadata.put(
-                        entry.getKey(),
-                        new ContentRetention(value.generation(), value.terminalAt(), expiry.toString(), false));
-                changed = true;
+                final var loweredReceipt =
+                        new ContentRetention(value.generation(), value.terminalAt(), expiry.toString(), false);
+                metadata.put(entry.getKey(), loweredReceipt);
+                updates.put(entry.getKey(), loweredReceipt);
             }
         }
         final var liveContentOwners = new HashSet<String>();
@@ -320,6 +785,7 @@ public final class BestieRunRetention {
             }
         }
         final var candidates = metadata.entrySet().stream()
+                .filter(entry -> loaded.state().runs().containsKey(entry.getKey()))
                 .filter(entry ->
                         revisionBound || !entry.getValue().redacted() || liveContentOwners.contains(entry.getKey()))
                 .sorted(Comparator.<Map.Entry<String, ContentRetention>, Instant>comparing(
@@ -351,14 +817,13 @@ public final class BestieRunRetention {
                 qualified.add(entry.getKey());
             }
             if (!value.redacted()) {
-                metadata.put(
-                        entry.getKey(),
-                        new ContentRetention(value.generation(), value.terminalAt(), value.expiresAt(), true));
+                final var fence = new ContentRetention(value.generation(), value.terminalAt(), value.expiresAt(), true);
+                metadata.put(entry.getKey(), fence);
+                updates.put(entry.getKey(), fence);
                 fenced++;
-                changed = true;
             }
         }
-        final var revision = changed ? write(snapshot.revision(), metadata) : snapshot.revision();
+        final var revision = updates.isEmpty() ? snapshot.revision() : write(snapshot.revision(), updates);
         if (!qualified.isEmpty()) {
             // Even our own fence write invalidates the old revision-bound hold check.
             final var fresh = currentHolds();

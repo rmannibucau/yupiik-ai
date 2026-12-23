@@ -12,6 +12,9 @@ import io.yupiik.ia.agent.bestie.report.StaticReportSanitizer;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
 import io.yupiik.ia.agent.bestie.storage.RetentionRules;
+import io.yupiik.ia.agent.bestie.worker.WorkerProtocol;
+import io.yupiik.ia.agent.core.agent.TurnFailureExcerpt;
+import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Kind;
 import java.time.Clock;
@@ -151,6 +154,9 @@ public final class DiagnosticService {
     }
 
     public enum WorkerFailure {
+        EXECUTION_FAILED("Worker execution threw before submitting a completion."),
+        COMPLETION_FAILED(
+                "The worker did not receive a valid completion acknowledgement. Check the recorded disposition."),
         WORKER_ERROR("The worker reported an error. Check other events for this run and its recorded disposition."),
         SESSION_NOT_OBSERVED("The worker observation stream closed before session open. Check worker startup or early"
                 + " cancellation; this does not prove that the worker did not run.");
@@ -166,6 +172,73 @@ public final class DiagnosticService {
     public void workerFailure(
             final String runId, final String attempt, final String definitionRevision, final WorkerFailure failure) {
         runFailure(runId, attempt, definitionRevision, "worker", failure.name(), failure.hint);
+    }
+
+    public void workerException(
+            final String runId,
+            final String attempt,
+            final String revision,
+            final WorkerFailure failure,
+            final List<String> excerpt) {
+        runFailure(runId, attempt, revision, "worker", failure.name(), failure.hint + trace(excerpt));
+    }
+
+    public void turnFailed(
+            final String runId,
+            final String attempt,
+            final String revision,
+            final TurnObservation.Failure failure,
+            final List<String> excerpt) {
+        runFailure(
+                runId,
+                attempt,
+                revision,
+                "worker-turn",
+                "TURN_" + failure.name(),
+                "Agent turn failed: " + failure.name() + trace(excerpt));
+    }
+
+    private static String trace(final List<String> lines) {
+        final var checked = TurnFailureExcerpt.validated(lines);
+        return checked == null ? "" : " | " + String.join(" | ", checked);
+    }
+
+    public void workerExited(final String runId, final String attempt, final String revision, final int exit) {
+        runFailure(
+                runId,
+                attempt,
+                revision,
+                "worker-exit",
+                "NONZERO_EXIT",
+                "Worker process exited with code " + exit + ".");
+    }
+
+    public void controlDenied(
+            final String runId,
+            final String attempt,
+            final String revision,
+            final WorkerProtocol.Operation operation,
+            final String code) {
+        final var reason =
+                switch (code) {
+                    case "revoked",
+                            "expired",
+                            "not-ready",
+                            "invalid-definition",
+                            "stale-revision",
+                            "budget-exhausted",
+                            "capacity-exhausted",
+                            "reconciliation-required",
+                            "unsupported-capability" -> code;
+                    case null, default -> "unclassified";
+                };
+        runFailure(
+                runId,
+                attempt,
+                revision,
+                "worker-control",
+                operation.name() + "_DENIED",
+                "Controller denied " + operation.name() + ": " + reason + ".");
     }
 
     private void runFailure(

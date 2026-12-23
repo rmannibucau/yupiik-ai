@@ -349,6 +349,25 @@ public final class BestieCustomTools implements AutoCloseable {
             final WorkerCustomToolProtocol.Invocation invocation,
             final Runnable checkAuthority,
             final Runnable beforeLaunch) {
+        return invoke(spec, invocation, checkAuthority, beforeLaunch, ignored -> {});
+    }
+
+    public enum InvocationPhase {
+        BEFORE_START,
+        BEFORE_LAUNCH_INTENT,
+        AFTER_LAUNCH_INTENT,
+        EXECUTION,
+        RESULT_HANDLING
+    }
+
+    /** Phase observations are local to the controller and never grant execution authority. */
+    public WorkerCustomToolProtocol.Result invoke(
+            final RunSpec spec,
+            final WorkerCustomToolProtocol.Invocation invocation,
+            final Runnable checkAuthority,
+            final Runnable beforeLaunch,
+            final java.util.function.Consumer<InvocationPhase> phase) {
+        phase.accept(InvocationPhase.BEFORE_LAUNCH_INTENT);
         try {
             require(!closed.get());
             checkAuthority.run();
@@ -377,6 +396,7 @@ public final class BestieCustomTools implements AutoCloseable {
                 return WorkerCustomToolProtocol.Result.failure("CANCELLED");
             }
             beforeLaunch.run();
+            phase.accept(InvocationPhase.AFTER_LAUNCH_INTENT);
             if (command != null && HttpsRead.CONTRACT.equals(command.operation())) {
                 final Runnable liveAuthority = () -> {
                     require(!closed.get());
@@ -399,6 +419,7 @@ public final class BestieCustomTools implements AutoCloseable {
                         .orElseThrow();
                 final var maxOutputBytes = Math.min(config.maxOutputBytes(), httpsLimits.maxResponseBytes());
                 final var control = controlConfiguration();
+                phase.accept(InvocationPhase.EXECUTION);
                 final var output = httpsRead.get(
                         restrictedHttps().shared(),
                         command.readUrl(),
@@ -407,6 +428,7 @@ public final class BestieCustomTools implements AutoCloseable {
                         control == null ? 100 : control.authorityCheckIntervalMillis(),
                         Math.min(config.timeoutSeconds(), httpsLimits.maxTimeoutSeconds()),
                         maxOutputBytes);
+                phase.accept(InvocationPhase.RESULT_HANDLING);
                 if (Thread.currentThread().isInterrupted() || closed.get()) {
                     return WorkerCustomToolProtocol.Result.failure("CANCELLED");
                 }
@@ -466,9 +488,11 @@ public final class BestieCustomTools implements AutoCloseable {
                         Cancellations.NEVER,
                         workspace,
                         sandbox);
+                phase.accept(InvocationPhase.EXECUTION);
                 final var result = command == null
                         ? tool.execute(invocation.arguments(), context)
                         : tool.executeControllerCommand(context, sandbox);
+                phase.accept(InvocationPhase.RESULT_HANDLING);
                 if (command != null) {
                     sandbox.close();
                     if (!sandbox.resourcesDrained()) {

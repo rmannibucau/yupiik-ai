@@ -980,7 +980,7 @@ class BestieAdmissionAuthorityTest {
     }
 
     @Test
-    void reusableWorkspaceAdmissionUsesCurrentEffectiveMembershipButRevalidationUsesThePin() throws Exception {
+    void reusableWorkspaceAdmissionAndRevalidationRequireCurrentPrivateMembership() throws Exception {
         final var workspace = Files.createDirectory(root.resolve("project/reusable"));
         final var selected = editTask(json -> json.substring(0, json.length() - 1)
                 + ",\"independentRuns\":true,\"workspace\":{\"path\":\"" + workspace + "\"}}");
@@ -997,6 +997,12 @@ class BestieAdmissionAuthorityTest {
         final var rejection = assertThrows(
                 AdmissionRejection.class, () -> authority.authorize(catalog.get(), "review", selected, Map.of()));
         assertEquals(AdmissionRejection.Reason.PRIVATE_PROJECT_REQUIRED, rejection.reason());
+        assertEquals(
+                AdmissionRejection.Reason.PRIVATE_PROJECT_REQUIRED,
+                assertThrows(AdmissionRejection.class, () -> authority.revalidate(admitted))
+                        .reason());
+
+        catalog.set(new CoordinatorModels.Catalog("configuration-v3", Map.of("review", audit), Map.of()));
         authority.revalidate(admitted);
         assertEquals(0, taskClients.get());
     }
@@ -1112,10 +1118,7 @@ class BestieAdmissionAuthorityTest {
             }
         });
         final var countedKnowledge = new BestieKnowledgeService(new KnowledgeRecords(countedJournal, mapper));
-        barriers.set(0);
-        countedKnowledge.current();
-        final var currentRead = barriers.get();
-        assertTrue(currentRead > 0);
+        // Use a cold journal: repeated reads of the same generation can skip directory barriers.
         // Only admission's scan is counted; workers retain their independent canonical store access.
         final var countedAuthority = new BestieAdmissionAuthority(
                 catalog::get,
@@ -1127,9 +1130,12 @@ class BestieAdmissionAuthorityTest {
                 mapper,
                 Clock.systemUTC(),
                 BestieWorkerCredentials.unavailable(mapper));
-        barriers.set(0);
         countedAuthority.revalidate(spec);
-        assertEquals("required".equals(references) ? currentRead : 0, barriers.get());
+        if ("required".equals(references)) {
+            assertTrue(barriers.get() > 0);
+        } else {
+            assertEquals(0, barriers.get());
+        }
         knowledge.forget("forget-counted-pin", records.revision(), document.id());
         assertThrows(RuntimeException.class, () -> countedAuthority.revalidate(spec));
         assertEquals(0, taskClients.get());

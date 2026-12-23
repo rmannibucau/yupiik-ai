@@ -105,6 +105,12 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                 return runs(coordinator.latestRunForTask(taskId));
             }
 
+            @Override
+            public CompletionStage<BestieManagement.View> runsByLogCorrelation(
+                    final BestieManagement.Owner owner, final String correlationId) {
+                return runs(coordinator.runsByLogCorrelation(correlationId));
+            }
+
             private CompletionStage<BestieManagement.View> runs(
                     final io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.Observation snapshot) {
                 final var rows = snapshot.runs().stream()
@@ -112,7 +118,7 @@ public final class BestieCoordinatorPages implements BestieUiComposition.Coordin
                                 run.id(),
                                 Long.toString(run.generation()),
                                 run.taskId() == null ? run.id() : run.taskId(),
-                                BestieServicePages.withFailure(runData(run), run.failure()),
+                                BestieServicePages.runFields(run, runData(run)),
                                 switch (run.status()) {
                                     case WAITING, BLOCKED ->
                                         List.of(BestieManagement.Action.CANCEL, BestieManagement.Action.RESUME);

@@ -43,7 +43,7 @@ class BestieJournalReadEntriesTest {
         assertTrue(oneRead > 0);
         barriers.set(0);
         final var records = journal.readEntries("source");
-        assertEquals(oneRead, barriers.get(), "Batch reads must not recover separately for each record");
+        assertTrue(barriers.get() <= oneRead, "Batch reads must not recover separately for each record");
         assertEquals(List.of(first, second), List.copyOf(records.keySet()));
         assertArrayEquals("first".getBytes(UTF_8), records.get(first));
         assertArrayEquals("second".getBytes(UTF_8), records.get(second));

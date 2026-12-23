@@ -218,16 +218,17 @@ public class WebSessionManager implements AutoCloseable {
     /** ShellRegistry routes by exact session id; child waits also belong on the parent's stream. */
     public void onChildWaitEvent(@OnEvent final AgentEvent event) {
         if (!(event instanceof AgentEvent.Pause
-                || event instanceof AgentEvent.TurnDone
-                || event instanceof AgentEvent.TurnCancelled
-                || event instanceof AgentEvent.Error)
+                        || event instanceof AgentEvent.TurnDone
+                        || event instanceof AgentEvent.TurnCancelled
+                        || event instanceof AgentEvent.Error)
                 || event.sessionId() == null
                 || event.subagentId() == null) {
             return;
         }
         final var suffix = "-subagent-" + event.subagentId();
         if (event.sessionId().endsWith(suffix)) {
-            final var parent = sessions.get(event.sessionId().substring(0, event.sessionId().length() - suffix.length()));
+            final var parent = sessions.get(
+                    event.sessionId().substring(0, event.sessionId().length() - suffix.length()));
             if (parent != null && !parent.closed) {
                 parent.frontend().onChildWaitEvent(event);
             }
@@ -918,7 +919,9 @@ public class WebSessionManager implements AutoCloseable {
             final var sideQuestion = btw;
             if (env.session().busy()
                     || frontend().hasActiveChildren()
-                    || (sideQuestion != null && sideQuestion.running() && !sideQuestion.cancelled().get())) {
+                    || (sideQuestion != null
+                            && sideQuestion.running()
+                            && !sideQuestion.cancelled().get())) {
                 return new SessionActivity(sessionId, SessionActivity.State.WORKING, "Working");
             }
             return null;

@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.worker;
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
 import io.yupiik.fusion.framework.build.api.event.OnEvent;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.TurnFailureExcerpt;
 import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.events.SessionEndedEvent;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
@@ -22,6 +23,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.channels.Channels;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -145,6 +147,36 @@ public class WorkerObservationBridge {
         }
     }
 
+    public void failedTurn(final TurnObservation.Result result) {
+        if (result.outcome() == TurnObservation.Outcome.FAILED) {
+            failure(() -> new WorkerFailureFrame(
+                    WorkerFailureFrame.Stage.TURN,
+                    result.failure() == null ? TurnObservation.Failure.UNKNOWN : result.failure(),
+                    TurnFailureExcerpt.validated(result.failureExcerpt())));
+        }
+    }
+
+    public void executionFailed(final RuntimeException error) {
+        failure(() ->
+                new WorkerFailureFrame(WorkerFailureFrame.Stage.EXECUTION, null, TurnFailureExcerpt.capture(error)));
+    }
+
+    public void completionFailed(final RuntimeException error) {
+        failure(() ->
+                new WorkerFailureFrame(WorkerFailureFrame.Stage.COMPLETION, null, TurnFailureExcerpt.capture(error)));
+    }
+
+    private void failure(final Supplier<WorkerFailureFrame> projection) {
+        final var current = sender.get();
+        if (current != null && current.invocationThread == Thread.currentThread()) {
+            try {
+                current.failures.offer(projection.get());
+            } catch (final RuntimeException ignored) {
+                // A failed projection must not replace the original exception.
+            }
+        }
+    }
+
     private void offer(final Supplier<WorkerObservations.Item> projection) {
         final var current = sender.get();
         if (current != null) {
@@ -160,6 +192,7 @@ public class WorkerObservationBridge {
         private final WorkerProtocol.Launch launch;
         private final Thread invocationThread = Thread.currentThread();
         private final ObservationQueue<WorkerObservations.Item> queue = new ObservationQueue<>();
+        private final ArrayBlockingQueue<WorkerFailureFrame> failures = new ArrayBlockingQueue<>(2);
         private volatile boolean closing;
         private volatile boolean stopped;
         private volatile SocketChannel channel;
@@ -275,14 +308,17 @@ public class WorkerObservationBridge {
                     WorkerObservations.writeFrame(output, auth.toByteArray());
                     ioDeadline = 0;
                     while (!stopped) {
-                        final var item = queue.poll();
-                        if (item != null) {
+                        final var draining = closing;
+                        final var failure = failures.poll();
+                        final var item = failure == null ? queue.poll() : null;
+                        if (failure != null || item != null) {
                             ioDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-                            WorkerObservations.writeFrame(output, WorkerObservations.encode(item));
+                            WorkerObservations.writeFrame(
+                                    output, failure == null ? WorkerObservations.encode(item) : failure.encode());
                             ioDeadline = 0;
                             // Strict pacing, at most 32 items/second (including drain). No control lock or thread.
                             Thread.sleep(32);
-                        } else if (closing) {
+                        } else if (draining) {
                             return;
                         } else {
                             Thread.sleep(10);

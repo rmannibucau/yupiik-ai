@@ -51,7 +51,12 @@ class RunMonetaryBudgetTest {
         tomorrow.settleRequest("settle-a", "a", "one", 40, 10);
         tomorrow.reserveRequest("reserve-b", "b", "one", 40, 10);
         final var rollback = ledger(NOW);
-        assertDenied(rollback, "a", 1, 0);
+        assertEquals(
+                "not-ready",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> rollback.reserveRequest("rollback", "a", "two", 1, 0))
+                        .code());
     }
 
     @Test
@@ -109,6 +114,33 @@ class RunMonetaryBudgetTest {
                                 BestieJournal.JournalException.class,
                                 () -> ledger.pinMonetaryLimits("widen-daily", "b", price(100, 101)))
                         .code());
+    }
+
+    @Test
+    void dailyCashEditsKeepPinnedPricesAndPriorDebt() {
+        final var ledger = ledger(NOW);
+        open(ledger, "a", 200, 100);
+        open(ledger, "b", 200, 100);
+        ledger.reserveRequest("reserve-a", "a", "one", 30, 0); // 60 micros.
+        ledger.reserveRequest("reserve-b", "b", "one", 10, 0); // 20 micros.
+        ledger.settleRequest("settle-b", "b", "one", 5, 0); // 10 micros on the original day.
+        ledger.configureDailyLimits("lower", current -> current, new RunBudgetLedger.DailyMoney("USD", 50));
+        final var restarted = ledger(NOW);
+        assertDenied(restarted, "b", 1, 0);
+        assertThrows(
+                BestieJournal.JournalException.class,
+                () -> restarted.configureDailyLimits(
+                        "currency", current -> current, new RunBudgetLedger.DailyMoney("EUR", 90)));
+
+        final var tomorrow = ledger(NOW.plusSeconds(86400));
+        assertDenied(tomorrow, "b", 1, 0); // Unsettled 60 micros still consumes the new day's allowance.
+        tomorrow.configureDailyLimits("raise", current -> current, new RunBudgetLedger.DailyMoney("USD", 80));
+        tomorrow.configureDailyLimits("lower", current -> current, new RunBudgetLedger.DailyMoney("USD", 50));
+        tomorrow.configureDailyLimits("omitted", current -> current, null);
+        assertDenied(tomorrow, "b", 11, 0);
+        tomorrow.reserveRequest("after-raise", "b", "two", 10, 0);
+        tomorrow.settleRequest("settle-a", "a", "one", 30, 0);
+        tomorrow.reserveRequest("after-late-receipt", "b", "three", 30, 0);
     }
 
     @Test
