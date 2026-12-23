@@ -202,7 +202,8 @@ public class OpenAIResponsesDialect extends AbstractDialect {
         if (request.reasoningEffort() == null || encryptedReasoningRejected.get() || !includeEncryptedReasoning()) {
             return false;
         }
-        final var explicit = request.extensions() == null ? null : request.extensions().get("include");
+        final var explicit =
+                request.extensions() == null ? null : request.extensions().get("include");
         return explicit == null
                 || (explicit instanceof List<?> entries && !entries.contains(ENCRYPTED_REASONING_INCLUDE));
     }

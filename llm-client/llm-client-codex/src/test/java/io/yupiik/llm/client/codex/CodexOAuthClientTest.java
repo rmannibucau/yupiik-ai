@@ -15,8 +15,10 @@
  */
 package io.yupiik.llm.client.codex;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -39,12 +41,16 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -255,24 +261,76 @@ class CodexOAuthClientTest {
     @Test
     @ResourceLock("codex-oauth-client-test-callback-port")
     void callbackReportsTokenExchangeFailure(final JsonMapper mapper) throws Exception {
-        issuer.createContext("/oauth/token", exchange -> respond(exchange, 400, "{\"error\":\"invalid_grant\"}"));
+        final var issuerReached = new AtomicBoolean();
+        final var issuerResponded = new AtomicBoolean();
+        issuer.createContext("/oauth/token", exchange -> {
+            issuerReached.set(true);
+            respond(exchange, 400, "{\"error\":\"invalid_grant\"}");
+            issuerResponded.set(true);
+        });
         final var oauth = new CodexOAuthClient(
-                mapper, client, new CodexOAuthConfig(issuerUrl, null, null, null, BROWSER_CALLBACK_PORT));
+                        mapper, client, new CodexOAuthConfig(issuerUrl, null, null, null, BROWSER_CALLBACK_PORT))
+                .requestTimeout(Duration.ofSeconds(5));
         final var authorizeUrl = new CompletableFuture<String>();
-        final var result = CompletableFuture.supplyAsync(() -> oauth.browserFlow(authorizeUrl::complete, b -> false));
-        final var url = authorizeUrl.get(5, TimeUnit.SECONDS);
-        final var callback = HttpRequest.newBuilder(URI.create(
-                        "http://127.0.0.1:" + portOf(url) + "/auth/callback?state=" + stateOf(url) + "&code=badcode"))
-                .GET()
-                .build();
-        try (final var http = HttpClient.newHttpClient()) {
-            final var response = http.send(callback, HttpResponse.BodyHandlers.ofString());
-            assertEquals(500, response.statusCode());
-            assertTrue(response.body().contains("Login failed"));
+        final var cancelled = new AtomicBoolean();
+        final var result = CompletableFuture.supplyAsync(
+                () -> oauth.browserFlow(authorizeUrl::complete, ignored -> cancelled.get()));
+        final Supplier<String> progress = () -> "issuer /oauth/token reached=" + issuerReached.get()
+                + ", mock HTTP 400 written=" + issuerResponded.get() + ", browser flow="
+                + switch (result.state()) {
+                    case RUNNING -> "still running";
+                    case SUCCESS -> "succeeded unexpectedly";
+                    case FAILED -> "failed: " + result.exceptionNow();
+                    case CANCELLED -> "cancelled";
+                };
+
+        try {
+            final var url = assertDoesNotThrow(
+                    () -> authorizeUrl.get(5, TimeUnit.SECONDS),
+                    () -> "Timed out waiting for the authorize URL; " + progress.get());
+            final var port = portOf(url);
+            final var callback = HttpRequest.newBuilder(URI.create(
+                            "http://127.0.0.1:" + port + "/auth/callback?state=" + stateOf(url) + "&code=badcode"))
+                    .GET()
+                    .build();
+            try (final var http = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(3))
+                    .build()) {
+                final var pending = http.sendAsync(callback, HttpResponse.BodyHandlers.ofString());
+                try {
+                    final var response = assertDoesNotThrow(
+                            () -> pending.get(10, TimeUnit.SECONDS),
+                            () -> "Callback GET failed on loopback port " + port + "; " + progress.get());
+                    assertEquals(500, response.statusCode(), () -> "Unexpected callback status; " + progress.get());
+                    assertTrue(
+                            response.body().contains("Login failed"),
+                            () -> "Unexpected callback page; " + progress.get());
+                } finally {
+                    pending.cancel(true);
+                }
+            }
+            final var failure = assertThrows(
+                    ExecutionException.class,
+                    () -> result.get(5, TimeUnit.SECONDS),
+                    () -> "Expected the browser flow to report the token exchange failure; " + progress.get());
+            final var cause = assertInstanceOf(IllegalStateException.class, failure.getCause(), progress);
+            assertEquals("Codex OAuth HTTP 400: {\"error\":\"invalid_grant\"}", cause.getMessage(), progress);
+            final var probe = assertDoesNotThrow(
+                    () -> HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0),
+                    () -> "Callback listener did not release loopback port " + port + "; " + progress.get());
+            probe.stop(0);
+        } catch (final RuntimeException | AssertionError failure) {
+            cancelled.set(true);
+            try {
+                result.handle((store, error) -> null).get(10, TimeUnit.SECONDS);
+            } catch (final InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                failure.addSuppressed(interrupted);
+            } catch (final ExecutionException | TimeoutException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
         }
-        assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
-        final var probe = HttpServer.create(new InetSocketAddress("127.0.0.1", portOf(url)), 0);
-        probe.stop(0);
     }
 
     private static String stateOf(final String authorizeUrl) {

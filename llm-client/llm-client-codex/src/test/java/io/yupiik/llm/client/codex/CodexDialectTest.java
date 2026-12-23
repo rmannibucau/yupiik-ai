@@ -702,8 +702,8 @@ class CodexDialectTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void reasoningIncludeRejectionAutoDowngradesWhenOptedIn(
-            final boolean withExplicitInclude, final JsonMapper mapper) throws Exception {
+    void reasoningIncludeRejectionAutoDowngradesWhenOptedIn(final boolean withExplicitInclude, final JsonMapper mapper)
+            throws Exception {
         // when a codex provider opted into the encrypted-reasoning include and a strict backend rejects
         // it with an unknown-parameter 400, the dialect must transparently retry once without the blob
         // and surface the successful response.
