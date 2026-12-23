@@ -31,6 +31,7 @@ import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget.ReservationDenied;
 import io.yupiik.ia.agent.core.sandbox.TaskGitCapability;
 import io.yupiik.ia.agent.core.session.SessionCreated;
+import io.yupiik.ia.agent.core.shell.SessionRuntime;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -172,6 +173,78 @@ class WorkerControlTest {
                     }
                     assertEquals(WorkerProtocol.Operation.COMPLETE, lastOperation.get());
                 }),
+                new AtomicReference<>(Instant.parse("2026-11-27T00:00:00Z")),
+                request -> null,
+                new WorkerControlConfiguration(10, 10000, 10000, 5, 100, 10000));
+    }
+
+    @Test
+    void acknowledgedScopeClosureDoesNotSendHeartbeatBeforeCompletion() throws Exception {
+        final var heartbeatBeforeClosure = new CountDownLatch(1);
+        final var heartbeatAfterClosure = new CountDownLatch(1);
+        final var scopeClosed = new AtomicBoolean();
+        final var completed = new AtomicBoolean();
+        withControl(
+                request -> {
+                    switch (request.operation()) {
+                        case HEARTBEAT ->
+                            (scopeClosed.get() ? heartbeatAfterClosure : heartbeatBeforeClosure).countDown();
+                        case RESOURCES_CLOSED -> {
+                            scopeClosed.set(true);
+                            return new WorkerProtocol.Reply(
+                                    1, true, "resources-closed", 1, null, null, Map.of(), null, null);
+                        }
+                        case COMPLETE -> completed.set(true);
+                        default -> {
+                            // Registration.
+                        }
+                    }
+                    return reply("2026-11-27T00:00:10Z");
+                },
+                (control, clock) -> {
+                    control.register();
+                    assertTrue(assertDoesNotThrow(() -> heartbeatBeforeClosure.await(5, TimeUnit.SECONDS)));
+                    control.resourcesClosed(new AgentWorkerRuntime.Scope() {
+                        @Override
+                        public SessionRuntime runtime() {
+                            throw new UnsupportedOperationException();
+                        }
+
+                        @Override
+                        public String sessionId() {
+                            return "session";
+                        }
+
+                        @Override
+                        public String prompt(final Map<String, String> previousCheckpoints) {
+                            throw new UnsupportedOperationException();
+                        }
+
+                        @Override
+                        public Map<String, String> checkpoints() {
+                            return Map.of();
+                        }
+
+                        @Override
+                        public void cancel() {}
+
+                        @Override
+                        public boolean terminationQualified() {
+                            return true;
+                        }
+
+                        @Override
+                        public boolean effectsResolved() {
+                            return true;
+                        }
+
+                        @Override
+                        public void close() {}
+                    });
+                    assertFalse(assertDoesNotThrow(() -> heartbeatAfterClosure.await(250, TimeUnit.MILLISECONDS)));
+                    control.complete(new WorkerProtocol.Completion(null, Map.of(), true, true));
+                    assertTrue(completed.get());
+                },
                 new AtomicReference<>(Instant.parse("2026-11-27T00:00:00Z")),
                 request -> null,
                 new WorkerControlConfiguration(10, 10000, 10000, 5, 100, 10000));

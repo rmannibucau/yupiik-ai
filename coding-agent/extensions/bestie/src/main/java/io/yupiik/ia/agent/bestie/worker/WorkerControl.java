@@ -46,6 +46,8 @@ public final class WorkerControl implements AutoCloseable {
     private volatile Instant lease;
     private long sequence;
     private long revision;
+    // Guarded by requests, like the control sequence and revision.
+    private boolean scopeClosed;
     // ToolCallExecution reserves and dispatches synchronously on the invocation thread.
     // Another parallel tool must never borrow this invocation's charged reservation.
     private final ThreadLocal<String> toolReservation = new ThreadLocal<>();
@@ -389,6 +391,11 @@ public final class WorkerControl implements AutoCloseable {
         boolean retainAccountingChannel = false;
         boolean restoreInterrupt = false;
         try {
+            // After acknowledging scope closure the launcher accepts only settlement and
+            // completion. Check under the exchange lock to also skip already queued heartbeats.
+            if (operation == WorkerProtocol.Operation.HEARTBEAT && scopeClosed) {
+                return null;
+            }
             final var revoked = cancelled();
             if (completed
                     || (revoked
@@ -455,6 +462,9 @@ public final class WorkerControl implements AutoCloseable {
                 // Accounting acknowledgment, never execution authority. Keep the original lease;
                 // an expiry/cancellation racing this in-flight receipt remains effective.
                 revision = reply.revision();
+                if (operation == WorkerProtocol.Operation.RESOURCES_CLOSED) {
+                    scopeClosed = true;
+                }
                 return reply;
             }
             if ((operation == WorkerProtocol.Operation.SETTLE && cancelled())
