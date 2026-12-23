@@ -39,8 +39,9 @@ import io.yupiik.llm.client.codex.model.CodexTokenStore;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.net.ConnectException;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.http.HttpClient;
@@ -482,12 +483,16 @@ class CodexLoginAttemptTest {
                         .start(executor);
                 try {
                     final var redirect = URI.create(query(await(authorizeUrl)).get("redirect_uri"));
+                    final var callbackAddress = new InetSocketAddress(redirect.getHost(), redirect.getPort());
+                    try (final var socket = new Socket()) {
+                        socket.connect(callbackAddress, 5_000);
+                    }
                     assertTrue(attempt.cancel());
                     assertEquals(CANCELLED, await(attempt.completion()).state());
                     await(attempt.drained());
-                    try (final var socket = new ServerSocket()) {
-                        socket.setReuseAddress(true);
-                        socket.bind(new InetSocketAddress("127.0.0.1", redirect.getPort()));
+                    // Closed TCP connections can still prevent rebinding even after the listener stops.
+                    try (final var socket = new Socket()) {
+                        assertThrows(ConnectException.class, () -> socket.connect(callbackAddress, 5_000));
                     }
                     assertEquals(0, http.requests.size());
                     assertNull(service(mapper).load("test"));
