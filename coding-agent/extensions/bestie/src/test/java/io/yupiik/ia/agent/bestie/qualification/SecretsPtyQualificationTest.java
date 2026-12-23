@@ -78,6 +78,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1744,18 +1745,25 @@ public class SecretsPtyQualificationTest {
                     assertFalse(terminal.frame.text().contains("Enter opens actions/navigation"));
                     terminal.key(KeyCode.ENTER);
                     terminal.await("Replace value for TOKEN");
+                    // Fullscreen SAVE opens the native form directly, not the legacy confirmation picker.
                     terminal.key(KeyCode.ENTER);
-                    terminal.await("entry entry3");
-                    terminal.key(KeyCode.DOWN);
-                    terminal.key(KeyCode.ENTER);
-                    terminal.await("Hidden input");
+                    final var form = "Secrets / Replace value";
+                    terminal.await(form);
+                    assertTrue(terminal.frame.text().contains("Name: TOKEN"));
+                    assertTrue(terminal.frame.text().contains("Catalog: catalog7"));
+                    assertTrue(terminal.frame.text().contains("Entry: entry3"));
+                    assertTrue(terminal.frame.text().contains("> Value: [hidden]"));
                     assertFalse(
                             terminal.frame.text().contains(driverText("SECRETS_READY")),
                             "Management acknowledgement must not be visible behind the hidden modal");
                     // No synthetic credential or sentinel is generated, typed or retained.
                     final var cancelFrame = terminal.frame.sequence();
                     terminal.key(KeyCode.ESCAPE);
-                    terminal.await(driverText("CANCEL_READY"), "Hidden input", cancelFrame);
+                    terminal.await(driverText("SECRETS_READY"), form, cancelFrame);
+                    // Form cancellation returns to the cached observation; close it to reach the composer.
+                    final var observationFrame = terminal.frame.sequence();
+                    terminal.key(KeyCode.ESCAPE);
+                    terminal.await(driverText("CANCEL_READY"), form, observationFrame);
                     terminal.type("/quit");
                     running.get(12, TimeUnit.SECONDS);
                     assertEquals(
@@ -2730,6 +2738,8 @@ public class SecretsPtyQualificationTest {
             try {
                 complete(waiter);
                 waiter.ready().get(12, TimeUnit.SECONDS);
+            } catch (final TimeoutException timeout) {
+                throw new AssertionError("Missing navigation frame with: " + text, timeout);
             } finally {
                 waiters.remove(waiter);
             }

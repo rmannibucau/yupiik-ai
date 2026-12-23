@@ -49,7 +49,7 @@ public final class ModelRoundProcessor {
 
         void toolCallPairingRejected();
 
-        void paused(long millis);
+        default void paused(final long millis) {}
 
         /** Called only on a missing-call rejection; turn owners can share one repair budget across rounds. */
         default boolean claimToolOutputRepair() {
@@ -196,6 +196,9 @@ public final class ModelRoundProcessor {
                 final var backoffMs = streamRetryBackoffMs(attempt);
                 observation.waitRequested(backoffMs);
                 observer.paused(backoffMs);
+                if (backoffMs > 0) {
+                    observedPauses.accept(PauseEvent.retry("Waiting to retry stream", backoffMs));
+                }
                 final var waitStarted = System.nanoTime();
                 try {
                     if (!interruptibleSleep(backoffMs, cancelled)) {
@@ -203,6 +206,9 @@ public final class ModelRoundProcessor {
                     }
                 } finally {
                     observation.waited(waitStarted);
+                    if (backoffMs > 0) {
+                        observedPauses.accept(new PauseEvent(PauseEvent.Pause.CLEAR, "", 0));
+                    }
                 }
             }
         }

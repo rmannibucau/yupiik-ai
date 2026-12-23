@@ -36,8 +36,9 @@ External adapters may supply `Supplier<CoordinatorModels.Catalog>` directly when
 |===
 
 Request identities must come from authenticated caller operations, never from model-generated authorization claims.
-Idempotency receipts are retained for the lifetime of the retained runtime state, including terminal runs.
-Capacity is finite: this implementation blocks admission rather than evicting safety receipts or silently forgetting request identities.
+Bestie retains request identities even after a terminal run leaves active storage.
+See xref:run-retention.adoc[run retention] for how long the original response remains available.
+If Bestie cannot preserve duplicate protection, it blocks admission rather than treating an old request as new.
 
 == Trusted admission adapter
 
@@ -110,11 +111,10 @@ No second learner, implicit activation, or paid idle polling is introduced.
 * Only inline checkpoint blobs are currently resolved by outcome ownership validation.
 Nonempty artifact/report references need the report/artifact owner's trusted metadata and publication integration; they are not accepted merely because the worker names them.
 Report publication and separately mediated external-effect operations are not yet control-protocol operations.
-* Unknown termination, ambiguous accepted completion, and unresolved mediated Git effects retain claims.
-A qualified nonzero worker exit can instead close as `failed` with reason `effects-unconfirmed` when no outcome was accepted, resources are drained, Git, report staging and request accounting are settled, and the pinned recovery policy permits closing the custom invocations.
-This also applies to tasks that share a workspace; for legacy attempts without staging tracking, absence of an intent alone does not establish cleanup.
-This keeps the uncertainty in history, releases the run's claims, and lets normal admission handle a new manual or scheduled run without replaying the old attempt.
-An operator can request the checks below, but cannot override missing evidence or replay uncertain work.
+* Missing termination, resource closure or publication authority evidence retains claims.
+After those local checks pass, the default `allow-next-run` releases terminal claims even when remote effects could not be confirmed, with no remote verification or replay.
+An unreceipted provider call keeps its full budget reservation, but that charge does not prevent an otherwise eligible run from closing.
+Disposable staging cleanup is retried separately from the release decision; revoking publication authority is still required.
 * Explicit model-free inbox delivery is available through `BestieRunDelivery.deliver(runId)` using the inbox journal commit as its receipt; see xref:artifacts.adoc[the delivery contract].
 Neither coordinator inspection nor `tick()` invokes delivery; the parent must wire an authorized explicit controller/command boundary.
 Per-run event-file rotation, artifact-byte reservations, journal checkpoint/compaction, protected-state reclamation and purge dependency indexing remain separate integration work.
@@ -159,11 +159,12 @@ The generation identifies an attempt within that run, not the revision of the ta
 `limits.maxDuration` includes queue time and continuations, not just worker time.
 For example, `PT30M` can expire after 30 minutes in the queue with zero invocations (`run-lifetime-expired`); increasing the invocation timeout will not remove a conflict.
 A worker slot and a claim protect different things: after verified exit and resource closure a held attempt no longer occupies a worker slot, but its claims can still block the same task or shared workspace.
+Forced termination alone does not establish resource closure or resolve effects.
 
 === Interrupted custom commands
 
 New runs default to `recovery.onUnconfirmedEffects: allow-next-run`.
-If a tracked command was launched but its result was lost, Bestie can close the run as failed after the checks below and let a new manual or scheduled run start.
+If the result of a command or Git publication is unknown, Bestie can settle the run once local safety is verified and let a distinct manual or scheduled run start.
 It never replays the invocation or records it as successful.
 
 WARNING: A new run can repeat a remote change that already happened, such as sending a message or creating an order.
@@ -177,27 +178,10 @@ For commands that cannot safely repeat, set this field on the saved task before 
 }
 ----
 
-With `require-reconciliation`, a launched command without an acceptance receipt keeps its claims unless it was a verified managed read.
+With `require-reconciliation`, an actual ambiguous mutation holds claims: for example, a launched command with no acceptance receipt and no proven read boundary, or a dispatched Git publication with no confirmation.
+A generic unknown-effects flag, a selected but unused capability, and a Git publication reservation that was never dispatched do not by themselves establish a mutation.
 Both policies allow a proven pre-launch failure to close without accepting a result.
 Neither policy overrides missing or corrupt launch evidence, changes older pinned runs, or requires `independentRuns`.
-
-.How an interrupted custom invocation affects recovery
-[mermaid]
-....
-flowchart TD
-    A[Interrupted attempt] --> B{Verified nonzero exit and drain?}
-    B -->|No| H[Keep hold and inspect blockers]
-    B -->|Yes| C{No outcome and accounting, staging and Git settled?}
-    C -->|No| H
-    C -->|Yes| D{Every invocation accepted or proven not launched?}
-    D -->|Yes| F[Close as failed and release claims]
-    D -->|No| E{All other calls proven owner-approved HTTPS reads?}
-    E -->|Yes| F
-    E -->|No| P{Valid tracked launches with missing results and allow-next-run pinned?}
-    P -->|Yes| F
-    P -->|No| H
-    F --> G[New schedule or manual run under current policy]
-....
 
 * Without credentials, a custom executable can still change files or call a service. A missing result after launch is not proof of no effects.
 * With `local-trust`, the command gets the full credential even when the controller launches it. Neither `readonly`, an exact command nor an allowed host proves which remote operation ran.
@@ -216,7 +200,7 @@ Bestie requires no continuation, no `restrictions.gitGrants`, and no explicit `c
 A managed workspace is eligible even when several tasks belong to the same project.
 An explicit reusable workspace is eligible only when its task is the sole effective task assigned to the resolved project directory.
 Disabled tasks count, project IDs resolving to the same directory count together, and unresolved membership cannot establish eligibility.
-Reports do not make a task ineligible, but any report staging must be settled before release.
+Reports do not make a task ineligible. Publication authority must be closed before release; deletion of disposable staging is separate.
 
 [source,json]
 ----
@@ -239,6 +223,8 @@ Adding or moving a task into a project warns before making that project shared.
 If the change would invalidate another task's existing reusable-workspace opt-in, first switch that task to managed or turn off its opt-in; Bestie does not change it for you.
 When a project becomes private again, eligibility returns if the other conditions hold, but the opt-in is not enabled automatically.
 If a scheduled occurrence loses this eligibility before admission, the scheduler records it as pending with `pendingReason: private-project-required` and continues evaluating other automations.
+Other admission denials, such as a removed task or an unavailable route, also leave the occurrence pending without blocking unrelated work.
+If the configuration catalog cannot be loaded, Bestie retries scheduled admissions without falling back to stale definitions or stopping reconciliation of existing runs.
 The pending occurrence can be admitted if eligibility returns within the normal catch-up window.
 The saved definition and each admitted run show their own policy; the latter does not change when the task is edited.
 Open the schedule to see its current task policy and follow blocking-run links to a held run, even if it pinned a different policy.
@@ -255,23 +241,11 @@ Review the preview, including any held runs, before applying; if the revision ch
 Use `--independent-runs false` to turn the policy off for future admissions.
 No edit releases existing claims or changes a schedule, outcome, or pinned run.
 
-.How an independent run with an accepted outcome settles
-[mermaid]
-....
-flowchart TD
-    A[Accepted outcome in FINISHING] --> B{Exact exit and resource closure verified?}
-    B -->|No| H[Retain claims and show blocker]
-    B -->|Yes| C{Git, custom effects, accounting and staging checks pass?}
-    C -->|No| H
-    C -->|Yes| D{Effects known or independent policy pinned?}
-    D -->|No| H
-    D -->|Yes| E[Settle retained outcome and release terminal claims]
-    E --> F[Scheduler can start a distinct eligible successor]
-....
-
-The coordinator checks the exact admitted attempt on restart and on ticks, before dispatching successors.
-For an eligible run with a retained completed outcome and a verified zero exit, unknown effects do not change the outcome; the run can settle with `effects-unconfirmed`.
-A verified nonzero exit does not become a success, and a missing exit, unsettled request, or unverified cleanup is not overridden by the opt-in.
+Accepted outcomes use the same local safety and mutation policy on restart, on ticks, and in an owner recovery check.
+Neither `independentRuns` nor checkpoints determine eligibility for release.
+A retained completed outcome and a verified zero exit can settle as `succeeded` with `effects-unconfirmed`.
+A nonzero exit does not become a success, and an uncertain waiting or blocked outcome does not start a continuation.
+The retained outcome and checkpoints remain available.
 `bestie runs reconcile` reports the pinned setting and recorded settlement; inspect the actual holder rather than trying to release the successor.
 
 [#reconcile]
@@ -294,22 +268,22 @@ Refresh and check again if the generation or disposition changes before applying
 === Which holds recover automatically?
 
 Startup can recover a prior-boot held run when it has durable exact termination proof or a qualified exact closure and all other settlement checks pass.
-In ordinary unfenced operation, Bestie also rechecks eligible prior-boot holds and current-owner scheduled holds for late proof or cleanup before dispatching schedules.
+In ordinary unfenced operation, Bestie also rechecks eligible prior-boot and current-owner holds for late proof or cleanup before dispatching work.
 These are checks for the original attempt, not retries of the held work.
-Current-owner manual holds are not part of that periodic hold recheck; inspect them individually or use the web cleanup action when offered.
+The periodic recheck does not abandon unresolved effects on current-owner manual runs; inspect those runs individually or use the web recovery actions when offered.
 A verified release lets a queued or later occurrence start through normal scheduling and admission, with a new run ID and its own budget; the held occurrence is not replayed.
 A refused release leaves the claims in place; unrelated automation can proceed if its claims and execution capacity permit it.
 The active owner can check and recover that run even when the service is fenced and unclosed, without completing a whole-service offline drain.
 Recovery neither starts nor replays work, clears the fence, manufactures a closure receipt, nor deletes the workspace.
-It does not discard a retained outcome or bypass request accounting, report staging, controller resource closure, or external-effect obligations, including mediated Git and custom effects.
+It does not discard a retained outcome, refund unresolved reservations, bypass active publication or controller resource closure, or verify remote state.
 The interrupted-command path can record `failed` with reason `effects-unconfirmed` when there is no accepted outcome and the checks permit release.
 For a retained outcome, use the applicable outcome-preserving settlement; proof alone does not determine the result or turn a nonzero exit into success.
 
 The admitted run's pinned effects policy governs settlement, not the current task settings.
 With a strict pinned policy, unknown effects can require explicit owner acknowledgment even after termination is proven; use the separate exact-run action below, not bulk cleanup.
-If the pinned policy is missing and effects are unknown, automatic and ordinary recovery hold rather than assuming a permissive default.
-Missing termination proof or unresolved cleanup still blocks ordinary release and is not something the owner can waive in Runs.
-For exceptional legacy handoffs with no receipt, see the separate xref:service-lifecycle.adoc#legacy-orphan-abandonment[administrative abandonment procedure]; it is not a Runs action.
+For a legacy run without a pinned policy, a recorded ambiguous mutation still requires reconciliation.
+Missing termination proof or unverified authority closure still blocks ordinary release and is not something the owner can waive in Runs.
+For exceptional legacy handoffs with no receipt, *Unblock run* on the exact run uses the separate xref:service-lifecycle.adoc#legacy-orphan-abandonment[administrative abandonment procedure], not ordinary held-run cleanup.
 
 [#clean-up-held-runs]
 === Clean up held runs in the web list
@@ -329,7 +303,7 @@ If the outcome is unknown, inspect that exact run and its diagnostics before tak
 
 Cleanup does not acknowledge unknown effects, verify or undo external effects, retry or resume a run, or change the service admission fence.
 A queued successor may start through normal scheduling only if admission allows it; a cleanup result does not confirm that one started.
-If the service is fenced, follow the separate xref:service-lifecycle.adoc[stop, drain, and resume procedure].
+If the service remains fenced after recovery, check *Management > Service* for the separate xref:service-lifecycle.adoc#restore-live-admissions[Restore admissions action].
 
 === Inspect or recover from the local CLI
 
@@ -357,14 +331,11 @@ This does not replace a missing cleanup receipt for a run with recorded staging.
 |`active-owner-or-drain-required` |Use the active owner's Management UI or follow the xref:service-lifecycle.adoc[service stop and drain procedure] before offline apply.
 |`service-fenced` |Use the active owner's exact-run recovery for a prior-boot hold with durable proof or qualified closure. Do not clear the fence or start a second writer.
 |`attempt-unavailable` |Refresh Runs and verify the full ID and generation. If the attempt is missing, preserve the journal for investigation.
-|`nonzero-worker-exit-unverified` |Check worker diagnostics. A missing process is not evidence of a recorded failed exit.
 |`resources-not-drained` |Check exact worker termination and controller resource closure separately. Recheck with the active owner; offline apply still needs a completed drain.
 |`custom-effects-acknowledgment-required` |Inspect the external system for possible changes. Ordinary reconciliation cannot treat a missing acceptance as verified; consider the separate owner acknowledgment below.
 |`custom-effect-history-unverified` |Investigate malformed or unavailable custom effect evidence. Acknowledgment cannot override invalid records.
-|`git-effects-unsettled` |Inspect Git diagnostics and use verified Git reconciliation. Acknowledgment cannot override Git obligations.
+|`git-effects-acknowledgment-required` |A dispatched Git publication has no durable confirmation under a policy that requires reconciliation. Inspect the operation before using exact-run owner acknowledgment.
 |`outcome-present` |Inspect the existing result and Inbox. Failed-attempt recovery cannot discard an outcome.
-|`request-accounting-unsettled` |Have the operator check outstanding request reservations and accounting records. Do not reset counters.
-|`report-staging-cleanup-unverified` |Check report cleanup diagnostics and the offline legacy check above. Do not remove staging files to manufacture an empty directory.
 |===
 
 === Separately acknowledge unknown past effects
@@ -393,12 +364,28 @@ A stale generation cannot release claims, and repeating a successful request wit
 After a lost response, refresh and inspect the same run before doing anything else; do not queue replacement work to test the result.
 
 Acknowledgment is not a force release or a substitute for exact termination evidence.
-The failed-attempt acknowledgment still requires a proven nonzero worker exit, actual worker and controller resource drainage, settled accounting and report staging, no retained outcome to discard, and resolved Git obligations.
-If cleanup evidence is missing, including legacy staging that cannot be positively verified empty after drain, leave the claims held and investigate the specific blocker.
+Acknowledgment requires exact worker exit, worker and controller resource drainage, and closed publication authority. A retained outcome is preserved, and Git publication records are not marked confirmed.
+If local safety evidence is missing, leave the claims held and investigate the specific blocker.
 Do not edit the journal, remove staging to fabricate evidence, delete claims, or create a renamed task to bypass the hold.
 Run recovery does not complete a refused stop or reopen admissions.
 Separately, follow the xref:service-lifecycle.adoc[owned service procedure] to complete any outstanding stop and drain.
 Once the service is inactive and drained, use `bestie service control --action resume --apply true`, then `bestie service control --action start --apply true`, and verify readiness.
+
+=== Correlate controller warnings
+
+Use the run ID and attempt generation from Runs diagnostics to correlate warnings in the controller log (the journal for the owned user service).
+`CUSTOM_TOOL_FAILED` identifies the pinned tool name and revision, the invocation receipt ID, the controller-observed phase and the failure code.
+`CUSTOM_TOOL_DISPATCH_REJECTED` does not identify a tool because the requested identity could not be matched to the admitted pin.
+A recorded launch intent is not proof that the tool ran, and a failure or cancellation is not proof that external effects did not occur.
+The warning does not include tool arguments, output, or command lines.
+
+`RECOVERY_HELD` lists the blockers observed during startup or a periodic check, while `RECOVERY_CHECK_FAILED` means the check itself failed.
+An unchanged hold is normally logged once by the controller; no new warning does not mean the claims were released.
+For a finishing run, the warning names the first blocker the controller reached, not every possible blocker.
+
+A report warning with `requestRef` instead of `run` refers to an unverified dispatch request, not to an admitted run.
+A report with `status=COMMITTED` and `code=projection-pending` is already committed; investigate projection recovery rather than rerunning the task.
+Schedule warnings use hashed references for automations and occurrences and distinguish catalog, trigger, and admission failures.
 
 include::content/coding-agent/_partials/mermaid.js.adoc[]
 

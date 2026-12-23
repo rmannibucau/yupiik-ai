@@ -107,12 +107,17 @@ public class SseBroker {
 
     /** Flattens an agent event and broadcasts it to the session. */
     public void pushAgentEvent(final String sessionId, final AgentEvent event) {
-        broadcastRaw(
-                sessionId,
-                frame(
-                        "agent",
-                        WebEventDto.of(event, text -> redactor == null ? text : redactor.redact(text, sessionId))),
-                isDroppable(event));
+        broadcastRaw(sessionId, frame("agent", agentEvent(sessionId, event)), isDroppable(event));
+    }
+
+    /** Projects an event under the session's display policy, for live delivery and reconnect replay. */
+    public WebEventDto agentEvent(final String sessionId, final AgentEvent event) {
+        return WebEventDto.of(event, text -> redactor == null ? text : redactor.redact(text, sessionId));
+    }
+
+    /** Broadcasts an already projected structural event without restamping it. */
+    public void pushAgentEvent(final String sessionId, final WebEventDto event) {
+        broadcastRaw(sessionId, frame("agent", event), false);
     }
 
     /**

@@ -69,7 +69,9 @@ Unsafe provider directory ids are mapped to SHA-256 names.
 
 === Bounded waits and cancellation
 
-Queue waits use the same pause notifications as rate throttling and retry backoff.
+The TUI and Web UI show `Waiting for a provider slot` while a request is queued, then `Waiting for first output` once it is admitted.
+The latter ends at the first text, reasoning or tool-call delta, or when the request ends.
+Throttling and retry backoff are separate waits; a newly detected provider limit is informational, not another retry.
 Interrupting a turn or closing a tab cancels its queued admission rather than leaving it waiting.
 
 == Turn loop guards

@@ -39,7 +39,11 @@ public interface WorkerRouteQualification {
          * The three integral usage counters cover the entire bill: no extra hidden, cache, reasoning,
          * request fee or other unreported categories. Only validated complete receipts can refund.
          */
-        COMPLETE_PLAIN_TEXT_TOTAL
+        COMPLETE_PLAIN_TEXT_TOTAL,
+        /** The full context input and inclusive completion count cover the entire bill at the
+         * pinned input/output rates, with no distinct cache or reasoning prices or fees.
+         * Cache counters are either prompt subsets or exactly the extra input in contextInput. */
+        COMPLETE_AGGREGATE_TOTAL
     }
 
     /** Billable upper bounds, not serialized byte counts. */

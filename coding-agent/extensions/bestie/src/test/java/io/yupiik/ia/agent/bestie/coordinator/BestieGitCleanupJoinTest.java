@@ -9,11 +9,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.execution.RunBudgetLedger;
 import io.yupiik.ia.agent.bestie.git.BestieGitPolicy;
 import io.yupiik.ia.agent.bestie.git.BestieGitPublicationLedger;
-import io.yupiik.ia.agent.bestie.git.BestieGitReadOnlyReceipt;
 import io.yupiik.ia.agent.bestie.git.BestieGitResourceReceipt;
 import io.yupiik.ia.agent.bestie.git.BestieGitService;
 import io.yupiik.ia.agent.bestie.git.BestieGitSessionBinding;
-import io.yupiik.ia.agent.bestie.knowledge.KnowledgeCatalog;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
@@ -23,9 +21,10 @@ import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.worker.WorkerLauncher;
 import io.yupiik.ia.agent.core.security.PersistentContentSecrets;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
-import java.net.URI;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.time.Clock;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.io.TempDir;
@@ -38,7 +37,19 @@ class BestieGitCleanupJoinTest {
     Path home;
 
     @ParameterizedTest
-    @ValueSource(strings = {"completed", "waiting", "failed", "cancelled", "unaccepted", "orphan-unaccepted"})
+    @ValueSource(
+            strings = {
+                "completed",
+                "waiting",
+                "failed",
+                "cancelled",
+                "unaccepted",
+                "orphan-unaccepted",
+                "reserved",
+                "dispatched",
+                "strict-dispatched",
+                "disposable-staging"
+            })
     void workerClosureCannotPublishAnOutcomeUntilExactGitCleanupIsDurable(final String mode) throws Exception {
         try (final var support = new ArtifactTestSupport(home);
                 final var workers = WorkerLauncher.create(
@@ -64,14 +75,16 @@ class BestieGitCleanupJoinTest {
                     },
                     mapper);
             final var task = mapper.fromString(TaskDefinition.class, """
-                {"name":"Audit","agent":"auditor","project":"project","prompt":"Audit",
+                {"recovery":{"onUnconfirmedEffects":"%s"},%s"name":"Audit","agent":"auditor","project":"project","prompt":"Audit",
                  "executionPolicy":"audit","mode":"BUILD","modelRef":"model",
                  "restrictions":{"tools":["read"]},
                  "limits":{"maxDuration":"PT1H","maxInvocationDuration":"PT5M","maxModelRoundsPerInvocation":4,
                            "maxRequests":8,"maxInputTokens":1000,"maxOutputTokens":1000,"maxToolCalls":8,
                            "maxResultBytes":65536,"maxArtifactBytes":65536},
                  "continuation":{"maxInvocations":3,"minDelay":"PT1M","defaultDelay":"PT2M"}}
-                """);
+                """.formatted(
+                            mode.startsWith("strict-") ? "require-reconciliation" : "allow-next-run",
+                            mode.equals("disposable-staging") ? "\"reports\":{\"enabled\":true}," : ""));
             final var limits = new RunBudgetLedger.Limits(now.plusSeconds(3600).toString(), 3, 8, 1000, 1000, 8);
             final var spec = new CoordinatorModels.RunSpec(
                     "audit",
@@ -154,6 +167,30 @@ class BestieGitCleanupJoinTest {
                     BestieGitResourceReceipt.KIND,
                     "attempt",
                     new BestieGitResourceReceipt(1, identity, false));
+            final var publicationLedger = new BestieGitPublicationLedger(journal, mapper, clock);
+            if (mode.equals("reserved") || mode.endsWith("dispatched")) {
+                final byte[] body = {1};
+                final var intent = new BestieGitPublicationLedger.Intent(
+                        "run",
+                        "push",
+                        "origin",
+                        "refs/heads/main",
+                        "1".repeat(40),
+                        "2".repeat(40),
+                        "3".repeat(40),
+                        "4".repeat(64),
+                        HexFormat.of()
+                                .formatHex(MessageDigest.getInstance("SHA-256").digest(body)),
+                        body.length);
+                publicationLedger.reserve(
+                        intent,
+                        new BestieGitPublicationLedger.Limits(
+                                1, now.plusSeconds(600).toString()),
+                        journal.snapshot().revision());
+                if (mode.endsWith("dispatched")) {
+                    publicationLedger.begin(intent, body, journal.snapshot().revision());
+                }
+            }
             final var authority = new AdmissionAuthority() {
                 @Override
                 public Pin authorize(
@@ -222,51 +259,35 @@ class BestieGitCleanupJoinTest {
                         "attempt",
                         new BestieGitResourceReceipt(1, identity, true));
                 owner.tick();
-                assertEquals(
-                        accepted.status(), owner.task("run").status(), "Resource-only proof is not effect authority");
-                assertTrue(owner.task("run").claimsHeld(), "Worker effects-resolved cannot bypass Git debt");
-                final var upstream = URI.create("https://127.0.0.1/repo.git").toASCIIString();
-                final var fingerprint = KnowledgeCatalog.claimDigest(
-                        "git-actual-grants-v1\n6:origin:" + upstream.length() + ":" + upstream + ":false\n");
-                records.commit(
-                        KnowledgeRecords.transaction(),
-                        records.revision(),
-                        BestieGitReadOnlyReceipt.KIND,
-                        "attempt",
-                        new BestieGitReadOnlyReceipt(
-                                1,
-                                identity,
-                                "session",
-                                fingerprint,
-                                "scope-user",
-                                BestieGitReadOnlyReceipt.State.PENDING));
-                owner.tick();
-                assertEquals(accepted.status(), owner.task("run").status(), "Lost pending scope stays debt");
-                records.commit(
-                        KnowledgeRecords.transaction(),
-                        records.revision(),
-                        BestieGitReadOnlyReceipt.KIND,
-                        "attempt",
-                        new BestieGitReadOnlyReceipt(
-                                1,
-                                identity,
-                                "session",
-                                fingerprint,
-                                "scope-user",
-                                BestieGitReadOnlyReceipt.State.RESOLVED_READ_ONLY));
-                owner.tick();
+                if (mode.equals("strict-dispatched")) {
+                    assertEquals(RunStatus.FINISHING, owner.task("run").status());
+                    assertEquals(
+                            List.of("git-effects-acknowledgment-required"),
+                            owner.recoverFailedRun("run", 1, false).blockers());
+                    assertEquals(
+                            "released",
+                            owner.acknowledgeUnknownEffects("owner", "once", "run", 1)
+                                    .status());
+                    assertEquals(RunStatus.FAILED, owner.task("run").status());
+                    assertEquals(outcome, owner.outcome("run"));
+                    assertEquals(
+                            BestieGitPublicationLedger.State.UNCERTAIN,
+                            publicationLedger
+                                    .inspect("run")
+                                    .publications()
+                                    .get("push")
+                                    .state());
+                    return;
+                }
                 assertEquals(
                         switch (mode) {
-                            case "waiting" -> RunStatus.WAITING;
-                            case "failed" -> RunStatus.FAILED;
-                            case "cancelled", "unaccepted" -> RunStatus.CANCELLED;
-                            case "orphan-unaccepted" -> RunStatus.RECONCILIATION_REQUIRED;
+                            case "waiting", "failed", "unaccepted", "orphan-unaccepted" -> RunStatus.FAILED;
+                            case "cancelled" -> RunStatus.CANCELLED;
                             default -> RunStatus.SUCCEEDED;
                         },
                         owner.task("run").status());
-                assertEquals(
-                        mode.equals("waiting") || mode.equals("orphan-unaccepted"),
-                        owner.task("run").claimsHeld());
+                assertFalse(owner.task("run").claimsHeld());
+                assertEquals("effects-unconfirmed", owner.task("run").reason());
                 assertTrue(owner.serviceWorkersKnownEmpty());
                 assertEquals(charged, ledger.state("run"));
                 if (!unaccepted) {

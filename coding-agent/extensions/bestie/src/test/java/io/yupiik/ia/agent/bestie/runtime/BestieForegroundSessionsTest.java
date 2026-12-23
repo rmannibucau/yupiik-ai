@@ -162,6 +162,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class BestieForegroundSessionsTest {
     private final SubagentDeliveryBus deliveryBus = new SubagentDeliveryBus();
     private final TestStandardStreams streams = new TestStandardStreams();
+    private final ExecutorService gateProbes = Executors.newVirtualThreadPerTaskExecutor();
 
     @TempDir
     Path temporary;
@@ -443,7 +444,9 @@ class BestieForegroundSessionsTest {
     }
 
     @AfterEach
-    void close() {
+    void close() throws InterruptedException {
+        gateProbes.shutdownNow();
+        assertTrue(gateProbes.awaitTermination(15, TimeUnit.SECONDS), "Admission probes did not terminate");
         deliveryBus.close();
         assertEquals(expectedCalls, models.get());
         if (client != null) {
@@ -591,16 +594,14 @@ class BestieForegroundSessionsTest {
         final var journal = new BestieJournal(temporary.resolve("state/journal"));
         final var gate = new ServiceAdmissionGate(temporary, journal, mapper);
         appendProbe = () -> assertFalse(
-                CompletableFuture.supplyAsync(() -> {
-                            try (final var ignored =
-                                    new ServiceAdmissionGate(temporary, journal, mapper).tryExclusive()) {
-                                assertNotNull(ignored);
-                                return true;
-                            } catch (final IllegalStateException busy) {
-                                return false;
-                            }
-                        })
-                        .join(),
+                probeOnAnotherThread(() -> {
+                    try (final var ignored = new ServiceAdmissionGate(temporary, journal, mapper).tryExclusive()) {
+                        assertNotNull(ignored);
+                        return true;
+                    } catch (final IllegalStateException busy) {
+                        return false;
+                    }
+                }),
                 "Exposure and the physical append must retain the same private-home exclusion");
         try (final var session = bridge.openNew(setup(true), selection(), null)) {
             final var turn = session.beginTurn();
@@ -670,11 +671,9 @@ class BestieForegroundSessionsTest {
                 entered.complete(null);
                 release.join();
             };
-            final var parentWrite =
-                    CompletableFuture.runAsync(() -> session.appendEvidence(turn, text("Parent advice.")));
-            entered.join(); // Parent owns the real home gate through the physical transcript append.
-            final var revision = records.revision();
-            final var registrations = sources.all().size();
+            final var parentWrite = gateProbes.submit(() -> session.appendEvidence(turn, text("Parent advice.")));
+            final long revision;
+            final int registrations;
             final var finished = new CompletableFuture<Void>();
             final var child = Thread.ofVirtual().unstarted(() -> {
                 try {
@@ -691,6 +690,10 @@ class BestieForegroundSessionsTest {
                 }
             });
             try {
+                // Parent owns the real home gate through the physical transcript append.
+                entered.get(15, TimeUnit.SECONDS);
+                revision = records.revision();
+                registrations = sources.all().size();
                 child.start();
                 // Observe an actually parked contender, not a scheduling delay or a negative timeout.
                 // The deadline is only a deadlock guard; it is never evidence of exclusion.
@@ -707,10 +710,12 @@ class BestieForegroundSessionsTest {
                 assertEquals(registrations, sources.all().size());
             } finally {
                 release.complete(null);
-                child.join();
-                parentWrite.join();
+                if (child.getState() != Thread.State.NEW) {
+                    assertTrue(child.join(Duration.ofSeconds(15)), "Child evidence did not finish after release");
+                }
+                parentWrite.get(15, TimeUnit.SECONDS);
             }
-            finished.join();
+            finished.get(15, TimeUnit.SECONDS);
             assertTrue(
                     records.revision() > revision,
                     "The admitted child operation must publish after the parent releases admission");
@@ -756,13 +761,14 @@ class BestieForegroundSessionsTest {
             final var access = access(turn);
             assertEquals(1, turn.pin().documents().size());
             assertEquals(memory, turn.pin().documents().getFirst().id());
-            CompletableFuture.runAsync(() -> {
+            gateProbes
+                    .submit(() -> {
                         turn.knowledge().check(turn.runtime().knowledgeSelection(), session.id());
                         assertTrue(access.memory(false, temporary).contains("Use focused tests."));
                         session.appendEvidence(
                                 turn, SessionEntry.of(clock.millis(), "assistant", "Checked the tests.", null, null));
                     })
-                    .get();
+                    .get(15, TimeUnit.SECONDS);
             final var digest = LearningSources.recordDigest("assistant", "Checked the tests.");
             final var boundary = sources.get(session.sourceId()).boundaries().get(digest);
             assertEquals(List.of(memory + "@" + turn.pin().catalogRevision()), boundary.catalogVersions());
@@ -1292,19 +1298,18 @@ class BestieForegroundSessionsTest {
                     public Resolved resolve(final Path project) {
                         if (writing.get()) {
                             assertFalse(
-                                    CompletableFuture.supplyAsync(() -> {
-                                                final var gate = new ServiceAdmissionGate(
-                                                        temporary,
-                                                        new BestieJournal(temporary.resolve("state/journal")),
-                                                        mapper);
-                                                try (final var lease = gate.tryExclusive()) {
-                                                    assertNotNull(lease);
-                                                    return true;
-                                                } catch (final IllegalStateException busy) {
-                                                    return false;
-                                                }
-                                            })
-                                            .join(),
+                                    probeOnAnotherThread(() -> {
+                                        final var gate = new ServiceAdmissionGate(
+                                                temporary,
+                                                new BestieJournal(temporary.resolve("state/journal")),
+                                                mapper);
+                                        try (final var lease = gate.tryExclusive()) {
+                                            assertNotNull(lease);
+                                            return true;
+                                        } catch (final IllegalStateException busy) {
+                                            return false;
+                                        }
+                                    }),
                                     "No operation may be admitted across configuration publication/recovery");
                             checked.incrementAndGet();
                         }
@@ -1329,19 +1334,16 @@ class BestieForegroundSessionsTest {
         final var scoped = readResources(
                 () -> {
                     assertFalse(
-                            CompletableFuture.supplyAsync(() -> {
-                                        final var gate = new ServiceAdmissionGate(
-                                                temporary,
-                                                new BestieJournal(temporary.resolve("state/journal")),
-                                                mapper);
-                                        try (final var lease = gate.tryExclusive()) {
-                                            assertNotNull(lease);
-                                            return true;
-                                        } catch (final IllegalStateException busy) {
-                                            return false;
-                                        }
-                                    })
-                                    .join(),
+                            probeOnAnotherThread(() -> {
+                                final var gate = new ServiceAdmissionGate(
+                                        temporary, new BestieJournal(temporary.resolve("state/journal")), mapper);
+                                try (final var lease = gate.tryExclusive()) {
+                                    assertNotNull(lease);
+                                    return true;
+                                } catch (final IllegalStateException busy) {
+                                    return false;
+                                }
+                            }),
                             "Ceiling evaluation must exclude configuration publication, not just recheck it");
                     checks.incrementAndGet();
                     return service.resolve().settings().execution().foregroundTools();
@@ -1377,12 +1379,25 @@ class BestieForegroundSessionsTest {
     private void revokeForegroundTools(final BestieConfigurationService service) {
         // Running on another thread also proves that provider construction/stream and tool
         // preparation do not retain the home gate while waiting for external work.
-        CompletableFuture.runAsync(() -> service.edit(
-                        service.resolve().snapshot().revision(),
-                        List.of("bestie", "execution", "foregroundTools"),
-                        Optional.of(List.of())))
-                .join();
+        probeOnAnotherThread(() -> service.edit(
+                service.resolve().snapshot().revision(),
+                List.of("bestie", "execution", "foregroundTools"),
+                Optional.of(List.of())));
         assertEquals(List.of(), service.resolve().settings().execution().foregroundTools());
+    }
+
+    private <T> T probeOnAnotherThread(final Supplier<T> probe) {
+        final var pending = gateProbes.submit(probe::get);
+        try {
+            return pending.get(15, TimeUnit.SECONDS);
+        } catch (final InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted while waiting for the admission probe", interrupted);
+        } catch (final ExecutionException | TimeoutException failure) {
+            throw new AssertionError("Admission probe did not complete successfully", failure);
+        } finally {
+            pending.cancel(true);
+        }
     }
 
     @Test

@@ -95,6 +95,59 @@ class BestieRoutineMaintenanceTest {
     }
 
     @Test
+    void expiredReportProjectionHoldDoesNotBlockBackupCleanupAndRetriesOnItsDeadline(@TempDir final Path directory)
+            throws IOException {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var journal = support.journal();
+            final var safety = journal.commit("effect", 0, "effect-receipt", "run", "safety".getBytes(UTF_8));
+            final var reports = support.reports(directory.resolve("bestie"), ArtifactTestSupport.budget());
+            final var report = reports.publish(
+                    "report",
+                    journal.snapshot().revision(),
+                    new ReportService.Context("task", "run", "invocation", "attempt", "v1"),
+                    "Report",
+                    "Summary",
+                    Duration.ofMillis(100),
+                    "<html><body><p>Private report</p></body></html>".getBytes(UTF_8));
+            final var backup = journal.createBackup(
+                    "backup",
+                    journal.snapshot().revision(),
+                    "backup-id",
+                    Set.copyOf(safety.digests()),
+                    support.clock().instant(),
+                    RetentionRules.defaults(),
+                    Duration.ofMillis(100));
+            final var projection =
+                    directory.resolve("bestie/reports/tasks/task/runs/run/" + report.reportId() + "/index.html");
+            Files.delete(projection);
+            Files.createDirectory(projection); // The private projection owner must refuse to unlink this.
+            final var maintenance = new BestieRoutineMaintenance(
+                    journal,
+                    reports,
+                    new BestieRunRetention(journal, support.mapper(), support.clock(), 1000),
+                    sessions(support, directory),
+                    foreground(support, directory),
+                    support.clock(),
+                    RetentionRules::defaults);
+
+            support.clock().set(2000);
+            maintenance.run();
+            assertTrue(Files.isDirectory(projection));
+            assertTrue(journal.snapshot().exclusions().contains(backup.digests().getFirst()));
+            assertArrayEquals(
+                    "safety".getBytes(UTF_8), journal.readBlob(safety.digests().getFirst()));
+            assertEquals(Instant.ofEpochMilli(62_000), maintenance.nextDeadline());
+
+            Files.delete(projection);
+            Files.writeString(projection, "interrupted projection");
+            Files.setPosixFilePermissions(projection, PosixFilePermissions.fromString("rw-------"));
+            support.clock().set(62_000);
+            maintenance.run(); // No report read or external journal event drives the retry.
+            assertFalse(Files.exists(projection));
+        }
+    }
+
+    @Test
     void startupAndDeadlineCompactBoundedHistoryEvenAfterAZeroPass(@TempDir final Path directory) throws IOException {
         try (final var support = new ArtifactTestSupport(directory)) {
             final var journal = support.journal();

@@ -33,20 +33,20 @@ class BestieJournalNamespaceTest {
     Path temporary;
 
     @Test
-    void stableLookupsEliminateOnlyTheRedundantUnconditionalBarrier() throws Exception {
+    void stableLookupsDoNotForceAnAlreadyAcknowledgedNamespace() throws Exception {
         final var state = temporary.toRealPath().resolve("state");
         final var calls = new ArrayList<Path>();
         final var journal = observed(state, calls);
         final var entry = journal.commit("one", 0, "memory", "one", new byte[] {1});
+        journal.snapshot();
         calls.clear();
         for (int i = 0; i < 100; i++) {
             assertEquals(1, journal.snapshot().revision());
             assertArrayEquals(new byte[] {1}, journal.readBlob(entry.digests().getFirst()));
         }
-        // Four, not five, namespace barriers per lookup. Both control files still force contents.
-        assertEquals(800, calls.size());
-        assertEquals(600, calls.stream().filter(state::equals).count());
-        assertEquals(200, calls.stream().filter(state.getParent()::equals).count());
+        if (state.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+            assertTrue(calls.isEmpty(), "Stable warm reads must not force the namespace");
+        }
     }
 
     @Test
@@ -129,6 +129,38 @@ class BestieJournalNamespaceTest {
         assertEquals(0, journal.snapshot().revision());
         assertTrue(calls.contains(parent.getParent()));
         assertTrue(calls.contains(parent));
+    }
+
+    @Test
+    void warmReadsRetryNamespaceSyncAfterAnotherInstanceRestoresExcludedBytes() throws Exception {
+        final var state = temporary.toRealPath().resolve("state with spaces");
+        final var blobs = state.resolve("blobs");
+        final var calls = new ArrayList<Path>();
+        final var journal = observed(state, calls);
+        final var entry = journal.commit("one", 0, "memory", "one", new byte[] {1});
+        final var hash = entry.digests().getFirst();
+        journal.purge("forget", 1, Set.of(hash));
+        assertEquals(3, journal.snapshot().revision());
+        calls.clear();
+        assertEquals(3, journal.snapshot().revision());
+        if (state.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+            assertTrue(calls.isEmpty(), "An unchanged blob namespace does not need exclusion replay");
+        }
+
+        final var restored = blobs.resolve(hash);
+        Files.createFile(restored, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Files.write(restored, new byte[] {1});
+        final var other = new BestieJournal(state, path -> {
+            if (path.equals(blobs)) {
+                throw new IOException("Injected sync failure after unlinking restored content");
+            }
+            sync(path);
+        });
+        assertThrows(BestieJournal.JournalException.class, other::snapshot);
+        assertFalse(Files.exists(restored));
+        calls.clear();
+        assertEquals(3, journal.snapshot().revision());
+        assertTrue(calls.contains(blobs), "The last unlink must be acknowledged even with no remaining name");
     }
 
     @Test

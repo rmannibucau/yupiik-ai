@@ -1,6 +1,6 @@
 import { webFetch } from '@shared/api/transport';
 
-export const pages = ['tasks', 'automations', 'runs', 'inbox', 'knowledge', 'settings', 'configuration', 'reports', 'diagnostics', 'activity', 'custom-tools', 'secrets', 'report-users'] as const;
+export const pages = ['tasks', 'automations', 'runs', 'inbox', 'knowledge', 'settings', 'configuration', 'reports', 'diagnostics', 'activity', 'custom-tools', 'secrets', 'report-users', 'service'] as const;
 export type Page = typeof pages[number];
 export type Action = { id: string; paid: boolean; destructive: boolean; input: boolean };
 export type Row = { id: string; revision: string; title: string; fields: Record<string, unknown>; actions: Action[] };
@@ -117,6 +117,10 @@ async function checked<T>(path: string, init?: RequestInit): Promise<T> {
 export function read(page: Page | 'task-choices', target = '', signal?: AbortSignal) {
   return checked<View>(page + (target ? `/${encodeURIComponent(target)}` : ''), { signal });
 }
+
+export function readRunsByLogCorrelation(id: string, signal?: AbortSignal) {
+  return checked<View>(`runs/correlation/${encodeURIComponent(id)}`, { signal });
+}
 export type UnblockResult = { status: 'eligible'; reason: string; token: string }
   | { status: 'blocked' | 'abandoned'; reason: string };
 export async function ownerUnblock(runId: string, generation: string, confirmationToken?: string): Promise<UnblockResult> {
@@ -137,6 +141,34 @@ export async function ownerUnblock(runId: string, generation: string, confirmati
   }
   throw new Error('Unbound owner recovery response');
 }
+
+export type AdmissionFence = { generation: string; revision: string };
+export type AdmissionRestoration = AdmissionFence & { status: 'eligible' | 'blocked' | 'restored'; reason: string };
+
+export async function ownerRestoreAdmissions(fence?: AdmissionFence): Promise<AdmissionRestoration> {
+  const response = await webFetch(`/api/bestie/service/admissions/${fence ? 'apply' : 'check'}`, {
+    method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
+    headers: { 'content-type': 'application/json', 'x-bestie-owner-restore': '1' },
+    body: JSON.stringify(fence ? { generation: fence.generation, revision: fence.revision,
+      acceptance: 'restore-admissions-no-replay' } : {}),
+  });
+  if (response.status === 401 || response.status === 403) {
+    throw new ManagementRejected(response.status, 'Owner authorization was denied.');
+  }
+  if (response.status !== 200) { throw new Error('Admission restoration response unavailable'); }
+  const result = await response.json() as Partial<AdmissionRestoration> | null;
+  if (typeof result?.generation === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(result.generation)
+    && typeof result.revision === 'string' && /^[1-9][0-9]{0,18}$/.test(result.revision)
+    && (result.revision.length < 19 || result.revision <= '9223372036854775807')
+    && typeof result.reason === 'string' && /^[a-z][a-z0-9-]{0,127}$/.test(result.reason)
+    && (result.status === 'blocked' || (!fence && result.status === 'eligible' && result.reason === 'clean-fence')
+      || (fence && result.status === 'restored' && result.reason === 'admissions-restored'
+        && result.generation === fence.generation && BigInt(result.revision) > BigInt(fence.revision)))) {
+    return { generation: result.generation, revision: result.revision, reason: result.reason, status: result.status };
+  }
+  throw new Error('Unverified admission restoration response');
+}
+
 export function readEditDraft(page: 'tasks' | 'automations' | 'settings', target: string, signal: AbortSignal) {
   return checked<{ input: unknown; revision: string; targetRevision: string }>(
     `${page}${page === 'settings' ? '' : `/${encodeURIComponent(target)}`}/draft`, { signal });

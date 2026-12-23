@@ -50,6 +50,9 @@ class BestieTuiEditorTest {
     @TempDir
     Path home;
 
+    @TempDir
+    Path separateProject;
+
     @Test
     void editsOpaqueAgentInDefiningFileWithoutExposingOrReplacingInheritedList() throws Exception {
         try (final var fixture = new Fixture(home, true)) {
@@ -769,7 +772,6 @@ class BestieTuiEditorTest {
     }
 
     private void workspaceTaskBase(final Fixture fixture, final Map<String, Object> tasks) throws Exception {
-        final var separate = Files.createDirectories(home.resolve("separate-project"));
         Files.writeString(
                 home.resolve("configuration.json"),
                 fixture.configuration
@@ -786,7 +788,7 @@ class BestieTuiEditorTest {
                                                                 "path",
                                                                 home.resolve("missing-project-directory")
                                                                         .toString()),
-                                                "separate", Map.of("path", separate.toString())),
+                                                "separate", Map.of("path", separateProject.toString())),
                                         "tasks",
                                         tasks))));
         if (tasks.containsKey("archived")) {
@@ -799,6 +801,9 @@ class BestieTuiEditorTest {
     @Test
     void taskReferenceInputsUseLiteralTypedValuesAndNeverDispatch() throws Exception {
         try (final var fixture = new Fixture(home)) {
+            fixture.config.importOverlay(fixture.config.resolve().snapshot().revision(), """
+                    {"bestie":{"tasks":{"manual":{"name":"Manual task"}}}}
+                    """);
             final var script = new Script(
                     "Save automation by identity [changes/deletes data]",
                     "schedule",
@@ -863,6 +868,11 @@ class BestieTuiEditorTest {
     void nestedTaskHasSeparateConsentAndOnlyItsWriteRebasesTheAutomation(final String mode) throws Exception {
         try (final var fixture = new Fixture(home)) {
             final var approveTask = !"decline".equals(mode);
+            if (!approveTask) {
+                fixture.config.importOverlay(fixture.config.resolve().snapshot().revision(), """
+                        {"bestie":{"tasks":{"existing-reference":{"name":"Existing task"}}}}
+                        """);
+            }
             final var initial = fixture.config.resolve().snapshot().revision();
             final var script = automationTask()
                     .add("Create saved task", "nested-task", STRUCTURED)

@@ -127,12 +127,18 @@ class ConversationTranscriptActivityTest {
         capture.onEvent(new AgentEvent.ToolStarted("grep", "{\"pattern\":\"a\\\"b\",\"path\":\"src\"}", "s", workdir));
         capture.onEvent(new AgentEvent.ToolStarted(
                 "write_file", "{\"path\":\"out.txt\",\"content\":\"huge private body\"}", "s", workdir));
+        capture.onEvent(new AgentEvent.ToolStarted(
+                "apply_patch",
+                "{\"patch\":\"--- a/src/Main.java\\n+++ b/src/Main.java\\n@@ -1 +1 @@\\n-old\\n+private hunk body\"}",
+                "s",
+                workdir));
         capture.onEvent(new AgentEvent.ToolStarted("apply_patch", "{\"patch\":\"huge patch body\"}", "s", workdir));
         assertEquals(
                 List.of(
                         "$ printf \"hello\" echo done",
                         "grep(a\"b in src)",
                         "write_file(out.txt)",
+                        "apply_patch(src/Main.java)",
                         "apply_patch(requested patch)"),
                 lines(capture, false));
     }

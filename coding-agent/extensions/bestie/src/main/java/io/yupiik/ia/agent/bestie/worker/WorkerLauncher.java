@@ -45,11 +45,17 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.logging.Logger;
 
 /** One private socket and one lifetime OS ownership lock per serving coordinator. No shell launch. */
 @ApplicationScoped
 public class WorkerLauncher implements AutoCloseable {
+    private static final Logger LOGGER = Logger.getLogger(WorkerLauncher.class.getName());
+    private static final BackendWitness LOCAL_BACKEND = launch -> identity -> "yca-task-scope";
+    private static final BackendWitness QUALIFIED_LOCAL_BACKEND = LOCAL_BACKEND::bind;
     private final Path directory;
     private final Emitter emitter;
     private final JsonMapper mapper;
@@ -61,13 +67,14 @@ public class WorkerLauncher implements AutoCloseable {
     private final java.util.concurrent.ScheduledExecutorService deadlines;
     private final java.util.concurrent.Semaphore connectionCapacity;
     private final Set<SocketChannel> connections;
-    private final ConcurrentHashMap<Process, CompletableFuture<Void>> children;
+    private final WorkerProcessSupervisor processes;
     private final ConcurrentHashMap<String, Ticket> tickets;
     private ServerSocketChannel server;
     private WorkerObservationServer observations;
     private FileChannel ownership;
     private FileLock ownerLock;
     private Object ownerIdentity;
+    private volatile ServiceAdmissionGate recoveryGate;
     private volatile boolean closed;
 
     public WorkerLauncher(
@@ -88,7 +95,7 @@ public class WorkerLauncher implements AutoCloseable {
                 profile == null ? null : profile.home().resolve("control"),
                 mapper,
                 () -> BestieControllerProducer.workerCommand(profile, configuration),
-                launch -> identity -> "yca-task-scope",
+                QUALIFIED_LOCAL_BACKEND,
                 emitter,
                 diagnostics);
     }
@@ -105,7 +112,7 @@ public class WorkerLauncher implements AutoCloseable {
             final JsonMapper mapper,
             final java.util.function.Supplier<List<String>> command,
             final Emitter emitter) {
-        return create(directory, mapper, command, launch -> identity -> "yca-task-scope", emitter);
+        return create(directory, mapper, command, LOCAL_BACKEND, emitter);
     }
 
     /**
@@ -142,7 +149,7 @@ public class WorkerLauncher implements AutoCloseable {
             this.deadlines = null;
             this.connectionCapacity = null;
             this.connections = null;
-            this.children = null;
+            this.processes = null;
             this.tickets = null;
             return;
         }
@@ -157,7 +164,7 @@ public class WorkerLauncher implements AutoCloseable {
                 Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
         this.connectionCapacity = new java.util.concurrent.Semaphore(128);
         this.connections = ConcurrentHashMap.newKeySet();
-        this.children = new ConcurrentHashMap<>();
+        this.processes = new WorkerProcessSupervisor(deadlines, io);
         this.tickets = new ConcurrentHashMap<>();
     }
 
@@ -175,6 +182,16 @@ public class WorkerLauncher implements AutoCloseable {
          * The production default requires no extra kernel-wide witness or outer sandbox.
          */
         String verifyClosed(WorkerIdentity identity);
+
+        /**
+         * Independent, positive cleanup proof for an exact, pre-bound workload after abrupt exit.
+         * Called after the control channel drains; a missing PID, a signal or a direct child exit
+         * is not a receipt. The default launcher cannot independently verify this cleanup.
+         * A receipt from this method never attests to effects.
+         */
+        default String verifyAbruptlyClosed(final WorkerIdentity identity) {
+            return null;
+        }
     }
 
     /** A backend which owns process creation, descriptors and the verified host/local mapping. */
@@ -270,6 +287,19 @@ public class WorkerLauncher implements AutoCloseable {
         }
     }
 
+    /** Serving startup with restart recovery enabled, including when admissions are fenced. */
+    public void start(
+            final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler,
+            final java.util.function.Consumer<String> disconnected,
+            final ServiceAdmissionGate gate) {
+        if (!gate.home().equals(home())) {
+            throw new IllegalArgumentException("Worker recovery belongs to a different home");
+        }
+        start(handler, disconnected);
+        recoveryGate = gate;
+        reconcileClosures();
+    }
+
     /** A held lock on an unlinked/replaced inode is not current controller ownership. */
     public void verifyOwnership() throws IOException {
         if (closed
@@ -320,18 +350,8 @@ public class WorkerLauncher implements AutoCloseable {
             final ServiceAdmissionGate gate,
             final WorkerControlConfiguration control,
             final String definitionRevision) {
-        if (closed || server == null) {
-            throw new IllegalStateException("Worker control is not ready");
-        }
-        if (tickets.size() >= 128) {
-            throw new IllegalStateException("Worker closure reconciliation capacity exhausted");
-        }
         if (!gate.home().equals(home())) {
             throw new IllegalArgumentException("Worker handoff belongs to a different home");
-        }
-        final var invocation = List.copyOf(command.get());
-        if (invocation.isEmpty()) {
-            throw new IllegalStateException("Qualified worker command is unavailable");
         }
         final var secret = new byte[32];
         new SecureRandom().nextBytes(secret);
@@ -354,6 +374,13 @@ public class WorkerLauncher implements AutoCloseable {
         var spawned = false;
         try {
             ticket.handoff = gate.workerHandoff(attempt, generation);
+            if (closed || server == null || !processes.hasCapacity()) {
+                throw new IllegalStateException("Worker control is unavailable or at capacity");
+            }
+            final var invocation = List.copyOf(command.get());
+            if (invocation.isEmpty()) {
+                throw new IllegalStateException("Qualified worker command is unavailable");
+            }
             ticket.identity = new LaunchIdentity(gate.home(), boot, runId, attempt, generation);
             ticket.backend = backend.bind(ticket.identity);
             final Process process;
@@ -362,41 +389,35 @@ public class WorkerLauncher implements AutoCloseable {
                 process = prelaunch.start(invocation);
                 spawned = true;
                 ticket.process = process;
-                ticket.hostPid = prelaunch.hostPid();
-                ticket.localPid = prelaunch.localPid();
-                ticket.processStart = prelaunch.processStart();
+                try {
+                    ticket.hostPid = prelaunch.hostPid();
+                    ticket.localPid = prelaunch.localPid();
+                    ticket.processStart = prelaunch.processStart();
+                } finally {
+                    observeExit(ticket);
+                }
             } else {
-                final var builder = new ProcessBuilder(invocation);
-                builder.environment().clear();
-                // The controller starts the worker directly; YCA owns its task sandbox resources.
-                builder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-                builder.redirectError(ProcessBuilder.Redirect.DISCARD);
-                process = builder.start();
+                final var executable = Path.of(invocation.getFirst());
+                if (backend == QUALIFIED_LOCAL_BACKEND && executable.isAbsolute() && Files.isExecutable(executable)) {
+                    ticket.containment = LocalWorkerContainment.create(home());
+                    if (ticket.containment != null) {
+                        ticket.handoff.bindContainment(runId, boot, ticket.containment.binding());
+                    }
+                }
+                startAttempted = true;
+                process = WorkerProcessSupervisor.start(
+                        ticket.containment == null ? invocation : ticket.containment.command(invocation));
                 spawned = true;
                 ticket.process = process;
-                ticket.hostPid = process.pid();
-                ticket.localPid = process.pid();
-                ticket.processStart =
-                        process.info().startInstant().map(Object::toString).orElse("");
+                try {
+                    ticket.hostPid = process.pid();
+                    ticket.localPid = process.pid();
+                    ticket.processStart =
+                            process.info().startInstant().map(Object::toString).orElse("");
+                } finally {
+                    observeExit(ticket);
+                }
             }
-            ticket.process = process;
-            final var settled = new CompletableFuture<Void>();
-            children.put(process, settled);
-            process.onExit()
-                    .thenRun(() -> {
-                        if (joinClosure(ticket)) {
-                            tickets.remove(attempt, ticket);
-                            ticket.closeBackend();
-                        }
-                    })
-                    .whenComplete((ignored, failure) -> {
-                        if (failure == null) {
-                            settled.complete(null);
-                        } else {
-                            settled.completeExceptionally(failure);
-                        }
-                        children.remove(process, settled);
-                    });
             try (final var output = new DataOutputStream(process.getOutputStream())) {
                 // Prelaunch may return a supervisor rather than the worker itself.
                 if (!(ticket.backend instanceof Prelaunch)) {
@@ -406,16 +427,27 @@ public class WorkerLauncher implements AutoCloseable {
             }
             return process;
         } catch (final IOException | RuntimeException | Error exception) {
+            logWorker(ticket, spawned ? "launch-handoff-failed" : "launch-failed", null);
             try {
                 final var neverStarted = !spawned
                         && (!startAttempted
-                                || (ticket.backend instanceof Prelaunch prelaunch && prelaunch.neverStarted()));
-                ticket.closeBackend();
+                                || (ticket.backend instanceof Prelaunch prelaunch
+                                        ? prelaunch.neverStarted()
+                                        : exception instanceof IOException));
                 if (neverStarted) {
+                    ticket.closeBackend();
                     if (ticket.handoff != null) {
-                        ticket.handoff.closeVerified(() -> "never-started");
+                        ticket.handoff.closeNeverStarted(runId, boot);
+                    }
+                    if (ticket.containment != null) {
+                        ticket.containment.removeEmpty();
                     }
                     tickets.remove(attempt, ticket);
+                } else if (spawned) {
+                    // Retain the process and backend even if delivery of the launch packet failed.
+                    cancel(ticket);
+                } else {
+                    ticket.closeBackend();
                 }
             } catch (final RuntimeException | Error cleanup) {
                 exception.addSuppressed(cleanup);
@@ -429,6 +461,33 @@ public class WorkerLauncher implements AutoCloseable {
             }
             throw (Error) exception;
         }
+    }
+
+    private void observeExit(final Ticket ticket) {
+        processes.observe(ticket.process, exit -> {
+            final var joined = retireIfClosed(ticket);
+            if (exit != 0 || !joined) {
+                logWorker(ticket, joined ? "worker-exit-verified" : "worker-exit-cleanup-unverified", exit);
+                if (exit != 0 && diagnostics != null && ticket.definitionRevision != null) {
+                    try {
+                        diagnostics.workerExited(
+                                ticket.launch.runId(),
+                                BestieEvents.id(ticket.launch.attempt()),
+                                ticket.definitionRevision,
+                                exit);
+                    } catch (final RuntimeException unavailable) {
+                        logWorker(ticket, "exit-diagnostic-unavailable", exit);
+                    }
+                }
+            }
+        });
+    }
+
+    private static void logWorker(final Ticket ticket, final String code, final Integer exit) {
+        // No exception, raw frame, executable, path, credential, or task content enters diagnostics.
+        LOGGER.warning(() -> code + " run=" + BestieEvents.id(ticket.launch.runId())
+                + " worker=" + BestieEvents.id(ticket.launch.attempt()) + " generation=" + ticket.launch.generation()
+                + (exit == null ? "" : " exit=" + exit));
     }
 
     private void accept(
@@ -453,7 +512,9 @@ public class WorkerLauncher implements AutoCloseable {
             final SocketChannel channel,
             final Function<WorkerProtocol.Request, WorkerProtocol.Reply> handler,
             final java.util.function.Consumer<String> disconnected) {
-        String authenticatedAttempt = null;
+        Ticket authenticated = null;
+        WorkerProtocol.Operation denied = null;
+        String denialCode = null;
         try (channel;
                 final var input = new DataInputStream(Channels.newInputStream(channel));
                 final var output = new DataOutputStream(Channels.newOutputStream(channel))) {
@@ -462,10 +523,11 @@ public class WorkerLauncher implements AutoCloseable {
             if (ticket == null || !ticket.claim(first)) {
                 return;
             }
-            authenticatedAttempt = ticket.launch.attempt();
+            authenticated = ticket;
             long sequence = 0;
             long revision = ticket.launch.revision();
             boolean settlementOnly = false;
+            boolean startupOnly = true;
             var request = first;
             while (!closed) {
                 if (!ticket.matches(request) || request.sequence() != ++sequence || request.revision() != revision) {
@@ -476,9 +538,14 @@ public class WorkerLauncher implements AutoCloseable {
                         && request.operation() != WorkerProtocol.Operation.RESOURCES_CLOSED) {
                     return;
                 }
+                if (ticket.closure != null
+                        && request.operation() != WorkerProtocol.Operation.SETTLE
+                        && request.operation() != WorkerProtocol.Operation.COMPLETE) {
+                    return;
+                }
                 if (request.operation() == WorkerProtocol.Operation.RESOURCES_CLOSED) {
                     verifyOwnership();
-                    if (ticket.scope != null
+                    if (ticket.closure != null
                             || (request.completion() != null
                                     && (request.completion().outcome() != null
                                             || !request.completion()
@@ -494,10 +561,18 @@ public class WorkerLauncher implements AutoCloseable {
                         return;
                     }
 
-                    ticket.scope = request.operationId();
-                    ticket.effectsResolved =
+                    final var scope = request.operationId();
+                    final var effectsResolved =
                             request.completion() != null && request.completion().effectsResolved();
-                    if (SessionStorageLayout.isGeneratedSessionId(ticket.scope)) {
+                    if (WorkerControl.STARTUP_SCOPE.equals(scope) && (!startupOnly || !effectsResolved)) {
+                        return;
+                    }
+                    if (backend == LOCAL_BACKEND || backend == QUALIFIED_LOCAL_BACKEND) {
+                        ticket.handoff.recordScope(
+                                ticket.launch.runId(), boot, effectsResolved, this::requireOwnership);
+                    }
+                    ticket.closure = new ScopeClosure(scope, effectsResolved);
+                    if (SessionStorageLayout.isGeneratedSessionId(scope)) {
                         BestieEvents.emit(
                                 emitter,
                                 new BestieObservation.WorkerSessionClosed(
@@ -509,7 +584,7 @@ public class WorkerLauncher implements AutoCloseable {
                                                                 BestieEvents.id(ticket.launch.runId()),
                                                                 BestieEvents.id(ticket.launch.attempt()),
                                                                 ticket.launch.generation()),
-                                                        ticket.scope)));
+                                                        scope)));
                     }
                     // This acknowledgment grants no lease or execution authority and is independent
                     // of completion/effect validation. Losing it cannot manufacture a backend receipt.
@@ -518,17 +593,35 @@ public class WorkerLauncher implements AutoCloseable {
                             new WorkerProtocol.Reply(
                                     1, true, "resources-closed", revision, null, null, java.util.Map.of(), null, null),
                             output);
+                    if (WorkerControl.STARTUP_SCOPE.equals(scope)) {
+                        // This admission ended before task startup. Acknowledge and end the
+                        // channel; no subsequent dispatch can race the no-task assertion.
+                        return;
+                    }
                     request = readRequest(channel, input, ticket.launch.control());
                     continue;
                 }
+                startupOnly &= request.operation() == WorkerProtocol.Operation.REGISTER
+                        || request.operation() == WorkerProtocol.Operation.HEARTBEAT;
                 // Authentication uses the exact local identity. Durable controller records use
                 // only the independently kernel-bound host identity, never a worker-supplied PID.
-                final var reply = ticket.cancelRequested && request.operation() != WorkerProtocol.Operation.SETTLE
+                final var reply = ticket.cancelRequested.get() && request.operation() != WorkerProtocol.Operation.SETTLE
                         ? new WorkerProtocol.Reply(
                                 1, false, "revoked", revision, null, null, java.util.Map.of(), null, null)
                         : handler.apply(ticket.controllerRequest(request));
-                if (request.operation() == WorkerProtocol.Operation.REGISTER && reply.allowed()) {
-                    ticket.observationAllowed = true;
+                if (!reply.allowed() && denied == null) {
+                    denied = request.operation();
+                    denialCode = reply.code();
+                }
+                if (request.operation() == WorkerProtocol.Operation.REGISTER) {
+                    ticket.registrationDenied = !reply.allowed();
+                    if (reply.allowed() && ticket.containment != null) {
+                        ticket.handoff.recordGrant(ticket.launch.runId(), boot, this::requireOwnership);
+                    }
+                    ticket.observationAllowed = reply.allowed();
+                    if (ticket.registrationDenied) {
+                        cancel(ticket);
+                    }
                 }
                 WorkerProtocol.write(mapper, reply, output);
                 revision = reply.revision();
@@ -546,38 +639,96 @@ public class WorkerLauncher implements AutoCloseable {
         } finally {
             connections.remove(channel);
             connectionCapacity.release();
-            if (authenticatedAttempt != null) {
-                disconnected.accept(authenticatedAttempt);
+            if (authenticated != null) {
+                try {
+                    disconnected.accept(authenticated.launch.attempt());
+                } finally {
+                    authenticated.controlUse.compareAndSet(ControlUse.CLAIMED, ControlUse.DRAINED);
+                    retireIfClosed(authenticated);
+                    if (denied != null && diagnostics != null && authenticated.definitionRevision != null) {
+                        try {
+                            diagnostics.controlDenied(
+                                    authenticated.launch.runId(),
+                                    BestieEvents.id(authenticated.launch.attempt()),
+                                    authenticated.definitionRevision,
+                                    denied,
+                                    denialCode);
+                        } catch (final RuntimeException unavailable) {
+                            logWorker(authenticated, "denial-diagnostic-unavailable", null);
+                        }
+                    }
+                }
             }
         }
     }
 
     /** Explicit bounded reconciliation; UNKNOWN entries are retained, never inferred from exit. */
     public void reconcileClosures() {
-        tickets.forEach((attempt, ticket) -> {
-            if (ticket.process != null && !ticket.process.isAlive() && joinClosure(ticket)) {
-                tickets.remove(attempt, ticket);
-                ticket.closeBackend();
+        tickets.values().forEach(this::retireIfClosed);
+        final var gate = recoveryGate;
+        if (gate != null && !closed) {
+            gate.recoverLocalWorkers(boot, this::requireOwnership);
+        }
+    }
+
+    private boolean retireIfClosed(final Ticket ticket) {
+        if (closed
+                || ticket.process == null
+                || ticket.process.isAlive()
+                || (ticket.containment != null && !ticket.containment.drain())) {
+            return false;
+        }
+        if (!joinClosure(ticket)) {
+            if (ticket.containment != null && ticket.closure == null && ticket.controlUse.get() == ControlUse.DRAINED) {
+                try {
+                    ticket.handoff.recordProcessDrain(ticket.launch.runId(), boot, this::requireOwnership);
+                    // This default backend cannot make further cleanup progress. Keep durable debt,
+                    // but do not tie up the launcher's active-process slots.
+                    tickets.remove(ticket.launch.attempt(), ticket);
+                    ticket.containment.removeEmpty();
+                } catch (final RuntimeException unavailable) {
+                    // Retry durable process proof on a later pass.
+                }
             }
-        });
+            return false;
+        }
+        if (tickets.remove(ticket.launch.attempt(), ticket)) {
+            ticket.closeBackend();
+            if (ticket.containment != null) {
+                ticket.containment.removeEmpty();
+            }
+        }
+        return true;
     }
 
     /** Read-only veto for administrative recovery while dispatch is excluded by the admission gate. */
     public boolean noActiveOwnership() {
-        return tickets != null && tickets.isEmpty() && children.isEmpty() && connections.isEmpty();
+        return tickets != null && tickets.isEmpty() && processes.empty() && connections.isEmpty();
+    }
+
+    private void requireOwnership() {
+        try {
+            verifyOwnership();
+        } catch (final IOException revoked) {
+            throw new UncheckedIOException(revoked);
+        }
     }
 
     private boolean joinClosure(final Ticket ticket) {
-        if (ticket.backend == null || ticket.processStart.isEmpty()) {
+        if (ticket.backend == null || ticket.processStart == null || ticket.processStart.isEmpty()) {
             return false;
         }
-        // Registration precedes ALL runtime construction. A never-claimed exited ticket
-        // owns no YCA task resources; this is startup evidence, not exit-only cleanup.
-        if (ticket.scope == null && !ticket.claimed.get() && !ticket.process.isAlive()) {
-            ticket.scope = "unregistered";
-            ticket.effectsResolved = true;
-        }
-        if (ticket.scope == null) {
+        // A denied registration, like an unclaimed ticket, cannot construct a task runtime.
+        // A claimed ticket with an ambiguous or allowed reply still needs an explicit receipt.
+        ticket.controlUse.compareAndSet(ControlUse.UNCLAIMED, ControlUse.NO_REGISTRATION);
+        final var controlUse = ticket.controlUse.get();
+        final var closedScope = ticket.closure;
+        final var scope = closedScope != null
+                ? closedScope
+                : controlUse == ControlUse.NO_REGISTRATION || ticket.registrationDenied
+                        ? new ScopeClosure("unregistered", true)
+                        : null;
+        if (controlUse == ControlUse.CLAIMED) {
             return false;
         }
         try {
@@ -590,9 +741,14 @@ public class WorkerLauncher implements AutoCloseable {
                 if (ticket.process.isAlive()) {
                     throw new IllegalStateException("Worker still owns resources");
                 }
-                final var identity =
-                        new WorkerIdentity(ticket.identity, ticket.hostPid, ticket.processStart, ticket.scope);
-                final var receipt = ticket.backend.verifyClosed(identity);
+                final var identity = new WorkerIdentity(
+                        ticket.identity,
+                        ticket.hostPid,
+                        ticket.processStart,
+                        scope == null ? "abrupt-exit" : scope.id());
+                final var receipt = scope == null
+                        ? ticket.backend.verifyAbruptlyClosed(identity)
+                        : ticket.backend.verifyClosed(identity);
                 try {
                     verifyOwnership();
                 } catch (final IOException revoked) {
@@ -610,7 +766,8 @@ public class WorkerLauncher implements AutoCloseable {
                                             .digest(identity.toString()
                                                     .getBytes(java.nio.charset.StandardCharsets.UTF_8)))
                             + "/" + ticket.process.exitValue()
-                            + "/" + receipt + (ticket.effectsResolved ? "/effects-resolved" : "/effects-unknown");
+                            + "/" + receipt
+                            + (scope != null && scope.effectsResolved() ? "/effects-resolved" : "/effects-unknown");
                 } catch (final java.security.NoSuchAlgorithmException impossible) {
                     throw new IllegalStateException(impossible);
                 }
@@ -654,7 +811,6 @@ public class WorkerLauncher implements AutoCloseable {
         final var ticket = tickets.get(auth.attempt());
         if (ticket == null
                 || !ticket.observationAllowed
-                || !ticket.claimed.get()
                 || !ticket.launch.boot().equals(auth.boot())
                 || ticket.launch.generation() != auth.generation()
                 || ticket.process == null
@@ -680,45 +836,55 @@ public class WorkerLauncher implements AutoCloseable {
             return;
         }
         final var ticket = tickets.get(attempt);
-        if (ticket != null && ticket.process != null) {
-            if (!ticket.cancelRequested) {
-                ticket.cancelRequested = true;
-                // Revoke on the existing channel first, giving YCA a bounded cleanup grace.
-                // Forced exit never substitutes for task-resource drainage evidence.
-                deadlines.schedule(
-                        () -> {
-                            if (ticket.process.isAlive()) {
-                                if (ticket.backend instanceof Prelaunch prelaunch) {
-                                    prelaunch.cancel();
-                                } else {
-                                    ticket.process.descendants().forEach(ProcessHandle::destroy);
-                                    ticket.process.destroy();
-                                }
-                            }
-                        },
-                        ticket.launch.control().processTerminationGraceMillis(),
-                        java.util.concurrent.TimeUnit.MILLISECONDS);
-            }
+        if (ticket != null) {
+            cancel(ticket);
         }
+    }
+
+    private void cancel(final Ticket ticket) {
+        final var process = ticket.process;
+        if (process == null || !process.isAlive() || !ticket.cancelRequested.compareAndSet(false, true)) {
+            return;
+        }
+        // Leave the channel available for bounded settlement and scope cleanup before signaling.
+        final var grace = ticket.launch.control().processTerminationGraceMillis();
+        processes.cancel(
+                process,
+                grace,
+                () -> {
+                    if (ticket.backend instanceof Prelaunch prelaunch) {
+                        if (process.isAlive()) {
+                            prelaunch.cancel();
+                        }
+                    } else {
+                        WorkerProcessSupervisor.signal(process, false);
+                    }
+                },
+                () -> {
+                    if (ticket.containment != null) {
+                        ticket.containment.drain();
+                    }
+                });
     }
 
     /** Snapshot of direct-child exits and their reconciliation callbacks. Not descendant proof. */
     public CompletableFuture<Void> onExit() {
-        return CompletableFuture.allOf(children.values().toArray(CompletableFuture[]::new));
+        return processes.onExit();
     }
 
     @Override
     @Destroy
     public void close() {
         closed = true;
-        tickets.values().forEach(Ticket::closeBackend);
-        children.keySet().forEach(process -> {
-            if (process.isAlive()) {
-                ProcessHandle.of(process.pid())
-                        .ifPresent(handle -> handle.descendants().forEach(ProcessHandle::destroy));
-                process.destroy();
+        // The coordinator already gave its workers a bounded join. Do not lose the hard
+        // stop by shutting down the scheduler with escalation still queued.
+        tickets.values().forEach(ticket -> {
+            if (ticket.containment != null) {
+                ticket.containment.drain();
             }
         });
+        processes.stopNow();
+        tickets.values().forEach(Ticket::closeBackend);
         connections.forEach(channel -> {
             try {
                 channel.close();
@@ -747,11 +913,19 @@ public class WorkerLauncher implements AutoCloseable {
         }
     }
 
+    private record ScopeClosure(String id, boolean effectsResolved) {}
+
+    private enum ControlUse {
+        UNCLAIMED,
+        CLAIMED,
+        DRAINED,
+        NO_REGISTRATION
+    }
+
     private static final class Ticket {
         private final WorkerProtocol.Launch launch;
         private final String definitionRevision;
-        private final java.util.concurrent.atomic.AtomicBoolean claimed =
-                new java.util.concurrent.atomic.AtomicBoolean();
+        private final AtomicReference<ControlUse> controlUse = new AtomicReference<>(ControlUse.UNCLAIMED);
         private final java.util.concurrent.atomic.AtomicBoolean observationClaimed =
                 new java.util.concurrent.atomic.AtomicBoolean();
         private volatile boolean observationAllowed;
@@ -759,12 +933,14 @@ public class WorkerLauncher implements AutoCloseable {
         private volatile String processStart = "";
         private volatile long hostPid;
         private volatile long localPid;
-        private volatile String scope;
-        private volatile boolean effectsResolved;
-        private volatile boolean cancelRequested;
+        private volatile ScopeClosure closure;
+        private volatile boolean registrationDenied;
+        private final AtomicBoolean cancelRequested = new AtomicBoolean();
+        private final AtomicBoolean backendClosed = new AtomicBoolean();
         private ServiceAdmissionGate.WorkerHandoff handoff;
         private LaunchIdentity identity;
         private BackendClosure backend;
+        private LocalWorkerContainment containment;
 
         private Ticket(final WorkerProtocol.Launch launch, final String definitionRevision) {
             this.launch = launch;
@@ -774,7 +950,6 @@ public class WorkerLauncher implements AutoCloseable {
         private boolean claim(final WorkerProtocol.Request request) {
             return request.operation() == WorkerProtocol.Operation.REGISTER
                     && matches(request)
-                    && claimed.compareAndSet(false, true)
                     && process != null
                     && localPid == request.pid()
                     && ProcessHandle.of(hostPid)
@@ -782,7 +957,8 @@ public class WorkerLauncher implements AutoCloseable {
                             .flatMap(ProcessHandle.Info::startInstant)
                             .map(Object::toString)
                             .orElse("")
-                            .equals(request.processStart());
+                            .equals(request.processStart())
+                    && controlUse.compareAndSet(ControlUse.UNCLAIMED, ControlUse.CLAIMED);
         }
 
         private boolean matches(final WorkerProtocol.Request request) {
@@ -823,7 +999,7 @@ public class WorkerLauncher implements AutoCloseable {
         }
 
         private void closeBackend() {
-            if (backend instanceof Prelaunch prelaunch) {
+            if (backend instanceof Prelaunch prelaunch && backendClosed.compareAndSet(false, true)) {
                 prelaunch.close();
             }
         }

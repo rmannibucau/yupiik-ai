@@ -1,7 +1,10 @@
 = Cross-process configuration fingerprints
 
 Bestie admission and worker preflight use the same injected Fusion JSON mapper and canonical configuration fingerprint.
-The typed codecs first encode the complete configuration or provider; the fingerprint then recursively orders JSON object keys while retaining array order and encoded value distinctions.
+The typed codecs first encode the configuration or provider; the fingerprint then recursively orders JSON object keys while retaining array order and encoded value distinctions.
+The worker runtime fingerprint excludes terminal prompt formatting, speaker labels, display metrics, view settings and the display line-length limit.
+Custom executable definitions are separately pinned; all other runtime settings remain covered by default, including provider, sandbox, permission, and secret handling settings.
+Provider and disclosure identities still use the full provider fingerprint, independently of the worker runtime fingerprint.
 An Object-valued `@JsonModel` envelope keeps Fusion's generic JSON value semantics during canonical serialization.
 Only the SHA-256 fingerprint is retained in the worker pin, not credential-bearing configuration JSON.
 
@@ -13,6 +16,7 @@ This normalization is not provider qualification or permission to transmit.
 == Compatibility and authority
 
 Previously admitted order-sensitive fingerprints are not silently rewritten, retried or treated as equivalent by a permissive fallback.
+A worker pin created before the runtime projection changed is likewise not automatically accepted against the new identity.
 A pin, consent or price bound carrying an old identity can therefore remain blocked and require explicit review and fresh admission against the current identity.
 Historical knowledge restrictions are not automatically broadened or migrated to a new destination.
 Canonicalization does not resolve credentials, refresh knowledge pins, change secret-reference revisions or replace the current policy and revocation checks.

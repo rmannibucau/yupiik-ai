@@ -254,7 +254,8 @@ class BestieReportPageTest {
                 support.clock().set(2001);
                 final var expired = send(client, base, "/api/bestie/reports", token, null, base);
                 assertEquals(200, expired.statusCode());
-                assertTrue(expired.body().contains("expired"));
+                assertFalse(expired.body().contains("\"expired\""));
+                assertTrue(expired.body().contains("Pending privacy cleanup"));
                 assertFalse(expired.body().contains("renderer-only-payload"));
             }
         }
@@ -312,11 +313,11 @@ class BestieReportPageTest {
             ReportPrivacyTestSupport.publish(support, reports, home, "publish-expiry");
             support.clock().set(2001);
             final var expired = adapter.read(owner, "").toCompletableFuture().join();
-            assertTrue(expired.rows().stream()
-                    .filter(row -> row.fields().get("status").equals("expired"))
-                    .allMatch(row -> row.actions().isEmpty()));
-            assertTrue(expired.rows().stream()
-                    .anyMatch(row -> row.fields().get("status").equals("expired")));
+            assertEquals(1, expired.rows().size());
+            assertEquals("Pending privacy cleanup", expired.rows().getFirst().title());
+            assertEquals(
+                    List.of(BestieManagement.Action.PURGE),
+                    expired.rows().getFirst().actions());
             assertEquals(Long.toString(journal.snapshot().revision()), expired.revision());
         }
     }

@@ -70,16 +70,17 @@ public final class CoordinatorBlobStore {
 
     /** Reads and verifies the logical bytes of an existing raw or packed blob. */
     public byte[] read(final String digest) throws IOException {
+        return readRepresentation(digest).bytes();
+    }
+
+    Loaded readRepresentation(final String digest) throws IOException {
         final var access = blobAccess(digest);
-        return load(access, digest, (hash, size) -> readPart(access, hash, size))
-                .bytes();
+        return load(access, digest, (hash, size) -> readPart(access, hash, size));
     }
 
     /** Returns the verified physical representation of an existing blob; missing is an error. */
     public boolean packed(final String digest) throws IOException {
-        final var access = blobAccess(digest);
-        return load(access, digest, (hash, size) -> readPart(access, hash, size))
-                .packed();
+        return readRepresentation(digest).packed();
     }
 
     /** Proves the physical file is literal without reading any codec state. */
@@ -102,7 +103,20 @@ public final class CoordinatorBlobStore {
             sync(blobs); // Retry can encounter a replacement whose final-name sync failed.
             return;
         }
-        final var plan = planPack(access, current.bytes());
+        packLiteral(access, digest, current.bytes());
+    }
+
+    /** Compaction already owns the writer fence and needs only one verified read per candidate. */
+    void compact(final String digest) throws IOException {
+        final var access = blobAccess(digest);
+        final var current = load(access, digest, (hash, size) -> readPart(access, hash, size));
+        if (!current.packed()) {
+            packLiteral(access, digest, current.bytes());
+        }
+    }
+
+    private void packLiteral(final Access access, final String digest, final byte[] raw) throws IOException {
+        final var plan = planPack(access, raw);
         if (plan == null) {
             return;
         }
@@ -486,7 +500,7 @@ public final class CoordinatorBlobStore {
         return name != null && DIGEST.matcher(name).matches();
     }
 
-    private record Loaded(byte[] bytes, boolean packed) {}
+    record Loaded(byte[] bytes, boolean packed) {}
 
     private record PackPlan(byte[] replacement, Map<String, byte[]> newParts, int minimumSavings) {}
 

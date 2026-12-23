@@ -134,7 +134,9 @@ public interface ShellFrontend {
                         String subagentId,
                         String subagentName,
                         var _)) {
-            status(message);
+            if (kind.notification()) {
+                status(message);
+            }
         } else if (event
                 instanceof
                 AgentEvent.Notice(

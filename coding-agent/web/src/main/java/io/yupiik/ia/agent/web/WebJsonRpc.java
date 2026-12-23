@@ -205,6 +205,29 @@ public class WebJsonRpc {
             String error) {}
 
     @JsonRpc(
+            value = "sessions.activity",
+            documentation = "Returns live activity for web sessions, without loading conversation history.")
+    public List<ActivityRow> sessionsActivity() {
+        return sessions.activity().stream().map(SessionActivity::payload).toList();
+    }
+
+    @JsonModel
+    public record ActivityRow(String id, String state, String message) {}
+
+    public record SessionActivity(String id, State state, String message) {
+        ActivityRow payload() {
+            return new ActivityRow(id, state.name(), message);
+        }
+
+        public enum State {
+            APPROVAL,
+            QUESTION,
+            WAITING,
+            WORKING
+        }
+    }
+
+    @JsonRpc(
             value = "sessions.list",
             documentation = "Lists the persisted sessions with id, title, modifiedAt and size.")
     public List<SessionSummary> listSessions(

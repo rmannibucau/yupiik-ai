@@ -16,7 +16,11 @@
 package io.yupiik.ia.agent.tui;
 
 import io.yupiik.fusion.framework.api.scope.ApplicationScoped;
+import io.yupiik.fusion.framework.build.api.event.OnEvent;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.SubagentRegistry;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -101,6 +105,43 @@ public class TabManager {
     public UiState active() {
         final var index = activeTab();
         return index < 0 ? null : tabs.get(index);
+    }
+
+    void refreshStatus(final UiState state) {
+        state.dirty = true;
+        final var visible = active();
+        if (visible != null) {
+            visible.dirty = true;
+        }
+    }
+
+    /** Child provider events are isolated by ShellRegistry; route just this feedback to the owning tab. */
+    public void onChildPause(@OnEvent final AgentEvent.Pause pause, final SubagentRegistry subagents) {
+        if (pause.subagentId() == null || tabs.isEmpty()) {
+            return;
+        }
+        subagents
+                .get(pause.subagentId())
+                .filter(child -> Objects.equals(child.childSessionId(), pause.sessionId())
+                        || Objects.equals(child.parentSessionId(), pause.sessionId()))
+                .ifPresent(child -> {
+                    final var parent = child.parentSessionId();
+                    for (final var tab : tabs) {
+                        final var runner = tab.runner;
+                        if (runner != null && Objects.equals(parent, tab.sessionId)) {
+                            runner.runLater(() -> {
+                                if (Objects.equals(parent, tab.sessionId) && tabs.contains(tab)) {
+                                    final var reset = pause.kind() == AgentEvent.Pause.Kind.LIMIT
+                                            || pause.kind() == AgentEvent.Pause.Kind.CLEAR;
+                                    if (reset || !child.isDone() && !tab.interrupted) {
+                                        tab.providerWaits.accept(pause, tab.clock.millis());
+                                        refreshStatus(tab);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
     }
 
     /** Cycles the active tab by {@code delta}; no-op when fewer than two tabs exist. */

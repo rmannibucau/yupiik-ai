@@ -17,6 +17,7 @@ import io.yupiik.ia.agent.bestie.observability.TestBestieEmitter;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.core.configuration.WorkerControlConfiguration;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -65,6 +66,12 @@ class WorkerLauncherTest {
                             1,
                             1,
                             new ServiceAdmissionGate(directory, support.journal(), support.mapper())));
+            final var gate = new ServiceAdmissionGate(directory, support.journal(), support.mapper());
+            assertTrue(gate.workerNeverStarted("run", workers.boot(), "attempt", 1));
+            assertFalse(gate.workerNeverStarted("another-run", workers.boot(), "attempt", 1));
+            assertFalse(gate.workerNeverStarted("run", "another-boot", "attempt", 1));
+            assertFalse(gate.workerNeverStarted("run", workers.boot(), "attempt", 2));
+            assertFalse(gate.workerEffectsResolved("attempt", 1), "Non-start is not a task effect receipt");
             assertEquals(1, resolutions.get());
         }
         // A stale socket name is not ownership. Only the next lifetime-lock owner may replace it.
@@ -132,6 +139,99 @@ class WorkerLauncherTest {
     }
 
     @Test
+    void escalatesATermResistantOwnedChild() throws Exception {
+        final var ready = directory.resolve("ready");
+        try (final var support = new ArtifactTestSupport(directory);
+                final var workers = WorkerLauncher.create(
+                        directory.resolve("control"),
+                        support.mapper(),
+                        List.of(
+                                "/bin/sh",
+                                "-c",
+                                "trap '' TERM; : > \"$1\"; exec /bin/sleep 60",
+                                "worker",
+                                ready.toString()),
+                        TestBestieEmitter.DISCARD)) {
+            final var gate = new ServiceAdmissionGate(directory, support.journal(), support.mapper());
+            workers.start(request -> {
+                throw new AssertionError("This fixture never registers");
+            });
+            final var control = new WorkerControlConfiguration(100L, 5000L, 5000L, 100L, 100L, 5000L, 10L);
+            final var process = workers.launch("run", "attempt", 1, 0, gate, control);
+            final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!Files.exists(ready) && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertTrue(Files.exists(ready));
+            assertTrue(process.isAlive());
+            assertFalse(gate.workerKnownClosed("attempt", 1));
+            workers.cancel("attempt");
+            workers.onExit().get(5, TimeUnit.SECONDS);
+            assertEquals(137, process.exitValue(), "TERM was ignored; the exact child required escalation");
+            assertTrue(gate.workerEffectsResolved("attempt", 1), "An unregistered process never opened a task");
+        }
+    }
+
+    @Test
+    void deniedRegistrationAndMissingSpecCloseWithoutConstructingATask() throws Exception {
+        try (final var mapper = FixtureJsonMappers.forRecords(
+                        WorkerProtocol.Launch.class, WorkerProtocol.Request.class, WorkerProtocol.Reply.class);
+                final var workers = WorkerLauncher.create(
+                        directory.resolve("control"),
+                        mapper,
+                        List.of(
+                                Path.of(System.getProperty("java.home"), "bin", "java")
+                                        .toString(),
+                                "-XX:TieredStopAtLevel=1",
+                                "-XX:ActiveProcessorCount=2",
+                                "-cp",
+                                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                                StartupWorker.class.getName()),
+                        TestBestieEmitter.DISCARD)) {
+            final var gate =
+                    new ServiceAdmissionGate(directory, new BestieJournal(directory.resolve("journal")), mapper);
+            workers.start(request -> {
+                assertEquals(WorkerProtocol.Operation.REGISTER, request.operation());
+                final var allowed = request.attempt().equals("missing-spec");
+                return new WorkerProtocol.Reply(
+                        1,
+                        allowed,
+                        allowed ? "ok" : "revoked",
+                        request.revision(),
+                        allowed ? Instant.now().plusSeconds(60).toString() : null,
+                        null,
+                        Map.of(),
+                        null,
+                        null);
+            });
+            for (final var attempt : List.of("registration-denied", "missing-spec")) {
+                final var process = workers.launch("run", attempt, 1, 1, gate);
+                workers.onExit().get(15, TimeUnit.SECONDS);
+                assertEquals(23, process.exitValue());
+                final var evidence = gate.workerEvidence("run", workers.boot(), attempt, 1);
+                assertEquals(ServiceAdmissionGate.WorkerEvidenceStatus.VERIFIED, evidence.status());
+                assertTrue(evidence.effectsResolved());
+            }
+        }
+    }
+
+    public static final class StartupWorker {
+        public static void main(final String[] args) throws Exception {
+            try (final var mapper = FixtureJsonMappers.forRecords(
+                    WorkerProtocol.Launch.class, WorkerProtocol.Request.class, WorkerProtocol.Reply.class)) {
+                try {
+                    new WorkerCommand(new WorkerCommand.Conf(), mapper, null).run();
+                } catch (final IllegalStateException failure) {
+                    if ("worker-execution-failed".equals(failure.getMessage()) && failure.getCause() == null) {
+                        System.exit(23);
+                    }
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    @Test
     void backendBindFailureReleasesUnstartedHandoffAndAllowsNextAttempt() {
         final var binds = new AtomicInteger();
         try (final var support = new ArtifactTestSupport(directory);
@@ -174,7 +274,7 @@ class WorkerLauncherTest {
                 });
                 final var gate = new ServiceAdmissionGate(home, support.journal(), support.mapper());
                 assertThrows(UncheckedIOException.class, () -> workers.launch("run", "attempt", 1, 1, gate));
-                assertEquals(1, closes.get());
+                assertEquals(mode.equals("pipe") ? 0 : 1, closes.get());
                 assertEquals(mode.equals("never-started"), gate.workerKnownClosed("attempt", 1), mode);
                 if (mode.equals("never-started")) {
                     assertThrows(UncheckedIOException.class, () -> workers.launch("run", "retry", 1, 1, gate));

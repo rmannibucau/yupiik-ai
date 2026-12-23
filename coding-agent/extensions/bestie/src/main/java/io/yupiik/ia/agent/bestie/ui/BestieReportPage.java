@@ -67,6 +67,9 @@ public final class BestieReportPage implements BestieManagement.Port {
         final var references = reports.listByRunStart(target);
         final var state = journal.snapshot();
         final var rows = references.stream()
+                .filter(item -> "published".equals(item.status())
+                        || privacy.status(item.reportId()).stream()
+                                .anyMatch(progress -> "pending".equals(progress.status())))
                 .map(item -> {
                     final var entry = publication(state, item.reportId());
                     final var fields = new LinkedHashMap<String, Object>();
@@ -108,7 +111,7 @@ public final class BestieReportPage implements BestieManagement.Port {
                     return new BestieManagement.Row(
                             item.reportId(),
                             Long.toString(entry.sequence()),
-                            item.title() == null ? "Unavailable report" : item.title(),
+                            "published".equals(item.status()) ? item.title() : "Pending privacy cleanup",
                             fields,
                             "published".equals(item.status())
                                     ? List.of(BestieManagement.Action.DELETE, BestieManagement.Action.PURGE)

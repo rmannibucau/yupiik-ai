@@ -13,16 +13,14 @@ import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import java.nio.channels.FileChannel;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -30,7 +28,7 @@ class BestieLearningStagingCoherentReadTest {
     private static final String MANIFEST = "learner-staging-manifest";
 
     @Test
-    void journalOrderAndLatestAuthorityUseOneRecoveryWithAllNamespaceBarriers(@TempDir final Path directory) {
+    void journalOrderAndLatestAuthorityUseOneFreshRead(@TempDir final Path directory) {
         for (final var size : List.of(1, 4)) {
             for (final var excluded : List.of(false, true)) {
                 try (final var fixture = new Fixture(directory.resolve("items-" + size + "-" + excluded))) {
@@ -61,16 +59,13 @@ class BestieLearningStagingCoherentReadTest {
                     }
                     final var historicalCount =
                             fixture.records.entries(MANIFEST).size();
-                    final var barriersPerRecovery = excluded ? 5 : 4;
-                    fixture.reset();
+                    fixture.reads.reset();
                     assertEquals(expected, oldDebt(fixture.records));
-                    assertEquals(1 + historicalCount, fixture.boundaries.get());
-                    assertEquals(barriersPerRecovery * (1 + historicalCount), fixture.syncs.get());
+                    assertEquals(1 + historicalCount, fixture.reads.count());
                     for (var call = 0; call < 2; call++) {
-                        fixture.reset();
+                        fixture.reads.reset();
                         assertEquals(expected, fixture.staging.debt());
-                        assertEquals(1, fixture.boundaries.get(), "One fresh locked recovery per debt call");
-                        assertEquals(barriersPerRecovery, fixture.syncs.get(), "No durability barriers removed");
+                        assertEquals(1, fixture.reads.count(), "One fresh locked read per debt call");
                     }
                     fixture.manifest(fixture.records, cleaned(first));
                     expected.removeFirst();
@@ -211,8 +206,7 @@ class BestieLearningStagingCoherentReadTest {
     private static final class Fixture implements AutoCloseable {
         private final Path root;
         private final ArtifactTestSupport support;
-        private final AtomicInteger boundaries = new AtomicInteger();
-        private final AtomicInteger syncs = new AtomicInteger();
+        private final JournalReadEvents reads;
         private final BestieJournal journal;
         private final KnowledgeRecords records;
         private final BestieLearningStaging staging;
@@ -220,20 +214,8 @@ class BestieLearningStagingCoherentReadTest {
         private Fixture(final Path directory) {
             root = directory.toAbsolutePath().normalize();
             support = new ArtifactTestSupport(root.resolve("fixture"));
-            journal = new BestieJournal(root.resolve("journal"), path -> {
-                syncs.incrementAndGet();
-                if (path.equals(root)
-                        && StackWalker.getInstance()
-                                .walk(frames -> frames.anyMatch(
-                                        frame -> frame.getClassName().equals(BestieJournal.class.getName())
-                                                && frame.getMethodName().equals("locked")))) {
-                    boundaries.incrementAndGet();
-                }
-                // Observe the actual barriers without replacing their force operation with a no-op.
-                try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                    channel.force(true);
-                }
-            });
+            reads = new JournalReadEvents(root);
+            journal = new BestieJournal(root.resolve("journal"));
             records = new KnowledgeRecords(journal, support.mapper());
             staging = new BestieLearningStaging(records, support.mapper());
         }
@@ -275,14 +257,11 @@ class BestieLearningStagingCoherentReadTest {
             return root.resolve("journal/blobs").resolve(digest);
         }
 
-        private void reset() {
-            boundaries.set(0);
-            syncs.set(0);
-        }
-
         @Override
         public void close() {
-            support.close();
+            try (reads) {
+                support.close();
+            }
         }
     }
 }

@@ -213,6 +213,10 @@ public final class ProviderObservations {
 
         /** Explicit captured state, safe when the stream publisher calls back on another executor. */
         public Consumer<LlmStreamEvent> streamListener(final Consumer<LlmStreamEvent> delegate) {
+            return streamListener(delegate, () -> {});
+        }
+
+        Consumer<LlmStreamEvent> streamListener(final Consumer<LlmStreamEvent> delegate, final Runnable output) {
             return event -> {
                 if (event instanceof LlmStreamEvent.TextDelta text
                                 && text.text() != null
@@ -223,6 +227,7 @@ public final class ProviderObservations {
                         || event instanceof LlmStreamEvent.ToolCallDelta) {
                     Request.this.firstOutputNanos.compareAndSet(
                             -1, Math.max(0, System.nanoTime() - Request.this.startedAt));
+                    output.run();
                 }
                 if (event instanceof LlmStreamEvent.End end && end.usage() != null) {
                     Request.this.usage = LlmWire.toUsage(end.usage());
@@ -234,10 +239,15 @@ public final class ProviderObservations {
         }
 
         public Consumer<PauseEvent> listener(final Consumer<PauseEvent> delegate) {
+            return listener(delegate, () -> {});
+        }
+
+        Consumer<PauseEvent> listener(final Consumer<PauseEvent> delegate, final Runnable admitted) {
             return new LlmRequestObserver() {
                 @Override
                 public void onAttempt() {
                     Request.this.attempts.incrementAndGet();
+                    admitted.run();
                 }
 
                 @Override

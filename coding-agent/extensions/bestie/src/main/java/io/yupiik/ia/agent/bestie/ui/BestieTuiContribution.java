@@ -315,6 +315,53 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 .thenCompose(view -> show(env, view, target, ""));
     }
 
+    private CompletionStage<ShellOutcome> searchRuns(final ShellEnv env, final String correlationId) {
+        return CompletableFuture.supplyAsync(authenticate, executor)
+                .thenComposeAsync(owner -> management.runsByLogCorrelation(owner, correlationId), executor)
+                .thenCompose(view -> show(env, view, "", correlationId));
+    }
+
+    private CompletionStage<ShellOutcome> promptRunSearch(
+            final ShellEnv env,
+            final TuiUiContribution.ManagementFrontend pane,
+            final BestieManagement.View view,
+            final boolean showingCorrelation) {
+        final var prompt = "Enter a full log correlation ID (or run=<ID>) to search all retained runs. "
+                + "Other text filters the recent list; blank reloads it. Esc cancels.";
+        if (pane != null) {
+            pane.management("# Runs\n\n" + escape(prompt) + "\n");
+        }
+        return env.io()
+                .readLine(prompt)
+                .whenComplete((answer, failure) -> {
+                    if (pane != null) {
+                        pane.management(null);
+                    }
+                })
+                .thenCompose(answer -> {
+                    if (answer.isEmpty()) {
+                        return completedFuture(ShellOutcome.none());
+                    }
+                    final var input = answer.get();
+                    final var id = BestieManagement.logCorrelationId(input);
+                    if (!id.isEmpty()) {
+                        return searchRuns(env, id);
+                    }
+                    if (input.strip().startsWith("run=")) {
+                        return completedFuture(ShellOutcome.error("Enter the full 64-character log correlation ID."));
+                    }
+                    if (input.isBlank()) {
+                        return inspect(env, "runs", "");
+                    }
+                    if (!showingCorrelation) {
+                        return show(env, view, "", input);
+                    }
+                    return CompletableFuture.supplyAsync(authenticate, executor)
+                            .thenComposeAsync(owner -> management.read(owner, "runs", ""), executor)
+                            .thenCompose(recent -> show(env, recent, "", input));
+                });
+    }
+
     private CompletionStage<Optional<String>> diagnosticInput(
             final ShellEnv env, final TuiUiContribution.ManagementFrontend pane, final String prompt) {
         // The native line editor does not render the ShellIO prompt itself.
@@ -388,13 +435,22 @@ public final class BestieTuiContribution implements TuiUiContribution {
         }
         int shown = 0;
         final var query = search.toLowerCase(Locale.ROOT);
+        final var correlation = page == BestieManagement.Page.RUNS ? BestieManagement.logCorrelationId(search) : "";
         for (final var row : view.rows()) {
-            final var fields = exact || !query.isEmpty() ? mapper.toString(row.fields()) : "";
-            if (!query.isEmpty()
-                    && !(row.id() + row.title() + fields)
-                            .toLowerCase(Locale.ROOT)
-                            .contains(query)) {
-                continue;
+            if (!correlation.isEmpty()) {
+                if (!correlation.equals(row.fields().get("logCorrelationId"))) {
+                    continue;
+                }
+            } else if (!query.isEmpty()) {
+                final var searchable = new LinkedHashMap<>(row.fields());
+                if (page == BestieManagement.Page.RUNS) {
+                    searchable.remove("logCorrelationId");
+                }
+                if (!(row.id() + row.title() + mapper.toString(searchable))
+                        .toLowerCase(Locale.ROOT)
+                        .contains(query)) {
+                    continue;
+                }
             }
             shown++;
             text.append("## ")
@@ -404,11 +460,19 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     .append(" (revision ")
                     .append(escape(row.revision()))
                     .append(")\n\n");
+            if (page == BestieManagement.Page.RUNS
+                    && row.fields().get("logCorrelationId") instanceof String id
+                    && id.equals(BestieManagement.logCorrelationId(id))) {
+                text.append("Log correlation ID:\n\n```text\n").append(id).append("\n```\n\n");
+            }
+            if (page == BestieManagement.Page.RUNS) {
+                appendPendingRetention(text, row.fields().get("pendingRetention"));
+            }
             if (exact && page != BestieManagement.Page.DIAGNOSTICS) {
                 if (page == BestieManagement.Page.AUTOMATIONS) {
                     appendSummary(text, page, row.fields());
                 }
-                text.append(escape(fields)).append("\n\n");
+                text.append(escape(mapper.toString(row.fields()))).append("\n\n");
             } else {
                 appendSummary(text, page, row.fields());
             }
@@ -417,10 +481,52 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 && page == BestieManagement.Page.DIAGNOSTICS
                 && !view.rows().isEmpty()) {
             text.append("No loaded events match. Submit an empty filter to show all loaded events.\n\n");
+        } else if (shown == 0 && !correlation.isEmpty() && !"unavailable".equals(view.status())) {
+            text.append("No retained run matches this log correlation ID.\n\n");
         } else if (shown == 0 && !exact) {
             text.append(view.rows().isEmpty() ? "No records in this observation.\n\n" : "No matching records.\n\n");
         }
         return text.toString();
+    }
+
+    private void appendPendingRetention(final StringBuilder text, final Object value) {
+        if (!(value instanceof Map<?, ?> retention)) {
+            return;
+        }
+        final var trigger = retention.get("trigger");
+        if (!"task-deletion".equals(trigger) && !"same-task-admission".equals(trigger)) {
+            return;
+        }
+        text.append("Pending retention: ")
+                .append("task-deletion".equals(trigger) ? "task deletion" : "later admission of the same task")
+                .append(" queued a retention check for this run.\n\n");
+        if (retention.get("holds") instanceof List<?> holds) {
+            for (final var hold : holds) {
+                if (!(hold instanceof String code)) {
+                    continue;
+                }
+                final var label =
+                        switch (code) {
+                            case "recorded-expiry-pending" -> "Recorded retention expiry has not been reached";
+                            case "terminal-transition-required" -> "Verified terminal transition required";
+                            case "claims-held" -> "Run claims still held";
+                            case "isolation-unverified" -> "Run content isolation unverified";
+                            case "schedule-occurrence-pending" -> "Scheduled occurrence still pending";
+                            case "pinned" -> "Run pinned by another run";
+                            case "retention-hold-recorded" -> "Retention hold recorded";
+                            case "outcome-references" ->
+                                "Run outcome still references artifacts, evidence, or a checkpoint";
+                            case "accounting-unsettled" -> "Usage accounting unsettled";
+                            case "delivery-unverified" -> "Terminal delivery unverified";
+                            case "retention-evidence-unavailable" -> "Some retention evidence is unavailable";
+                            default -> null;
+                        };
+                if (label != null) {
+                    text.append("- ").append(label).append('\n');
+                }
+            }
+        }
+        text.append("\nRead-only observation. This does not establish eligibility or remove any data.\n\n");
     }
 
     private void appendSummary(
@@ -474,8 +580,7 @@ public final class BestieTuiContribution implements TuiUiContribution {
             text.append('\n');
         }
         if (page == BestieManagement.Page.RUNS && "worker-failed".equals(fields.get("reason"))) {
-            text.append("The worker ended without an accepted completion. Inspect diagnostics for this run, or check"
-                    + " the Bestie service journal around the admission time.\n");
+            text.append("The worker ended without an accepted completion. Inspect diagnostics for this run.\n");
         }
         if (page == BestieManagement.Page.AUTOMATIONS && fields.get("scheduleForecast") instanceof Map<?, ?> forecast) {
             if (fields.get("triggerDetails") instanceof Map<?, ?> trigger) {
@@ -528,6 +633,8 @@ public final class BestieTuiContribution implements TuiUiContribution {
         final var pane = env.frontend() instanceof TuiUiContribution.ManagementFrontend frontend ? frontend : null;
         final var nativeSecrets = view.page().equals("secrets") && env.io().secretFormAvailable();
         final var diagnostics = view.page().equals("diagnostics");
+        final var runs = view.page().equals("runs") && observedTarget.isEmpty();
+        final var correlation = runs ? BestieManagement.logCorrelationId(search) : "";
         final var legacyUnlock = justUnlocked && !nativeSecrets;
         if (pane == null) {
             env.frontend().transcript(render(view, search));
@@ -552,7 +659,10 @@ public final class BestieTuiContribution implements TuiUiContribution {
                         + (choice.action().destructive() ? " [changes/deletes data]" : ""))
                 .toList());
         labels.add("Refresh observation (model-free)");
-        labels.add(diagnostics ? "Filter loaded events (optional)" : "Search this bounded projection");
+        labels.add(
+                diagnostics
+                        ? "Filter loaded events (optional)"
+                        : runs ? "Search Runs" : "Search this bounded projection");
         labels.add(diagnostics ? "Load diagnostics by run ID" : "Inspect exact record identity");
         for (final var page : BestieManagement.PAGES) {
             labels.add("Open " + label(page));
@@ -568,6 +678,10 @@ public final class BestieTuiContribution implements TuiUiContribution {
                 }
             }
             if (view.page().equals("runs")) {
+                if (!correlation.isEmpty()) {
+                    links.add(new Link("runs", row.id()));
+                    labels.add("Inspect run " + row.id());
+                }
                 links.add(new Link("diagnostics", row.id()));
                 labels.add("Inspect diagnostics for " + row.id());
             }
@@ -637,7 +751,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                 .whenComplete((answer, failure) -> pane.management(null))
                                 .thenCompose(answer -> answer.isEmpty()
                                         ? completedFuture(ShellOutcome.none())
-                                        : inspect(env, view.page(), observedTarget));
+                                        : correlation.isEmpty()
+                                                ? inspect(env, view.page(), observedTarget)
+                                                : searchRuns(env, correlation));
                     }
                     final var index = labels.indexOf(selection.get());
                     if (index < 0) {
@@ -645,7 +761,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     }
                     final var navigation = index - choices.size();
                     if (navigation == 0) {
-                        return inspect(env, view.page(), observedTarget);
+                        return correlation.isEmpty()
+                                ? inspect(env, view.page(), observedTarget)
+                                : searchRuns(env, correlation);
                     }
                     if (navigation == 1) {
                         if (diagnostics) {
@@ -660,6 +778,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
                                     .thenCompose(
                                             query -> query.map(value -> show(env, view, observedTarget, value.strip()))
                                                     .orElseGet(() -> completedFuture(ShellOutcome.none())));
+                        }
+                        if (runs) {
+                            return promptRunSearch(env, pane, view, !correlation.isEmpty());
                         }
                         return env.io()
                                 .readLine("Search (empty shows all): ")
@@ -1424,6 +1545,10 @@ public final class BestieTuiContribution implements TuiUiContribution {
                     + " settings were not copied.");
         }
         if (choice.action() == BestieManagement.Action.DELETE || choice.action() == BestieManagement.Action.RESET) {
+            if (page.equals("tasks") && choice.action() == BestieManagement.Action.DELETE) {
+                preview.append(
+                        "\nDeleting the task queues removal of settled runs, reports, inbox items and owned transcripts regardless of age. Protected data stays on hold.");
+            }
             preview.append("\n"
                     + "DELETE hides this exact definition; RESET restores inheritance/removes its override."
                     + " Neither proves active work stopped.");
@@ -1509,6 +1634,9 @@ public final class BestieTuiContribution implements TuiUiContribution {
         }
         return render(view, search, false)
                 + "\n\n"
+                + (view.page().equals("runs") && !view.rows().isEmpty()
+                        ? "Select a log correlation ID to copy it, or use Alt+C for the last code block.\n\n"
+                        : "")
                 + "Enter opens Refresh observation / Search / navigation and explicit actions. Esc returns without"
                 + " changes.\n";
     }

@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
-import { read, readEditDraft, mutate, ownerUnblock, reportLink, ManagementRejected, TaskRunRefused, type Action, type Command, type Page, type Result, type Row, type View } from './management';
+import { read, readRunsByLogCorrelation, readEditDraft, mutate, ownerUnblock, reportLink, ManagementRejected, TaskRunRefused, type Action, type Command, type Page, type Result, type Row, type View } from './management';
 import { containsRedaction, ManagementForm, objectInput, pickerLabel, type CreateFromPicker, type PickerKind } from './ManagementForm';
 import { ConfigurationPairingInstructions, ConfigurationPickerEditor } from './ConfigurationPage';
 import { SecretsPage } from './SecretsPage';
 import { ReportUsersPage } from './ReportUsersPage';
+import { ServicePage, type RestoreAdmissionsState } from './ServicePage';
 import { ManagementReportPreview } from './ReportViewer';
 import { knowledgeDraft } from './KnowledgeForm';
 import { LocalTimestamp } from './LocalTimestamp';
@@ -13,6 +14,9 @@ import './BestieOperations.css';
 
 type Pending = { action: Action; command: Command; runInputJson?: string; rowId?: string; lockedTarget?: boolean; original?: Record<string, unknown> };
 type RecoveryReceipt = { actionId: string; command: Command; result: Result; reviewStale?: boolean };
+const exactLogCorrelationId = /^[0-9a-f]{64}$/;
+const runMatchesFilter = (row: Row, search: string) => JSON.stringify(row, (key, value) =>
+  key === 'logCorrelationId' ? undefined : value).toLowerCase().includes(search);
 type UnblockPreview = { view: View; runId: string; generation: string; token: string; reason: string };
 type CleanupCandidate = { id: string; generation: string; action: Action };
 type CleanupPreview = { view: View; search: string; runs: CleanupCandidate[] };
@@ -113,18 +117,20 @@ function inboxAttention(fields: Record<string, unknown>): boolean | undefined {
 export const pageLabel = (page: Page) => page === 'custom-tools' ? 'Custom tools' : page === 'report-users' ? 'Report users' : page[0].toUpperCase() + page.slice(1);
 
 type ManagementPageProps = { page: Page; initialTarget?: string; onNavigate?: (page: Page, target?: string) => void;
-  configurationAccess?: ConfigurationAccess; routing?: ManagementRouting; heldCleanup?: HeldCleanupState };
+  configurationAccess?: ConfigurationAccess; routing?: ManagementRouting; heldCleanup?: HeldCleanupState;
+  restoreAdmissions?: RestoreAdmissionsState };
 
 export function ManagementPage({ initialTarget = '', heldCleanup, ...props }: ManagementPageProps) {
   const localCleanup = useState<CleanupResult[]>();
   return <ManagementDestination key={`${props.page}/${initialTarget}`} {...props} initialTarget={initialTarget} heldCleanup={heldCleanup ?? localCleanup} />;
 }
 
-function ManagementDestination({ page, initialTarget, onNavigate, configurationAccess, routing, heldCleanup }: ManagementPageProps & { initialTarget: string }) {
+function ManagementDestination({ page, initialTarget, onNavigate, configurationAccess, routing, heldCleanup, restoreAdmissions }: ManagementPageProps & { initialTarget: string }) {
   const [destination, setDestination] = useState({ page, target: initialTarget });
   const navigate = onNavigate ?? ((next: Page, target = '') => setDestination({ page: next, target }));
   if (destination.page === 'secrets') { return <SecretsPage navigate={navigate} />; }
   if (destination.page === 'report-users') { return <ReportUsersPage navigate={navigate} />; }
+  if (destination.page === 'service') { return <ServicePage restoreState={restoreAdmissions} />; }
   return <ManagementDetail key={`${destination.page}/${destination.target}`} page={destination.page} initialTarget={destination.target}
     navigate={navigate} configurationAccess={configurationAccess} routing={routing} heldCleanup={destination.page === 'runs' ? heldCleanup : undefined} />;
 }
@@ -133,9 +139,10 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   page: Page; initialTarget: string; navigate: (page: Page, target?: string) => void; configurationAccess?: ConfigurationAccess;
   taskCreation?: { onSaved: (id: string) => void; onCancel: () => void }; routing?: ManagementRouting; heldCleanup?: HeldCleanupState;
 }) {
-  const [view, setView] = useState<View>();
+  const [observedView, setView] = useState<View>();
+  const [observedCorrelation, setObservedCorrelation] = useState('');
   const [error, setError] = useState('');
-  const [message, setMessage] = useState('');
+  const [message, setMessage] = useState<ReactNode>('');
   const [target, setTarget] = useState(initialTarget);
   const [diagnosticRun, setDiagnosticRun] = useState(initialTarget);
   const [policyDraft, setPolicyDraft] = useState(initialTarget);
@@ -185,6 +192,12 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   const operational = isOperationalPage(page);
   const requestedRun = identity(diagnosticRun.trim());
   const search = (page === 'diagnostics' ? query.trim() : query).toLowerCase();
+  const runsList = page === 'runs' && !target;
+  const logField = runsList && query.trim().startsWith('run=');
+  const candidate = logField ? query.trim().slice(4) : query.trim();
+  const correlation = runsList && exactLogCorrelationId.test(candidate) ? candidate : '';
+  const invalidLogField = logField && !correlation;
+  const view = observedCorrelation === correlation ? observedView : undefined;
   const [refresh, setRefresh] = useState(0);
   useLayoutEffect(() => {
     cleanupMounted.current = true;
@@ -205,8 +218,10 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
     setUnblockPreview(undefined); setUnblockNotice(undefined);
     const load = async () => {
       try {
-        const value = await read(page, target, controller.signal);
+        const value = correlation ? await readRunsByLogCorrelation(correlation, controller.signal)
+          : await read(page, target, controller.signal);
         if (generation.current !== current) { return; }
+        setObservedCorrelation(correlation);
         setView(value); setError('');
         const configured = value.rows.find(row => row.id === 'activity')?.fields.refreshIntervalMillis;
         if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 1000 && configured <= 60000) { interval = configured; }
@@ -222,7 +237,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       generation.current++; controller.abort(); clearTimeout(timer);
       draftRequest.current?.abort(); draftRequest.current = null;
     };
-  }, [page, target, refresh]);
+  }, [page, target, refresh, correlation]);
 
   const taskSaveRevision = page === 'tasks' && pending?.action.id === 'SAVE' ? pending.command.expectedRevision : undefined;
   useEffect(() => {
@@ -476,7 +491,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
   </section>;
   const filteringDisabled = busy || loadingDraft || !!pending || !!cleanupPreview || cleanupChecking;
   const disabled = filteringDisabled || !!uncertain || !!unblockPreview;
-  const rows = view?.rows.filter(row => (!search || JSON.stringify(row).toLowerCase().includes(search))
+  const rows = view?.rows.filter(row => (!invalidLogField && (correlation ? row.fields.logCorrelationId === correlation
+    : !search || (page === 'runs' ? runMatchesFilter(row, search) : JSON.stringify(row).toLowerCase().includes(search))))
     && (page !== 'inbox' || ((!unreadOnly || row.fields.unread === true) && (!attentionOnly || inboxAttention(row.fields) === true)))) ?? [];
   const unblockRow = page === 'runs' && target && view?.rows.length === 1 && rows.length === 1
     && rows[0].revision !== '0' && exactHeldRun(view, target, rows[0]) ? rows[0] : undefined;
@@ -503,7 +519,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         setUnblockPreview({ view, runId, generation: exactGeneration, token: result.token, reason: result.reason });
       } else if (result.status === 'abandoned') {
         setRecoveryResult(undefined);
-        setMessage(`Run ${runId}, generation ${exactGeneration}: administratively abandoned and claims released. External effects remain UNKNOWN. The run was not replayed. Service admissions are separate and were not changed.`);
+        setMessage(<>{`Run ${runId}, generation ${exactGeneration}: administratively abandoned and claims released. External effects remain UNKNOWN. The run was not replayed. Service admissions are separate and were not changed. If admissions are fenced, use Restore admissions as a separate step. Do not retry the abandoned run.`}{' '}
+          <button onClick={() => navigate('service')}>Open Service</button></>);
         setRefresh(value => value + 1);
       } else {
         setUnblockNotice({ unknown: apply, text: apply
@@ -520,7 +537,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       if (observed === generation.current) { setBusy(false); }
     }
   };
-  const cleanupList = page === 'runs' && !target ? view : undefined;
+  const cleanupList = runsList && !correlation ? view : undefined;
   const visibleHeld = cleanupList ? rows.filter(row => heldForRecovery(row.fields)) : [];
   const cleanupRuns: CleanupCandidate[] = [];
   if (cleanupList && visibleHeld.length) {
@@ -626,6 +643,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
           Save or copy any task edits you want to keep before logging out. <ConfigurationPairingInstructions /></p>)}
       {inline && page === 'tasks' && pending.lockedTarget ? <p role="note">The saved name, instructions, and other editable fields are prefilled. Hidden settings stay unchanged unless you explicitly switch a reusable workspace to Bestie-managed. Set new paths or edit other hidden settings in trusted local configuration.</p>
         : page !== 'tasks' && preservesHidden(page, pending) && <p role="note">Leave existing <code>{'<redacted>'}</code> values in place to keep them on save.</p>}
+      {page === 'tasks' && pending.action.id === 'DELETE' && <p>Deleting this task also queues removal of its settled runs and owned reports, inbox items and transcripts, regardless of age. Active and protected data stays on hold.</p>}
       {page === 'reports' && <p>{pending.action.id === 'DELETE'
         ? 'Delete this exact report, its journal-dependent content and report projection copies. This does not cancel or terminate execution, retry delivery, or change learning outcomes.'
         : 'Privacy purge removes supported controlled report copies, but remains incomplete when running-process erasure or dependent projection participants are missing. It does not prove termination or erase external copies.'}</p>}
@@ -745,7 +763,11 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       <p role="status">Task {target} is not in this authenticated observation. Check the connected owner and profile, or refresh.</p>}
     {pending && !pending.rowId && <>{editor}{pickerEditor}</>}
     <div className="bestie-management-filters">
-      {view && page !== 'settings' && page !== 'activity' && page !== 'diagnostics' && <label>Search this bounded projection<input aria-label="Search this bounded projection" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>}
+        {runsList ? <>
+          <label>Search Runs<input aria-label="Search Runs" aria-describedby="bestie-run-search-help" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>
+          <p id="bestie-run-search-help" className="bestie-muted">Paste a full log correlation ID or <code>run=&lt;ID&gt;</code> to search all retained runs. Other text filters the recent list.</p>
+          {invalidLogField && <p role="status">Enter the full 64-character log correlation ID.</p>}
+        </> : view && page !== 'settings' && page !== 'activity' && page !== 'diagnostics' && <label>Search this bounded projection<input aria-label="Search this bounded projection" disabled={filteringDisabled} value={query} onChange={event => setQuery(event.target.value)} /></label>}
       {page === 'inbox' && <fieldset disabled={filteringDisabled}><legend>Filter this bounded inbox projection</legend>
         <label><input type="checkbox" checked={unreadOnly} onChange={event => updateFilters({ unreadOnly: event.target.checked })} />Unread only</label>
         <label><input type="checkbox" checked={attentionOnly} onChange={event => updateFilters({ attentionOnly: event.target.checked })} />Needs attention only</label>
@@ -777,7 +799,9 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
       </>}
     </div>
     {view && <>
-      {rows.length === 0 && (view.rows.length > 0 ? <p>{page === 'diagnostics' ? 'No loaded events match. Clear the filter to show all loaded events for this run.' : 'No matches in this projection.'}</p> : (view.status === 'available' || (page === 'runs' && ['observed', 'last-recorded'].includes(view.status))) && (page !== 'diagnostics' || target) && <p>{page === 'diagnostics' ? 'No sanitized events in this projection for the selected run.' : target ? 'No matching record in this projection.' : 'No items in this projection.'}</p>)}
+        {rows.length === 0 && !invalidLogField && (correlation
+          ? view.status !== 'unavailable' && <p role="status">No retained run matches this log correlation ID.</p>
+          : view.rows.length > 0 ? <p>{page === 'diagnostics' ? 'No loaded events match. Clear the filter to show all loaded events for this run.' : 'No matches in this projection.'}</p> : (view.status === 'available' || (page === 'runs' && ['observed', 'last-recorded'].includes(view.status))) && (page !== 'diagnostics' || target) && <p>{page === 'diagnostics' ? 'No sanitized events in this projection for the selected run.' : target ? 'No matching record in this projection.' : 'No items in this projection.'}</p>)}
       {(page === 'tasks' || page === 'automations' || page === 'runs' || page === 'inbox') && <button disabled={disabled} onClick={() => navigate('reports')}>Browse task / run reports</button>}
       {operational && page !== 'activity' && rows.length > 0 && <p className="bestie-muted">Showing {rows.length} of {view.rows.length} {page === 'diagnostics' ? 'events' : 'records'} in this projection.</p>}
       {page === 'reports' && !target ? <ReportGroups rows={rows} disabled={disabled} navigate={navigate} renderReport={row => renderRow(row, true)} />
@@ -806,6 +830,8 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
         return <article key={row.id}>
           <Title>{page === 'tasks' ? taskTitle : row.title}</Title>
           <p className="bestie-muted">{row.id} <small> / revision {row.revision}</small></p>
+          {page === 'runs' && typeof row.fields.logCorrelationId === 'string' && exactLogCorrelationId.test(row.fields.logCorrelationId)
+            && <RunLogCorrelation key={row.fields.logCorrelationId} id={row.fields.logCorrelationId} />}
           {page === 'tasks' && row.fields.permitsIndependentRuns === true && <p><span className="bestie-policy-badge">Independent runs</span></p>}
           {held && <section className="bestie-run-recovery" aria-label="Recovery required">
             <h3>Recovery required</h3>
@@ -844,6 +870,7 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
           </section>}
           {!held && rowRecoveryNotice}
           <RowSummary page={page} row={row} detail={!!target} />
+          {page === 'runs' && <PendingRunRetention value={row.fields.pendingRetention} />}
           {page === 'runs' && <ClaimHolders value={row.fields.blockedBy} inspect={inspect} disabled={disabled} />}
           {page === 'automations' && row.fields.taskPermitsIndependentRuns === true && <p><span className="bestie-policy-badge">Independent runs (current task)</span></p>}
           {page === 'automations' && <ScheduleObservation fields={object(row.fields.scheduleObservation)}
@@ -876,6 +903,57 @@ function ManagementDetail({ page, initialTarget, navigate, configurationAccess, 
           <details><summary>Exact management observation</summary><pre>{JSON.stringify(row.fields, null, 2)}</pre></details>
         </article>;
   }
+}
+
+const retentionHoldLabels = new Map([
+  ['recorded-expiry-pending', 'Recorded retention expiry has not been reached'],
+  ['terminal-transition-required', 'Verified terminal transition required'],
+  ['claims-held', 'Run claims still held'],
+  ['isolation-unverified', 'Run content isolation unverified'],
+  ['schedule-occurrence-pending', 'Scheduled occurrence still pending'],
+  ['pinned', 'Run pinned by another run'],
+  ['retention-hold-recorded', 'Retention hold recorded'],
+  ['outcome-references', 'Run outcome still references artifacts, evidence, or a checkpoint'],
+  ['accounting-unsettled', 'Usage accounting unsettled'],
+  ['delivery-unverified', 'Terminal delivery unverified'],
+  ['retention-evidence-unavailable', 'Some retention evidence is unavailable'],
+]);
+
+function PendingRunRetention({ value }: { value: unknown }) {
+  const { trigger, holds } = object(value);
+  if (trigger !== 'task-deletion' && trigger !== 'same-task-admission') {
+    return null;
+  }
+  const reasons = Array.isArray(holds) ? holds.flatMap(code => {
+    const label = typeof code === 'string' ? retentionHoldLabels.get(code) : undefined;
+    return label ? [label] : [];
+  }) : [];
+  return <section aria-label="Pending retention">
+    <h3>Pending retention</h3>
+    <p>{trigger === 'task-deletion' ? 'Task deletion' : 'A later admission of the same task'} queued a retention check for this run.</p>
+    {reasons.length > 0 && <><p>Observed hold conditions:</p><ul>{reasons.map(reason => <li key={reason}>{reason}</li>)}</ul></>}
+    <p>Read-only observation. This does not establish eligibility or remove any data.</p>
+  </section>;
+}
+
+function RunLogCorrelation({ id }: { id: string }) {
+  const field = useRef<HTMLInputElement>(null);
+  const [notice, setNotice] = useState('');
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setNotice('Log correlation ID copied.');
+    } catch {
+      field.current?.focus();
+      field.current?.select();
+      setNotice('Use your browser copy command to copy the selected ID.');
+    }
+  };
+  return <div className="bestie-actions bestie-log-correlation">
+    <label>Log correlation ID<input ref={field} readOnly value={id} size={64} /></label>
+    <button type="button" onClick={() => void copy()}>Copy log correlation ID</button>
+    {notice && <span role="status">{notice}</span>}
+  </div>;
 }
 
 function ReportGroups({ rows, disabled, navigate, renderReport }: { rows: Row[]; disabled: boolean; navigate: (page: Page, target?: string) => void; renderReport: (row: Row) => ReactNode }) {
@@ -978,10 +1056,20 @@ function ActivitySummary({ fields, navigate }: { fields: Record<string, unknown>
             ['Ceiling', metric.ceiling], ['Remaining (not permission)', metric.remaining], ['Quality / reasons', `${value(metric.status)}; ${value(metric.reasons)}`],
           ]} /></td></tr>; })}</tbody></table>
       </details>}
-      {Array.isArray(tasks.runs) && tasks.runs.length > 0 && <details><summary>Logical-run budget bounds</summary><ul>{tasks.runs.map(object).map(run => <li key={value(run.runId)}>
+      {Array.isArray(tasks.runs) && tasks.runs.length > 0 && <details><summary>Logical-run budgets</summary><ul>{tasks.runs.map(object).map(run => <li key={value(run.runId)}>
         <p>Run {value(run.runId)}: {value(run.status)}; as of {value(run.asOf)}; expires {value(run.expiresAt)}; expired {value(run.expired)}. Invocations {value(run.invocations)} / {value(run.maxInvocations)}, remaining {value(run.remainingInvocations)}; requests {value(run.requests)} / {value(run.maxRequests)}, remaining {value(run.remainingRequests)}; tool calls {value(run.toolCalls)} / {value(run.maxToolCalls)}, remaining {value(run.remainingToolCalls)}.</p>
-        <ul>{['inputTokens', 'outputTokens', 'moneyEnvelopeMicros'].map(key => { const metric = object(run[key]); return <li key={key}>{key}: consumed {value(metric.consumed)}; reserved {value(metric.reserved)}; uncertain (included) {value(metric.uncertain)}; ceiling {value(metric.ceiling)}; remaining {value(metric.remaining)}; {value(metric.status)} {value(metric.reasons)}</li>; })}</ul>
-        <p>Currency {value(run.currency)}; pinned price valid until {value(run.priceValidUntil)}. Recorded bounds are not dispatch permission or a current route qualification.</p>
+        {run.estimatedTokenBudget === true && <p>Estimated token targets are not hard ceilings. Requests without observed usage: {value(run.requestsWithoutObservedUsage)}. No monetary reservation.</p>}
+        <ul>{['inputTokens', 'outputTokens', 'moneyEnvelopeMicros'].map(key => {
+          const metric = object(run[key]);
+          if (key !== 'moneyEnvelopeMicros' && (run.estimatedTokenBudget === true || run.costBudgetDisabled === true)) {
+            return <li key={key}>{key}: observed {value(metric.observed)}; target {value(metric.target)}.</li>;
+          }
+          if (run.estimatedTokenBudget === true) {
+            return null;
+          }
+          return <li key={key}>{key}: consumed {value(metric.consumed)}; reserved {value(metric.reserved)}; uncertain (included) {value(metric.uncertain)}; ceiling {value(metric.ceiling)}; remaining {value(metric.remaining)}; {value(metric.status)} {value(metric.reasons)}</li>;
+        })}</ul>
+        {run.estimatedTokenBudget !== true && <p>Currency {value(run.currency)}; pinned price valid until {value(run.priceValidUntil)}. Recorded bounds are not dispatch permission or a current route qualification.</p>}
       </li>)}</ul></details>}
       {!unavailable(learning) && <>
       {unavailable(assessmentReceipts) ? <p>Learning assessment receipts unavailable.</p> : <p>Learning assessment receipts: {value(assessmentReceipts.status)}; receipts {value(assessmentReceipts.recordedReceipts)}; last assessed {value(assessmentReceipts.asOf)}; revision {value(assessmentReceipts.revision)}; backlog {value(assessmentReceipts.backlog)}; freshness {value(assessmentReceipts.freshness)}; capacity blocked {value(assessmentReceipts.capacityBlocked)}. {value(assessmentReceipts.reasons)}</p>}
@@ -1366,7 +1454,14 @@ function RowSummary({ page, row, detail }: { page: Page; row: Row; detail: boole
       <RunSettlement fields={fields} />
       <FailureCause fields={fields} />
       {fields.reason === 'invalid-completion' && !hasFailure && <p>Bestie recorded a completion failure but did not retain the exact cause for this run.</p>}
-      {fields.reason === 'worker-failed' && <p>The worker ended without an accepted completion. Open run diagnostics for any retained events.</p>}
+      {fields.reason === 'worker-failed' && <>
+        <p>The worker ended without an accepted completion. {!detail && 'Inspect the run for recorded failure details.'}</p>
+        {detail && Array.isArray(fields.workerEvidence) && fields.workerEvidence.length > 0 && <section aria-label="Worker failure evidence">
+          <strong>Worker and controller observations (newest first)</strong>
+          {fields.workerEvidence.map((event, index) => typeof event === 'string' && <pre key={index} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{event}</pre>)}
+        </section>}
+        {detail && !hasFailure && <p>No final cause was confirmed. A worker error or exit code alone does not identify the cause. Inspect run diagnostics for all retained events.</p>}
+      </>}
       {fields.reason === 'expired' && <p>The run or its requested continuation exceeded the admitted execution window.</p>}
       {runStatus(fields.status) === 'failed' && !hasFailure && !fields.reason && <p>No controller-classified cause was retained. Check the Inbox and run diagnostics for the recorded outcome and events.</p>}
       {fields.reason === 'effects-unconfirmed' && <p>External effects could not be confirmed.</p>}

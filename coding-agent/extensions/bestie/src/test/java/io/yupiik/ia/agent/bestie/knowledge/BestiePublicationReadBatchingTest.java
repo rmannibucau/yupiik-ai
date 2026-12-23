@@ -11,16 +11,14 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
-import java.nio.channels.FileChannel;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -30,21 +28,15 @@ class BestiePublicationReadBatchingTest {
 
     @Test
     void publicationUsesOneBoundaryForOldLatestMissingAndExcludedMatches() throws Exception {
-        try (final var support = new ArtifactTestSupport(home)) {
-            final var barriers = new AtomicInteger();
-            final var journal = new BestieJournal(home.toRealPath().resolve("journal"), path -> {
-                barriers.incrementAndGet();
-                try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                    channel.force(true);
-                }
-            });
+        try (final var support = new ArtifactTestSupport(home);
+                final var reads = new JournalReadEvents(home)) {
+            final var journal = support.journal();
             final var records = new KnowledgeRecords(journal, support.mapper());
             final var knowledge = new BestieKnowledgeService(records);
             final var first = publication("first", document("first", Map.of()));
             final var entry = KnowledgePublicationTestSupport.publish(records, "first", "first", first, Set.of());
-            final var oneRead = oneRead(journal, barriers);
-            assertLookup(knowledge, barriers, oneRead, "first", first);
-            assertLookup(knowledge, barriers, oneRead, "missing", null);
+            assertLookup(knowledge, reads, "first", first);
+            assertLookup(knowledge, reads, "missing", null);
             for (var i = 0; i < 12; i++) {
                 KnowledgePublicationTestSupport.publish(
                         records,
@@ -53,25 +45,14 @@ class BestiePublicationReadBatchingTest {
                         publication("history-" + i, document("history-" + i, Map.of())),
                         Set.of());
             }
-            assertLookup(knowledge, barriers, oneRead, "first", first);
-            assertLookup(
-                    knowledge,
-                    barriers,
-                    oneRead,
-                    "history-11",
-                    publication("history-11", document("history-11", Map.of())));
-            assertLookup(knowledge, barriers, oneRead, "missing", null);
+            assertLookup(knowledge, reads, "first", first);
+            assertLookup(knowledge, reads, "history-11", publication("history-11", document("history-11", Map.of())));
+            assertLookup(knowledge, reads, "missing", null);
             journal.purge("purge-first", records.revision(), Set.copyOf(entry.digests()));
             journal.checkpoint();
-            final var purgedRead = oneRead(journal, barriers);
-            assertLookup(knowledge, barriers, purgedRead, "first", null);
-            assertLookup(
-                    knowledge,
-                    barriers,
-                    purgedRead,
-                    "history-0",
-                    publication("history-0", document("history-0", Map.of())));
-            assertLookup(knowledge, barriers, purgedRead, "missing", null);
+            assertLookup(knowledge, reads, "first", null);
+            assertLookup(knowledge, reads, "history-0", publication("history-0", document("history-0", Map.of())));
+            assertLookup(knowledge, reads, "missing", null);
         }
     }
 
@@ -257,23 +238,14 @@ class BestiePublicationReadBatchingTest {
                         .code());
     }
 
-    private int oneRead(final BestieJournal journal, final AtomicInteger barriers) {
-        barriers.set(0);
-        journal.snapshot();
-        final var count = barriers.get();
-        assertTrue(count > 0);
-        return count;
-    }
-
     private void assertLookup(
             final BestieKnowledgeService knowledge,
-            final AtomicInteger barriers,
-            final int expectedBoundaries,
+            final JournalReadEvents reads,
             final String assessment,
             final BestieKnowledgeService.Publication expected) {
-        barriers.set(0);
+        reads.reset();
         assertEquals(expected, knowledge.publication(assessment));
-        assertEquals(expectedBoundaries, barriers.get(), "Publication count must not add recovery boundaries");
+        assertEquals(1, reads.count(), "Publication count must not add recovery boundaries");
     }
 
     private BestieKnowledgeService.Publication publication(

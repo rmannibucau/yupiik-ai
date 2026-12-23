@@ -17,6 +17,7 @@ package io.yupiik.llm.client.codex;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -51,6 +52,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @ExtendWith(TestJsonMapper.class)
 class CodexDialectTest {
@@ -454,9 +457,7 @@ class CodexDialectTest {
 
     @Test
     void reasoningDoesNotRequestEncryptedContentBlobByDefault(final JsonMapper mapper) throws Exception {
-        // the Codex flavor defaults includeEncryptedReasoning() to false: the ChatGPT backend and
-        // stricter Codex/gov edges reject the reasoning.include directive with an unknown-parameter 400,
-        // so the common path keeps just {effort, summary} and does not ask for the encrypted blob.
+        // Codex requests the reasoning summary without opting into the encrypted blob by default.
         final AtomicReference<String> reqBody = new AtomicReference<>();
         server.createContext("/codex/responses", exchange -> {
             reqBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
@@ -483,13 +484,9 @@ class CodexDialectTest {
                         base + "/codex/responses", "key", null, null, b -> b.setHeader("authorization", "Bearer t")));
         dialect.chat(request, () -> false).toCompletableFuture().get(5, TimeUnit.SECONDS);
 
-        final var body = reqBody.get();
-        Assertions.assertNotNull(body, "no request body was sent to /codex/responses");
-        assertTrue(body.contains("\"effort\":\"medium\""), body);
-        assertTrue(body.contains("\"summary\":\"detailed\""), body);
-        Assertions.assertFalse(
-                body.contains("reasoning.encrypted_content"),
-                "codex must NOT request the encrypted reasoning blob by default: " + body);
+        final var body = mapper.fromString(Map.class, reqBody.get());
+        assertReasoningSummary(body);
+        assertFalse(body.containsKey("include"), "codex must not request the encrypted blob by default: " + body);
     }
 
     @Test
@@ -529,13 +526,9 @@ class CodexDialectTest {
                 null);
         dialect.chat(request, () -> false).toCompletableFuture().get(5, TimeUnit.SECONDS);
 
-        final var body = reqBody.get();
-        Assertions.assertNotNull(body, "no request body was sent to /codex/responses");
-        assertTrue(body.contains("\"effort\":\"medium\""), body);
-        assertTrue(body.contains("\"summary\":\"detailed\""), body);
-        assertTrue(
-                body.contains("\"include\":[\"reasoning.encrypted_content\"]"),
-                "codex must request the replayable encrypted reasoning blob when opted in: " + body);
+        final var body = mapper.fromString(Map.class, reqBody.get());
+        assertReasoningSummary(body);
+        assertEquals(List.of("reasoning.encrypted_content"), body.get("include"));
     }
 
     @Test
@@ -707,15 +700,17 @@ class CodexDialectTest {
         assertEquals(1, authCount.get(), "only the original request is sent, no silent retry");
     }
 
-    @Test
-    void reasoningIncludeRejectionAutoDowngradesWhenOptedIn(final JsonMapper mapper) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reasoningIncludeRejectionAutoDowngradesWhenOptedIn(final boolean withExplicitInclude, final JsonMapper mapper)
+            throws Exception {
         // when a codex provider opted into the encrypted-reasoning include and a strict backend rejects
-        // it with an unknown-parameter 400, the dialect must transparently retry once without the include
+        // it with an unknown-parameter 400, the dialect must transparently retry once without the blob
         // and surface the successful response.
-        // opted-in dialect: first request carries the include directive and is rejected, the retry drops it
-        final AtomicReference<String> firstBody = new AtomicReference<>();
-        final AtomicReference<String> secondBody = new AtomicReference<>();
-        final AtomicInteger calls = new AtomicInteger();
+        final var bodies = new CopyOnWriteArrayList<String>();
+        final var explicitInclude = withExplicitInclude
+                ? List.of("file_search_call.results", "web_search_call.action.sources")
+                : List.<String>of();
         final var request = new LlmRequest(
                 "gpt-6-luna",
                 List.of(new LlmMessage("user", "hi", null, null, null, null)),
@@ -728,18 +723,16 @@ class CodexDialectTest {
                 null,
                 "medium",
                 true,
-                Map.of());
+                withExplicitInclude ? Map.of("include", explicitInclude) : Map.of());
         server.createContext("/codex/responses", exchange -> {
-            final var b = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            if (calls.incrementAndGet() == 1) {
-                firstBody.set(b);
+            bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            if (bodies.size() == 1) {
                 respond(
                         exchange,
                         400,
                         "{\"error\":{\"message\":\"Unknown parameter: 'reasoning.include'.\","
                                 + "\"type\":\"invalid_request_error\",\"param\":\"reasoning.include\",\"code\":\"unknown_parameter\"}}");
             } else {
-                secondBody.set(b);
                 respond(exchange, 200, "{}");
             }
         });
@@ -759,27 +752,41 @@ class CodexDialectTest {
                 .toCompletableFuture()
                 .join();
 
-        assertEquals(2, calls.get(), "the include rejection must be retried once");
-        assertTrue(
-                firstBody.get().contains("\"include\":[\"reasoning.encrypted_content\"]"),
-                "the first request must carry the include directive: " + firstBody.get());
-        assertFalse(
-                secondBody.get().contains("reasoning.encrypted_content"),
-                "the retried request must drop the include directive: " + secondBody.get());
+        assertEquals(2, bodies.size(), "the include rejection must be retried once");
         Assertions.assertNull(stageError.get(), "no error after the auto-downgrade");
+        final var first = mapper.fromString(Map.class, bodies.get(0));
+        assertReasoningSummary(first);
+        final List<?> include = assertInstanceOf(List.class, first.get("include"));
+        assertEquals(explicitInclude.size() + 1, include.size(), first.toString());
+        assertTrue(include.contains("reasoning.encrypted_content"), first.toString());
+        assertTrue(include.containsAll(explicitInclude), first.toString());
 
-        // the backend rejection is memoized: a second chat must NOT send the include directive again
+        // the backend rejection is memoized: a second chat must NOT request the encrypted blob again
         final var secondStageError = new AtomicReference<Throwable>();
         dialect.chat(request, () -> false)
                 .whenComplete((r, e) -> secondStageError.set(e))
                 .handle((r, e) -> null)
                 .toCompletableFuture()
                 .join();
-        assertEquals(3, calls.get(), "the memoized rejection must not trigger another include round-trip");
-        assertFalse(
-                secondBody.get().contains("reasoning.encrypted_content"),
-                "the second request must also drop the include directive: " + secondBody.get());
+        assertEquals(3, bodies.size(), "the memoized rejection must not trigger another include round-trip");
         Assertions.assertNull(secondStageError.get(), "no error on the second request");
+
+        for (final var rawBody : bodies.subList(1, 3)) {
+            final var body = mapper.fromString(Map.class, rawBody);
+            assertReasoningSummary(body);
+            if (withExplicitInclude) {
+                assertEquals(explicitInclude, body.get("include"), "only the encrypted blob request must be dropped");
+            } else {
+                assertFalse(body.containsKey("include"), "top-level include must be omitted: " + body);
+            }
+        }
+    }
+
+    private static void assertReasoningSummary(final Map<?, ?> body) {
+        final var reasoning = assertInstanceOf(Map.class, body.get("reasoning"));
+        assertEquals("medium", reasoning.get("effort"));
+        assertEquals("detailed", reasoning.get("summary"));
+        assertFalse(reasoning.containsKey("include"), "include must not be nested under reasoning");
     }
 
     private LlmRequest request() {

@@ -867,6 +867,9 @@ public class AnsiShellFrontend implements ShellFrontend {
                         String subagentId,
                         String subagentName,
                         var _)) {
+            if (!kind.notification()) {
+                return;
+            }
             stopSpinner();
             ensureStderrNewline();
             printlnErr(MarkdownColorizer.status(

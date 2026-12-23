@@ -444,7 +444,7 @@ public final class AcpUpdates implements AutoCloseable {
             chunk("agent_thought_chunk", delta.delta());
         } else if (event instanceof AgentEvent.Status status) {
             feedback("info", status.message(), null, event, true);
-        } else if (event instanceof AgentEvent.Pause pause) {
+        } else if (event instanceof AgentEvent.Pause pause && pause.kind().notification()) {
             feedback("info", pause.message(), null, event, true);
         } else if (event instanceof AgentEvent.Notice notice) {
             if (notice.compaction() == AgentEvent.Notice.CompactionLifecycle.START

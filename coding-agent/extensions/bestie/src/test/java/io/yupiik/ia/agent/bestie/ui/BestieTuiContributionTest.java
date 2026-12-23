@@ -9,6 +9,7 @@ package io.yupiik.ia.agent.bestie.ui;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.secrets.Pkcs12Vault;
 import io.yupiik.ia.agent.bestie.secrets.VaultUnlock;
@@ -59,6 +60,75 @@ class BestieTuiContributionTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void searchesRetainedRunsAndShowsTheCopyableCorrelation(final boolean logField) {
+        final var correlation = BestieEvents.id("older-run");
+        final var reads = new ArrayList<String>();
+        final var port = new BestieManagement.Port() {
+            @Override
+            public CompletionStage<BestieManagement.View> read(
+                    final BestieManagement.Owner owner, final String target) {
+                reads.add(target);
+                return CompletableFuture.completedFuture(
+                        new BestieManagement.View("runs", "2", "last-recorded", "Recorded only", List.of(), List.of()));
+            }
+
+            @Override
+            public CompletionStage<BestieManagement.View> runsByLogCorrelation(
+                    final BestieManagement.Owner owner, final String id) {
+                reads.add(id);
+                return CompletableFuture.completedFuture(new BestieManagement.View(
+                        "runs",
+                        "2",
+                        "last-recorded",
+                        "Recorded only",
+                        List.of(new BestieManagement.Row(
+                                "older-run", "1", "Older run", Map.of("logCorrelationId", correlation), List.of())),
+                        List.of()));
+            }
+
+            @Override
+            public CompletionStage<BestieManagement.Result> mutate(
+                    final BestieManagement.Owner owner, final BestieManagement.Command command) {
+                return fail("Log correlation lookup cannot mutate a run");
+            }
+        };
+        final var rendered = new AtomicReference<String>();
+        final var frontend = (ManagementFrontend) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {ManagementFrontend.class}, (proxy, method, args) -> {
+                    assertEquals("management", method.getName());
+                    rendered.set((String) args[0]);
+                    return null;
+                });
+        final var input = new SecretsInput(false);
+        final var contribution = new BestieTuiContribution(
+                new BestieManagement(Map.of("runs", port)),
+                () -> new BestieManagement.Owner("owner"),
+                Runnable::run,
+                mapper,
+                (delay, action) -> fail());
+        final var result = contribution.pages().stream()
+                .filter(page -> page.id().equals("runs"))
+                .findFirst()
+                .orElseThrow()
+                .action()
+                .open(new ShellEnv(frontend, input, null, null))
+                .toCompletableFuture();
+        input.line.complete(Optional.of(""));
+        input.choose("Search Runs");
+        assertTrue(rendered.get().contains("to search all retained runs"));
+        input.line.complete(Optional.of(" " + (logField ? "run=" : "") + correlation + " "));
+        assertEquals(List.of("", correlation), reads);
+        assertTrue(rendered.get().contains("## Older run"));
+        assertTrue(rendered.get().contains("Log correlation ID:\n\n```text\n" + correlation + "\n```"));
+        input.line.complete(Optional.of(""));
+        input.choose("Inspect run older-run");
+        assertEquals(List.of("", correlation, "older-run"), reads);
+        input.line.complete(Optional.empty());
+        result.join();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"runs", "automations"})
     void nativePaneShowsSummaryAndKeepsExactObservationOptIn(final String pageId) {
         final var automation = pageId.equals("automations");
@@ -89,7 +159,15 @@ class BestieTuiContributionTest {
                                         Map.of("status", "calculated", "nextInstant", "2026-12-01T12:00:00Z"),
                                         "scheduleObservation",
                                         Map.of("pendingOccurrence", "pending-id"))
-                                : Map.of("status", "waiting", "extendedObservation", "exact-only"),
+                                : Map.of(
+                                        "status", "waiting",
+                                        "extendedObservation", "exact-only",
+                                        "pendingRetention",
+                                                Map.of(
+                                                        "trigger",
+                                                        "task-deletion",
+                                                        "holds",
+                                                        List.of("claims-held", "terminal-transition-required"))),
                         List.of())),
                 List.of());
         final var port = new BestieManagement.Port() {
@@ -134,6 +212,9 @@ class BestieTuiContributionTest {
             assertTrue(rendered.get().contains("Recorded pending occurrence: pending-id"));
         } else {
             assertTrue(rendered.get().contains("status: waiting"));
+            assertTrue(rendered.get().contains("Pending retention: task deletion queued a retention check"));
+            assertTrue(rendered.get().contains("Run claims still held"));
+            assertTrue(rendered.get().contains("Verified terminal transition required"));
         }
         assertFalse(rendered.get().contains("exact-only"));
         input.line.complete(Optional.of(""));

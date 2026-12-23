@@ -289,7 +289,8 @@ class LlmClientResilienceWrapperTest {
                 "the retry notice must surface a jittered wait and why it waits, got: " + pauses);
         assertTrue(
                 pauses.stream()
-                        .anyMatch(p -> p.reason() != null && p.reason().startsWith("concurrency limit 2 detected")),
+                        .anyMatch(p -> p.kind() == PauseEvent.Kind.LIMIT
+                                && p.reason().startsWith("concurrency limit 2 detected")),
                 "an explicit concurrency adaptation notice must be emitted, got: " + pauses);
     }
 

@@ -836,7 +836,10 @@ public final class LlmClientResilienceWrapper {
         }
         if (!alreadyAdapted && listener != null) {
             listener.accept(new PauseEvent(
-                    0, "concurrency limit " + limit + " detected for this provider, capping concurrent requests", 0));
+                    0,
+                    "concurrency limit " + limit + " detected for this provider, capping concurrent requests",
+                    0,
+                    PauseEvent.Kind.LIMIT));
         }
     }
 
@@ -946,7 +949,8 @@ public final class LlmClientResilienceWrapper {
         if (listener != null) {
             // a concurrency wait is invisible to the UI otherwise: surface it once per blocked
             // attempt through the same pause listener as the throttling and backoff ones
-            listener.accept(new PauseEvent(0, "concurrency limit reached, waiting for a free slot", 0));
+            listener.accept(new PauseEvent(
+                    0, "concurrency limit reached, waiting for a free slot", 0, PauseEvent.Kind.ADMISSION));
         }
         // only a contended admission blocks, and it blocks a virtual thread: the API stays
         // non-blocking for the caller and the upstream call is never started from a gate thread

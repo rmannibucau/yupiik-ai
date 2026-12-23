@@ -77,6 +77,46 @@ afterEach(() => {
 });
 
 describe('mounted session history pagination', () => {
+it('reconstructs independent waits from SSE snapshots and clears stale waits on reconnect', () => {
+vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+render('s1');
+const pause = (kind: string, since: number, message = '', subagentId?: string): WebEvent => ({
+  type: 'pause', sessionId: 's1', subagentId, subagentName: subagentId && 'Researcher', message,
+  data: { kind, since, durationMs: kind === 'RETRY' ? 10000 : 0 },
+});
+const stream = Stream.instances[0];
+const admission = pause('ADMISSION', 1000, 'Waiting for a slot on Provider');
+const limit = pause('LIMIT', 1000, 'Provider learned limit: 2');
+const child = pause('RESPONSE', 2000, 'Waiting for first output from Provider', 'child');
+snapshot([admission, limit, child], 3);
+expect(current.pauses.waits.map(wait => wait.message)).toEqual([admission.message, child.message]);
+expect(current.pauses.limit?.message).toBe(limit.message);
+
+const retry = pause('RETRY', 4000, 'Retrying Provider');
+act(() => {
+  stream.emit('agent', pause('CLEAR', 3000, '', 'child'));
+  stream.emit('agent', retry);
+  stream.emit('agent', { ...retry, data: { ...retry.data, since: 5000 } });
+  stream.emit('agent', { type: 'status', sessionId: 's1', message: 'working' });
+  for (const event of page(0, TAIL_LIMIT * 3)) { stream.emit('agent', event); }
+});
+flushFrames();
+expect(current.pauses.waits).toEqual([expect.objectContaining({ since: 5000, durationMs: 10000 })]);
+
+act(() => stream.onerror?.());
+act(() => { vi.advanceTimersByTime(500); });
+snapshot([child], 1); // only the child is still waiting
+act(() => stream.emit('agent', pause('THROTTLE', 6000, 'Stale connection')));
+flushFrames();
+expect(current.pauses.waits).toEqual([expect.objectContaining({ subagentName: 'Researcher', since: 2000 })]);
+expect(current.pauses.limit?.message).toBe(limit.message);
+act(() => Stream.instances.at(-1)!.emit('agent', { type: 'subagent-completed', sessionId: 's1', subagentId: 'child' }));
+flushFrames();
+expect(current.pauses.waits).toEqual([]);
+render('s2');
+expect(current.pauses).toEqual({ waits: [] });
+});
+
   it('keeps bounded active output when lifecycle events rotate out and clears it on completion or session switch', () => {
     render('s1');
     snapshot([{ type: 'subagent-started', sessionId: 's1', subagentId: 'child', message: 'task' }], 1);

@@ -11,20 +11,18 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.yupiik.ia.agent.bestie.learning.LearningSources;
 import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
 import java.io.IOException;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -50,19 +48,15 @@ class BoundAccessCoherentReadTest {
                             () -> assertNull(access.skill("missing", fixture.root)),
                             () -> access.turn("session", "next"),
                             () -> access.child("child", "turn", fixture.policy))) {
-                        fixture.reset();
+                        fixture.reads.reset();
                         operation.run();
-                        System.out.println("COHERENT items=" + size + " recover=" + fixture.boundaries.get()
-                                + " DirectorySync=" + fixture.syncs.get());
-                        assertEquals(1, fixture.boundaries.get(), "Actual locked journal read boundary");
-                        assertEquals(4, fixture.syncs.get(), "All original namespace barriers retained");
+                        assertEquals(1, fixture.reads.count(), "Actual locked journal read boundary");
                     }
-                    fixture.reset();
+                    fixture.reads.reset();
                     assertFalse(fixture.knowledge
                             .provenance(Set.copyOf(ids), Set.of())
                             .isEmpty());
-                    assertEquals(1, fixture.boundaries.get());
-                    assertEquals(4, fixture.syncs.get());
+                    assertEquals(1, fixture.reads.count());
                 }
             }
         }
@@ -150,9 +144,9 @@ class BoundAccessCoherentReadTest {
             final var digests =
                     sourceEntries.stream().flatMap(e -> e.digests().stream()).collect(Collectors.toSet());
             fixture.records.purge("purge-source", fixture.records.revision(), digests);
-            fixture.reset();
+            fixture.reads.reset();
             assertEquals(digests, fixture.knowledge.provenance(Set.of(), Set.of(sourceId)));
-            assertEquals(1, fixture.boundaries.get());
+            assertEquals(1, fixture.reads.count());
             assertFalse(fixture.knowledge.permits(
                     sourcePolicy, fixture.destination, KnowledgePolicy.Use.REUSE, fixture.now));
             assertThrows(RuntimeException.class, () -> fixture.knowledge.usable(pin, fixture.destination, fixture.now));
@@ -258,9 +252,9 @@ class BoundAccessCoherentReadTest {
                         process.destroyForcibly().waitFor();
                     }
                 }
-                fixture.reset();
+                fixture.reads.reset();
                 assertThrows(IllegalArgumentException.class, access::checkActive);
-                assertEquals(1, fixture.boundaries.get());
+                assertEquals(1, fixture.reads.count());
             }
         }
     }
@@ -300,8 +294,7 @@ class BoundAccessCoherentReadTest {
     private static final class Fixture implements AutoCloseable {
         private final Path root;
         private final ArtifactTestSupport support;
-        private final AtomicInteger syncs = new AtomicInteger();
-        private final AtomicInteger boundaries = new AtomicInteger();
+        private final JournalReadEvents reads;
         private final BestieJournal journal;
         private final KnowledgeRecords records;
         private final BestieKnowledgeService knowledge;
@@ -313,19 +306,8 @@ class BoundAccessCoherentReadTest {
             root = directory.toAbsolutePath().normalize();
             support = new ArtifactTestSupport(root.resolve("fixture"));
             now = support.clock().instant();
-            journal = new BestieJournal(root.resolve("journal"), path -> {
-                syncs.incrementAndGet();
-                if (path.equals(root)
-                        && StackWalker.getInstance()
-                                .walk(frames -> frames.anyMatch(
-                                        frame -> frame.getClassName().equals(BestieJournal.class.getName())
-                                                && frame.getMethodName().equals("locked")))) {
-                    boundaries.incrementAndGet();
-                }
-                try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                    channel.force(true);
-                }
-            });
+            reads = new JournalReadEvents(root);
+            journal = new BestieJournal(root.resolve("journal"));
             records = new KnowledgeRecords(journal, support.mapper());
             knowledge = new BestieKnowledgeService(records);
         }
@@ -361,14 +343,11 @@ class BoundAccessCoherentReadTest {
                     () -> BestieKnowledgeService.Mode.REVIEW);
         }
 
-        private void reset() {
-            boundaries.set(0);
-            syncs.set(0);
-        }
-
         @Override
         public void close() {
-            support.close();
+            try (reads) {
+                support.close();
+            }
         }
     }
 }

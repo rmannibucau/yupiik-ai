@@ -102,6 +102,8 @@ class PaletteTest {
                     "-cp",
                     System.getProperty("java.class.path"),
                     NoColorProbe.class.getName());
+            // The probe compares exact output; inherited Java launcher options can print to stderr.
+            process.environment().keySet().removeAll(List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"));
             if (value == null) {
                 process.environment().remove("NO_COLOR");
             } else {

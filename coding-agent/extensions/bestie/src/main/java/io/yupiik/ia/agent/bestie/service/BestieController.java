@@ -179,7 +179,18 @@ public final class BestieController implements AutoCloseable {
                 coordinator.snapshot();
                 startupMaintenance.run();
             }
-            lifecycle.start(owner, this::quiesce, this::learn, this::localOwnerRecovery);
+            lifecycle.start(owner, this::quiesce, this::learn, this::localOwnerRecovery, this::restorationReady);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean restorationReady() {
+        if (!lock.tryLock()) {
+            return false;
+        }
+        try {
+            return !closed && coordinator.serviceRestorationReady();
         } finally {
             lock.unlock();
         }
@@ -421,7 +432,7 @@ public final class BestieController implements AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
+        beginClose();
         // A handler can be joining the iteration lock. Never wait for it while holding that lock.
         // Failure retains coordinator ownership and permits a later explicit close to retry the join.
         lifecycle.close();
@@ -434,6 +445,12 @@ public final class BestieController implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Revoke restoration before the serve command tears down its other services. */
+    public void beginClose() {
+        lifecycle.beginClose();
+        closed = true;
     }
 
     /** Execution and delivery observations are deliberately separate. */

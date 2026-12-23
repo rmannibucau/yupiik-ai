@@ -24,29 +24,27 @@ class RunBudgetClockAcceptanceTest {
     private Path root;
 
     @Test
-    void settledDailyAllowanceRollsForwardButSameDayRollbackDeniesDispatch() {
+    void smallClockRollbackChargesTheLatestDayWithoutReopeningAnAllowance() {
         final var first = ledger("2026-11-28T12:00:00Z");
         first.pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 2, 1000, 1000));
         openRun(first, "first");
         first.reserveRequest("first-request", "first", "request", 10, 10);
         first.settleRequest("first-receipt", "first", "request", 3, 2);
 
-        final var tomorrow = ledger("2026-11-29T12:00:00Z");
+        final var tomorrow = ledger("2026-11-29T00:00:00Z");
         openRun(tomorrow, "tomorrow");
         tomorrow.reserveRequest("tomorrow-request", "tomorrow", "request", 10, 10);
         tomorrow.settleRequest("tomorrow-receipt", "tomorrow", "request", 3, 2);
 
-        // The new day has one slot left. Moving back one second must deny dispatch, not exhaust it.
-        final var rollback = ledger("2026-11-29T11:59:59Z");
+        final var rollback = ledger("2026-11-28T23:59:59Z");
         openRun(rollback, "rollback");
+        rollback.reserveRequest("rollback-request", "rollback", "request", 10, 10);
         assertEquals(
-                "not-ready",
+                "daily-request-limit",
                 assertThrows(
-                                BestieJournal.JournalException.class,
-                                () -> rollback.reserveRequest("rollback-request", "rollback", "request", 10, 10))
-                        .code());
-        assertTrue(rollback.state("rollback").requests().isEmpty());
-        tomorrow.reserveRequest("rollback-request", "rollback", "request", 10, 10);
+                                RunBudgetLedger.BudgetDenied.class,
+                                () -> tomorrow.reserveRequest("third-request", "tomorrow", "third", 10, 10))
+                        .limit());
     }
 
     @Test
@@ -61,9 +59,9 @@ class RunBudgetClockAcceptanceTest {
         ledger.beginInvocation("invocation", "run");
         ledger.reserveRequest("first", "run", "first", 10, 10);
         // A later trusted accounting operation durably observes an instant after price expiry.
-        ledger("2026-11-28T14:00:00Z").reserveToolCall("tool", "run");
+        ledger("2026-11-28T13:00:00Z").reserveToolCall("tool", "run");
         new BestieJournal(root).checkpoint();
-        final var restarted = ledger("2026-11-28T12:30:00Z");
+        final var restarted = ledger("2026-11-28T12:59:59Z");
         assertEquals(
                 "not-ready",
                 assertThrows(

@@ -559,7 +559,7 @@ public final class LegacyOrphanAbandonment {
         return new Checked(fence, snapshot.revision(), entry, run, envelope, null, witness);
     }
 
-    /** Used by service drainage only. Never used by worker evidence, outcome acceptance, or replay. */
+    /** Used by service drainage and orphan eligibility, not worker evidence, outcome acceptance, or replay. */
     public static boolean resolves(
             final JsonMapper mapper,
             final Snapshot snapshot,

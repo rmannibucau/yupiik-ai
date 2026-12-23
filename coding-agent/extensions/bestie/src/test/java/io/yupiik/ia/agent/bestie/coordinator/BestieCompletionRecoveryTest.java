@@ -154,6 +154,11 @@ class BestieCompletionRecoveryTest {
                 charged = new RunBudgetLedger(journal, clock).state(accepted.id());
                 assertEquals(1, charged.invocations());
                 assertEquals(1, charged.requests().size());
+                if (mode.equals("independent-unsettled")) {
+                    assertEquals(
+                            new RunBudgetLedger.Reservation(20, 10, false),
+                            charged.requests().values().iterator().next());
+                }
                 // Abandon the owner BEFORE tick/close can commit terminal projection. Only release
                 // launcher resources; coordinator.close() is orderly shutdown, not a crash boundary.
             }
@@ -178,19 +183,15 @@ class BestieCompletionRecoveryTest {
                         .get(accepted.id());
                 assertEquals(
                         switch (mode) {
-                            case "completed", "independent-completed" -> RunStatus.SUCCEEDED;
+                            case "completed", "uncertain-effects", "independent-completed", "independent-unsettled" ->
+                                RunStatus.SUCCEEDED;
                             case "waiting" -> RunStatus.WAITING;
                             case "nonzero", "independent-nonzero", "expired-completed" -> RunStatus.FAILED;
                             default -> RunStatus.FINISHING;
                         },
                         observed.status());
-                assertEquals(
-                        mode.equals("waiting")
-                                || mode.endsWith("missing-cleanup")
-                                || mode.equals("uncertain-effects")
-                                || mode.equals("independent-unsettled"),
-                        observed.claimsHeld());
-                if (independent) {
+                assertEquals(mode.equals("waiting") || mode.endsWith("missing-cleanup"), observed.claimsHeld());
+                if (independent || mode.equals("uncertain-effects")) {
                     assertEquals("effects-unconfirmed", observed.reason());
                     assertFalse(recovered.serviceGate().workerEffectsResolved(observed.attempt(), 1));
                 } else if (expired) {

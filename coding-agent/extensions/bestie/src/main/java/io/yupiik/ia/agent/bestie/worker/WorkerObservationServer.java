@@ -176,6 +176,7 @@ public final class WorkerObservationServer implements AutoCloseable {
                     ? null
                     : journal.runFailures(diagnostics, owner.runId(), owner.attempt(), owner.taskRevision());
             boolean opened = false;
+            int failureFrames = 0;
             final var receiver = new WorkerObservationReceiver(correlation, item -> {
                 if (!queue.offer(item)) {
                     journal.transport(QUEUE_DROPPED);
@@ -201,7 +202,41 @@ public final class WorkerObservationServer implements AutoCloseable {
                     }
                     return;
                 }
-                final var item = WorkerObservations.decode(read(channel, input, firstByte));
+                final var bytes = read(channel, input, firstByte);
+                if (bytes[0] == WorkerFailureFrame.TAG) {
+                    // At most a failed turn and one subsequent exception per authenticated attempt.
+                    if (++failureFrames > 2) {
+                        journal.transport(RATE_EXCEEDED);
+                        return;
+                    }
+                    final var frame = WorkerFailureFrame.decode(bytes);
+                    if (projectFailure != null) {
+                        try {
+                            switch (frame.stage()) {
+                                case TURN ->
+                                    diagnostics.turnFailed(
+                                            owner.runId(),
+                                            owner.attempt(),
+                                            owner.taskRevision(),
+                                            frame.failure(),
+                                            frame.excerpt());
+                                case EXECUTION, COMPLETION ->
+                                    diagnostics.workerException(
+                                            owner.runId(),
+                                            owner.attempt(),
+                                            owner.taskRevision(),
+                                            frame.stage() == WorkerFailureFrame.Stage.EXECUTION
+                                                    ? WorkerFailure.EXECUTION_FAILED
+                                                    : WorkerFailure.COMPLETION_FAILED,
+                                            frame.excerpt());
+                            }
+                        } catch (final RuntimeException unavailable) {
+                            // Storage failure cannot revoke control or block other observations.
+                        }
+                    }
+                    continue;
+                }
+                final var item = WorkerObservations.decode(bytes);
                 // A rate violation closes this observation connection. A lineage drop is harmless.
                 if (receiver.accept(item, System.nanoTime())) {
                     opened |= item.kind() == WorkerObservations.Kind.OPENED;

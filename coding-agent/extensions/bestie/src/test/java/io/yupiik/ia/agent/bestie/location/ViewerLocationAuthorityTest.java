@@ -130,16 +130,9 @@ class ViewerLocationAuthorityTest {
                     }
                 }
                 support.clock().set(2001);
-                assertNull(
-                        ((Map<?, ?>) page.read(owner, "")
-                                        .toCompletableFuture()
-                                        .join()
-                                        .rows()
-                                        .getFirst()
-                                        .fields()
-                                        .get("location"))
-                                .get("viewerUrl"),
-                        "Expired reports never link even with current readiness");
+                assertTrue(
+                        page.read(owner, "").toCompletableFuture().join().rows().isEmpty(),
+                        "Expired reports are hidden even with current viewer readiness");
             }
             assertFalse(Files.exists(home.resolve("viewer-control/location")));
             assertNull(otherProcess.location(report.reportId()).viewerUrl());

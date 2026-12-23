@@ -15,10 +15,31 @@ import java.util.Objects;
 /** Pure routine-retention eligibility, not a deletion authority or privacy-purge implementation. */
 public final class RetentionRules {
     public static final Duration DEFAULT_MAX_AGE = Duration.ofDays(7);
+    public static final int DEFAULT_MAX_SNAPSHOTS_INSPECTED_PER_RUN_PER_CYCLE = 8;
+    public static final Duration TERMINAL_REPLAY_AGE = Duration.ofDays(30);
     private final Duration maxAge;
+    private final int maxSnapshotsInspectedPerRunPerCycle;
 
     public RetentionRules(final Duration maxAge) {
+        this(maxAge, DEFAULT_MAX_SNAPSHOTS_INSPECTED_PER_RUN_PER_CYCLE);
+    }
+
+    public RetentionRules(final Duration maxAge, final int maxSnapshotsInspectedPerRunPerCycle) {
         this.maxAge = positive(maxAge);
+        this.maxSnapshotsInspectedPerRunPerCycle =
+                validateMaxSnapshotsInspectedPerRunPerCycle(maxSnapshotsInspectedPerRunPerCycle);
+    }
+
+    public static int validateMaxSnapshotsInspectedPerRunPerCycle(final int value) {
+        if (value < 1 || value > 64) {
+            throw new IllegalArgumentException(
+                    "retention.maxSnapshotsInspectedPerRunPerCycle must be between 1 and 64");
+        }
+        return value;
+    }
+
+    public int maxSnapshotsInspectedPerRunPerCycle() {
+        return maxSnapshotsInspectedPerRunPerCycle;
     }
 
     public static RetentionRules defaults() {

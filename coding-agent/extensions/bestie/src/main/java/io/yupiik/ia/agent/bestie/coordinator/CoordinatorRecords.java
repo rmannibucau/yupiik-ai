@@ -21,10 +21,13 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.State;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.TerminalTransition;
 import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory;
 import io.yupiik.ia.agent.bestie.execution.BudgetDenialHistory.Receipt;
+import io.yupiik.ia.agent.bestie.observability.BestieEvents;
 import io.yupiik.ia.agent.bestie.report.ReportPrivacyService;
 import io.yupiik.ia.agent.bestie.report.ReportRunBudget;
 import io.yupiik.ia.agent.bestie.runtime.BestieConfigurationFingerprint;
+import io.yupiik.ia.agent.bestie.service.TaskRunCleanup;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.RetentionRules;
 import io.yupiik.ia.agent.bestie.task.ControllerBudgetDenial;
 import io.yupiik.ia.agent.bestie.task.TaskOutcome;
 import io.yupiik.ia.agent.bestie.task.TaskValidationService;
@@ -33,6 +36,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -45,10 +49,12 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 
 /** Standalone journal codec shared by controller and read-only inspection; never owns a runtime. */
 public final class CoordinatorRecords {
+    private static final Pattern LOG_CORRELATION_ID = Pattern.compile("[0-9a-f]{64}");
     private final BestieJournal journal;
     private final JsonMapper mapper;
 
@@ -244,6 +250,8 @@ public final class CoordinatorRecords {
                 prior != null && Integer.valueOf(2).equals(prior.contentVersion())
                         ? prior.isolatedRuns()
                         : Set.<String>of());
+        // Historical isolation stays in the original journal receipts, not in the hot envelope.
+        isolatedRuns.retainAll(next.runs().keySet());
         next.runs().keySet().stream()
                 .filter(id -> prior == null || !prior.runs().containsKey(id))
                 .forEach(isolatedRuns::add);
@@ -308,8 +316,30 @@ public final class CoordinatorRecords {
             }
             contents.put(run.id(), digest);
         }
+        final var transaction = UUID.randomUUID().toString();
+        if (prior != null) {
+            final var admissions = new HashMap<String, Instant>();
+            next.runs().forEach((id, run) -> {
+                if (!prior.runs().containsKey(id)) {
+                    admissions.merge(
+                            run.spec().taskId(),
+                            Instant.parse(run.spec().admittedAt()),
+                            (a, b) -> a.isAfter(b) ? a : b);
+                }
+            });
+            if (!admissions.isEmpty()) {
+                final var candidates = new TreeMap<String, String>();
+                prior.terminals().forEach((id, terminal) -> {
+                    final var run = next.runs().get(id);
+                    if (run != null && admissions.containsKey(run.spec().taskId())) {
+                        candidates.put(id, admissions.get(run.spec().taskId()).toString());
+                    }
+                });
+                revision = TaskRunCleanup.prepare(journal, mapper, revision, transaction, candidates, false);
+            }
+        }
         journal.commit(
-                UUID.randomUUID().toString(),
+                transaction,
                 revision,
                 "coordinator",
                 "runtime",
@@ -721,6 +751,432 @@ public final class CoordinatorRecords {
         return !run.equals(withoutContent(run));
     }
 
+    /**
+     * Trusted retirement maintenance. The advisory cursor starts at zero. Each call qualifies at
+     * most one configured page of sources and purges at most one with its controlled backups. A held page
+     * is not an erasure acknowledgment, even if the scan has reached the end.
+     */
+    public HistoricalCleanup reclaimRetiredSnapshots(
+            final long expectedRevision, final String owner, final long afterSequence, final RetentionRules rules) {
+        Objects.requireNonNull(owner);
+        if (afterSequence < 0) {
+            throw new IllegalArgumentException("Negative coordinator history cursor");
+        }
+        final var kind = BestieJournal.TERMINAL_ARCHIVE_KIND;
+        final var page = journal.readSelected(Set.of("coordinator", "run-retention", kind), (snapshot, read) -> {
+            if (snapshot.revision() != expectedRevision) {
+                throw new BestieJournal.JournalException("stale-revision", "Coordinator history changed");
+            }
+            if (snapshot.entries().size() > 10_000) {
+                return HistoryPage.held(afterSequence);
+            }
+            final var latest = latestPut(snapshot, "coordinator", null);
+            final var anchor = latestPut(snapshot, kind, owner);
+            if (latest == null
+                    || !latest.entityId().equals("runtime")
+                    || anchor == null
+                    || snapshotExcludes(latest, snapshot)
+                    || snapshotExcludes(anchor, snapshot)) {
+                return HistoryPage.held(afterSequence);
+            }
+            final var hot = exactV2(read.apply(latest.digests().getFirst()));
+            if (hot == null
+                    || hot.runs().containsKey(owner)
+                    || hot.contents().containsKey(owner)
+                    || hot.terminals().containsKey(owner)
+                    || hot.isolatedRuns().contains(owner)
+                    || hot.receipts().values().stream().anyMatch(receipt -> owner.equals(receipt.runId()))) {
+                return HistoryPage.held(afterSequence);
+            }
+            final var fence = historicalFence(snapshot, read, owner);
+            if (fence == null || !fence.redacted()) {
+                return HistoryPage.held(afterSequence);
+            }
+            final var anchorBytes = read.apply(anchor.digests().getFirst());
+            final var tombstone = terminalReplayTombstone(owner, anchorBytes);
+            final var archive = tombstone == null ? qualifiedTerminalArchive(owner, anchorBytes) : null;
+            final var retirement = tombstone == null
+                    ? anchor
+                    : snapshot.entries().reversed().stream()
+                            .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                                    && entry.kind().equals(kind)
+                                    && entry.entityId().equals(owner)
+                                    && entry.sequence() < anchor.sequence()
+                                    && entry.digests().contains(tombstone.sourceDigest()))
+                            .findFirst()
+                            .orElse(null);
+            if (retirement == null
+                    || retirement.sequence() >= latest.sequence()
+                    || (tombstone == null
+                            && (archive == null
+                                    || !archive.terminals()
+                                            .get(owner)
+                                            .equals(new TerminalTransition(fence.generation(), fence.terminalAt()))))) {
+                return HistoryPage.held(afterSequence);
+            }
+            var cursor = afterSequence;
+            var held = false;
+            var remaining = rules.maxSnapshotsInspectedPerRunPerCycle();
+            final var seen = new HashSet<String>();
+            for (final var source : snapshot.entries()) {
+                if (source.sequence() >= latest.sequence()) {
+                    break;
+                }
+                if (source.operation() != BestieJournal.Operation.PUT
+                        || !source.kind().equals("coordinator")
+                        || snapshotExcludes(source, snapshot)
+                        || !seen.add(source.digests().getFirst())
+                        || source.sequence() <= afterSequence) {
+                    continue;
+                }
+                if (remaining-- == 0) {
+                    return new HistoryPage(latest, null, null, cursor, false, held);
+                }
+                cursor = source.sequence();
+                final var bytes = read.apply(source.digests().getFirst());
+                final var raw = readTree(bytes);
+                if (raw instanceof Map<?, ?> envelope
+                        && envelope.get("runs") instanceof Map<?, ?> runs
+                        && !runs.containsKey(owner)) {
+                    continue;
+                }
+                final var historical = exactV2(bytes);
+                final var safety = source.entityId().equals("runtime")
+                                && historical != null
+                                && source.sequence() < retirement.sequence()
+                        ? retiredSnapshotSafety(raw, historical, hot, owner, fence, archive, tombstone, peer -> {
+                            final var entry = latestPut(snapshot, kind, peer);
+                            if (entry == null
+                                    || snapshotExcludes(entry, snapshot)
+                                    || entry.sequence() >= latest.sequence()) {
+                                return null;
+                            }
+                            final var retained = qualifiedTerminalArchive(
+                                    peer, read.apply(entry.digests().getFirst()));
+                            return retained == null ? null : retained.runs().get(peer);
+                        })
+                        : null;
+                if (safety != null) {
+                    // A safety-only frame has no removable prose. Never revoke its own replacement.
+                    if (Arrays.equals(bytes, safety)) {
+                        continue;
+                    }
+                    return new HistoryPage(latest, source, safety, cursor, false, held);
+                }
+                held = true;
+            }
+            return new HistoryPage(latest, null, null, cursor, true, held);
+        });
+        if (page.source() == null) {
+            return new HistoricalCleanup(expectedRevision, page.cursor(), page.complete(), page.held(), 0);
+        }
+        final var cleanup = journal.reclaimRetiredCoordinatorSnapshot(
+                expectedRevision, page.source(), page.latest(), page.safety());
+        return new HistoricalCleanup(
+                cleanup.revision(),
+                page.cursor(),
+                false,
+                page.held() || !cleanup.blocked().isEmpty(),
+                cleanup.deletedBytes());
+    }
+
+    private BestieJournal.Entry latestPut(
+            final BestieJournal.Snapshot snapshot, final String kind, final String owner) {
+        return snapshot.entries().reversed().stream()
+                .filter(entry -> entry.operation() == BestieJournal.Operation.PUT
+                        && entry.kind().equals(kind)
+                        && (owner == null || owner.equals(entry.entityId())))
+                .findFirst()
+                .orElse(null);
+    }
+
+    private ContentRetention historicalFence(
+            final BestieJournal.Snapshot snapshot, final Function<String, byte[]> read, final String owner) {
+        // Full merge, not a newest-fence fallback. Bound verification I/O independently of source pages.
+        var budget = 32L * 1024 * 1024;
+        var remaining = 128;
+        ContentRetention result = null;
+        final var seen = new HashSet<String>();
+        for (final var entry : snapshot.entries()) {
+            if (entry.operation() != BestieJournal.Operation.PUT
+                    || !entry.kind().equals("run-retention")
+                    || !seen.add(entry.digests().getFirst())) {
+                continue;
+            }
+            if (remaining-- == 0) {
+                return null;
+            }
+            final var bytes = read.apply(entry.digests().getFirst());
+            if (bytes == null || (budget -= bytes.length) < 0) {
+                return null;
+            }
+            final var fence =
+                    mapper.fromBytes(ContentRetentions.class, bytes).runs().get(owner);
+            if (fence != null) {
+                result = result == null ? fence : merge(result, fence);
+            }
+        }
+        return result;
+    }
+
+    private Object readTree(final byte[] bytes) {
+        try {
+            return mapper.fromBytes(Object.class, bytes);
+        } catch (final RuntimeException unknown) {
+            return null;
+        }
+    }
+
+    private SeparatedCommit exactV2(final byte[] bytes) {
+        try {
+            final var decoded = mapper.fromBytes(SeparatedCommit.class, bytes);
+            // Legacy-orphan disposition readers verify the original frame, not an archive.
+            return Integer.valueOf(2).equals(decoded.contentVersion())
+                            && decoded.legacyOrphanDisposition() == null
+                            && canonicalV2(mapper.fromBytes(Object.class, bytes))
+                                    .equals(canonicalV2(mapper.fromBytes(Object.class, mapper.toBytes(decoded))))
+                    ? decoded
+                    : null;
+        } catch (final RuntimeException unknown) {
+            return null;
+        }
+    }
+
+    private Map<Object, Object> canonicalV2(final Object tree) {
+        final var result = new HashMap<Object, Object>((Map<?, ?>) tree);
+        if (result.get("isolatedRuns") instanceof List<?> ids) {
+            result.put(
+                    "isolatedRuns",
+                    ids.stream().map(String.class::cast).sorted().toList());
+        }
+        return result;
+    }
+
+    private byte[] retiredSnapshotSafety(
+            final Object raw,
+            final SeparatedCommit historical,
+            final SeparatedCommit hot,
+            final String owner,
+            final ContentRetention fence,
+            final Commit archive,
+            final TerminalReplayTombstone tombstone,
+            final Function<String, Run> archivedPeer) {
+        final var retired = historical.runs().get(owner);
+        final var admission = historical.receipts().get(owner);
+        if (retired == null
+                || !historical.isolatedRuns().contains(owner)
+                || retired.generation() > fence.generation()
+                || admission == null
+                || !owner.equals(admission.runId())
+                || (archive != null && !sameAdmission(retired, archive.runs().get(owner)))) {
+            return null;
+        }
+        for (final var receipt : historical.receipts().entrySet()) {
+            if (owner.equals(receipt.getValue().runId())
+                    && (archive != null
+                            ? !receipt.getValue().equals(archive.receipts().get(receipt.getKey()))
+                            : !tombstone.receiptKeys().contains(receipt.getKey()))) {
+                return null;
+            }
+        }
+        for (final var run : historical.runs().entrySet()) {
+            if (!run.getKey().equals(run.getValue().id()) || run.getValue().spec() == null) {
+                return null;
+            }
+            // Do not strand an unselected owner's unique inline content in a safety archive. Their
+            // admitted prose is removable here only if the identical spec is still authoritative.
+            if (!owner.equals(run.getKey())
+                    && (hasContent(run.getValue())
+                            || !sameAdmission(
+                                    run.getValue(),
+                                    hot.runs().containsKey(run.getKey())
+                                            ? hot.runs().get(run.getKey())
+                                            : archivedPeer.apply(run.getKey())))) {
+                return null;
+            }
+        }
+        // Work from the exact source tree, not the re-encoded model. Edit only enumerated prose
+        // fields; execution state, policy, budget, references, receipts and schedules remain intact.
+        final var safety = sortedObject(raw);
+        final var runs = sortedObject(safety.get("runs"));
+        runs.replaceAll((id, value) -> {
+            final var run = sortedObject(value);
+            final var spec = sortedObject(run.get("spec"));
+            spec.remove("text");
+            if (spec.get("task") instanceof Map<?, ?> task) {
+                final var definition = sortedObject(task);
+                definition.remove("prompt");
+                spec.put("task", definition);
+            }
+            run.put("spec", spec);
+            if (owner.equals(id)) {
+                run.put("checkpoints", Map.of());
+                if (run.get("outcome") instanceof Map<?, ?> outcome) {
+                    final var sanitized = sortedObject(outcome);
+                    sanitized.keySet().removeAll(Set.of("summary", "reason", "failureExcerpt"));
+                    if (sanitized.get("evidence") instanceof List<?> evidence) {
+                        sanitized.put(
+                                "evidence",
+                                evidence.stream()
+                                        .map(item -> {
+                                            final var reference = sortedObject(item);
+                                            reference.remove("qualification");
+                                            return reference;
+                                        })
+                                        .toList());
+                    }
+                    run.put("outcome", sanitized);
+                }
+            }
+            return run;
+        });
+        safety.put("runs", runs);
+        return mapper.toBytes(safety);
+    }
+
+    private TreeMap<String, Object> sortedObject(final Object tree) {
+        final var result = new TreeMap<String, Object>();
+        ((Map<?, ?>) tree).forEach((key, value) -> result.put((String) key, value));
+        return result;
+    }
+
+    private boolean sameAdmission(final Run original, final Run current) {
+        return current != null
+                && original.id().equals(current.id())
+                && original.spec() != null
+                && original.spec().equals(current.spec())
+                && Objects.equals(original.source(), current.source())
+                && Objects.equals(original.intent(), current.intent())
+                && original.generation() <= current.generation();
+    }
+
+    public record HistoricalCleanup(long revision, long cursor, boolean complete, boolean held, long reclaimedBytes) {}
+
+    private record HistoryPage(
+            BestieJournal.Entry latest,
+            BestieJournal.Entry source,
+            byte[] safety,
+            long cursor,
+            boolean complete,
+            boolean held) {
+        private static HistoryPage held(final long cursor) {
+            return new HistoryPage(null, null, null, cursor, true, true);
+        }
+    }
+
+    private static final Pattern TERMINAL_SOURCE_DIGEST = Pattern.compile("[0-9a-f]{64}");
+
+    /** A non-replay successor. Owner is the journal entity ID; source identifies an interrupted purge. */
+    @JsonModel
+    public record TerminalReplayTombstone(int replayTombstoneVersion, String sourceDigest, List<String> receiptKeys) {
+        public TerminalReplayTombstone {
+            receiptKeys = List.copyOf(receiptKeys);
+        }
+    }
+
+    BestieJournal.Entry prepareTerminalArchive(final long revision, final String owner, final Commit archive) {
+        final var bytes = mapper.toBytes(archive);
+        if (archive.receipts().keySet().stream().anyMatch(String::isBlank)
+                || qualifiedTerminalArchive(owner, bytes) == null) {
+            throw new BestieJournal.JournalException("reconciliation-required", "Invalid terminal retirement archive");
+        }
+        return journal.commit(
+                UUID.randomUUID().toString(), revision, BestieJournal.TERMINAL_ARCHIVE_KIND, owner, bytes);
+    }
+
+    long publishRetirement(
+            final Publication observed,
+            final BestieJournal.Entry archive,
+            final Map<String, CoordinatorModels.Receipt> receipts,
+            final Map<String, TerminalTransition> terminals) {
+        // The caller qualified this exact envelope through rollover. Remove only this owner;
+        // publishing the redacted projection would unnecessarily rewrite other runs' content links.
+        final var prior = observed.prior();
+        final var owner = archive.entityId();
+        final var runs = new HashMap<>(prior.runs());
+        runs.remove(owner);
+        final var contents = new HashMap<>(prior.contents());
+        contents.remove(owner);
+        final var isolated = new HashSet<>(prior.isolatedRuns());
+        isolated.remove(owner);
+        return journal.commit(
+                        UUID.randomUUID().toString(),
+                        archive.sequence(),
+                        "coordinator",
+                        "runtime",
+                        mapper.toBytes(new SeparatedCommit(
+                                runs,
+                                prior.schedules(),
+                                receipts,
+                                terminals,
+                                contents,
+                                isolated,
+                                prior.contentVersion(),
+                                prior.legacyOrphanDisposition())))
+                .sequence();
+    }
+
+    void expireRetiredArchive(final long revision, final BestieJournal.Entry source, final Set<String> receiptKeys) {
+        final var tombstone = new TerminalReplayTombstone(
+                1, source.digests().getFirst(), receiptKeys.stream().sorted().toList());
+        journal.expireTerminalReplay(revision, source, mapper.toBytes(tombstone));
+    }
+
+    public TerminalReplayTombstone terminalReplayTombstone(final String owner, final byte[] bytes) {
+        final var tree = mapper.fromBytes(Object.class, bytes);
+        if (!(tree instanceof Map<?, ?> fields) || !fields.containsKey("replayTombstoneVersion")) {
+            return null;
+        }
+        final var tombstone = mapper.fromBytes(TerminalReplayTombstone.class, bytes);
+        if (tombstone.replayTombstoneVersion() != 1
+                || tombstone.sourceDigest() == null
+                || !TERMINAL_SOURCE_DIGEST.matcher(tombstone.sourceDigest()).matches()
+                || !tombstone.receiptKeys().contains(owner)
+                || tombstone.receiptKeys().stream().anyMatch(String::isBlank)
+                || !tombstone
+                        .receiptKeys()
+                        .equals(tombstone.receiptKeys().stream()
+                                .distinct()
+                                .sorted()
+                                .toList())
+                || !tree.equals(mapper.fromBytes(Object.class, mapper.toBytes(tombstone)))) {
+            throw new BestieJournal.JournalException("reconciliation-required", "Invalid terminal replay tombstone");
+        }
+        return tombstone;
+    }
+
+    /** A cleanup proof, not a compatibility decoder. Unknown archive fields must survive untouched. */
+    public Commit qualifiedTerminalArchive(final String owner, final byte[] bytes) {
+        if (bytes == null) {
+            return null;
+        }
+        try {
+            final var archive = mapper.fromBytes(Commit.class, bytes);
+            final var run = archive.runs().get(owner);
+            final var terminal = archive.terminals().get(owner);
+            if (archive.runs().size() != 1
+                    || run == null
+                    || !owner.equals(run.id())
+                    || !run.status().terminal()
+                    || run.claimsHeld()
+                    || hasContent(run)
+                    || archive.terminals().size() != 1
+                    || terminal == null
+                    || terminal.generation() != run.generation()
+                    || !archive.schedules().isEmpty()
+                    || !archive.receipts().containsKey(owner)
+                    || archive.receipts().values().stream().anyMatch(receipt -> !owner.equals(receipt.runId()))
+                    || !Objects.equals(
+                            mapper.fromBytes(Object.class, bytes),
+                            mapper.fromBytes(Object.class, mapper.toBytes(archive)))) {
+                return null;
+            }
+            return archive;
+        } catch (final RuntimeException unknown) {
+            return null;
+        }
+    }
+
     private Object safetyTree(final Object value) {
         final var envelope = new HashMap<Object, Object>((Map<?, ?>) value);
         final var runs = new HashMap<Object, Object>();
@@ -919,7 +1375,19 @@ public final class CoordinatorRecords {
 
     /** Bounded management projection; only an explicitly selected run loads optional detail evidence. */
     public Observation observeRuns(final String target, final int limit) {
-        return observeRuns(target, "", limit);
+        return observeRuns(target, "", "", limit);
+    }
+
+    public static boolean isLogCorrelationId(final String value) {
+        return LOG_CORRELATION_ID.matcher(value).matches();
+    }
+
+    /** Match the exact emitted identifier over all retained run metadata, not just the recent list. */
+    public Observation runsByLogCorrelation(final String correlationId) {
+        if (!isLogCorrelationId(correlationId)) {
+            throw new IllegalArgumentException("Exact log correlation ID required");
+        }
+        return observeRuns("", "", correlationId, 1);
     }
 
     /** Select by task before applying the admission-time order and limit. */
@@ -927,10 +1395,11 @@ public final class CoordinatorRecords {
         if (taskId.isEmpty()) {
             throw new IllegalArgumentException("Task identity required");
         }
-        return observeRuns("", taskId, 1);
+        return observeRuns("", taskId, "", 1);
     }
 
-    private Observation observeRuns(final String target, final String taskId, final int limit) {
+    private Observation observeRuns(
+            final String target, final String taskId, final String correlationId, final int limit) {
         if (limit < 1) {
             throw new IllegalArgumentException("Run limit must be positive");
         }
@@ -964,6 +1433,17 @@ public final class CoordinatorRecords {
                                     privacyFenced,
                                     privacyFenced ? null : detail(state, run, revision),
                                     claimHolders(claims, run))),
+                    List.of());
+        }
+        if (!correlationId.isEmpty()) {
+            return new Observation(
+                    revision,
+                    true,
+                    state.runs().values().stream()
+                            .filter(run -> correlationId.equals(BestieEvents.id(run.id())))
+                            .sorted(Comparator.comparing(Run::id))
+                            .map(run -> view(run, fenced.contains(run.id()), null, claimHolders(claims, run)))
+                            .toList(),
                     List.of());
         }
         final var order = Comparator.comparing(RunOrder::admittedAt, Comparator.nullsLast(Comparator.reverseOrder()))

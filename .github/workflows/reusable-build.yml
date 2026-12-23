@@ -31,7 +31,7 @@ jobs:
 
       - name: Build
         run: >-
-          mvn ${MAVEN_ARGS} --settings "$GITHUB_WORKSPACE/.github/maven/settings.xml"
+          mvn --settings "$GITHUB_WORKSPACE/.github/maven/settings.xml"
           -Daether.remoteRepositoryFilter.groupId=true
           "-Daether.remoteRepositoryFilter.groupId.basedir=$GITHUB_WORKSPACE/.github/maven/filters"
           clean verify

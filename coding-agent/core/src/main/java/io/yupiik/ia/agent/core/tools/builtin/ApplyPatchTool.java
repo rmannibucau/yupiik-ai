@@ -192,6 +192,26 @@ public class ApplyPatchTool implements EmbeddedTool {
     // ---------------------------------------------------------------------
     // Parsing
     // ---------------------------------------------------------------------
+    /** Paths named in the patch request, not evidence that any file changed. */
+    public record RequestedPath(String path, String moveTo) {}
+
+    public static List<RequestedPath> requestedPaths(final String patch) {
+        if (patch == null || patch.isBlank()) {
+            return List.of();
+        }
+        try {
+            return parse(patch).stream()
+                    .filter(change -> change.path != null && !change.path.isBlank())
+                    .map(change -> new RequestedPath(
+                            stripDiffPrefix(change.path),
+                            change.movePath == null ? null : stripDiffPrefix(change.movePath)))
+                    .filter(path -> !path.path().isBlank() && !DEV_NULL.equals(path.path()))
+                    .distinct()
+                    .toList();
+        } catch (final PatchException | IllegalArgumentException | IndexOutOfBoundsException invalid) {
+            return List.of();
+        }
+    }
 
     private static List<Change> parse(final String rawPatch) throws PatchException {
         final var cleaned = stripHeredoc(rawPatch.replace("\r\n", "\n"));
@@ -353,11 +373,12 @@ public class ApplyPatchTool implements EmbeddedTool {
     // Validation / application model
     // ---------------------------------------------------------------------
 
+    private static String stripDiffPrefix(final String path) {
+        return path.startsWith("a/") || path.startsWith("b/") ? path.substring(2) : path;
+    }
+
     private static Path resolve(final Path base, final String raw) throws PatchException {
-        var clean = raw;
-        if (clean.startsWith("a/") || clean.startsWith("b/")) {
-            clean = clean.substring(2);
-        }
+        final var clean = stripDiffPrefix(raw);
         if (DEV_NULL.equals(clean)) {
             throw new PatchException("Unexpected /dev/null path header");
         }

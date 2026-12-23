@@ -20,6 +20,21 @@ The provider fingerprint binds account, endpoint and configuration; reassigning 
 The configured price must conservatively cover all billable categories admitted by the independently qualified transport.
 A configured price does not itself qualify cache, reasoning, framing, hidden input or retries.
 
+== Estimated token targets for ordinary tasks
+
+If the provider route has no independent token qualification, you can explicitly opt a task into estimated token budgeting with `limits.estimatedTokenBudget: true`.
+Omitting this flag keeps the existing accounting policy; qualification failure never switches a task to estimates.
+In estimated mode, `limits.maxInputTokens` and `limits.maxOutputTokens` are cumulative targets based on provider-reported usage, not hard ceilings.
+Bestie records usage even if it crosses a target, then denies another request or continuation when either target has been reached.
+Requests with missing or unusable usage still consume a durable request slot, but their token usage is unknown and does not count toward the observed total.
+Other requests already in flight can also cross the targets; there is no estimate of their final usage.
+
+To use this mode, the home must have no `bestie.execution.money` policy or retained cash ceiling and must explicitly set both `bestie.execution.dailyLimits.maxInputTokens` and `maxOutputTokens` to `9223372036854775807` (unlimited).
+Bestie will not relax existing ceilings for you or reinterpret historical estimates as qualified usage if you later enable a hard policy.
+Affected hard daily token accounting and monetary accounting may require reconciliation of the earlier dispatches before admitting new requests.
+Request-count, run lifetime, invocation, tool and route checks still apply; the estimate does not change execution consent, make the route free, or enable learning traffic.
+Activity reports show the observed totals, targets and number of requests without usable usage, separately from hard reservations and remaining headroom.
+
 == Admission and dispatch
 
 The production admission adapter resolves price settings from trusted owner configuration and pins the selected monetary envelope in the immutable run specification.
@@ -30,7 +45,7 @@ Current policy is checked on revalidation; changing or removing the original rou
 The existing atomic provider reservation enforces request/token limits and, when monetary policy is pinned, both the cumulative logical-run and cross-run daily monetary ceilings.
 The charge is the conservative maximum price multiplied by the bounded input plus output reservation, using checked integer arithmetic.
 Continuations and retries retain the same logical-run accounting.
-Overflow, expired qualification, unpriced history and conflicting currency or daily ceilings block new dispatch rather than falling back to unpriced execution.
+Overflow, expired qualification, unpriced history and conflicting currency block new dispatch rather than falling back to unpriced execution.
 
 Workers using hard token accounting additionally require a trusted `WorkerRouteQualification` against the exact encoded request before accounting reservation or transmission.
 Configured context windows and output limits are ceilings, not evidence of the request's billable input, server framing, hidden context, output enforcement or complete billing categories.
@@ -55,11 +70,17 @@ A disconnected worker does not gain a new connection or replay authority through
 
 Historical token-only ledger records remain readable and are not silently assigned invented prices.
 If monetary enforcement encounters historical dispatches without qualified price envelopes, new affected reservations require reconciliation.
-A logical-run price envelope cannot be replaced, and the current implementation pins one home-wide currency and daily monetary ceiling immutably.
-Changing those home-wide values requires an explicit supported policy migration; editing configuration alone does not bypass the existing journal authority.
+A logical-run price envelope and the home's accounting currency and timezone cannot be replaced.
+Trusted owner edits to `bestie.execution.dailyLimits` and `bestie.execution.money.maxDailyMicros` take effect when the controller next resolves worker authority.
+Omitted request/token fields retain their pinned values, and omitting the money object does not remove a previously pinned cash ceiling.
+The journal applies changed ceilings to new reservations using all existing charges and debt at their original dates and prices.
+Reducing a ceiling below current usage blocks new reservations, but does not revoke or refund reservations already granted and does not prevent their settlement.
+Increasing a ceiling makes only the remaining headroom available; it does not change run ceilings, prices, qualifications or admissions.
+Runs carrying a pre-update owner-runtime fingerprint may still fail revalidation after a configuration edit; their accounting remains intact.
 
-Configurations without monetary settings retain the earlier token-only behavior, which is not a qualified monetary spending guarantee.
+Strict configurations without monetary settings retain the earlier token-only behavior, which is not a qualified monetary spending guarantee.
 No task or learner is activated by configuring these fields or reading their state.
+No built-in hard-accounting route is enabled: the repository's synthetic metering fixtures and free request-count journey are not evidence of a production tokenizer, output cap or complete bill.
 Actual provider token/framing/billing qualification and explicit activation authority remain separate requirements.
 Real learning transmission remains fail-closed where its independent transport qualification is unavailable.
 

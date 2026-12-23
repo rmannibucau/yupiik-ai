@@ -117,6 +117,21 @@ class WorkerDispatchBudgetTest {
     }
 
     @Test
+    void estimatedModeUsesRequestSlotsAndObservationsWithoutAQualification() {
+        final var accounting = new Receipts();
+        final var budget = new WorkerDispatchBudget(provider, pin, accounting, () -> {}, null, false, true);
+        final var flavor = ApiFlavor.COMPLETIONS;
+        assertThrows(IllegalStateException.class, () -> reserve(budget, request("other", 8), provider, flavor));
+        assertThrows(IllegalStateException.class, () -> reserve(budget, request("m", 1025), provider, flavor));
+        assertTrue(accounting.events.isEmpty());
+        final var id = reserve(budget, request("m", 8), provider, flavor);
+        budget.settle(id, new Usage(1L, 1L, 2L));
+        assertEquals(List.of("reserve:0:0"), accounting.events);
+        budget.observeUsage(id, new Usage(42L, 20L, 62L));
+        assertEquals(List.of("reserve:0:0", "observe:r1:42:20"), accounting.events);
+    }
+
+    @Test
     void hardAccountingUsesSharedDialectAndIgnoresSoftObservations() {
         final var accounting = new Receipts();
         final var budget = qualifiedBudget(accounting);
@@ -259,6 +274,42 @@ class WorkerDispatchBudgetTest {
             assertFalse(budget.resolved());
             assertEquals(1, accounting.events.size());
         }
+    }
+
+    @Test
+    void aggregateQualificationChargesAllInputAndInclusiveOutputWithoutDoubleCounting() {
+        final var accounting = new Receipts();
+        final var budget = new WorkerDispatchBudget(
+                provider,
+                pin,
+                accounting,
+                () -> {},
+                (p, r, a, body) -> bounds(100, 128, WorkerRouteQualification.Settlement.COMPLETE_AGGREGATE_TOTAL));
+        final var included = reserve(budget, request("m", 128), provider, ApiFlavor.COMPLETIONS);
+        final var additive = reserve(budget, request("m", 128), provider, ApiFlavor.COMPLETIONS);
+        final var invalid = reserve(budget, request("m", 128), provider, ApiFlavor.COMPLETIONS);
+        budget.settleDetailedUsage(included, new Usage(20L, 10L, 30L, 5L, 3L, 4L, null));
+        budget.settleDetailedUsage(additive, new Usage(20L, 10L, 30L, 5L, 3L, 4L, null, 28L));
+        assertThrows(
+                IllegalStateException.class,
+                () -> budget.settleDetailedUsage(invalid, new Usage(20L, 10L, 30L, 5L, 3L, 4L, null, 27L)));
+        assertThrows(
+                IllegalStateException.class,
+                () -> budget.settleDetailedUsage(invalid, new Usage(20L, 10L, 30L, 5L, 3L, 11L, null, 28L)));
+        assertEquals(
+                List.of("reserve:100:128", "reserve:100:128", "reserve:100:128", "settle:r1:20:10", "settle:r2:28:10"),
+                accounting.events);
+        assertFalse(budget.resolved());
+    }
+
+    @Test
+    void plainQualificationDoesNotRefundDetailedUsage() {
+        final var accounting = new Receipts();
+        final var budget = qualifiedBudget(accounting);
+        final var operation = reserve(budget, request("m", 128), provider, ApiFlavor.COMPLETIONS);
+        budget.settleDetailedUsage(operation, new Usage(20L, 10L, 30L, 5L, 3L, 4L, null));
+        assertEquals(List.of("reserve:32000:128"), accounting.events);
+        assertFalse(budget.resolved());
     }
 
     @Test
@@ -460,6 +511,10 @@ class WorkerDispatchBudgetTest {
         assertEquals(List.of("reserve:37:80"), accounting.events);
         assertThrows(IllegalStateException.class, () -> budget.settle(operation, new Usage(38L, 1L, 39L)));
         assertThrows(IllegalStateException.class, () -> budget.settle(operation, new Usage(1L, 81L, 82L)));
+        assertThrows(
+                IllegalStateException.class,
+                () -> budget.settle(operation, new Usage(10L, 20L, 30L, 0L, 0L, 0L, null, 11L)));
+        assertEquals(List.of("reserve:37:80"), accounting.events);
         budget.revoke();
         budget.settle(operation, new Usage(10L, 20L, 30L));
         assertEquals("settle:r1:10:20", accounting.events.getLast());

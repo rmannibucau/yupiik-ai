@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
+import { Navigate, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router';
 import { call } from './api/rpc';
+import { useSessionsActivity, type SessionsActivity } from './api/useSessionsActivity';
+import { SessionActivityBadge } from './components/SessionActivityBadge';
 import { SessionsPage } from './pages/SessionsPage';
 import { ChatPage } from './pages/ChatPage';
 import { CodeGraphPage } from './pages/CodeGraphPage';
@@ -21,6 +23,8 @@ export function App({ contribution }: { contribution?: UiContribution } = {}) {
   const [windowBlocks, setWindowBlocks] = useState(1024);
   const navigate = useNavigate();
   const location = useLocation();
+  const streamedSession = useMatch('/session/:id')?.params.id;
+  const activity = useSessionsActivity(location.pathname === '/' || tabs.some(tab => tab.id !== streamedSession));
   useEffect(() => { document.title = productTitle; }, [productTitle]);
 
   // Fetch the web command's tunable frontend settings on boot (transcript pagination window size).
@@ -199,6 +203,8 @@ export function App({ contribution }: { contribution?: UiContribution } = {}) {
         contribution={contribution}
         tabs={tabs}
         active={activeSession}
+        streamedSession={streamedSession}
+        activity={activity}
         onSelect={selectTab}
         onClose={closeTab}
         onCreate={createSession}
@@ -208,7 +214,7 @@ export function App({ contribution }: { contribution?: UiContribution } = {}) {
           {pages.map(({ id, component: Page }) => (
             <Route key={id} path={`/manage/${id}/*`} element={<Page />} />
           ))}
-          <Route path="/" element={<SessionsPage openSession={openSession} />} />
+          <Route path="/" element={<SessionsPage openSession={openSession} activity={activity} />} />
           <Route
             path="/session/:id"
             element={
@@ -249,6 +255,8 @@ function TabBar({
   contribution,
   tabs,
   active,
+  streamedSession,
+  activity,
   onSelect,
   onClose,
   onCreate,
@@ -256,6 +264,8 @@ function TabBar({
   contribution?: UiContribution;
   tabs: Tab[];
   active?: string;
+  streamedSession?: string;
+  activity: SessionsActivity;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onCreate: () => void;
@@ -353,6 +363,7 @@ function TabBar({
               {tab.mode === 'build' ? '◆' : '▪'}
             </span>
             <span className="max-w-40 truncate">{tab.title}</span>
+            {tab.id !== streamedSession && <SessionActivityBadge activity={activity.get(tab.id)} />}
             {active === tab.id && (
               <button
                 className="ml-1 text-muted hover:text-[var(--yca-error)]"

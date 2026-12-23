@@ -12,6 +12,7 @@ import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionAuthority;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection;
 import io.yupiik.ia.agent.bestie.coordinator.AdmissionRejection.Reason;
+import io.yupiik.ia.agent.bestie.coordinator.ConfigurationCatalog;
 import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels;
 import io.yupiik.ia.agent.bestie.knowledge.BestieKnowledgeService;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgePolicy;
@@ -126,18 +127,7 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         final var settings = trusted.get();
         String privateProjectTask = null;
         if (task.workspace() != null && Boolean.TRUE.equals(task.independentRuns())) {
-            final var projects = new HashMap<String, Supplier<Path>>();
-            settings.projects().forEach((id, path) -> projects.put(id, () -> path));
-            final var assignments = new HashMap<String, String>();
-            current.tasks().forEach((id, entry) -> {
-                final var project = entry.definition().project();
-                if (project != null) {
-                    assignments.put(id, project);
-                }
-            });
-            require(
-                    new TaskProjectMembership(projects, assignments).isPrivate(taskId, task.project()),
-                    Reason.PRIVATE_PROJECT_REQUIRED);
+            requirePrivateProject(current, settings, taskId, task);
             privateProjectTask = taskId;
         }
         final var resolved = resolve(settings, taskId, task, true);
@@ -183,7 +173,7 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         final var actualBindings = bindings(settings, task, metadata).withPrivateProjectTask(privateProjectTask);
         checked(
                 Reason.KNOWLEDGE_UNAVAILABLE,
-                () -> validation.validate(taskId, task, validated.inputs(), actualBindings));
+                () -> validation.validateKnowledgeReferences(validated.references(), actualBindings));
         final var content = new HashMap<>(Map.of(
                 WorkerSessionPin.KEY, mapper.toString(session),
                 BestieWorkerSessionFactory.KNOWLEDGE_PIN_KEY, selected.id(),
@@ -230,8 +220,11 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
         // Validate the live catalog, but its edit revision is not revocation authority for an
         // admitted specification: schedule pause/removal and unrelated edits only affect new work.
         // Resolve the retained task against current trusted dependencies below, without refreshing pins.
-        catalog.get();
+        final var definitions = catalog.get();
         final var settings = trusted.get();
+        if (spec.task().workspace() != null && Boolean.TRUE.equals(spec.task().independentRuns())) {
+            requirePrivateProject(definitions, settings, spec.taskId(), spec.task());
+        }
         final var current = resolve(settings, spec.taskId(), spec.task(), false);
         final var retained =
                 mapper.fromString(WorkerSessionPin.class, spec.pins().get(WorkerSessionPin.KEY));
@@ -263,6 +256,19 @@ public final class BestieAdmissionAuthority implements AdmissionAuthority {
             customTools.revalidate(spec);
         }
         workers.revalidateAuthority(spec);
+    }
+
+    private void requirePrivateProject(
+            final CoordinatorModels.Catalog definitions,
+            final TrustedConfiguration settings,
+            final String taskId,
+            final TaskDefinition task) {
+        final var projects = new HashMap<String, Supplier<Path>>();
+        settings.projects().forEach((id, path) -> projects.put(id, () -> path));
+        final var assignments = ConfigurationCatalog.projectAssignments(definitions.tasks(), definitions.automations());
+        require(
+                new TaskProjectMembership(projects, assignments).isPrivate(taskId, task.project()),
+                Reason.PRIVATE_PROJECT_REQUIRED);
     }
 
     private record ResolvedSession(

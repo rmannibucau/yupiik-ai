@@ -108,6 +108,9 @@ Check that the preview names the intended executable, home and base configuratio
 The example uses a dedicated base file rather than altering the global YCA configuration.
 To inherit existing YCA settings instead, point to a compatible file using canonical nested properties and check it with `bestie configuration` before installation.
 After configuring a model and before enabling and starting the service, run `bestie config validate` with the same environment to check model routes and directory permissions.
+During `bestie serve`, a retryable journal failure (`stale-revision` or `not-ready`) stops the current iteration and forces a fresh tick at the next configured poll interval, even if no file changes again.
+This goes through ordinary recovery and admission checks; it does not replay a failed write or retry a task or provider request directly.
+Fatal failures such as journal corruption are not swallowed by the wake loop.
 
 [source,bash]
 ----
@@ -322,7 +325,19 @@ If the apply may have been sent but no current authenticated reply can be verifi
 The standalone CLI exits with status `3` for an unknown apply outcome.
 The audit records the owner's explicit acceptance and native corroboration with effects `UNKNOWN`.
 It releases the exact orphan's claims without fabricating a worker exit or closure, without stopping the service, and without clearing the fence.
-Use the normal authenticated stop and drain afterward; resume admissions only as a separate explicit decision.
+If the service is still fenced, use the separate xref:#restore-live-admissions[Restore admissions action] before expecting it to accept new work.
+
+[#restore-live-admissions]
+==== Restore admissions without restarting Bestie
+
+Resolving a held run and restoring service admissions are separate decisions.
+After unblocking the run, open *Management > Service* and choose *Restore admissions* if the current service is fenced.
+The running owner must verify the current fence and required local resource closure before reopening it.
+This does not stop or restart Bestie, replay the abandoned run, or verify its external effects.
+Once admissions open, eligible queued work can proceed through normal scheduling.
+If restoration is refused, leave admissions fenced and address the reported blocker.
+This action cannot undo a drain begun by the current controller, even if the drain failed, or reopen a fence with a completed stop receipt.
+If the outcome is unknown, refresh and check the current service status before taking another action.
 
 ==== Controller lifecycle and drain constraints
 

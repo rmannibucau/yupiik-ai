@@ -702,7 +702,7 @@ class BestieJoinedChildExecutionTest {
                             "m",
                             provider.baseUrl(),
                             digest(mapper, provider),
-                            digest(mapper, configuration),
+                            BestieConfigurationFingerprint.workerRuntimeDigest(mapper, configuration),
                             "pinned system",
                             "pinned agent",
                             taskDirectory.toString(),
@@ -769,7 +769,10 @@ class BestieJoinedChildExecutionTest {
                                                 BestieTaskTranscriptPurge.Ownership.class)
                                         .isEmpty());
                             } finally {
-                                childFile.get().close();
+                                final var channel = childFile.get();
+                                if (channel != null) {
+                                    channel.close();
+                                }
                             }
                         } else if (scenario == Scenario.CANCELLED) {
                             final var workerFactory = composition.qualify(admitted);

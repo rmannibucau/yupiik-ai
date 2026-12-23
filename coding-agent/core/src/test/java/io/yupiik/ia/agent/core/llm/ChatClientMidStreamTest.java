@@ -197,26 +197,47 @@ class ChatClientMidStreamTest {
                                 new HttpClientProducer().httpClient(cfg, new NativeProviderConfiguration(null, null));
                         final var client = new ChatClient(
                                 cfg, mapper, new ProviderManager(cfg, mapper), Clock.systemUTC(), http)) {
+                    final var first = new CopyOnWriteArrayList<PauseEvent.Pause>();
+                    final var second = new CopyOnWriteArrayList<PauseEvent.Pause>();
+                    final var queued = new CountDownLatch(1);
                     final var result = CompletableFuture.supplyAsync(() -> assertThrows(
-                            IOException.class, () -> client.stream(request(), event -> {}, cancelled::get)));
+                            IOException.class,
+                            () -> client.stream(request(), p -> first.add(p.kind()), event -> {}, cancelled::get)));
+                    final CompletableFuture<Message> next;
                     try {
                         assertTrue(received.await(5, TimeUnit.SECONDS), "request must be waiting for headers");
+                        assertEquals(List.of(PauseEvent.Pause.RESPONSE), first);
+                        next = CompletableFuture.supplyAsync(() -> {
+                            try {
+                                return client.stream(
+                                        request(),
+                                        p -> {
+                                            second.add(p.kind());
+                                            if (p.kind() == PauseEvent.Pause.ADMISSION) {
+                                                queued.countDown();
+                                            }
+                                        },
+                                        event -> {},
+                                        () -> false);
+                            } catch (final Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+                        assertTrue(queued.await(5, TimeUnit.SECONDS), "second request must wait for the slot");
+                        assertEquals(List.of(PauseEvent.Pause.ADMISSION), second);
                         cancelled.set(true);
                         assertEquals(
                                 "Cancelled", result.get(2, TimeUnit.SECONDS).getMessage());
+                        assertEquals(List.of(PauseEvent.Pause.RESPONSE, PauseEvent.Pause.CLEAR), first);
                     } finally {
                         cancelled.set(true);
                         sendHeaders.countDown();
                     }
                     // maxConcurrent=1: this cannot complete if the abandoned late publisher leaks its permit.
-                    final var next = CompletableFuture.supplyAsync(() -> {
-                        try {
-                            return client.stream(request(), event -> {}, () -> false);
-                        } catch (final Exception e) {
-                            throw new RuntimeException(e);
-                        }
-                    });
                     assertEquals("assistant", next.get(5, TimeUnit.SECONDS).role());
+                    assertEquals(
+                            List.of(PauseEvent.Pause.ADMISSION, PauseEvent.Pause.RESPONSE, PauseEvent.Pause.CLEAR),
+                            second);
                 }
             } finally {
                 sendHeaders.countDown();

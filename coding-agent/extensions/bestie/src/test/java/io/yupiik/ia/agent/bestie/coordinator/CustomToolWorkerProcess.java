@@ -63,16 +63,17 @@ public final class CustomToolWorkerProcess {
                         BestieCustomTools.Selection.class);
                 final var launchInput = new DataInputStream(System.in)) {
             final var launch = WorkerProtocol.read(mapper, WorkerProtocol.Launch.class, launchInput);
-            if (mode.startsWith("long-")) {
+            final var unpolled = "long-cancel-unpolled".equals(mode);
+            if (mode.startsWith("long-") && !unpolled) {
                 final var fenced =
                         List.of("long-cancel", "long-deadline", "long-expiry").contains(mode);
                 try (final var control = new WorkerControl(mapper, launch, Clock.systemUTC())) {
                     final var registration = control.register();
-                    final var revision = BestieCustomTools.selection(registration.spec(), mapper)
+                    final var descriptor = BestieCustomTools.selection(registration.spec(), mapper)
                             .descriptors()
-                            .getFirst()
-                            .revision();
-                    final var invocation = new WorkerCustomToolProtocol.Invocation("long", "mail", revision, Map.of());
+                            .getFirst();
+                    final var invocation = new WorkerCustomToolProtocol.Invocation(
+                            "long", descriptor.name(), descriptor.revision(), Map.of());
                     control.reserveTool();
                     String outcome;
                     try {
@@ -269,6 +270,11 @@ public final class CustomToolWorkerProcess {
                         if (!reserved.allowed()) {
                             throw new IllegalStateException("Fixture reservation failed");
                         }
+                        final var descriptor = unpolled
+                                ? BestieCustomTools.selection(registered.spec(), mapper)
+                                        .descriptors()
+                                        .getFirst()
+                                : null;
                         WorkerProtocol.write(
                                 mapper,
                                 new WorkerProtocol.Request(
@@ -280,7 +286,7 @@ public final class CustomToolWorkerProcess {
                                         launch.generation() + ("generation".equals(mode) ? 1 : 0),
                                         reserved.revision(),
                                         "replay".equals(mode) ? 2 : 3,
-                                        "custom",
+                                        unpolled ? "reserve" : "custom",
                                         WorkerProtocol.Operation.CUSTOM_INVOKE,
                                         process.pid() + ("pid".equals(mode) ? 1 : 0),
                                         start,
@@ -289,11 +295,25 @@ public final class CustomToolWorkerProcess {
                                         0,
                                         null,
                                         null,
-                                        new WorkerCustomToolProtocol.Invocation("forged", "mail", "wrong", Map.of())),
+                                        unpolled
+                                                ? new WorkerCustomToolProtocol.Invocation(
+                                                        "private-invocation-id",
+                                                        descriptor.name(),
+                                                        descriptor.revision(),
+                                                        Map.of())
+                                                : new WorkerCustomToolProtocol.Invocation(
+                                                        "forged", "mail", "wrong", Map.of())),
                                 output);
-                        // WorkerLauncher closes forged envelopes before controller dispatch.
-                        // A denial frame, malformed response or watchdog expiry is NOT success.
-                        if (input.read() != -1) {
+                        if (unpolled) {
+                            final var running = WorkerProtocol.read(mapper, WorkerProtocol.Reply.class, input);
+                            if (!running.allowed()
+                                    || !"RUNNING".equals(running.custom().code())) {
+                                throw new IllegalStateException("Unpolled invocation was not dispatched");
+                            }
+                            // Remain alive for controller cancellation, without sending any poll.
+                            Thread.sleep(10000);
+                        } else if (input.read() != -1) {
+                            // WorkerLauncher closes forged envelopes before controller dispatch.
                             throw new IllegalStateException("Forged invocation received a response");
                         }
                     }

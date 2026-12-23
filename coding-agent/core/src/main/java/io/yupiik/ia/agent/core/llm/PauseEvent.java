@@ -23,7 +23,11 @@ public record PauseEvent(Pause kind, String message, long durationMs) {
 
     public enum Pause {
         THROTTLE,
-        RETRY
+        RETRY,
+        ADMISSION,
+        LIMIT,
+        RESPONSE,
+        CLEAR
     }
 
     public static PauseEvent throttle(final String message, final long durationMs) {

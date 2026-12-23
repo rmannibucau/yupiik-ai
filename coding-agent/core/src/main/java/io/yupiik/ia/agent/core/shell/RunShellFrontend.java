@@ -342,7 +342,9 @@ public class RunShellFrontend implements ShellFrontend {
                         String subagentId,
                         String subagentName,
                         var _)) {
-            log(kind == AgentEvent.Pause.Kind.RETRY ? Level.WARNING : Level.INFO, prefix + message);
+            if (kind.notification()) {
+                log(kind == AgentEvent.Pause.Kind.RETRY ? Level.WARNING : Level.INFO, prefix + message);
+            }
         } else if (event
                 instanceof
                 AgentEvent.Status(String message, String sessionId, String subagentId, String subagentName, var _)) {

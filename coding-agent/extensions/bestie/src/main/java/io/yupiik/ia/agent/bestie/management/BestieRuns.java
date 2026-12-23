@@ -36,6 +36,10 @@ public class BestieRuns {
         return records.latestRunForTask(taskId);
     }
 
+    public Observation runsByLogCorrelation(final String correlationId) {
+        return records.runsByLogCorrelation(correlationId);
+    }
+
     public Observation snapshot() {
         return records.observe();
     }

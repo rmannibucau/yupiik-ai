@@ -36,7 +36,6 @@ import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatRoutes;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
-import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.RetryMode;
 import io.yupiik.ia.agent.core.runtime.Cancellations;
 import io.yupiik.ia.agent.core.wiring.ProviderManager;
@@ -1707,9 +1706,8 @@ public class CompactionCoordinator {
                                     pause -> {
                                         if (!quiet) {
                                             emit(new AgentEvent.Pause(
-                                                    pause.kind() == PauseEvent.Pause.THROTTLE
-                                                            ? AgentEvent.Pause.Kind.THROTTLE
-                                                            : AgentEvent.Pause.Kind.RETRY,
+                                                    AgentEvent.Pause.Kind.valueOf(
+                                                            pause.kind().name()),
                                                     label + ": " + pause.message(),
                                                     pause.durationMs(),
                                                     sessionId,
@@ -1757,7 +1755,13 @@ public class CompactionCoordinator {
                                 sessionId,
                                 workdir));
                     }
-                    backoffSleeper.sleep(delay);
+                    try {
+                        backoffSleeper.sleep(delay);
+                    } finally {
+                        if (!quiet) {
+                            emit(new AgentEvent.Pause(AgentEvent.Pause.Kind.CLEAR, "", 0, sessionId, workdir));
+                        }
+                    }
                 }
             }
             if (part == null || part.isBlank()) {

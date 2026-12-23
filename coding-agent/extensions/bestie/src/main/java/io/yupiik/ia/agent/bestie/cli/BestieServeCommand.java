@@ -108,6 +108,7 @@ public class BestieServeCommand implements Runnable, AutoCloseable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            controller.beginClose();
             stopped.countDown();
             lifecycle.lock();
             try {

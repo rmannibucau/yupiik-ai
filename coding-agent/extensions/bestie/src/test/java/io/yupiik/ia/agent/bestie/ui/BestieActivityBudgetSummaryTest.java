@@ -301,6 +301,31 @@ class BestieActivityBudgetSummaryTest {
     }
 
     @Test
+    void estimatedUsageShowsTargetsAndUnknownRequestsWithoutHardHeadroom(@TempDir final Path home) {
+        try (final var support = new ArtifactTestSupport(home)) {
+            final var ledger = new RunBudgetLedger(support.journal(), support.clock());
+            ledger.pinDailyLimits("daily", new RunBudgetLedger.DailyLimits("UTC", 10, Long.MAX_VALUE, Long.MAX_VALUE));
+            ledger.open(
+                    "open",
+                    "estimated",
+                    new RunBudgetLedger.Limits("1970-01-03T00:00:00Z", 3, 10, 100, 50, 20, false, true));
+            ledger.beginInvocation("invocation", "estimated");
+            ledger.reserveRequest("unknown", "estimated", "unknown", 0, 0);
+            ledger.reserveRequest("observed", "estimated", "observed", 0, 0);
+            ledger.settleRequest("receipt", "estimated", "observed", 120, 60);
+            final var tasks = object(summary(support).get().get("tasks"));
+            final var run = taskRun(tasks, "estimated");
+            assertEquals("estimated-token-targets-not-hard-ceilings", run.get("status"));
+            assertEquals(1L, run.get("requestsWithoutObservedUsage"));
+            assertEquals(120L, metric(run, "inputTokens", "observed"));
+            assertEquals(100L, metric(run, "inputTokens", "target"));
+            assertNull(metric(run, "inputTokens", "ceiling"));
+            assertNull(metric(run, "inputTokens", "reserved"));
+            assertNull(metric(run, "moneyEnvelopeMicros", "charged"));
+        }
+    }
+
+    @Test
     void historicalUnpricedHardDispatchIsNotReconciledByDayRollover(@TempDir final Path home) {
         try (final var support = new ArtifactTestSupport(home)) {
             final var ledger = new RunBudgetLedger(support.journal(), support.clock());

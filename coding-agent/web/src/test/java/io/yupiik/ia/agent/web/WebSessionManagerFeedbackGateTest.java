@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.fusion.testing.Fusion;
 import io.yupiik.fusion.testing.FusionSupport;
+import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.AgentEvent.Pause.Kind;
 import io.yupiik.ia.agent.core.agent.SubagentDeliveryBus;
 import io.yupiik.ia.agent.core.agent.SystemPromptBuilder;
 import io.yupiik.ia.agent.core.configuration.CodingAgentConfiguration;
@@ -45,9 +47,11 @@ import io.yupiik.ia.agent.core.shell.btw.BtwSlashCommands;
 import io.yupiik.ia.agent.core.shell.slash.SlashRegistry;
 import io.yupiik.ia.agent.core.tools.ToolRegistry;
 import io.yupiik.ia.agent.core.wiring.PrecisionDurationMarkerProvider;
+import io.yupiik.ia.agent.web.WebJsonRpc.SessionActivity;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -283,6 +287,80 @@ class WebSessionManagerFeedbackGateTest {
     }
 
     @Test
+    void pauseFramesReplayOnlyCurrentRootAndChildWaitsWithOriginalTimestamps() {
+        final var session = manager.attach("s1");
+        final var frontend = session.env().frontend();
+        final var workdir = session.runtime().workdir();
+        final var live = new ArrayList<WebEventDto>();
+        manager.subscribe("s1", bytes -> live.add(agentFrame(bytes)));
+        final var before = System.currentTimeMillis();
+        frontend.onEvent(new AgentEvent.Pause(Kind.RETRY, "Retrying fictional provider", 50, "s1", workdir));
+        final var retry = live.getFirst();
+        assertEquals("pause", retry.type());
+        assertEquals("Retrying fictional provider", retry.message());
+        assertEquals("RETRY", retry.data().get("kind"));
+        assertEquals(50L, ((Number) retry.data().get("durationMs")).longValue());
+        final var since = ((Number) retry.data().get("since")).longValue();
+        assertTrue(since >= before && since <= System.currentTimeMillis());
+
+        frontend.onEvent(new AgentEvent.Pause(Kind.THROTTLE, "Throttled by fictional provider", 100, "s1", workdir));
+        frontend.onEvent(new AgentEvent.Pause(Kind.LIMIT, "Provider limit notice", 0, "s1", workdir));
+        assertEquals("LIMIT", live.getLast().data().get("kind"));
+        assertEquals(List.of(live.get(1)), reconnect("s1"));
+
+        frontend.onEvent(new AgentEvent.Pause(Kind.RESPONSE, "Waiting for fictional provider", 0, "s1", workdir));
+        final var response = live.getLast();
+        frontend.onEvent(new AgentEvent.SubagentStarted("private task", "s1", "child", "private name", workdir));
+        final var queued = new AgentEvent.Pause(
+                Kind.ADMISSION,
+                "Queued for fictional provider",
+                0,
+                "s1-subagent-child",
+                "child",
+                "private name",
+                workdir);
+        manager.onChildWaitEvent(queued);
+        final var child = live.getLast();
+        assertEquals("child", child.subagentId());
+        assertEquals("ADMISSION", child.data().get("kind"));
+        assertEquals(List.of(response, child), reconnect("s1"));
+        assertEquals(
+                List.of(new SessionActivity("s1", SessionActivity.State.WAITING, "Waiting for a provider slot")),
+                manager.activity());
+
+        frontend.onEvent(new AgentEvent.Pause(Kind.CLEAR, "", 0, "s1", workdir));
+        assertEquals(List.of(child), reconnect("s1"));
+        frontend.onEvent(
+                new AgentEvent.SubagentCompleted("private result", true, "s1", "child", "private name", workdir));
+        manager.onChildWaitEvent(queued); // late child progress cannot restore a completed wait
+        assertTrue(reconnect("s1").isEmpty());
+        assertTrue(manager.activity().isEmpty());
+
+        frontend.onEvent(new AgentEvent.Pause(Kind.RETRY, "Retrying", 0, "s1", workdir));
+        frontend.endTurn();
+        assertTrue(reconnect("s1").isEmpty());
+        frontend.onEvent(new AgentEvent.Pause(Kind.RETRY, "Retrying", 0, "s1", workdir));
+        manager.detach("s1");
+        assertTrue(reconnect("s1").isEmpty());
+        assertTrue(manager.activity().isEmpty());
+    }
+
+    private List<WebEventDto> reconnect(final String sessionId) {
+        final var result = new ArrayList<WebEventDto>();
+        final SseBroker.SseSubscription subscription = bytes -> result.add(agentFrame(bytes));
+        manager.subscribe(sessionId, subscription);
+        broker.unsubscribe(sessionId, subscription);
+        return result;
+    }
+
+    private WebEventDto agentFrame(final byte[] bytes) {
+        final var frame = new String(bytes, StandardCharsets.UTF_8);
+        assertTrue(frame.startsWith("event: agent\ndata: "), frame);
+        return mapper.fromString(
+                WebEventDto.class, frame.substring(frame.indexOf("data:") + 5).strip());
+    }
+
+    @Test
     void newPromptsNotifyOnceForOwningSessionAndReplayIsSilent() throws Exception {
         manager.attach("s1");
         manager.attach("s2");
@@ -303,6 +381,19 @@ class WebSessionManagerFeedbackGateTest {
         assertEquals(
                 Set.of("s1:input:2:main", "s2:approval:bash:main"),
                 Set.of(alerts.poll(5, TimeUnit.SECONDS), alerts.poll(5, TimeUnit.SECONDS)));
+        final var working = manager.attach("s3");
+        working.env().session().busy(true);
+        manager.attach("idle");
+        final var activity = manager.activity();
+        assertEquals(
+                List.of(
+                        new SessionActivity("s1", SessionActivity.State.QUESTION, "Waiting for your answer"),
+                        new SessionActivity("s2", SessionActivity.State.APPROVAL, "Approval required"),
+                        new SessionActivity("s3", SessionActivity.State.WORKING, "Working")),
+                activity);
+        assertEquals(
+                Map.of("id", "s2", "state", "APPROVAL", "message", "Approval required"),
+                mapper.fromString(Map.class, mapper.toString(activity.get(1).payload())));
         final var replay = new ConcurrentLinkedQueue<String>();
         manager.subscribe("s1", bytes -> replay.add(new String(bytes, StandardCharsets.UTF_8)));
         assertTrue(replay.stream().anyMatch(frame -> frame.contains("session.ask")));
@@ -317,6 +408,8 @@ class WebSessionManagerFeedbackGateTest {
         assertEquals(Map.of("q1", "answer"), input.get(5, TimeUnit.SECONDS));
         manager.cancel("s2");
         assertEquals(ApprovalGate.Result.DENY, approval.get(5, TimeUnit.SECONDS));
+        working.env().session().busy(false);
+        assertTrue(manager.activity().isEmpty());
         assertTrue(alerts.isEmpty(), "resolution and cancellation must not notify");
     }
 

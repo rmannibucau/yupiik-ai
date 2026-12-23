@@ -16,6 +16,7 @@
 package io.yupiik.ia.agent.core.cli;
 
 import io.yupiik.fusion.json.JsonMapper;
+import io.yupiik.ia.agent.core.tools.builtin.ApplyPatchTool;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,6 +32,8 @@ import java.util.regex.Pattern;
  */
 public final class ToolPresenter {
     private static final int RAW_TRUNCATE = 120;
+    private static final int PATCH_SUMMARY_PATHS = 2;
+    private static final Pattern PATCH_PATH_CONTROLS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
     private static final Pattern BASH_EXIT_STATUS = Pattern.compile("(?:^|\\n)Exit code: (-?[0-9]+)\\s*\\z");
     private static final Set<String> BUILTINS = Set.of(
             "bash",
@@ -82,7 +85,7 @@ public final class ToolPresenter {
                     case "bash" -> compact(str(args, "command")) + suffixWorkdir(args);
                     case "read" -> compact(str(args, "path")) + suffixRead(args);
                     case "write_file", "edit_file" -> compact(str(args, "path"));
-                    case "apply_patch" -> "requested patch";
+                    case "apply_patch" -> summarizePatch(strRaw(args, "patch"));
                     case "grep" -> shortString(str(args, "pattern")) + " in " + compact(str(args, "path"));
                     case "glob" -> compact(str(args, "pattern"));
                     case "write_todo" ->
@@ -412,6 +415,26 @@ public final class ToolPresenter {
         // markers. Keep them verbatim, including move/delete and EOF directives.
         out.addAll(List.of(patch.split("\n", -1)));
         return bounded(out, maxLines);
+    }
+
+    private static String summarizePatch(final String patch) {
+        final var paths = ApplyPatchTool.requestedPaths(patch);
+        if (paths.isEmpty()) {
+            return "requested patch";
+        }
+        final var shown = new ArrayList<String>(PATCH_SUMMARY_PATHS);
+        for (final var path : paths.subList(0, Math.min(paths.size(), PATCH_SUMMARY_PATHS))) {
+            final var source = compact(PATCH_PATH_CONTROLS.matcher(path.path()).replaceAll(" "));
+            shown.add(
+                    path.moveTo() == null || path.moveTo().isBlank()
+                            ? source
+                            : source + " -> "
+                                    + compact(PATCH_PATH_CONTROLS
+                                            .matcher(path.moveTo())
+                                            .replaceAll(" ")));
+        }
+        final var remaining = paths.size() - shown.size();
+        return String.join(", ", shown) + (remaining > 0 ? ", +" + remaining + " more" : "");
     }
 
     private static String str(final Map<String, Object> args, final String key) {

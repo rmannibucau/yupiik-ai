@@ -824,11 +824,7 @@ public class ConversationTranscript {
                         String subagentId,
                         String subagentName,
                         var _)) {
-            // transient provider-imposed delay (throttle/retry backoff): side feedback only.
-            // Never overwrite the leading status nor write a durable transcript line - the
-            // TUI renders it in the trailing notification slot and the next pause or turn
-            // progress replaces it. The failure itself is reported by the caller if the
-            // retries exhaust (AgentEvent.Error), so nothing durable is lost.
+            // Frontends track provider waits separately from durable transcript history.
             touch();
         } else if (event
                 instanceof

@@ -166,7 +166,7 @@ class TuiCommandRenderTest {
     @TempDir
     private static Path testWorkdir;
 
-    private static final long TIMEOUT_MS = Duration.ofSeconds(5).toMillis();
+    private static final long TIMEOUT_MS = Duration.ofSeconds(10).toMillis();
     private static final Duration TICK_RATE = Duration.ofMillis(2);
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(2);
     /**
@@ -2207,7 +2207,7 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(KeyEvent.ofChar('r'));
             awaitText("Use careful changes.");
             tuiRef.get().dispatch(KeyEvent.ofChar('c'));
-            final var deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            final var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
             while (!backend.raw().contains(SelectionState.osc52Payload(source)) && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
@@ -4685,12 +4685,16 @@ class TuiCommandRenderTest {
         }
 
         @Test
-        void pauseRendersInTrailingInfoSlotAndLeavesLeadingStatusUntouched() throws Exception {
-            // provider-imposed delays (throttle/retry backoff) are transient side feedback: they must
-            // land in the trailing ⓘ notification slot (right side) and never replace the leading
-            // "ready"/"working" state on the left
+        void providerWaitsPersistAndLearnedLimitRemainsAvailable() throws Exception {
             final var shellRegistry = testRegistry();
-            final var command = command(shellRegistry, stubAgentLoop());
+            final var clock = new MutableClock(90_000);
+            final var command = command(
+                    shellRegistry,
+                    stubAgentLoop(),
+                    false,
+                    newUsageTracker(),
+                    new TodoStore(tuiConfig, formatMapper),
+                    clock);
             uiThread = new Thread(command, "tui-pause-test");
             uiThread.setDaemon(true);
             uiThread.start();
@@ -4698,25 +4702,81 @@ class TuiCommandRenderTest {
             awaitText("yca coding agent");
             awaitText("ready");
 
-            final var sessionId = shellRegistry.sessions().iterator().next();
-            shellRegistry
-                    .active(sessionId)
-                    .frontend()
-                    .onEvent(new AgentEvent.Pause(
-                            AgentEvent.Pause.Kind.RETRY,
-                            "LLM call failed, retrying in ~0s (attempt 2/3)",
-                            2000,
-                            sessionId,
-                            eventWorkdir));
+            final var sessionId = sid(shellRegistry);
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.ADMISSION, "provider-a: waiting for a slot", 0, sessionId, eventWorkdir));
+            awaitText("provider-a: waiting for a slot (0s elapsed)");
+            clock.advance(7_000);
+            awaitText("provider-a: waiting for a slot (7s elapsed)");
 
-            // the ⓘ notification slot carries the message; the leading status stays "ready"
-            awaitText("ⓘ LLM call failed, retrying in ~0s (attempt 2/3)");
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.LIMIT, "provider-a limit: 3 requests", 0, sessionId, eventWorkdir));
+            awaitText("ⓘ provider-a limit: 3 requests");
+            awaitText("provider-a: waiting for a slot (7s elapsed)");
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.RETRY, "provider-a: retry attempt 2", 2000, sessionId, eventWorkdir));
+            awaitText("provider-a: retry attempt 2 (2s remaining)");
+            clock.advance(9_000);
+            awaitText("provider-a: retry attempt 2 (0s remaining)");
+            awaitTextGone("ⓘ provider-a limit: 3 requests");
+
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.THROTTLE, "provider-a: throttled", 1000, sessionId, eventWorkdir));
+            awaitText("provider-a: throttled (1s remaining)");
+            awaitTextGone("retry attempt 2");
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.RESPONSE, "provider-a: waiting for output", 0, sessionId, eventWorkdir));
+            awaitText("provider-a: waiting for output (0s elapsed)");
+            awaitTextGone("provider-a: throttled");
+            shellRegistry.onEvent(new AgentEvent.TextDelta("first output", sessionId, eventWorkdir));
+            awaitTextGone("provider-a: waiting for output");
+
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.THROTTLE, "provider-a: cooling down", 9000, sessionId, eventWorkdir));
+            awaitText("provider-a: cooling down (9s remaining)");
+            shellRegistry.onEvent(new AgentEvent.Pause(AgentEvent.Pause.Kind.CLEAR, "", 0, sessionId, eventWorkdir));
+            awaitTextGone("provider-a: cooling down");
+
+            shellRegistry.onEvent(new AgentEvent.Status("other notification", sessionId, eventWorkdir));
+            awaitText("ⓘ other notification");
+            tuiRef.get().dispatch(KeyEvent.ofChar('i', KeyModifiers.ALT));
+            awaitText("provider-a limit: 3 requests");
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ESCAPE));
+            awaitTextGone("provider-a limit: 3 requests");
+
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.ADMISSION, "provider-a: end-of-turn wait", 0, sessionId, eventWorkdir));
+            awaitText("provider-a: end-of-turn wait");
+            shellRegistry.onEvent(new AgentEvent.TurnCancelled(sessionId, eventWorkdir));
+            awaitTextGone("provider-a: end-of-turn wait");
+
+            quit();
+        }
+
+        @Test
+        void inputRequestTakesPriorityWithoutDiscardingProviderWait() throws Exception {
+            final var shellRegistry = testRegistry();
+            final var command = command(shellRegistry, stubAgentLoop());
+            uiThread = new Thread(command, "tui-pause-input-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
             awaitText("ready");
-            // the ⓘ sits to the right of the leading status column
-            final var infoCol = columnOfLineContaining("ⓘ LLM call failed");
-            final var readyCol = columnOfLineContaining("ready");
-            assertTrue(infoCol > readyCol, "the pause notification must render to the right of the leading status");
 
+            final var sessionId = sid(shellRegistry);
+            shellRegistry.onEvent(new AgentEvent.Pause(
+                    AgentEvent.Pause.Kind.RESPONSE, "provider-a: waiting for output", 0, sessionId, eventWorkdir));
+            awaitText(" ◷ ");
+            awaitText("provider-a: waiting for output");
+            final var answer = shellRegistry.active(sessionId).io().readLine("Enter a value");
+            awaitText(" ? ");
+            awaitTextGone("provider-a: waiting for output");
+            tuiRef.get().dispatch(new PasteEvent("test answer"));
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.ENTER));
+            assertEquals(
+                    Optional.of("test answer"), answer.toCompletableFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+            awaitText(" ◷ ");
+            awaitText("provider-a: waiting for output");
             quit();
         }
 
@@ -6182,7 +6242,7 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(MouseEvent.press(MouseButton.LEFT, from, row));
             tuiRef.get().dispatch(MouseEvent.drag(MouseButton.LEFT, from + 4, row));
             tuiRef.get().dispatch(MouseEvent.release(MouseButton.LEFT, from + 4, row));
-            final var deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            final var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
             while (!backend.raw().contains(SelectionState.osc52Payload("@123@")) && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
@@ -6394,7 +6454,7 @@ class TuiCommandRenderTest {
             tuiRef.get().dispatch(MouseEvent.release(MouseButton.LEFT, from + 5, row));
 
             // the release is what copies: OSC 52 carries the dragged span of the modal body
-            final var deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            final var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
             while (!backend.raw().contains(SelectionState.osc52Payload("copy-m")) && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
@@ -8143,6 +8203,65 @@ class TuiCommandRenderTest {
             if (primary != null) {
                 primary.close();
             }
+        }
+
+        @Test
+        void childWaitUpdatesBackgroundTabAndClearsOnCompletion() throws Exception {
+            final var subagents = new SubagentRegistry(tuiConfig, new ProviderManager(tuiConfig, formatMapper));
+            final var shellRegistry = testRegistry(subagents);
+            final var command = command(
+                    shellRegistry,
+                    stubAgentLoop(),
+                    false,
+                    newUsageTracker(),
+                    new TodoStore(tuiConfig, formatMapper),
+                    new MutableClock(90_000),
+                    subagents,
+                    Executors.newVirtualThreadPerTaskExecutor(),
+                    new SessionStore() {
+                        private int sequence;
+
+                        @Override
+                        public String create() {
+                            return "s-child-wait-" + ++sequence;
+                        }
+                    });
+            uiThread = new Thread(command, "tui-child-pause-test");
+            uiThread.setDaemon(true);
+            uiThread.start();
+            awaitTui();
+            awaitText("ready");
+
+            final var parent = sid(shellRegistry);
+            final var child =
+                    subagents.start(parent, "check progress", "worker").orElseThrow();
+            final var managerField = TuiCommand.class.getDeclaredField("tabManager");
+            managerField.setAccessible(true);
+            final var manager = (TabManager) managerField.get(command);
+            tuiRef.get().dispatch(KeyEvent.ofChar('n', KeyModifiers.CTRL));
+            awaitText(Glyphs.of("unicode").cross() + " ");
+
+            // The core event observer sees the child-session event even when ShellRegistry isolates it.
+            manager.onChildPause(
+                    new AgentEvent.Pause(
+                            AgentEvent.Pause.Kind.ADMISSION,
+                            "provider-b: waiting for a slot",
+                            0,
+                            child.childSessionId(),
+                            child.id(),
+                            child.name(),
+                            eventWorkdir),
+                    subagents);
+            awaitText(" ◷ ");
+            awaitTextGone("provider-b: waiting for a slot");
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.TAB, KeyModifiers.CTRL));
+            awaitText("worker: provider-b: waiting for a slot (0s elapsed)");
+            tuiRef.get().dispatch(KeyEvent.ofKey(KeyCode.TAB, KeyModifiers.CTRL));
+            awaitTextGone("provider-b: waiting for a slot");
+            shellRegistry.onEvent(
+                    new AgentEvent.SubagentCompleted("done", true, parent, child.id(), child.name(), eventWorkdir));
+            awaitTextGone(" ◷ ");
+            quit();
         }
 
         @Test

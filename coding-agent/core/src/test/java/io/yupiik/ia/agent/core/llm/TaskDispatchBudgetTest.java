@@ -627,6 +627,32 @@ class TaskDispatchBudgetTest {
     }
 
     @Test
+    void sharedDialectOnlyPassesRecognizedCompleteUsageBreakdowns() throws Exception {
+        final var breakdowns = new ArrayList<Usage>();
+        try (final var client = ordinary.forTask(new Budget() {
+            @Override
+            public boolean sharedDialect() {
+                return true;
+            }
+
+            @Override
+            public void settleDetailedUsage(final String operation, final Usage usage) {
+                assertEquals("operation", operation);
+                breakdowns.add(usage);
+            }
+        })) {
+            for (final var extra : List.of(
+                    "\"prompt_tokens_details\":{\"cached_tokens\":1},\"completion_tokens_details\":{\"reasoning_tokens\":1}",
+                    "\"prompt_tokens_details\":{\"cached_tokens\":1,\"unknown_tokens\":1}",
+                    "\"completion_tokens_details\":{\"reasoning_tokens\":-1}")) {
+                usage = ",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5," + extra + "}";
+                client.chat(request(null));
+            }
+        }
+        assertEquals(List.of(new Usage(3L, 2L, 5L, 1L, null, 1L, null)), breakdowns);
+    }
+
+    @Test
     void errorsNeverRetryFallbackRepairOrRelease() throws Exception {
         for (final var code : List.of(400, 404, 307)) {
             status = code;

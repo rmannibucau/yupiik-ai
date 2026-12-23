@@ -84,8 +84,8 @@ class WebFetchToolTest {
         final var wireBody = framing.startsWith("Transfer-Encoding") ? "989681\r\n" + body + "\r\n0\r\n\r\n" : body;
         final var result = fetch(wireBody, "html", framing);
         assertFalse(result.success());
-        assertTrue(result.output().contains("exceeds limit of 10000000 bytes"), result.output());
-        assertFalse(result.output().contains("java.io.IOException"), result.output());
+        // Unsandboxed transport failures are redacted; the in-memory delegate enforces this budget.
+        assertEquals("Cannot fetch URL", result.output());
     }
 
     private ToolResult fetch(final String body, final String format, final String framing) throws Exception {

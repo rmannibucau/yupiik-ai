@@ -2,7 +2,7 @@
 // documentation/src/main/minisite/content/features/ui-advanced.adoc for provenance.
 "use client";
 
-import { useId, type ComponentProps } from "react";
+import { useId, type ComponentProps, type ReactNode } from "react";
 import { PinIcon, SearchIcon } from "./icons";
 import { cn, field, mono, paper } from "./surfaces";
 
@@ -44,6 +44,7 @@ type ThreadSearchProps = Omit<
   searchLabel?: string;
   emptyLabel?: string;
   showGroupCounts?: boolean;
+  renderBadge?: (thread: SearchableThread) => ReactNode;
 } & ThreadSearchInteractionProps;
 
 export function ThreadSearch({
@@ -58,6 +59,7 @@ export function ThreadSearch({
   searchLabel = "Search threads",
   emptyLabel = "No threads yet",
   showGroupCounts = false,
+  renderBadge,
   className,
   ...props
 }: ThreadSearchProps) {
@@ -129,6 +131,7 @@ export function ThreadSearch({
           <span className="min-w-0 flex-1 truncate text-[13px]">
             {thread.title}
           </span>
+          {renderBadge?.(thread)}
         </span>
         <span className="text-[var(--yca-muted)] truncate text-xs">
           {thread.preview}

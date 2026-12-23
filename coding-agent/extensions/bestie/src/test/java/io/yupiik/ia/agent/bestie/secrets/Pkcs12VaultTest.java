@@ -23,7 +23,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -227,27 +229,31 @@ class Pkcs12VaultTest {
         final var future = new CompletableFuture<char[]>();
         final var requested = new CompletableFuture<Void>();
         try (final var vault = new Pkcs12Vault(
-                root.resolve("private"),
-                (policy, purpose) -> {
-                    requested.complete(null);
-                    return future;
-                },
-                new VaultUnlock.Policy(false),
-                () -> {
-                    if (!allowed.get()) {
-                        throw new SecurityException();
-                    }
-                })) {
+                        root.resolve("private"),
+                        (policy, purpose) -> {
+                            requested.complete(null);
+                            return future;
+                        },
+                        new VaultUnlock.Policy(false),
+                        () -> {
+                            if (!allowed.get()) {
+                                throw new SecurityException();
+                            }
+                        });
+                final var executor = Executors.newSingleThreadExecutor()) {
             // Revoke owner authority while the shared on-demand unlock is pending.
-            final var operation =
-                    CompletableFuture.runAsync(() -> vault.management().list());
-            requested.join();
-            // Explicit unlock is coalesced with the list's already pending request.
-            final var unlock = vault.unlock();
-            allowed.set(false);
-            future.complete("synthetic".toCharArray());
-            unlock.toCompletableFuture().join();
-            assertThrows(Exception.class, operation::join);
+            final var operation = executor.submit(() -> vault.management().list());
+            try {
+                requested.get(15, TimeUnit.SECONDS);
+                // Explicit unlock is coalesced with the list's already pending request.
+                final var unlock = vault.unlock();
+                allowed.set(false);
+                future.complete("synthetic".toCharArray());
+                unlock.toCompletableFuture().get(15, TimeUnit.SECONDS);
+                assertThrows(ExecutionException.class, () -> operation.get(15, TimeUnit.SECONDS));
+            } finally {
+                future.cancel(false);
+            }
         }
     }
 
@@ -348,19 +354,23 @@ class Pkcs12VaultTest {
             return savePassword;
         };
         final var directory = privateDirectory(root);
-        try (final var vault = new Pkcs12Vault(directory, backend, new VaultUnlock.Policy(true), () -> {})) {
+        try (final var vault = new Pkcs12Vault(directory, backend, new VaultUnlock.Policy(true), () -> {});
+                final var executor = Executors.newSingleThreadExecutor()) {
             final var revision = vault.management().list().revision();
             final var input = "synthetic-value".toCharArray();
-            final var operation =
-                    CompletableFuture.runAsync(() -> vault.management().put("S", input, revision));
-            saveRequested.join();
-            vault.lock();
-            final var late = "synthetic".toCharArray();
-            savePassword.complete(late);
-            assertThrows(Exception.class, operation::join);
-            assertWiped(late);
-            assertWiped(input);
-            assertFalse(Files.exists(directory.resolve("vault.p12")));
+            final var operation = executor.submit(() -> vault.management().put("S", input, revision));
+            try {
+                saveRequested.get(15, TimeUnit.SECONDS);
+                vault.lock();
+                final var late = "synthetic".toCharArray();
+                savePassword.complete(late);
+                assertThrows(ExecutionException.class, () -> operation.get(15, TimeUnit.SECONDS));
+                assertWiped(late);
+                assertWiped(input);
+                assertFalse(Files.exists(directory.resolve("vault.p12")));
+            } finally {
+                savePassword.cancel(false);
+            }
         }
     }
 
@@ -579,41 +589,48 @@ class Pkcs12VaultTest {
 
     @Test
     void concurrentSavesWithOneRevisionCommitExactlyOnce(@TempDir final Path root) throws Exception {
-        final var passwords = new ConcurrentLinkedQueue<CompletableFuture<char[]>>();
+        final var passwords = List.of(new CompletableFuture<char[]>(), new CompletableFuture<char[]>());
         final var requests = new AtomicInteger();
         final var ready = new CompletableFuture<Void>();
         final VaultUnlock backend = (policy, purpose) -> {
             if (purpose == VaultUnlock.Purpose.UNLOCK) {
                 return CompletableFuture.completedFuture("synthetic".toCharArray());
             }
-            final var input = new CompletableFuture<char[]>();
-            passwords.add(input);
-            if (requests.incrementAndGet() == 2) {
+            final var index = requests.getAndIncrement();
+            if (index == passwords.size() - 1) {
                 ready.complete(null);
             }
-            return input;
+            return passwords.get(index);
         };
         try (final var vault =
-                new Pkcs12Vault(privateDirectory(root), backend, new VaultUnlock.Policy(true), () -> {})) {
+                        new Pkcs12Vault(privateDirectory(root), backend, new VaultUnlock.Policy(true), () -> {});
+                final var executor = Executors.newFixedThreadPool(2)) {
             final var revision = vault.management().list().revision();
             final var one = "first-value".toCharArray();
             final var two = "second-value".toCharArray();
-            final var first = CompletableFuture.supplyAsync(() -> save(vault, "ONE", one, revision));
-            final var second = CompletableFuture.supplyAsync(() -> save(vault, "TWO", two, revision));
-            ready.join();
-            final var submitted = new ArrayList<char[]>();
-            passwords.forEach(input -> {
-                final var password = "synthetic".toCharArray();
-                submitted.add(password);
-                input.complete(password);
-            });
-            assertNotEquals(first.join(), second.join(), "Only one save can use the expected revision");
-            assertWiped(one);
-            assertWiped(two);
-            submitted.forEach(Pkcs12VaultTest::assertWiped);
-            final var catalog = vault.management().list();
-            assertNotEquals(revision, catalog.revision());
-            assertEquals(1, catalog.entries().size());
+            final var first = executor.submit(() -> save(vault, "ONE", one, revision));
+            final var second = executor.submit(() -> save(vault, "TWO", two, revision));
+            try {
+                ready.get(15, TimeUnit.SECONDS);
+                final var submitted = new ArrayList<char[]>();
+                passwords.forEach(input -> {
+                    final var password = "synthetic".toCharArray();
+                    submitted.add(password);
+                    input.complete(password);
+                });
+                assertNotEquals(
+                        first.get(15, TimeUnit.SECONDS),
+                        second.get(15, TimeUnit.SECONDS),
+                        "Only one save can use the expected revision");
+                assertWiped(one);
+                assertWiped(two);
+                submitted.forEach(Pkcs12VaultTest::assertWiped);
+                final var catalog = vault.management().list();
+                assertNotEquals(revision, catalog.revision());
+                assertEquals(1, catalog.entries().size());
+            } finally {
+                passwords.forEach(input -> input.cancel(false));
+            }
         }
     }
 

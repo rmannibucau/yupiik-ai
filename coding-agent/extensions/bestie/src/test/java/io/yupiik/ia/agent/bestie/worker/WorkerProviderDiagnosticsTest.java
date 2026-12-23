@@ -14,12 +14,14 @@ import io.yupiik.ia.agent.bestie.report.ArtifactTestSupport;
 import io.yupiik.ia.agent.bestie.service.DiagnosticService;
 import io.yupiik.ia.agent.bestie.ui.BestieManagement;
 import io.yupiik.ia.agent.bestie.ui.BestieServicePages;
+import io.yupiik.ia.agent.core.agent.TurnObservation;
 import io.yupiik.ia.agent.core.events.SessionStartedEvent;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Failure;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Kind;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Outcome;
 import io.yupiik.ia.agent.core.llm.ProviderRequestObservation.Phase;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -135,6 +137,67 @@ class WorkerProviderDiagnosticsTest {
             }) {
                 assertFalse(persisted.contains(sentinel));
             }
+        }
+    }
+
+    @Test
+    void missingCompletionRetainsTurnAndWorkerFailureWithoutMessages(@TempDir final Path directory) throws Exception {
+        final var correlation = new WorkerObservations.Correlation(BestieEvents.id(RUN), BestieEvents.id("attempt"), 2);
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var diagnostics = new DiagnosticService(
+                    support.journal(),
+                    support.mapper(),
+                    support.clock(),
+                    support.scanner(),
+                    Duration.ofDays(1),
+                    8192,
+                    16384);
+            final var bridge = new WorkerObservationBridge();
+            try (final var server = new WorkerObservationServer(
+                    directory.resolve("obs.sock"),
+                    new TestBestieEmitter(),
+                    auth -> new WorkerObservationServer.Authorized(correlation, RUN, correlation.workerId(), "rev"),
+                    diagnostics)) {
+                assertEquals(0, server.dropped());
+                try (final var scope = bridge.attach(launch(directory, CREDENTIAL))) {
+                    assertNotNull(scope);
+                    bridge.opened(new SessionStartedEvent(null, SESSION, null));
+                    bridge.failedTurn(new TurnObservation.Result(
+                            "private-answer",
+                            TurnObservation.Outcome.FAILED,
+                            TurnObservation.Failure.INTERNAL,
+                            List.of(
+                                    "java.lang.IllegalStateException",
+                                    "Lock acquisition: OS_DEADLOCK",
+                                    "    at io.yupiik.ia.Example.run:42")));
+                    bridge.executionFailed(
+                            new IllegalStateException("private-message", new IOException("/tmp/private")));
+                }
+                awaitDiagnostics(diagnostics, 2);
+            }
+            diagnostics.controlDenied(
+                    RUN, correlation.workerId(), "rev", WorkerProtocol.Operation.REQUEST, "budget-exhausted");
+            diagnostics.workerExited(RUN, correlation.workerId(), "rev", 1);
+            final var page = new BestieServicePages(support.mapper(), support.journal()).diagnostics(diagnostics);
+            final var rows = page.read(new BestieManagement.Owner("owner"), RUN)
+                    .toCompletableFuture()
+                    .join()
+                    .rows();
+            assertEquals(4, rows.size(), rows::toString);
+            final var text = rows.toString();
+            for (final var expected : List.of(
+                    "TURN_INTERNAL",
+                    "OS_DEADLOCK",
+                    "Example.run:42",
+                    "EXECUTION_FAILED",
+                    "Caused by: java.io.IOException",
+                    "REQUEST_DENIED",
+                    "budget-exhausted",
+                    "exited with code 1")) {
+                assertTrue(text.contains(expected), text);
+            }
+            assertFalse(text.contains("private"));
+            assertFalse(text.contains(CREDENTIAL));
         }
     }
 

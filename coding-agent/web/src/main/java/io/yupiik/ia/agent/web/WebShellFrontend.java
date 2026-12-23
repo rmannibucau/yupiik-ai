@@ -17,6 +17,7 @@ package io.yupiik.ia.agent.web;
 
 import io.yupiik.fusion.json.JsonMapper;
 import io.yupiik.ia.agent.core.agent.AgentEvent;
+import io.yupiik.ia.agent.core.agent.AgentEvent.Pause.Kind;
 import io.yupiik.ia.agent.core.shell.ConversationTranscript;
 import io.yupiik.ia.agent.core.shell.DiffViewMode;
 import io.yupiik.ia.agent.core.shell.ShellFrontend;
@@ -24,9 +25,12 @@ import io.yupiik.ia.agent.core.shell.SpeakerLabels;
 import io.yupiik.ia.agent.core.shell.SubagentLifecycle;
 import io.yupiik.ia.agent.core.shell.ToolOutputVisibility;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -44,6 +48,11 @@ public class WebShellFrontend implements ShellFrontend {
     private final SpeakerLabels speakerLabels;
     private final Function<String, String> sessionCreator;
     private final SubagentLifecycle subagentLifecycle = new SubagentLifecycle();
+    // Guarded by this frontend's monitor together with subscription registration and replay.
+    // A null key is the main turn; each child can independently start and clear a wait.
+    private final Map<String, LiveWait> waits = new LinkedHashMap<>();
+    private final Set<String> activeChildren = new HashSet<>();
+    private boolean disposed;
     private volatile String subagentOutputMode = "rolling";
 
     public String subagentOutputMode() {
@@ -103,9 +112,34 @@ public class WebShellFrontend implements ShellFrontend {
     }
 
     @Override
-    public void onEvent(final AgentEvent event) {
-        if (!subagentLifecycle.accept(event)) {
+    public synchronized void onEvent(final AgentEvent event) {
+        if (disposed || !subagentLifecycle.accept(event)) {
             return;
+        }
+        if (event instanceof AgentEvent.Pause pause) {
+            publishPause(pause);
+            return;
+        }
+        switch (event) {
+            case AgentEvent.SubagentStarted started -> activeChildren.add(started.subagentId());
+            case AgentEvent.SubagentInvocationChanged changed -> {
+                switch (changed.invocationState()) {
+                    case RUNNING, CONTINUING -> activeChildren.add(changed.subagentId());
+                    default -> finishChild(changed.subagentId());
+                }
+            }
+            case AgentEvent.SubagentCompleted completed -> finishChild(completed.subagentId());
+            case AgentEvent.TurnDone _, AgentEvent.Error _ -> clearWait(event.subagentId());
+            case AgentEvent.TurnCancelled _ -> {
+                if (event.subagentId() == null) {
+                    clearWaits();
+                } else {
+                    clearWait(event.subagentId());
+                }
+            }
+            default -> {
+                // Other progress events do not end a wait; RETRY/THROTTLE may outlast their planned delays.
+            }
         }
         if (event instanceof AgentEvent.TitleChanged
                 || event instanceof AgentEvent.ToolDiagnostic
@@ -155,6 +189,95 @@ public class WebShellFrontend implements ShellFrontend {
         }
     }
 
+    synchronized void onChildWaitEvent(final AgentEvent event) {
+        if (!disposed && activeChildren.contains(event.subagentId())) {
+            if (event instanceof AgentEvent.Pause pause) {
+                publishPause(pause);
+            } else {
+                clearWait(event.subagentId());
+            }
+        }
+    }
+
+    private void publishPause(final AgentEvent.Pause pause) {
+        final var dto = broker.agentEvent(sessionId, pause);
+        switch (pause.kind()) {
+            case ADMISSION, RESPONSE, RETRY, THROTTLE -> waits.put(pause.subagentId(), new LiveWait(pause.kind(), dto));
+            case CLEAR -> waits.remove(pause.subagentId());
+            case LIMIT -> {
+                // LIMIT is informational: it neither replaces a wait nor survives reconnect.
+            }
+        }
+        broker.pushAgentEvent(sessionId, dto);
+    }
+
+    synchronized void subscribe(final SseBroker.SseSubscription subscription) {
+        broker.subscribe(sessionId, subscription);
+        // Enqueue under the same lock as live updates so an old wait cannot follow a live CLEAR.
+        waits.values().forEach(wait -> subscription.push(broker.agentFrame(wait.event())));
+    }
+
+    synchronized boolean hasActiveChildren() {
+        return !activeChildren.isEmpty();
+    }
+
+    synchronized String waitMessage() {
+        // Prefer admission/backoff over response latency, including when a child is queued.
+        var wait = waits.get(null);
+        for (final var candidate : waits.values()) {
+            if (wait == null || (wait.kind() == Kind.RESPONSE && candidate.kind() != Kind.RESPONSE)) {
+                wait = candidate;
+            }
+        }
+        if (wait == null) {
+            return null;
+        }
+        // Never expose provider diagnostics, child names, prompts or tool arguments in the activity feed.
+        return switch (wait.kind()) {
+            case ADMISSION -> "Waiting for a provider slot";
+            case RESPONSE -> "Waiting for provider response";
+            case RETRY -> "Waiting to retry";
+            case THROTTLE -> "Waiting for provider rate limit";
+            case CLEAR, LIMIT -> throw new IllegalStateException("Not a live wait: " + wait.kind());
+        };
+    }
+
+    private void finishChild(final String childId) {
+        activeChildren.remove(childId);
+        clearWait(childId);
+    }
+
+    private void clearWait(final String childId) {
+        final var wait = waits.remove(childId);
+        if (wait != null) {
+            broker.pushAgentEvent(
+                    sessionId,
+                    new WebEventDto(
+                            "pause",
+                            wait.event().sessionId(),
+                            childId,
+                            wait.event().subagentName(),
+                            null,
+                            WebEventDto.pauseData(Kind.CLEAR, 0)));
+        }
+    }
+
+    synchronized void clearWaits() {
+        // ArrayList (rather than List.copyOf) permits the null key of the main turn.
+        new ArrayList<>(waits.keySet()).forEach(this::clearWait);
+    }
+
+    @Override
+    public synchronized void disposeSession(final String id) {
+        if (sessionId.equals(id) && !disposed) {
+            disposed = true;
+            clearWaits();
+            activeChildren.clear();
+        }
+    }
+
+    private record LiveWait(Kind kind, WebEventDto event) {}
+
     private static final String AGENT_EVENT = "event: agent\ndata: ";
     private static final String AGENT_END = "\n\n";
 
@@ -176,8 +299,11 @@ public class WebShellFrontend implements ShellFrontend {
 
     /** Turn end: reset the busy flag so the status bar returns to "ready" (also covers resume/cancel). */
     @Override
-    public void endTurn() {
-        broadcastStatus("ready", Boolean.FALSE);
+    public synchronized void endTurn() {
+        if (!disposed) {
+            clearWait(null);
+            broadcastStatus("ready", Boolean.FALSE);
+        }
     }
 
     /**

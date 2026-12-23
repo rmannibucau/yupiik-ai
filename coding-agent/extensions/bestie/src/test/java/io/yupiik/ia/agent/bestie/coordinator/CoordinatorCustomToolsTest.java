@@ -70,10 +70,14 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -160,7 +164,40 @@ class CoordinatorCustomToolsTest {
 
     @Test
     void cancellationDoesNotWaitForCustomExecutionOrAcceptItsLateSuccess() throws Exception {
-        run(directory.resolve("long-cancel"), "long-cancel");
+        final var warnings = new LinkedBlockingQueue<LogRecord>();
+        final var logger = Logger.getLogger(BestieCoordinator.class.getName());
+        final var capture = new Handler() {
+            @Override
+            public void publish(final LogRecord record) {
+                if (record.getMessage().startsWith("CUSTOM_TOOL_FAILED ")) {
+                    warnings.add(record);
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        logger.addHandler(capture);
+        try {
+            for (final var tool : List.of("mail", "second_mail")) {
+                run(directory.resolve(tool), "mail".equals(tool) ? "long-cancel" : "long-cancel-unpolled", tool);
+                final var warning = warnings.poll(5, TimeUnit.SECONDS);
+                assertNotNull(warning);
+                final var message = warning.getMessage();
+                assertTrue(
+                        message.matches("CUSTOM_TOOL_FAILED run=[0-9a-f]{64} generation=1 invocation=[0-9a-f]{64}"
+                                + " tool=" + tool + " toolRevision=[0-9a-f]{64} phase=[a-z-]+ code=CANCELLED;.*"),
+                        message);
+                assertNull(warning.getThrown());
+                assertFalse(message.contains("private-invocation-id"));
+                assertTrue(warnings.isEmpty());
+            }
+        } finally {
+            logger.removeHandler(capture);
+        }
     }
 
     @Test
@@ -170,8 +207,14 @@ class CoordinatorCustomToolsTest {
     }
 
     private void run(final Path root, final String mode) throws Exception {
+        run(root, mode, "mail");
+    }
+
+    private void run(final Path root, final String mode, final String tool) throws Exception {
         final var longCall = mode.startsWith("long-");
-        final var fenced = Set.of("long-cancel", "long-deadline", "long-expiry").contains(mode);
+        final var unpolled = "long-cancel-unpolled".equals(mode);
+        final var fenced = unpolled
+                || Set.of("long-cancel", "long-deadline", "long-expiry").contains(mode);
         final var executable = Set.of(
                         "effects-executable",
                         "effects-business-failure",
@@ -234,7 +277,7 @@ class CoordinatorCustomToolsTest {
                                 "enabled",
                                 true,
                                 "trustedIntegrations",
-                                List.of("custom:mail"),
+                                List.of("custom:" + tool),
                                 "helper",
                                 Map.of("executable", "/private/not-used"),
                                 "macOs",
@@ -261,7 +304,7 @@ class CoordinatorCustomToolsTest {
                                 "custom",
                                 List.of(Map.of(
                                         "name",
-                                        "mail",
+                                        tool,
                                         "description",
                                         "Mail reader",
                                         "jsonSchema",
@@ -401,14 +444,18 @@ class CoordinatorCustomToolsTest {
             final var task = mapper.fromString(TaskDefinition.class, """
                     {"name":"Audit","agent":"auditor","project":"project","prompt":"Audit mail",
                      "executionPolicy":"audit","mode":"BUILD","modelRef":"model",
-                     %s"restrictions":{"tools":["mail"]},
+                     %s"restrictions":{"tools":["%s"]},
                      "limits":{"maxDuration":"PT1H","maxInvocationDuration":"PT5M","maxModelRoundsPerInvocation":4,
                                "maxRequests":8,"maxInputTokens":1000,"maxOutputTokens":1000,"maxToolCalls":3,
                                "maxResultBytes":65536,"maxArtifactBytes":100000}}
                     """.formatted(
+                            // The later-only case checks claim retention even after verified exit.
                             mode.contains("-strict-")
+                                            || mode.equals("effects-interrupted-legacy")
+                                            || mode.equals("effects-later-only")
                                     ? "\"recovery\":{\"onUnconfirmedEffects\":\"require-reconciliation\"},"
-                                    : ""));
+                                    : "",
+                            tool));
             final var catalog = new CoordinatorModels.Catalog(
                     "v1",
                     Map.of(
@@ -461,7 +508,7 @@ class CoordinatorCustomToolsTest {
                                     "domains",
                                     mode.endsWith("-read") ? List.of("shop.example:443") : List.of(),
                                     "tools",
-                                    List.of("mail"))));
+                                    List.of(tool))));
                     return new Pin(
                             new TaskValidationService.Bindings(
                                     Set.of("auditor"),
@@ -547,7 +594,7 @@ class CoordinatorCustomToolsTest {
                                         .count(),
                                 "The no-replay receipt must be durable before executor entry");
                         if (fenced) {
-                            if ("long-cancel".equals(mode)) {
+                            if (unpolled || "long-cancel".equals(mode)) {
                                 final var cancelled = CompletableFuture.supplyAsync(() -> coordinator.cancel(
                                         "owner",
                                         "cancel",
@@ -558,7 +605,9 @@ class CoordinatorCustomToolsTest {
                                         "Cancellation must return while execution is still blocked");
                             } else {
                                 clockOffset.set("long-deadline".equals(mode) ? 301 : 3601);
-                                awaitFile(root, "ready");
+                                if (!unpolled) {
+                                    awaitFile(root, "ready");
+                                }
                             }
                             assertEquals(1, finished.getCount());
                             release.countDown();
@@ -594,7 +643,9 @@ class CoordinatorCustomToolsTest {
                             }
                         }
                         assertTrue(finished.await(3, TimeUnit.SECONDS), "Executor did not finish");
-                        awaitFile(root, "ready");
+                        if (!unpolled) {
+                            awaitFile(root, "ready");
+                        }
                         final var entries = support.journal().snapshot().entries();
                         final var consumed = entries.stream()
                                 .filter(entry -> entry.kind().equals("custom-invocation"))
@@ -620,11 +671,13 @@ class CoordinatorCustomToolsTest {
                         }
                         Files.writeString(root.resolve("continue"), "continue");
                         workers.onExit().get(20, TimeUnit.SECONDS);
-                        assertEquals(
-                                "long-success".equals(mode)
-                                        ? "Done,DUPLICATE"
-                                        : "long-timeout".equals(mode) ? "TIMEOUT,DUPLICATE" : "revoked",
-                                Files.readString(root.resolve("observed")));
+                        if (!unpolled) {
+                            assertEquals(
+                                    "long-success".equals(mode)
+                                            ? "Done,DUPLICATE"
+                                            : "long-timeout".equals(mode) ? "TIMEOUT,DUPLICATE" : "revoked",
+                                    Files.readString(root.resolve("observed")));
+                        }
                         coordinator.tick();
                         assertEquals(1, calls.get(), "Polling, duplicate IDs and cancellation must never replay work");
                         assertEquals(
@@ -958,14 +1011,16 @@ class CoordinatorCustomToolsTest {
                         .contains("custom-effect-history-unverified"));
                 assertEquals(before, journal.snapshot().revision());
             }
-            if (mode.endsWith("-manual") || !safe) {
-                assertEquals(
-                        safe ? "released" : "held",
-                        coordinator
-                                .recoverFailedRun(run.id(), run.generation(), true)
-                                .status(),
-                        mode);
-            }
+            coordinator.tick();
+            final var heldRun = coordinator.task(run.id());
+            assertEquals(safe ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED, heldRun.status(), mode);
+            assertEquals(!safe, heldRun.claimsHeld(), mode);
+            assertEquals(
+                    safe ? "released" : "held",
+                    coordinator
+                            .recoverFailedRun(run.id(), run.generation(), true)
+                            .status(),
+                    mode);
             coordinator.tick();
             final var after = coordinator.task(run.id());
             assertEquals(safe ? RunStatus.FAILED : RunStatus.RECONCILIATION_REQUIRED, after.status(), mode);

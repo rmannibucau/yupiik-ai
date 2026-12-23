@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { call } from '../api/rpc';
+import type { SessionsActivity } from '../api/useSessionsActivity';
 import { ThreadSearch } from '../assistant/elements';
+import { SessionActivityBadge } from '../components/SessionActivityBadge';
 
 type SessionSummary = { id: string; title: string; modifiedAt: number; sizeBytes: number; project?: string };
 
-export function SessionsPage({ openSession }: { openSession: (id: string, title: string) => void }) {
+export function SessionsPage({ openSession, activity }: { openSession: (id: string, title: string) => void; activity?: SessionsActivity }) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [query, setQuery] = useState('');
   const [project, setProject] = useState('');
@@ -93,6 +95,7 @@ export function SessionsPage({ openSession }: { openSession: (id: string, title:
           if (session) { openSession(session.id, session.title); }
         }}
         serverFiltered
+        renderBadge={thread => <SessionActivityBadge activity={activity?.get(thread.id)} showMessage />}
         loading={loading}
         searchLabel="Search sessions"
         emptyLabel={error ? 'Sessions unavailable.' : 'No sessions.'}

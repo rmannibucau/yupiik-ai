@@ -10,9 +10,13 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.yupiik.ia.agent.core.agent.TurnFailureExcerpt.LockAcquisitionFailure;
+import io.yupiik.ia.agent.core.agent.TurnFailureExcerpt.LockReason;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -328,11 +332,39 @@ class BestieJournalTest {
     }
 
     @Test
+    void terminalReclamationProtectsAnchorsAliasesAndNewerRevisions() throws Exception {
+        final var journal = new BestieJournal(temporary.toRealPath().resolve("terminal-retention"));
+        final var kind = BestieJournal.TERMINAL_ARCHIVE_KIND;
+        final var old = journal.commit("old", 0, kind, "owner", new byte[] {11});
+        final var anchor = journal.commit("anchor", old.sequence(), kind, "owner", new byte[] {22});
+        assertEquals(
+                "invalid-definition",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> journal.reclaimTerminalPreparations(anchor.sequence(), Set.of(anchor)))
+                        .code());
+        final var alias = journal.commit("alias", anchor.sequence(), "protected", "other", new byte[] {11});
+        assertEquals(
+                "stale-revision",
+                assertThrows(
+                                BestieJournal.JournalException.class,
+                                () -> journal.reclaimTerminalPreparations(anchor.sequence(), Set.of(old)))
+                        .code());
+        final var held = journal.reclaimTerminalPreparations(alias.sequence(), Set.of(old));
+        assertEquals(Set.of(old.digests().getFirst()), held.blocked());
+        assertEquals(Set.of(), held.deleted());
+        assertArrayEquals(new byte[] {11}, journal.readBlob(old.digests().getFirst()));
+        assertArrayEquals(new byte[] {22}, journal.readBlob(anchor.digests().getFirst()));
+    }
+
+    @Test
     @Timeout(180) // Replays a >56 MiB generation; keep a finite bound without depending on concurrent disk load.
     void fullGenerationRollsAutomaticallyBeforeAdmittingAnotherWrite() throws Exception {
         final var state = temporary.toRealPath().resolve("state");
         final var journal = new BestieJournal(state);
-        journal.snapshot();
+        final var kind = "coordinator-terminal-receipt";
+        final var archive = new byte[] {42};
+        final var receipt = journal.commit("terminal", 0, kind, "retired", archive);
         final var hashes = new ArrayList<String>();
         for (int i = 0; i < 256; i++) {
             hashes.add("%064x".formatted(i));
@@ -346,8 +378,9 @@ class BestieJournalTest {
         final var purgeDigests = encodedHashes.toByteArray();
         // A valid large legacy generation, assembled without thousands of fsyncs. Every PUT is
         // excluded by a completed purge; no missing live blob is concealed by the checkpoint.
-        long revision = 0;
+        long revision = receipt.sequence();
         try (final var output = FileChannel.open(state.resolve("journal.bin"), StandardOpenOption.WRITE)) {
+            output.position(output.size());
             for (int i = 0; i < hashes.size(); i++) {
                 writeFrame(
                         output,
@@ -384,7 +417,13 @@ class BestieJournalTest {
             }
             output.force(true);
         }
-        assertTrue(Files.size(state.resolve("journal.bin")) > 56L * 1024 * 1024);
+        final var size = Files.size(state.resolve("journal.bin"));
+        assertTrue(size > 56L * 1024 * 1024);
+        assertArrayEquals(archive, journal.readSelected(Set.of(kind), (snapshot, read) -> {
+            assertEquals(receipt, snapshot.entries().getFirst());
+            return read.apply(receipt.digests().getFirst());
+        }));
+        assertEquals(size, Files.size(state.resolve("journal.bin")), "Receipt lookup does not roll the journal");
         final var next = journal.commit("next", revision, "run", "r1", new byte[] {1});
         assertEquals(revision + 1, next.sequence());
         assertTrue(Files.size(state.resolve("journal.bin")) < 1024 * 1024);
@@ -396,6 +435,7 @@ class BestieJournalTest {
         assertEquals(revision + 1, restarted.revision());
         assertEquals(Set.copyOf(hashes), restarted.exclusions());
         assertEquals(next, restarted.entries().getLast());
+        assertArrayEquals(archive, new BestieJournal(state).readEntries(kind).get(receipt));
         assertArrayEquals(new byte[] {1}, journal.readBlob(next.digests().getFirst()));
     }
 
@@ -587,6 +627,35 @@ class BestieJournalTest {
         final var entry = new BestieJournal.Entry(1, "tx", BestieJournal.Operation.PUT, "run", "r1", digests);
         digests.clear();
         assertEquals(1, entry.digests().size());
+    }
+
+    @Test
+    void interruptedWriterLockAcquisitionIsDistinguishedFromPostLockIo() throws IOException {
+        final var state = temporary.toRealPath().resolve("state");
+        final var journal = new BestieJournal(state);
+        assertEquals(0, journal.snapshot().revision());
+
+        Thread.currentThread().interrupt();
+        try {
+            final var failure = assertThrows(BestieJournal.JournalException.class, journal::snapshot);
+            assertEquals("not-ready", failure.code());
+            assertEquals(
+                    LockReason.INTERRUPTED,
+                    assertInstanceOf(LockAcquisitionFailure.class, failure).lockReason());
+            assertNull(failure.getCause(), "The provider exception must not be logged with the lock failure");
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals(0, journal.snapshot().revision(), "The failed acquisition must not keep the lock");
+
+        final var failedSync = new BestieJournal(state, ignored -> {
+            // Deliberately use known lock text for an unrelated error to guard the classification boundary.
+            throw new IOException("Resource deadlock avoided");
+        });
+        final var failure = assertThrows(BestieJournal.JournalException.class, failedSync::snapshot);
+        assertEquals("not-ready", failure.code());
+        assertFalse(failure instanceof LockAcquisitionFailure);
     }
 
     @Test

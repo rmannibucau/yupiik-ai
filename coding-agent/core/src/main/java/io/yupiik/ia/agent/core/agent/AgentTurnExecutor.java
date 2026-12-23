@@ -28,7 +28,6 @@ import io.yupiik.ia.agent.core.llm.ChatClient;
 import io.yupiik.ia.agent.core.llm.ChatCompletionRequest;
 import io.yupiik.ia.agent.core.llm.ChatSettings;
 import io.yupiik.ia.agent.core.llm.Message;
-import io.yupiik.ia.agent.core.llm.PauseEvent;
 import io.yupiik.ia.agent.core.llm.TaskDispatchBudget;
 import io.yupiik.ia.agent.core.llm.ToolCall;
 import io.yupiik.ia.agent.core.llm.ToolCallPairingRepair;
@@ -715,17 +714,11 @@ public class AgentTurnExecutor implements AutoCloseable {
             }
         }
         host.statusReporter.setSink(message -> host.emitter.emit(host.status(message)));
-        // surface provider throttles and retry backoffs: without this the UI only shows a
-        // spinner while the resilience layer can silently wait up to minutes between attempts.
-        // Pauses are transient feedback rendered in the host.status-strip notification slot (right
-        // side) without touching the leading agent state; the wait is also accumulated so the
-        // throughput metric ignores it.
+        // Keep provider waits scoped to the originating turn, including child requests.
         host.pauseListener = pause -> {
             host.turnState.llmPausedMs += Math.max(0L, pause.durationMs());
             host.emit(new AgentEvent.Pause(
-                    pause.kind() == PauseEvent.Pause.THROTTLE
-                            ? AgentEvent.Pause.Kind.THROTTLE
-                            : AgentEvent.Pause.Kind.RETRY,
+                    AgentEvent.Pause.Kind.valueOf(pause.kind().name()),
                     pause.message(),
                     pause.durationMs(),
                     host.currentSessionId,
@@ -1690,11 +1683,6 @@ public class AgentTurnExecutor implements AutoCloseable {
                                     // catch(IOException)
                                     // below, which runs on the rethrown 400 and stays the single emission
                                     // point.
-                                }
-
-                                @Override
-                                public void paused(final long millis) {
-                                    host.turnState.llmPausedMs += millis;
                                 }
 
                                 @Override

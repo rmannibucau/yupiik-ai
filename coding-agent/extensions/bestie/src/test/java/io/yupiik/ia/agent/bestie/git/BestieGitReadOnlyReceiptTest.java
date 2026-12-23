@@ -13,18 +13,17 @@ import io.yupiik.ia.agent.bestie.coordinator.CoordinatorModels.RunSpec;
 import io.yupiik.ia.agent.bestie.coordinator.RunStatus;
 import io.yupiik.ia.agent.bestie.knowledge.KnowledgeRecords;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal;
+import io.yupiik.ia.agent.bestie.storage.JournalReadEvents;
 import io.yupiik.ia.agent.bestie.task.TaskDefinition;
 import io.yupiik.ia.agent.core.security.SecretRegistry;
 import java.net.StandardProtocolFamily;
 import java.net.URI;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -44,22 +43,13 @@ class BestieGitReadOnlyReceiptTest {
 
     @Test
     void effectCheckReadsReceiptsOnceAndNextCallObservesIndependentWriter() throws Exception {
-        try (final var fixture = new BestieGitMembershipTest.Fixture(home)) {
-            final var syncs = new AtomicInteger();
-            final var journal = new BestieJournal(home.resolve("state/journal"), path -> {
-                syncs.incrementAndGet();
-                try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
-                    channel.force(true);
-                }
-            });
+        try (final var fixture = new BestieGitMembershipTest.Fixture(home);
+                final var reads = new JournalReadEvents(home)) {
+            final var journal = new BestieJournal(home.resolve("state/journal"));
             final var records = new KnowledgeRecords(journal, fixture.mapper);
             final var run = run(spec(fixture), "attempt");
-            // Establish the ordinary recovery cost without replacing any durability operation.
+            // Warm the journal before measuring; a read need not force anything to count.
             records.readView(Set.of(BestieGitReadOnlyReceipt.KIND));
-            syncs.set(0);
-            records.readView(Set.of(BestieGitReadOnlyReceipt.KIND));
-            final var recoverySyncs = syncs.get();
-            assertTrue(recoverySyncs > 0);
             try (final var service = new BestieGitService(
                     home,
                     policy(fixture),
@@ -72,9 +62,10 @@ class BestieGitReadOnlyReceiptTest {
                     () -> {
                         throw new AssertionError("Read must not construct publisher");
                     })) {
-                syncs.set(0);
+                reads.reset();
                 assertTrue(service.attemptEffectsResolved(run));
-                assertEquals(2 * recoverySyncs, syncs.get(), "One effect view and one resource view");
+                assertEquals(1, reads.countFrom(BestieGitService.class, Set.of("effectReceipts")));
+                assertEquals(1, reads.countFrom(BestieGitService.class, Set.of("resourceReceipts")));
                 put(
                         fixture,
                         run.attempt(),

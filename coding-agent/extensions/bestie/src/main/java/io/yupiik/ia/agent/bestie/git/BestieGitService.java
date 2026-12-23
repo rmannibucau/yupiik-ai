@@ -464,7 +464,7 @@ public final class BestieGitService implements AutoCloseable {
     /** Worker IPC closure is bound to the exact retained capability, not just an attempt label. */
     public void closeInvocation(final Run run, final String session) {
         exclusive(() -> {
-            final var invocation = invocations.get(run.attempt());
+            final var invocation = run.attempt() == null ? null : invocations.get(run.attempt());
             if (invocation == null
                     || !invocation.identity.equals(identity(run))
                     || !invocation.session.equals(session)) {
@@ -504,7 +504,9 @@ public final class BestieGitService implements AutoCloseable {
         return exclusive(() -> {
             final var receipts = resourceReceipts();
             final var receipt = receipts.get(run.attempt());
-            return (receipt == null
+            final var invocation = run.attempt() == null ? null : invocations.get(run.attempt());
+            return (invocation == null || (identity(run).equals(invocation.identity) && invocation.drained()))
+                    && (receipt == null
                             || receipt.invocation()
                                     .equals(new BestieGitSessionBinding.InvocationIdentity(
                                             run.id(),
@@ -598,28 +600,30 @@ public final class BestieGitService implements AutoCloseable {
 
     /** Only actual read-only grants plus positive scope AND relay drain can settle controller effects. */
     public boolean attemptEffectsResolved(final Run run) {
-        return exclusive(() -> {
-            if (run.attempt() == null) {
-                return true; // An invocation cannot be opened without an attempt identity.
-            }
-            final var selected = run.spec().pins().containsKey(BestieGitPolicy.PIN)
-                    ? selectionFingerprint(policy.retained(run.spec()))
-                    : null;
-            final var receipts = effectReceipts();
-            if (selected == null && receipts.containsKey(run.attempt())) {
-                return false;
-            }
-            final var receipt = receipts.get(run.attempt());
-            if (receipt != null
-                    && receipt.state() == BestieGitReadOnlyReceipt.State.RESOLVED_READ_ONLY
-                    && selected != null
-                    && policy.retained(run.spec()).grants().values().stream()
-                            .anyMatch(s -> s.grant().publication() != null)) {
-                return false; // A durable read-only label cannot certify a pinned write scope, even after
-                // restart.
-            }
-            return effectsResolved(identity(run), selected, receipt);
-        });
+        return exclusive(() -> attemptEffectsResolved(run, true));
+    }
+
+    private boolean attemptEffectsResolved(final Run run, final boolean recordClosure) {
+        if (run.attempt() == null) {
+            return true; // An invocation cannot be opened without an attempt identity.
+        }
+        final var selected = run.spec().pins().containsKey(BestieGitPolicy.PIN)
+                ? selectionFingerprint(policy.retained(run.spec()))
+                : null;
+        final var receipts = effectReceipts();
+        if (selected == null && receipts.containsKey(run.attempt())) {
+            return false;
+        }
+        final var receipt = receipts.get(run.attempt());
+        if (receipt != null
+                && receipt.state() == BestieGitReadOnlyReceipt.State.RESOLVED_READ_ONLY
+                && selected != null
+                && policy.retained(run.spec()).grants().values().stream()
+                        .anyMatch(s -> s.grant().publication() != null)) {
+            return false; // A durable read-only label cannot certify a pinned write scope, even after
+            // restart.
+        }
+        return effectsResolved(identity(run), selected, receipt, recordClosure);
     }
 
     private boolean effectsResolved(final BestieGitSessionBinding.InvocationIdentity expected, final String selection) {
@@ -630,6 +634,19 @@ public final class BestieGitService implements AutoCloseable {
             final BestieGitSessionBinding.InvocationIdentity expected,
             final String selection,
             final BestieGitReadOnlyReceipt receipt) {
+        return effectsResolved(expected, selection, receipt, true);
+    }
+
+    /** Recovery observes durable local Git evidence; it never confirms, dispatches or replays publication. */
+    public boolean attemptEffectsRecordedAsResolved(final Run run) {
+        return exclusive(() -> attemptEffectsResolved(run, false));
+    }
+
+    private boolean effectsResolved(
+            final BestieGitSessionBinding.InvocationIdentity expected,
+            final String selection,
+            final BestieGitReadOnlyReceipt receipt,
+            final boolean recordClosure) {
         final var invocation = invocations.get(expected.attempt());
         if (receipt == null) {
             // No Git ever opened is vacuously safe. OPENED/resource-only history is not proof.
@@ -667,7 +684,7 @@ public final class BestieGitService implements AutoCloseable {
         if (receipt.state() == BestieGitReadOnlyReceipt.State.RESOLVED_READ_ONLY) {
             return invocation == null || invocation.grants.values().stream().noneMatch(EmbeddedGitProxy.Grant::write);
         }
-        if (invocation == null) {
+        if (invocation == null || !recordClosure) {
             return false; // Lost PENDING handles remain debt, even if resource cleanup was recorded.
         }
         if (invocation.grants.values().stream().anyMatch(EmbeddedGitProxy.Grant::write)) {

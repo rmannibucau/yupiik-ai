@@ -49,6 +49,143 @@ class BestieRunRetentionTest {
     private static final RetentionRules RULES = RetentionRules.defaults();
 
     @Test
+    void taskExpiryUsesTheAgeBoundaryAndReturnsAlreadyFencedOwners(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var selected = disposableRun("selected");
+            final var unselected = disposableRun("unselected");
+            final var foreign = disposableRun("foreign", "other-task");
+            publishTaskRuns(support, selected, unselected, foreign);
+            for (final var run : List.of(selected, unselected, foreign)) {
+                deliver(support, run.id());
+            }
+            final var owner = owner(support, 1000);
+            final var candidates = Set.of(selected.id(), foreign.id(), "missing");
+            final var selectedDigest = support.journal().snapshot().entries().stream()
+                    .filter(entry -> entry.kind().equals("run-content")
+                            && entry.entityId().equals(selected.id()))
+                    .findFirst()
+                    .orElseThrow()
+                    .digests()
+                    .getFirst();
+            final var selectedBlob = directory.resolve("journal/blobs").resolve(selectedDigest);
+            final var expiry = TERMINAL.plus(Duration.ofDays(7)).toEpochMilli();
+            support.clock().set(expiry - 1);
+            final var originalRevision = revision(support);
+            assertEquals(Set.of(), owner.expireTask("task", candidates, RULES, false));
+            assertEquals(originalRevision, revision(support));
+            assertTrue(Files.exists(selectedBlob));
+
+            support.clock().set(expiry);
+            assertEquals(Set.of(selected.id()), owner.expireTask("task", candidates, RULES, false));
+            assertFalse(Files.exists(selectedBlob));
+            assertNull(records(support)
+                    .read()
+                    .state()
+                    .runs()
+                    .get(selected.id())
+                    .outcome()
+                    .summary());
+            assertEquals(unselected, records(support).read().state().runs().get(unselected.id()));
+            assertEquals(foreign, records(support).read().state().runs().get(foreign.id()));
+            final var afterCleanup = revision(support);
+            assertEquals(Set.of(selected.id()), owner(support, 1000).expireTask("task", candidates, RULES, false));
+            assertEquals(afterCleanup, revision(support));
+
+            support.journal().commit("late-hold", afterCleanup, "run-pin", selected.id(), new byte[] {1});
+            assertEquals(Set.of(), owner.expireTask("task", candidates, RULES, true));
+        }
+    }
+
+    @Test
+    void taskDeletionWaivesAgeButNotDeliveryClaimsOrAccounting(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var ready = disposableRun("ready");
+            final var undelivered = disposableRun("undelivered");
+            final var unsettled = disposableRun("unsettled");
+            final var claimed = run("claimed", RunStatus.SUCCEEDED, true);
+            publishTaskRuns(support, ready, undelivered, unsettled, claimed);
+            deliver(support, ready.id());
+            deliver(support, unsettled.id());
+            final var ledger = new RunBudgetLedger(support.journal(), support.clock());
+            ledger.open(
+                    "open", unsettled.id(), new RunBudgetLedger.Limits("2099-01-01T00:00:00Z", 2, 2, 1000, 1000, 10));
+            ledger.beginInvocation("invocation", unsettled.id());
+            ledger.reserveRequest("request", unsettled.id(), "reservation", 10, 10);
+            support.clock().set(TERMINAL.toEpochMilli());
+
+            final var owner = owner(support, 1000);
+            final var candidates = Set.of(ready.id(), undelivered.id(), unsettled.id(), claimed.id());
+            assertEquals(Set.of(ready.id()), owner.expireTask("task", candidates, RULES, true));
+            final var loaded = records(support).read();
+            assertNull(loaded.state().runs().get(ready.id()).outcome().summary());
+            assertEquals(undelivered, loaded.state().runs().get(undelivered.id()));
+            assertEquals(unsettled, loaded.state().runs().get(unsettled.id()));
+            assertEquals(claimed, loaded.state().runs().get(claimed.id()));
+            assertEquals(Set.of(), owner.expireTask("task", candidates, RULES, false));
+        }
+    }
+
+    @Test
+    void taskDeletionDoesNotRetireFencedOwnersWithProtectedContentAliases(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var run = disposableRun("aliased");
+            records(support).publish(revision(support), terminalCommit(run));
+            deliver(support, run.id());
+            final var content = support.journal().snapshot().entries().stream()
+                    .filter(entry -> entry.kind().equals("run-content")
+                            && entry.entityId().equals(run.id()))
+                    .findFirst()
+                    .orElseThrow();
+            final var digest = content.digests().getFirst();
+            final var original = support.journal().readBlob(digest);
+            support.journal().commit("independent-alias", revision(support), "independent-safety", "owner", original);
+
+            final var owner = owner(support, 1000);
+            assertEquals(Set.of(), owner.expireTask("task", Set.of(run.id()), RULES, true));
+            assertNull(records(support)
+                    .read()
+                    .state()
+                    .runs()
+                    .get(run.id())
+                    .outcome()
+                    .summary());
+            assertArrayEquals(original, support.journal().readBlob(digest));
+            assertEquals(Set.of(), owner.expireTask("task", Set.of(run.id()), RULES, true));
+        }
+    }
+
+    @Test
+    void taskDeletionDoesNotInferIsolationFromLegacyAuthority(@TempDir final Path directory) {
+        try (final var support = new ArtifactTestSupport(directory)) {
+            final var run = disposableRun("legacy");
+            support.journal()
+                    .commit(
+                            "legacy-transition",
+                            revision(support),
+                            "coordinator",
+                            "runtime",
+                            support.mapper().toBytes(terminalCommit(run)));
+            deliver(support, run.id());
+            final var before = revision(support);
+
+            assertEquals(Set.of(), owner(support, 1000).expireTask("task", Set.of(run.id()), RULES, true));
+            assertEquals(before, revision(support));
+            assertEquals(run, records(support).read().state().runs().get(run.id()));
+        }
+    }
+
+    private void publishTaskRuns(final ArtifactTestSupport support, final Run... runs) {
+        final var records = new HashMap<String, Run>();
+        final var terminals = new HashMap<String, CoordinatorModels.TerminalTransition>();
+        for (final var run : runs) {
+            records.put(run.id(), run);
+            terminals.put(run.id(), new CoordinatorModels.TerminalTransition(run.generation(), TERMINAL.toString()));
+        }
+        records(support)
+                .publish(revision(support), new CoordinatorModels.Commit(records, Map.of(), Map.of(), terminals));
+    }
+
+    @Test
     void readOnlyPlanUsesActualTerminalDeliveryAndAccountingWithoutBackfill(@TempDir final Path directory)
             throws Exception {
         try (final var support = new ArtifactTestSupport(directory)) {
@@ -631,7 +768,11 @@ class BestieRunRetentionTest {
     }
 
     private Run disposableRun(final String id) {
-        final var original = run(id, RunStatus.SUCCEEDED, false);
+        return disposableRun(id, "task");
+    }
+
+    private Run disposableRun(final String id, final String taskId) {
+        final var original = run(id, RunStatus.SUCCEEDED, false, taskId);
         return new Run(
                 id,
                 original.spec(),
@@ -1400,8 +1541,12 @@ class BestieRunRetentionTest {
     }
 
     private Run run(final String id, final RunStatus status, final boolean claims) {
+        return run(id, status, claims, "task");
+    }
+
+    private Run run(final String id, final RunStatus status, final boolean claims, final String taskId) {
         final var spec = new CoordinatorModels.RunSpec(
-                "task",
+                taskId,
                 "v1",
                 "v1",
                 null,

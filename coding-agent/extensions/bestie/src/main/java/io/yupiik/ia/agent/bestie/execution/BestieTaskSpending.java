@@ -13,6 +13,18 @@ import java.util.regex.Pattern;
 
 /** Price selection from trusted owner configuration, never from worker arguments or model output. */
 public final class BestieTaskSpending {
+    /** The home-wide daily cash ceiling is live journal policy, not part of a run's price authority. */
+    public static boolean sameRunPrice(
+            final RunBudgetLedger.MonetaryLimits current, final RunBudgetLedger.MonetaryLimits retained) {
+        return current != null
+                && retained != null
+                && current.currency().equals(retained.currency())
+                && current.maxRunMicros() == retained.maxRunMicros()
+                && current.maximumMicrosPerToken() == retained.maximumMicrosPerToken()
+                && current.validUntil().equals(retained.validUntil())
+                && current.qualification().equals(retained.qualification());
+    }
+
     public static final String PIN = "bestie.task.monetary.v1";
     private static final Pattern CURRENCY = Pattern.compile("[A-Z]{3}");
     private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");

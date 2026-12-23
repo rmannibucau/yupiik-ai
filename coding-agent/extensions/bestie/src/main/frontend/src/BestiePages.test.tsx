@@ -17,6 +17,74 @@ const click = async (label: string, scope: ParentNode = container) => { await ac
   expect(button).toBeDefined(); button!.click();
 }); };
 
+it('looks up exact log IDs outside the recent Runs list and copies the emitted ID', async () => {
+  const recent = 'a'.repeat(64);
+  const retained = 'b'.repeat(64);
+  const missing = 'c'.repeat(64);
+  const calls: string[] = [];
+  const row = (id: string, logCorrelationId: string) => ({ id, title: id, revision: '1', fields: { logCorrelationId }, actions: [] });
+  configureWebTransport((async (path, init) => {
+    expect(init?.method).not.toBe('POST');
+    calls.push(String(path));
+    return Response.json({ page: 'runs', status: 'last-recorded', revision: '2', message: '', actions: [],
+      rows: String(path).endsWith(retained) ? [row('older-run', retained)]
+        : String(path).endsWith('/runs') ? [row('recent-run', recent)] : [] });
+  }) as typeof fetch);
+  const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+  await act(async () => root.render(<ManagementPage page="runs" />)); await flush();
+  const search = container.querySelector<HTMLInputElement>('[aria-label="Search Runs"]')!;
+  const enter = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, value);
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(container.textContent).toContain('recent-run');
+  await enter(recent.slice(0, 63));
+  expect(container.querySelector('article')).toBeNull();
+  await enter(`run=${retained.slice(0, 63)}`);
+  expect(container.textContent).toContain('Enter the full 64-character');
+  expect(calls).toEqual(['/api/bestie/runs']);
+  await enter(` run=${retained} `);
+  expect(calls.at(-1)).toBe(`/api/bestie/runs/correlation/${retained}`);
+  expect(container.textContent).toContain('older-run');
+  expect(container.querySelector<HTMLInputElement>('article input[readonly]')?.value).toBe(retained);
+  await click('Copy log correlation ID');
+  expect(writeText).toHaveBeenCalledWith(retained);
+  expect(container.querySelector('article [role="status"]')?.textContent).toBe('Log correlation ID copied.');
+  await enter(missing);
+  expect(calls.at(-1)).toBe(`/api/bestie/runs/correlation/${missing}`);
+  expect(container.textContent).toContain('No retained run matches this log correlation ID.');
+  expect(container.querySelector('article')).toBeNull();
+  await enter('');
+  expect(calls.at(-1)).toBe('/api/bestie/runs');
+  expect(container.textContent).toContain('recent-run');
+});
+
+it('shows pending retention only on the matching run, without offering a cleanup action', async () => {
+  const reads: string[] = [];
+  configureWebTransport((async (path, init) => {
+    expect(init?.method).not.toBe('POST');
+    reads.push(String(path));
+    const row = { id: 'terminal', title: 'Terminal run', revision: '3', actions: [], fields: {
+      status: 'succeeded', pendingRetention: { trigger: 'task-deletion', holds: ['accounting-unsettled', 'delivery-unverified'] },
+    } };
+    return Response.json({ page: 'runs', status: 'observed', revision: '8', message: '', actions: [],
+      rows: String(path).endsWith('/terminal') ? [row] : [row,
+        { id: 'other', title: 'Other run', revision: '1', actions: [], fields: { status: 'running' } }],
+    });
+  }) as typeof fetch);
+  await act(async () => root.render(<ManagementPage page="runs" />)); await flush();
+  const [terminal, other] = container.querySelectorAll('article');
+  const retention = terminal.querySelector('[aria-label="Pending retention"]')!;
+  expect(retention.textContent).toContain('Task deletion queued a retention check for this run.');
+  expect([...retention.querySelectorAll('li')].map(item => item.textContent))
+    .toEqual(['Usage accounting unsettled', 'Terminal delivery unverified']);
+  expect(retention.querySelector('button')).toBeNull();
+  expect(other.querySelector('[aria-label="Pending retention"]')).toBeNull();
+  await click('Inspect run', terminal);
+  expect(container.querySelectorAll('[aria-label="Pending retention"]')).toHaveLength(1);
+  expect(reads).toEqual(['/api/bestie/runs', '/api/bestie/runs/terminal']);
+});
+
 it('uses projected task names as text and falls back to stable IDs for unusable names', async () => {
   const rows = [
     { id: 'named-task', title: 'named-task', fields: { name: '<img src=x>', prompt: '<redacted>' } },
@@ -457,7 +525,8 @@ it('shows recorded run state and drills into a run and its sanitized diagnostics
     return Response.json({ status: 'available', revision: '42', message: 'Recorded data only', actions: [], rows: diagnostics ? [
       { id: 'event', revision: '3', title: 'policy-denied', actions: [], fields: { phase: 'preparing', outcome: 'blocked', createdAt: 0, detail: '<script>untrusted</script>', failureCause } },
     ] : [
-      { id: 'run-1', revision: '4', title: 'Task', actions: [], fields: { status: 'FAILED', reason: 'worker-failed', admittedAt: '2026-12-03T00:00:00.094805218Z', expiresAt: '2026-12-03T00:30:00Z', cancelRequested: false, failureCause, failureExcerpt: String(url).endsWith('/run-1') ? failureExcerpt : null } },
+      { id: 'run-1', revision: '4', title: 'Task', actions: [], fields: { status: 'FAILED', reason: 'worker-failed', admittedAt: '2026-12-03T00:00:00.094805218Z', expiresAt: '2026-12-03T00:30:00Z', cancelRequested: false, failureCause, failureExcerpt: String(url).endsWith('/run-1') ? failureExcerpt : null,
+        workerEvidence: String(url).endsWith('/run-1') ? ['NONZERO_EXIT: Worker process exited with code 1.', 'TURN_INTERNAL: Lock acquisition: OS_DEADLOCK'] : undefined } },
       ...(!String(url).endsWith('/run-1') ? [{ id: 'run-2', revision: '4', title: 'Held task', actions: [], fields: { status: 'RECONCILIATION_REQUIRED', reason: 'effects-unconfirmed', claimsHeld: true } }] : []),
     ] });
   }) as typeof fetch);
@@ -473,7 +542,10 @@ it('shows recorded run state and drills into a run and its sanitized diagnostics
   expect(container.querySelector('article dl')?.textContent).toContain('Cancellation requestedfalse');
   expect(container.textContent).toContain('External effects could not be confirmed');
   expect(container.querySelector('[aria-label="Exception excerpt"]')).toBeNull();
+  expect(container.textContent).not.toContain('OS_DEADLOCK');
   await click('Inspect run', container.querySelector('article')!);
+  expect(container.querySelector('[aria-label="Worker failure evidence"]')?.textContent).toContain('OS_DEADLOCK');
+  expect(container.textContent).toContain('exited with code 1');
   expect(container.querySelector('[aria-label="Exception excerpt"]')?.textContent).toBe(failureExcerpt.join('\n'));
   await click('Inspect run diagnostics');
   expect(calls).toEqual(['/api/bestie/runs', '/api/bestie/runs/run-1', '/api/bestie/diagnostics/run-1']);
@@ -866,6 +938,7 @@ it('abandons only the previewed exact generation after both fresh owner confirma
   const generation = '9223372036854775807';
   const bound = { runId: heldRun.id, generation };
   const writes: { path: string; body: unknown }[] = [];
+  const navigate = vi.fn();
   configureWebTransport((async (url, init) => {
     const path = String(url);
     if (init?.method !== 'POST') {
@@ -879,7 +952,7 @@ it('abandons only the previewed exact generation after both fresh owner confirma
       ? { ...bound, status: 'eligible', reason: 'Legacy hold', token: `preview-${writes.length}` }
       : { ...bound, status: 'abandoned', reason: 'Recorded' });
   }) as typeof fetch);
-  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} />));
+  await act(async () => root.render(<ManagementPage page="runs" initialTarget={heldRun.id} onNavigate={navigate} />));
   const scope = '/api/bestie/runs/held-run/unblock';
   const panel = () => container.querySelector('[aria-label="Unblock run preview"]')!;
   const confirm = 'Confirm irreversible abandonment';
@@ -911,7 +984,11 @@ it('abandons only the previewed exact generation after both fresh owner confirma
   ]);
   expect(container.textContent).toContain('administratively abandoned and claims released');
   expect(container.textContent).toContain('Service admissions are separate and were not changed');
+  expect(container.textContent).toContain('If admissions are fenced, use Restore admissions as a separate step. Do not retry the abandoned run.');
   expect(recoveryPanel()).toBeNull();
+  await click('Open Service');
+  expect(navigate).toHaveBeenCalledExactlyOnceWith('service');
+  expect(writes).toHaveLength(4);
 });
 
 it.each(['blocked', 'mismatched'])('does not offer owner confirmation for a %s preview', async (outcome) => {
@@ -948,6 +1025,7 @@ it.each(['network failure', 'unknown reply', 'blocked reply'])('does not replay 
   expect(container.querySelector('[role="alert"]')?.textContent)
     .toContain(outcome === 'blocked reply' ? 'Abandonment not confirmed' : 'Unblock outcome unknown');
   expect(container.querySelector('[aria-label="Unblock run preview"]')).toBeNull();
+  expect([...container.querySelectorAll('button')].map(button => button.textContent)).not.toContain('Open Service');
   await click('Unblock run');
   expect(transport).toHaveBeenCalledTimes(3);
 });

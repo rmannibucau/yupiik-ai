@@ -8,8 +8,15 @@ package io.yupiik.ia.agent.bestie.report;
 
 import io.yupiik.fusion.framework.build.api.json.JsonModel;
 import io.yupiik.ia.agent.bestie.service.PrivateArtifacts;
+import io.yupiik.ia.agent.bestie.service.ServiceAdmissionGate;
 import io.yupiik.ia.agent.bestie.storage.BestieJournal.JournalException;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.HashMap;
@@ -65,27 +72,30 @@ public final class ReportOutputService {
         if (clock.millis() >= outputContext.expiresNoLaterThan()) {
             throw new JournalException("expired", "Report output admission has expired");
         }
-        return new Attempt(context, new PrivateArtifacts(privateStaging), outputContext, Set.copyOf(parents));
+        return new Attempt(context, privateStaging, outputContext, Set.copyOf(parents));
     }
 
     /** An unforgeable in-process capability; only controller-issued opaque staging references cross tools. */
     public final class Attempt implements AutoCloseable {
         private final ReportService.Context context;
+        private final Path staging;
         private final PrivateArtifacts files;
         private final OutputContext outputContext;
         private final Set<String> parents;
         private final long admittedAt;
         private final ReentrantLock lock = new ReentrantLock();
         private final Map<String, Stage> stages = new HashMap<>();
+        private boolean stagingUsed;
         private boolean closed;
 
         private Attempt(
                 final ReportService.Context context,
-                final PrivateArtifacts files,
+                final Path staging,
                 final OutputContext outputContext,
                 final Set<String> parents) {
             this.context = context;
-            this.files = files;
+            this.staging = staging;
+            this.files = new PrivateArtifacts(staging);
             this.outputContext = outputContext;
             this.parents = parents;
             this.admittedAt = clock.millis();
@@ -121,15 +131,19 @@ public final class ReportOutputService {
                 }
                 final var reservation = budget.reserve(context, input.length, 0);
                 final var id = UUID.randomUUID().toString();
+                stages.put(id, new Stage(id, name, input.length, reservation));
+                stagingUsed = true;
                 try {
                     files.replace(Path.of(id + ".html"), input);
                     if (old != null) {
                         discard(old.id());
                     }
-                    stages.put(id, new Stage(id, name, input.length, reservation));
                 } catch (final RuntimeException error) {
-                    files.delete(Path.of(id + ".html"));
-                    reservation.close();
+                    try {
+                        discard(id);
+                    } catch (final RuntimeException cleanup) {
+                        error.addSuppressed(cleanup);
+                    }
                     throw error;
                 }
                 return new StagingReference(id, name, input.length);
@@ -218,8 +232,35 @@ public final class ReportOutputService {
                 for (final var id : java.util.List.copyOf(stages.keySet())) {
                     discard(id);
                 }
+                if (stagingUsed) {
+                    verifyEmptyStaging();
+                }
             } finally {
                 lock.unlock();
+            }
+        }
+
+        private void verifyEmptyStaging() {
+            try {
+                final var key = ServiceAdmissionGate.privatePath(staging, true).fileKey();
+                try (final var entries = Files.newDirectoryStream(staging);
+                        final var channel =
+                                FileChannel.open(staging, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                    if (key == null || entries.iterator().hasNext()) {
+                        throw new IOException("Unverified report staging directory");
+                    }
+                    // Retry the directory sync even if an earlier unlink succeeded but its sync failed.
+                    channel.force(true);
+                    if (!key.equals(
+                            ServiceAdmissionGate.privatePath(staging, true).fileKey())) {
+                        throw new IOException("Report staging directory changed");
+                    }
+                }
+            } catch (final IOException
+                    | DirectoryIteratorException
+                    | SecurityException
+                    | UnsupportedOperationException failure) {
+                throw new JournalException("observability-failed", "Report staging cleanup is pending");
             }
         }
 
