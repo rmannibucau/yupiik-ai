@@ -15,6 +15,7 @@ Use the command directory below to open the *generated reference* for arguments,
 
 * xref:cli/index.adoc[All generated CLI commands and options]
 * xref:github-bot/index.adoc#cli-commands[GitHub bot commands: poll, list, worker and maintenance]
+* xref:slack-bot/index.adoc#slack-cli-commands[Slack bot commands: controller and task operations]
 
 [cols="1,1,3",options="header"]
 |===
@@ -33,7 +34,6 @@ Use the command directory below to open the *generated reference* for arguments,
 |ACP |xref:cli/acp.adoc[`yca acp`] |Launch the ACP v1 stdio agent for Air; see xref:acp.adoc[setup and capabilities].
 |===
 
-These links point to build-generated pages, not a second handwritten option reference.
 For provider and shared agent settings, see xref:configuration.adoc[Configuration].
 For vault modes and the offline migration procedure, see xref:configuration.adoc#credential-vault[Credential vault].
 For an example using `yca vault set`, see xref:configuration.adoc#provision-provider-secrets[Provision named provider secrets].
@@ -73,9 +73,7 @@ See xref:features/ui.adoc[Interactive UI and headless mode] for a tour.
 In `cli`, press `Ctrl-C` during a turn to open the interrupt menu: `1` or `cancel` cancels the turn; `2` or `exit` quits.
 When idle, press `Ctrl-C` twice within two seconds, or use `Ctrl-D`, to quit.
 
-Cancellation is cooperative.
-The LLM stream stops within about 100 ms; in-flight `bash` and `web_fetch` tools are killed, and compaction or retry stops at its next checkpoint.
-A cancelled transcript is not marked as an error.
+Cancellation is cooperative; use the turn's cancellation status rather than assuming a fixed stop time.
 
 In `web`, slash commands use the same server-side dispatch as the terminals.
 Use `web --session a --session b` to restore sessions in separate tabs.
@@ -84,12 +82,7 @@ In CLI, TUI and web, xref:features/opendiff.adoc[`/opendiff`] reviews unstaged G
 The browser preview is enabled by default; `path` is an optional HTML export, while `gitpath` is a literal capture filter.
 See the feature guide for output ownership, cleanup and frontend-specific browser behavior.
 
-The `cli` and `tui` prompts and speaker labels use Handlebars templates (`yca.prompt.template`, `yca.labels.*`).
-See xref:features/prompt.adoc[Prompt templates] for customization.
-Both engines expose `systemProperty`: `{{systemProperty "user.name" "You"}}` uses a default, while the one-argument form renders empty when absent.
-
-Speaker labels affect only the interface.
-The LLM still receives the fixed `user` and `assistant` roles.
+To customize terminal prompts, see xref:features/prompt.adoc[Prompt templates]; to change display names, see xref:features/ui.adoc#_speaker_labels[Speaker labels].
 
 == CLI and headless tool presentation
 
@@ -154,13 +147,8 @@ Set `$REPO_ROOT` to the checkout directory (or inline the absolute path).
 
 === Startup performance
 
-The JVM startup cost is dominated by class loading and JIT warm-up.
-A JVM AOT cache cuts it by about 2.4x:
-
-* A JVM AOT cache (JDK 25+, JEP 483/514/515) preloads and pre-links the
-  classes of a training run, and carries method profiles so the JIT warms up
-  faster. Create it once per fatjar build, then point every launch at it with
-  `-XX:AOTCache`:
+On JDK 25, you can train a JVM AOT cache to reduce class loading and warm-up work.
+Create it once per fatjar build, then point subsequent launches at it with `-XX:AOTCache`:
 
 [source,bash,subs="attributes+"]
 ----
@@ -188,11 +176,7 @@ IMPORTANT: generate the AOT cache with the same JVM flags you use to launch
 (the native-access flag changes the code paths the cache records); a cache
 trained with different flags silently under-delivers.
 
-The `-XX:AOTCache` flag was added in JDK 25 (JEP 514); on JDK 24 use
-`-XX:AOTCacheOutput` for the training run and `-XX:AOTCache` to load.
-
-TUI options (`tui.*`), cli options (`cli.*`), web options (`web.*`) and run
-options (`run.*`) are documented on their xref:cli/index.adoc[command pages].
+For application arguments, see the xref:cli/index.adoc[generated command pages].
 
 == Slash commands
 

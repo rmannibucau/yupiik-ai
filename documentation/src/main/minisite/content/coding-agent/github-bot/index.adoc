@@ -41,36 +41,29 @@ There is no handwritten option reference; use the generated metadata for support
 
 == Choose a setup
 
-TIP: xref:docker.adoc[Full all-container Docker setup] covers matched dispatcher/agent/egress images, strict broker services, private TLS, credentials, boot scheduling, acceptance and safe maintenance.
-For optional cross-bot coordination, follow the separate xref:../bots/docker-shared-slots.adoc[Docker shared-slots add-on]; the stand-alone setup does not impose a shared host cap.
+[cols="1,2",options="header"]
+|===
+|If you need to |Start with
+|Run a host JVM dispatcher with one Docker worker |xref:simple-setup.adoc[Simple Linux/Docker walkthrough]: PAT, verified separately owned fork and unrestricted Docker egress.
+|Run the dispatcher, worker and gateways in containers |xref:docker.adoc[Full Docker setup]: strict host publication, broker services and private TLS.
+|Compare host launchers or set up Nono |xref:installation.adoc[Bare-metal Docker and Nono walkthrough].
+|Use a Kubernetes dispatcher and agent Jobs |xref:kubernetes.adoc[Kubernetes walkthrough].
+|===
 
-The xref:simple-setup.adoc[simple Linux/Docker walkthrough] instead runs the JVM dispatcher on the host with one Docker worker, a PAT, an existing provider configuration and a separately owned verified fork.
-That baseline leaves unrestricted Docker egress explicit and does not require Nono or Kubernetes.
-Neither guide replaces qualification with your actual images, daemon, identity, provider and repositories.
+Qualify the chosen setup with your actual artifacts, backend, identity, provider and repositories before scheduling.
+If the xref:../slack-bot/index.adoc[Slack bot] will share this host, review xref:../bots/cohosting.adoc[co-hosting boundaries] and the optional xref:../bots/docker-shared-slots.adoc[Docker shared-slots add-on].
+Standalone Docker setup does not impose a shared host cap.
 
-* xref:installation.adoc[Bare-metal Docker and Nono walkthrough]
-* xref:configuration.adoc[Configuration and CLI]
-* xref:cache.adoc[Dependency cache]
-* xref:architecture.adoc[Architecture and component sequences]
-* xref:security.adoc[Security and recovery]
-* xref:kubernetes.adoc[Kubernetes dispatcher and agent Job walkthrough]
-* xref:../slack-bot/index.adoc[Slack outbound Socket Mode bot]
-* xref:../bots/cohosting.adoc[Same-machine GitHub and Slack security, resource and LLM caps]
+For ongoing operation, use xref:configuration.adoc[configuration], xref:cache.adoc[dependency cache], xref:security.adoc[security and recovery] and xref:architecture.adoc[architecture].
 
 == Current contracts
 
 === Authorization and polling
 
 Authorization uses immutable numeric GitHub user IDs, not mutable login names.
-Explicit `github.authorization.userIds` are unconditional overrides that bypass repository permissions, optional teams and all authorization API calls; bot/self filtering still applies.
-By default, `github.authorization.allowRepositoryWriters=true` also allows nonlisted users with effective write or admin permission on the exact target repository, subject to optional configured teams.
-Effective permissions include direct, team, organization and enterprise grants, not mere organization membership; maintain maps to write, triage maps to read, and custom roles use their base permission.
-An empty ID list works with repository-writer authorization enabled; setting the flag to `false` restores list-only behavior.
-
-Aggregate decisions, including identity and team checks, are cached in a bounded, thread-safe, process-local cache with a fixed default TTL of `github.authorization.permissionsCacheTtlSeconds=7200` and no cross-process persistence.
-Permission grants or revocations can therefore take up to two hours to take effect, and the worker reuses unexpired decisions in the same process.
-Zero disables the cache and negative TTL values are rejected.
-See xref:configuration.adoc#_request_authorization[request authorization] for the full policy and authorization API failure handling.
+After bot/self filtering, explicit IDs bypass repository and team checks.
+By default, nonlisted users can qualify through repository-writer authorization, which can reuse cached decisions after a grant or revocation.
+See xref:configuration.adoc#_request_authorization[request authorization] to choose list-only access, set the cache TTL and understand failure handling.
 
 Issue bodies, issue comments and review comments are scanned independently.
 Task-marked bot output is never parsed as an invocation.
@@ -122,8 +115,8 @@ A separate live acknowledgement-loss check on 2026-11-12 killed the worker after
 That check covers publication acknowledgement loss only, not an execution-time crash or every remote mutation window.
 
 This evidence covers the strict host-published Docker workflow.
-The remaining unvalidated deployment paths include the separate credentialed-agent git/gh workflow, Nono, Kubernetes and enforced egress.
-They require deployment-specific validation in a disposable repository.
+The recorded live GitHub/model workflows do not qualify the separate credentialed-agent git/gh workflow, Nono, Kubernetes or enforced egress on your deployment.
+Separately, xref:egress.adoc#restricted-services-evidence[restricted-services and dependency-egress image checks] report native AMD64 results with synthetic private RPC and inference fixtures, not a new live GitHub/model acceptance run.
 The demonstrated strict solve and Discussion cases do not establish recovery across every remote mutation window.
 
 The recorded bot-module suite passed 229 tests with no failures or errors and three skips.

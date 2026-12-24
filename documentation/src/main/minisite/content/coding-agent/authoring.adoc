@@ -1,14 +1,31 @@
 = Documentation authoring
 :minisite-breadcrumb: Home[index.html] > Documentation authoring
 
-Use this guide when editing the yca minisite.
+Use this guide when editing the Yupiik AI minisite or assessing the documentation impact of a user-visible change.
 Handwritten pages live in `documentation/src/main/minisite/content/`.
 The build uses Yupiik's `asciidoc-java` renderer, not Asciidoctor.
 
 == Page structure conventions
 
-Start with the task the reader wants to complete.
-Give a minimal example before explaining advanced settings or implementation details.
+=== Choose one primary reader need
+
+Use https://diataxis.fr/start-here/[Diátaxis] to decide what the reader needs, not to impose four folders on each product.
+Product landing pages route readers to the right material; individual pages have one primary purpose.
+
+[cols="1,2,3",options="header"]
+|===
+| Type | Reader's question | What to write
+| Tutorial | How can I learn this by doing it? | Give one guided path from stated prerequisites to a visible result, with checkpoints and cleanup where needed.
+| How-to | How do I accomplish this task? | Start with the goal and prerequisites, give the necessary steps or decisions, and show how to verify the result.
+| Reference | What are the exact facts? | Organize names, types, defaults, and limits around the thing being described.
+| Explanation | Why does this work this way? | Give context, rationale, or trade-offs; link to tasks and reference instead of repeating them.
+|===
+
+Find the canonical page before creating another one.
+Link to substantial material that serves a different purpose.
+Keep dated plans and qualification evidence separate from current behavior, but show limitations where they affect the reader's decisions.
+
+=== Write and preserve navigation
 
 * Use simple sentences and paragraphs of roughly one to three sentences.
 * Keep one sentence per source line, but add a blank line between distinct ideas: a source newline alone does not create a paragraph.
@@ -20,6 +37,7 @@ Give a minimal example before explaining advanced settings or implementation det
 Use one `.adoc` file per topic.
 Put the `=` title and page attributes before the first blank line.
 When renaming a published heading, preserve its old anchor explicitly so existing links still work.
+When moving material to a new URL, keep the old page and its published fragment targets usable, with links to the new locations.
 
 == Generated vs. hand-written
 
@@ -110,6 +128,15 @@ Yupiik's `ascii2svg` is also available for ASCII diagrams.
 It does not require Asciidoctor extensions.
 
 == Build and review
+
+Check user-visible changes for documentation impact in the same pull request.
+Verify names and defaults against configuration metadata, CLI definitions, or schema; verify behavior and limitations against implementation and tests.
+Use an accepted decision or maintainer input for rationale; do not present planned or inferred behavior as supported.
+
+Run changed commands or examples from the reader's stated starting point when feasible, preferably with a local fixture that does not need live credentials.
+Check the documented result, not just the command exit status.
+In review, confirm the page serves its intended reader, claims have evidence, and old links still work.
+Report which checks ran, what could not be verified, and why any user-visible change needed no documentation update.
 
 Run the same generation goal as the deployment workflow, without deploying:
 

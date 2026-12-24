@@ -1,5 +1,7 @@
 = Plan and build modes
 :minisite-breadcrumb: Home[../index.html] > Features[../features.html] > Plan and build modes
+:minisite-nav-prev-link: ../features.html
+:minisite-nav-prev-label: Features
 :minisite-nav-next-link: permissions.html
 :minisite-nav-next-label: Permission modes
 

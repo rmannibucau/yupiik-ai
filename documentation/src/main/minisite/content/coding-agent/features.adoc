@@ -56,6 +56,7 @@ For repository automation, see the xref:github-bot/index.adoc[GitHub bot guides 
 == Connect tools and project knowledge
 
 * xref:features/tools.adoc[Built-in tools] explains the available capabilities; xref:tools.adoc[Tools reference] lists generated tool details.
+* xref:features/custom-tools.adoc[Custom executable tools] adds trusted local tools without an MCP server.
 * xref:features/mcp.adoc[MCP support] connects local and remote tool servers.
 * xref:features/health.adoc[MCP server health] helps diagnose disconnected servers.
 * xref:features/code-graph.adoc[Structural code graph] maps project symbols and their relationships.
@@ -68,5 +69,6 @@ Start with xref:configuration.adoc[Configuration] for setup and the generated op
 Then use the focused guides when you need more control:
 
 * xref:features/provider-tuning.adoc[Provider tuning]: reasoning effort, output budgets and variants.
+* xref:features/reliability.adoc[Reliability]: retry and timeout behavior.
 * xref:features/custom-headers.adoc[Custom headers]: authentication helpers and secret handling.
 * xref:features/opencode-free.adoc[OpenCode free provider]: provider-specific setup and limitations.

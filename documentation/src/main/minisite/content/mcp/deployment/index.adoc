@@ -22,21 +22,9 @@ Everything about running a MCP server and letting a client reach it.
 
 == The short version
 
-[source,bash]
-----
-mvn package -pl :mcp-server-example exec:exec           # a server on http://localhost:8080/mcp
-claude mcp add --transport http demo http://localhost:8080/mcp
-----
-
-Add `mcp-server` to a Fusion application and the three routes come with it:
-
-[options="header",cols="1,3"]
-|===
-| Route | Purpose
-| `POST /mcp` | requests, notifications and responses.
-| `GET /mcp` | the server to client event stream.
-| `DELETE /mcp` | session termination.
-|===
+Start with xref:../first-server.adoc[the local example] if you are new to Fusion MCP Server.
+For your own application, xref:setup.adoc[add the server], then xref:clients.adoc[connect a client] to its Streamable HTTP endpoint.
+See xref:transport.adoc[Transport] for the routes, response formats, and session lifecycle.
 
 == Checklist before exposing it
 
@@ -44,6 +32,6 @@ Add `mcp-server` to a Fusion application and the three routes come with it:
 * set `fusion.mcp.name`/`title`/`version` so the client shows something meaningful,
 * review the tool descriptions with the MCP inspector: they are the interface with the model,
 * decide the session policy, `fusion.mcp.requireSession`, and the session timeout,
-* behind a load balancer, enable sticky routing on the `Mcp-Session-Id` header,
+* check the xref:transport.adoc#_deployment_notes[proxy and load balancer settings],
 * put authentication in front of it if the data is not public - MCP has no opinion there, use the regular Fusion
 means.

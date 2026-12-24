@@ -4,14 +4,15 @@
 :minisite-nav-next-label: Clients
 :minisite-nav-next-link: clients.html
 
-The server implements the MCP *streamable HTTP* transport on a single path, `/mcp`.
+The server implements MCP Streamable HTTP on a single path, `/mcp`.
+It serves both the session-based protocol and the `2026-07-28` stateless protocol.
 
 == Routes
 
 [options="header",cols="1,3"]
 |===
 | Route | Behavior
-| `POST /mcp` | JSON-RPC requests, notifications, responses to server requests, and batches of those. A request answers `200` with the JSON-RPC response; a notification or a response answers `202` with an empty body.
+| `POST /mcp` | Both modes use POST. In session mode, JSON-RPC requests (including batches) normally return `200` with JSON; notifications and client responses with nothing to answer return `202` with an empty body. In stateless mode, POST can also return SSE.
 | `GET /mcp` | opens the `text/event-stream` channel of the session. A comment (`: ping`) is sent immediately so the client knows the stream is live, then one `event: message` per server message.
 | `DELETE /mcp` | terminates the session: `204` when it was live, `404` when it was already gone, `400` without the session header.
 |===
@@ -28,26 +29,9 @@ The server implements the MCP *streamable HTTP* transport on a single path, `/mc
 
 == Lifecycle
 
-[source,bash]
-----
-# 1. initialize, the response carries the session id
-curl -si -X POST localhost:8080/mcp -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-        "protocolVersion":"2025-06-18","capabilities":{},
-        "clientInfo":{"name":"curl","version":"1"}}}' | grep -i mcp-session-id
-# mcp-session-id: 62e5d399-e836-410b-a696-f3d524b26f05
-
-# 2. tell the server the client is ready -> 202
-curl -s -X POST localhost:8080/mcp -H 'content-type: application/json' \
-  -H "mcp-session-id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-
-# 3. use it
-curl -s -X POST localhost:8080/mcp -H 'content-type: application/json' \
-  -H "mcp-session-id: $SID" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-
-# 4. and close it -> 204
-curl -s -X DELETE localhost:8080/mcp -H "mcp-session-id: $SID"
-----
+Send `initialize`, then `notifications/initialized`, then use the session for calls and optionally open the SSE stream.
+Close the session with `DELETE` when done.
+For runnable commands, see xref:../first-server.adoc#_open_a_session[Open a session in the first-server tutorial].
 
 A session holds the negotiated protocol version, the client capabilities and info, the logging level, the resource
 subscriptions, the pending server requests and the SSE queue. It expires after `fusion.mcp.sessionTimeout` seconds
@@ -56,14 +40,14 @@ no background thread, which keeps the native image simple.
 
 == Protocol negotiation
 
-Supported versions: `2025-06-18` (the default) and `2025-03-26`. As the specification requires, `initialize` never
-fails on an unknown version: it answers the latest version the server supports and lets the client decide whether it
-can proceed.
+`initialize` negotiates `2025-11-25`, `2025-06-18`, or `2025-03-26`.
+If the version in the `initialize` parameters is unsupported, the server offers `2025-11-25` and the client decides whether to proceed.
+This fallback does not apply to an unsupported version in the HTTP header.
 
 [source,text]
 ----
 client asks 2025-03-26 -> server answers 2025-03-26   (supported, echoed)
-client asks 2024-11-05 -> server answers 2025-06-18   (unsupported, latest offered)
+client asks 2024-11-05 -> server answers 2025-11-25   (unsupported, latest session version offered)
 ----
 
 The older HTTP+SSE transport of `2024-11-05` - two endpoints, one for posting and one for streaming - is not
@@ -71,12 +55,15 @@ implemented; it was superseded by the streamable HTTP one.
 
 == Stateless clients
 
-A client which ignores `Mcp-Session-Id` keeps working: it gets a fresh, unregistered session per request. Everything
-stateless works - `tools/list`, `tools/call`, `prompts/get`, `resources/read` - while everything stateful is a no-op:
-no SSE channel, no logging level, no subscription, no sampling.
+With `2026-07-28`, start with `server/discover`, not `initialize`.
+Each request carries `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in `params._meta`; `io.modelcontextprotocol/clientInfo` is optional.
+When using the stateless version header, send `Mcp-Method` matching the JSON-RPC method and, for named operations such as `tools/call`, `Mcp-Name` matching the target.
+`subscriptions/listen` opens an SSE response to a `POST`, and a stateless call can stream progress before its final result.
+See xref:conformance.adoc[Conformance] for versioned coverage and limits.
 
-Set `fusion.mcp.requireSession=true` to refuse those clients with a `400` instead, which is the stricter reading of
-the specification.
+Omitting `Mcp-Session-Id` on an older protocol is a separate compatibility mode, not `2026-07-28`.
+Such calls use an unregistered session for the duration of the request, so there is no session stream or persistent logging level or subscription.
+Set `fusion.mcp.requireSession=true` to reject these older calls with `400`; this does not disable `2026-07-28`.
 
 == The SSE channel
 
@@ -120,4 +107,4 @@ protected by the `@MCPTool` allow list. Keep it internal.
 * sessions are in memory: behind a load balancer, enable sticky routing on the `Mcp-Session-Id` header,
 * the SSE stream is a long lived response: configure the idle timeouts of the proxies accordingly (the server itself
 sets no timeout on it),
-* `POST` answers `application/json`; the server never upgrades a `POST` to a stream, which keeps proxies happy.
+* in session mode, `POST` returns JSON when there is a body; in stateless mode, proxies must also allow streamed `POST` responses.

@@ -22,8 +22,9 @@ mvn -B -ntp -pl :mcp-server -Dtest=MCPTransportTest test
 [options="header",cols="1,3"]
 |===
 |Path |Content
-|`mcp/mcp-server/` |Protocol bindings, sessions, server APIs, wire models and the server-side interaction client.
-|`mcp/mcp-client/` |Independent HTTP, legacy SSE and stdio transports extracted from the coding agent.
+|`mcp/mcp-server/` |Server APIs, protocol bindings, dispatch and sessions.
+|`mcp/mcp-protocol/` |Shared wire models, protocol constants and generated codecs.
+|`mcp/mcp-client/` |HTTP, legacy SSE and stdio transports, and the asynchronous `MCPClient` facade.
 |`examples/mcp-server/` |Runnable tools, resources, prompts and interoperability tests.
 |`documentation/` |The aggregated site for all components.
 |===
@@ -54,7 +55,7 @@ JUnit 6 with `fusion-testing`, one concern per class:
 | `ModelTest` | the wire format of the model - a rename must break here, a client parses it.
 | `MCPClientTest` | the shipped client itself.
 | `DemoTest` | a real server end to end, including the sampling, elicitation and roots round trips.
-| `DescriptorsTest` | that only annotated methods are exposed and that all the OpenRPC documents are merged.
+| `DescriptorsTest` | example descriptor discovery across OpenRPC documents and exclusion of unannotated methods.
 |===
 
 A `StubRequest` test double covers what only needs headers and attributes, so the session level tests need no HTTP

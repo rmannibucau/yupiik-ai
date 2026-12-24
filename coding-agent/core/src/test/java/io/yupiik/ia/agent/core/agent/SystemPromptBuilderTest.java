@@ -483,7 +483,10 @@ class SystemPromptBuilderTest {
             assertTrue(prompt.contains("Report full paths."), prompt);
             assertTrue(prompt.contains("git check-ignore -q .yca/"), prompt);
             assertTrue(prompt.contains("git rev-parse --git-path info/exclude"), prompt);
-            assertTrue(prompt.contains(".yca/memory/MEMORY.md when explicitly requested (git add -f)"), prompt);
+            assertTrue(
+                    prompt.contains("keep .yca/ untracked. When explicitly requested, force-add only the named"
+                            + " .yca/memory/MEMORY.md or .yca/skills/<name>/SKILL.md file (git add -f)."),
+                    prompt);
             assertTrue(prompt.contains("Preserve existing app/test temp-dir handling"), prompt);
         }
 

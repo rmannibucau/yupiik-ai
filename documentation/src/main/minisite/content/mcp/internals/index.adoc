@@ -15,16 +15,14 @@ How the implementation works, how to test a server built with it and how to cont
 | Page | Content
 | xref:design.adoc[Design] | the class map, a tool call step by step, the decisions and their reasons, the specification coverage.
 | xref:testing.adoc[Testing] | `MCPClient`, asserting descriptors and notifications, testing a sampling round trip.
-| xref:demo.adoc[Demo] | a runnable tour of every feature, with a scripted session.
+| xref:demo.adoc[Demo] | follow-up requests for prompts, resources, completions, and logging.
 | xref:contributing.adoc[Contributing] | build, conventions, tests, documentation workflow, release.
 |===
 
 == In one paragraph
 
-MCP is JSON-RPC 2.0 and Fusion already generates a reflectionless JSON-RPC stack at build time, so this project is
-mostly wiring: the MCP methods are plain `@JsonRpc` methods, `tools/call` re-enters the standard handler, the tool
-descriptors are a projection of the generated OpenRPC document, and the only genuinely specific part is the transport
-- sessions, SSE and the routing of the client responses. See xref:design.adoc[Design] for the details.
+Fusion generates the JSON-RPC dispatch and OpenRPC descriptions; MCP adds capability-specific dispatch and HTTP transport behavior.
+Follow xref:design.adoc#_a_tool_call_step_by_step[a tool call through the implementation] to see where each part fits.
 
 == Package map
 

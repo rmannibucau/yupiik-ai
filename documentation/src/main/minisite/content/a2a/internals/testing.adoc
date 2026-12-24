@@ -96,7 +96,7 @@ An `AutoCloseable` class alone does not register a Fusion destruction callback.
 
 == How this project tests itself
 
-Fifty tests, no mock: every one of them starts the server and talks to it over HTTP.
+The suite combines real HTTP tests with focused checks of models, framing and service behavior.
 
 [options="header",cols="1,3"]
 |===
@@ -110,8 +110,7 @@ Fifty tests, no mock: every one of them starts the server and talks to it over H
 | `DemoTest` | the demo agent: each return type, the skill router errors, the streaming executor
 |===
 
-The agent under test in the `a2a-server` module is a single `TestExecutor` whose behavior is picked by the text of the
-message - `message:`, `input:`, `fail:`, `chunks:n`, `slow` - which keeps every test one request long and readable.
+The HTTP protocol tests use `TestExecutor`, which selects scenarios from message text such as `input:`, `fail:` and `chunks:n`.
 
 == Two traps worth knowing
 
@@ -130,14 +129,13 @@ await(client.cancelTask(task.id()));
 await(subscription);
 ----
 
-*Blocking versus not.* `sendMessage` returns the settled task, so most assertions need nothing else. To observe a task
-*while* it runs, ask for it: `returnImmediately`, then `getTask` or `subscribeToTask`.
+*Blocking versus not.* A blocking `sendMessage` can return a settled task or a direct message; its deadline can also fail the request.
+To observe a running task, set `returnImmediately`, then use `getTask` or `subscribeToTask` with the returned task ID.
 
 == Running the suite
 
 [source,bash]
 ----
-mvn clean install                     # everything
-mvn test -pl :a2a-server               # the protocol
-mvn test -pl :a2a-server -Dtest=A2AStreamingTest
+mvn -pl :a2a-server -am test
+mvn -pl :a2a-server -am test -Dtest=A2AStreamingTest -Dsurefire.failIfNoSpecifiedTests=false
 ----

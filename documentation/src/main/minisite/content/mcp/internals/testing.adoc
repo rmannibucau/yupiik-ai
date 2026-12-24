@@ -49,7 +49,7 @@ class MyToolsTest {
 <3> `io.yupiik.fusion.testing.assertion.JsonAsserts#assertJsonEquals` compares formatted JSON, so the assertion reads
 like the wire.
 
-The `URI` and `HttpClient` come from test beans - see `mcp-server/src/test/java/.../test/TestBeans.java` in this repository.
+The `URI` and `HttpClient` come from test beans; see `TestBeans.java` under `mcp/mcp-server/src/test/java/io/yupiik/fusion/mcp/test/`.
 Bind the server port to `0` and build the endpoint from `OwnedOrBorrowedHttpServer.port()` after startup, not from the configured port.
 The container owns the produced HTTP client; an `MCPClient` borrowing it must not close it.
 

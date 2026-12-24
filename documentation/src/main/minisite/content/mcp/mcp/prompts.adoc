@@ -73,5 +73,4 @@ return MCPCompletions.matching(cities(country), argument.value());
 `ref.type()` is `ref/prompt` for a prompt argument and `ref/resource` for a
 xref:resources.adoc[resource template] variable - in the latter case `ref.uri()` holds the template.
 
-NOTE: the `completions` capability is only advertised when at least one `MCPCompletions` bean exists, so a client
-never offers an empty completion.
+NOTE: the server advertises `completions` only when at least one `MCPCompletions` bean exists; a provider can still return no suggestions for a given input.

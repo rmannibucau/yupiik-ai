@@ -8,7 +8,8 @@ The server depends on the protocol artifact at runtime, not the client; its inte
 
 `HttpMcpClient`, `SseMcpClient` and `StdioMcpClient` implement `McpClient`.
 They provide initialization, version negotiation, paginated tool discovery, tool calls, cancellation and deterministic transport cleanup.
-Their negotiated session versions are `2025-06-18`, `2025-03-26` and `2024-11-05`; the latter is for stdio or legacy HTTP/SSE servers, not the streamable HTTP server binding.
+Their negotiated session versions are `2025-06-18`, `2025-03-26` and `2024-11-05`; the latter is for stdio or legacy HTTP/SSE servers, not the Streamable HTTP server binding.
+`HttpMcpClient` tries `server/discover` on the xref:deployment/transport.adoc#_stateless_clients[`2026-07-28` stateless protocol] before falling back to session initialization if the endpoint rejects the method or version.
 The generic `call(method, params, resultType)` operation supports other negotiated requests using shared result codecs, for example `ListResourcesResponse` or `PromptResponse`.
 It does not automatically retry a failed request, since an arbitrary method may mutate state.
 Applications remain responsible for checking advertised server capabilities and supplying any feature-specific consent or policy.
@@ -34,8 +35,7 @@ Only streamable HTTP is supported for OAuth; existing transports and static cred
 Use a redirect-disabled transport and do not install listeners that log credentials.
 The store must keep access and refresh tokens private and isolated by resource, and must persist rotated tokens.
 The transport can retry initialization and tool discovery once after refreshing on HTTP 401; it never replays tool calls or generic RPCs for OAuth errors.
-HTTP clients try `server/discover` on the `2026-07-28` stateless protocol before falling back to legacy initialization if the endpoint rejects the method or version.
-OAuth applies to both modes.
+OAuth applies to both stateless and session-based Streamable HTTP.
 For challenge-based discovery, the metadata `resource` must exactly match the challenged URL; a root resource identifier returned for a challenged subpath is rejected.
 If the provider identifies a same-origin parent as its canonical resource, set it explicitly with `McpOAuth.Configuration.setResource`; tool requests still go to the configured tool endpoint.
 Authorization endpoints require HTTPS, and metadata or endpoints hosted on a different origin from their publisher require an explicit `setTrustedOrigins` entry.

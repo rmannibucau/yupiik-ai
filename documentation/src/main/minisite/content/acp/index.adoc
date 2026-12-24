@@ -1,7 +1,10 @@
 = ACP
 
-Use xref:protocol.adoc[acp-protocol] for generated wire models and xref:server.adoc[acp-server] for newline-delimited connections.
-The xref:../coding-agent/acp.adoc[coding-agent adapter] provides runtime sessions, model settings, approvals, history and stdout reservation.
+Choose the ACP entry point based on what you need:
+
+* *Try a minimal stdio server:* follow the ACP launch instructions in xref:../examples/index.adoc#_lifecycle_and_launching[Examples].
+* *Handle ACP messages in your own application:* use xref:server.adoc[acp-server] for newline-delimited connections or xref:protocol.adoc[acp-protocol] for wire models and generated JSON codecs.
+* *Use the coding agent over ACP:* the xref:../coding-agent/acp.adoc[coding-agent adapter] provides runtime sessions, model settings, approvals, history and stdout reservation.
 
 The adapter consumes the shared top-level ACP models rather than maintaining a separate copy.
 The reusable server library supplies connection mechanics, not a complete stateful ACP agent; applications still implement method handling and capability negotiation.

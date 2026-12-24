@@ -8,8 +8,8 @@
 :minisite-nav-next-label: Tools
 :minisite-nav-next-link: tools.html
 
-What an application exposes to a MCP client, and how. Everything here lives in
-`io.yupiik.fusion.mcp.api`: two build time markers plus two runtime SPIs.
+Choose how to expose application features to an MCP client.
+The extension points are in `io.yupiik.fusion.mcp.api`; `MCPSession` is in `io.yupiik.fusion.mcp.protocol`.
 
 [options="header",cols="1,2,2"]
 |===
@@ -42,5 +42,4 @@ usual,
 * nothing is reflective: the descriptors and the JSON codecs are generated at build time,
 * a method can be asynchronous (`CompletionStage<T>`) and can take a
 `io.yupiik.fusion.http.server.api.Request` parameter to reach the MCP session,
-* what a client is told the server can do - its capabilities - is computed from what is actually deployed, so an
-empty extension point is never advertised.
+* advertised capabilities depend on the registered descriptors and providers; see the linked feature pages for details.

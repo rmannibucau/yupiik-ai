@@ -271,7 +271,7 @@ Inferred learning is batch-only: eligible conversation content can still await a
 A live runtime retains its pin; new publication does not silently refresh its prompt or tool catalog.
 Use the explicit remember path for something required immediately, and open or explicitly refresh a correctly bound runtime to obtain a new snapshot.
 Empty or insufficient-context reassessment does not restore context-stale guidance.
-The xref:utility-qualification.adoc[32-case paired local corpus] is scripted pipeline evidence, not a real-route model-quality score.
+Maintainers can find scripted evidence and its limits in xref:implementation.adoc#_release_evidence[release evidence].
 
 == Inspect and edit configuration locally
 

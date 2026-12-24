@@ -88,7 +88,7 @@ ACP envelopes distinguish absent IDs from explicit null IDs and preserve null re
 These models use generated Fusion codecs directly, without handwritten codec subclasses, custom codec modules or object-to-map serialization bridges.
 Method-dependent payloads and free-form extension values remain polymorphic JSON values rather than pretending to have a fixed schema.
 
-The implementation requires the Fusion `1.2.1-SNAPSHOT` fix for preservation of explicit null entries in `@JsonOthers`.
+Explicit null entries in `@JsonOthers` rely on a Fusion codec fix exercised by this review.
 Protocol wire records respect Fusion's existing constructor-selection contract; compatibility creation helpers must not accidentally change their deserialization shape.
 An empty extension map never creates a synthetic JSON property, including when serializing nullable modeled fields.
 MCP metadata supports non-string values, result tags are open strings, schemas retain arbitrary keywords and boolean subschemas, and root capability extensions are retained.
@@ -108,7 +108,8 @@ Raw-wire regressions cover these boundaries in addition to the existing lifecycl
 Focused suites exercise the corrected behavior at the repository's default test concurrency.
 New regressions include typed nested parts with explicit null data, null-ID ACP requests versus notifications, null results and unknown null extension values.
 Protocol wire models have a single constructor, with static factories for convenient creation.
-Fusion runtime and annotation-processor tests are run in the sibling Fusion repository; its local snapshot must be installed before building this revision.
+The review used a local Fusion snapshot to test the codec fix.
+That was a prerequisite for the reviewed revision, not for the current build, which uses the Fusion version pinned in the root POM.
 An excessively scaled numeric MCP ID is rejected by Fusion's parser security bound rather than used as a correlation example; representable large IDs remain covered separately.
 The full Maven release-profile install passed with `-T2` and the repository's default test concurrency.
 An earlier attempt failed the loopback-port rebind assertion in `CodexLoginAttemptTest`; the unchanged test passed on the subsequent full run.

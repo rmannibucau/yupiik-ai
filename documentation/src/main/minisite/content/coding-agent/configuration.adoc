@@ -41,7 +41,8 @@ For command-based tokens or credentials stored outside this file, see <<_custom_
 
 == Configuration precedence
 
-Values are resolved per key, in this order, highest priority first:
+For ordinary settings, the sources below are listed from highest to lowest priority.
+Project and global JSON do not automatically form a per-key fallback chain: see <<_project_overrides_and_inheritance,project overrides and inheritance>>.
 
 . *CLI arguments*: `--yca-<key> <value>`, for example `--yca-provider-model gpt-5-mini`.
 The `yca` prefix may be omitted: `--provider-model` also works.
@@ -67,7 +68,7 @@ flowchart TD
     C["global ~/.yupiik/coding-agent/configuration.json"] -->
     D["system properties (yca.*)"] -->
     E["environment variables (YCA_*)"]
-    A -. first match per key wins .-> F["effective value"]
+    A -. first applicable match wins .-> F["effective value"]
     B -. first match per key wins .-> F
     C -. first match per key wins .-> F
     D -. first match per key wins .-> F

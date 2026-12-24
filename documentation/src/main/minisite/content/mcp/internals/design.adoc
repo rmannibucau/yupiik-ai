@@ -40,6 +40,9 @@ call - binding, validation, error mapping included,
 
 == A tool call, step by step
 
+This example shows the session-based path.
+See xref:../deployment/transport.adoc#_stateless_clients[Transport] for stateless dispatch and response framing.
+
 [source,text]
 ----
 POST /mcp  {"method":"tools/call","params":{"name":"my/tool","arguments":{...}}}
@@ -70,8 +73,7 @@ POST /mcp  {"method":"tools/call","params":{"name":"my/tool","arguments":{...}}}
 Fusion one (`1000`), and delegates all the JSON-RPC work to the same handler. Bean lookups are sorted by ascending
 priority and the first matching endpoint wins, which makes the precedence deterministic.
 
-*Descriptors computed once, at startup.* Tools and prompts are known at build time, so `tools/list` is a constant. It
-also means `tools/list` never runs user code and cannot fail.
+*Descriptors computed once, at startup.* Tools and prompts are known at build time, so listing them does not invoke their application methods.
 
 *An allow list for `tools/call`.* Without it, `tools/call` would reach every JSON-RPC method of the application - and
 the MCP protocol methods themselves. Only `mcp.type=tool` methods are callable.
@@ -103,6 +105,9 @@ Optionality is expressed the JSON-Schema way. The Fusion OpenRPC document flags 
 needs a `required` list on the enclosing object, and `DescriptorService` does that translation.
 
 == Specification coverage
+This table describes the session-based methods.
+See xref:../deployment/conformance.adoc#_versioned_capability_and_evidence_matrix[the conformance matrix] for stateless coverage and test evidence.
+
 
 [options="header",cols="2,1,2"]
 |===
@@ -123,11 +128,7 @@ needs a `required` list on the enclosing object, and `DescriptorService` does th
 
 == Known limitations
 
-* sessions live in memory: a clustered deployment needs sticky routing on the `Mcp-Session-Id` header,
-* a tool returning `Optional<T>` has no usable `outputSchema` - and does not serialize either, Fusion has no
-`Optional` JSON codec - so return `T` or a `CompletionStage<T>`,
-* Fusion >= 1.0.38 is required: earlier releases describe an asynchronous result as a map of `T` in the generated
-OpenRPC document, which would make the `outputSchema` of every asynchronous tool wrong.
+See xref:../deployment/transport.adoc#_deployment_notes[deployment notes] for session routing and proxy settings, and xref:../mcp/tools.adoc#_asynchronous_tools[asynchronous tools] for supported return types.
 
 == JSON-RPC reference of the protocol methods
 

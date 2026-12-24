@@ -13,12 +13,12 @@ Both use the shared request and response model from xref:llm-client-api.adoc[llm
 
 Add the provider dependency:
 
-[source,xml]
+[source,xml,subs="verbatim,attributes"]
 ----
 <dependency>
   <groupId>io.yupiik.ai</groupId>
   <artifactId>llm-client-openai</artifactId>
-  <version>1.0.0-SNAPSHOT</version>
+  <version>{projectVersion}</version>
 </dependency>
 ----
 

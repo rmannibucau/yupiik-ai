@@ -10,8 +10,8 @@ With neither public egress nor restricted services selected, Docker retains unre
 An enforced configuration cannot be combined with a pre-created agent network.
 
 IMPORTANT: Broker mode rejects standalone `github.executor.docker.egress`, even when its allowlist contains the private broker hostname.
-The services-specific `dependencyEgress` extension is implemented and deployed, with passing native AMD64 actual-image acceptance; prior accepted review/solve evidence is unchanged.
-The implemented Docker-only restricted-services route is separate and has final-image synthetic acceptance, not a claimed live GitHub/model pass.
+The Docker-only restricted-services route and its `dependencyEgress` extension are separate from standalone egress.
+See <<restricted-services-evidence,restricted-services validation evidence>> for the scope of the recorded image checks.
 There must be no fallback to unrestricted networking when a restricted route lease cannot be validated.
 Broker mode also rejects non-Unix `DOCKER_HOST` and non-default `DOCKER_CONTEXT`; remote daemon mounts and routing are not accepted deployment targets.
 Use export/direct Git only within their documented contracts, or select restricted broker services and complete the deployment's separate live acceptance before scheduling.
@@ -281,6 +281,7 @@ It builds a Python probe image, checks direct public/metadata/DNS-based access f
 It requires image pulls and public access to `api.github.com` and is not part of ordinary unit tests.
 
 Run this test on the actual deployment host before relying on its firewall configuration.
-For the centralized validation overview and which egress workflows were actually validated, see xref:index.adoc[validation history and version 0 limits].
+Do not treat the restricted-services image checks above as standalone-egress qualification.
+See xref:index.adoc#_validation_status_and_version_0_limits[validation history and version 0 limits] for the scope of the recorded live GitHub workflows.
 
 include::content/coding-agent/_partials/mermaid.js.adoc[]

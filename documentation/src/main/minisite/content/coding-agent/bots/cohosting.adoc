@@ -9,6 +9,9 @@ For the complete Docker procedures, start with the xref:../github-bot/docker.ado
 Sharing implementation code or a provider does not authorize sharing credentials, durable state, attempts, conversation context or daemon authority.
 These are deployment constraints and planning examples, not evidence of a validated combined deployment.
 
+Before enabling a new backend or upgrading artifacts, use the xref:qualification.adoc[backend qualification checklist].
+Qualify <<_common_host_admission,host-attempt admission>> separately from the <<_shared_provider_request_budget,provider request budget>>.
+
 == Separate trust domains
 
 [cols="1,2,2",options="header"]

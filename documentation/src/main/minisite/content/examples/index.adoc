@@ -1,5 +1,8 @@
 = Examples
 
+To run an example, start with <<_lifecycle_and_launching,launch commands for shared JRE HTTP hosting and ACP over stdio>>.
+To read the implementation first, jump to the <<_a2a_skill_and_executor,A2A skill and executor>>, the <<_acp_framing,minimal ACP framing example>>, or the <<_shared_http_hosting,JRE and Tomcat hosting sources>>.
+
 [options="header"]
 |===
 |Directory |Purpose
@@ -12,28 +15,35 @@
 
 == Lifecycle and launching
 
-All examples use `io.yupiik.fusion.framework.api.main.Launcher`; no application-specific `main` is needed.
-`ProtocolServer` observes `@OnEvent Start` to check cohosting and report the actual address; the existing HTTP `Awaiter` beans keep the application alive.
-`EchoAgent` implements `Awaiter` so its blocking stdio read loop runs after container startup and returns on EOF.
-The launcher owns container shutdown; HTTP applications enable its shutdown hook.
+Use Java 25 and Maven 3.9.9 or newer in the Maven 3 series.
+Run the commands from the monorepo root.
+For a standalone A2A agent with callable skills, follow the xref:../a2a/internals/demo.adoc[A2A demo] instead.
 
-After installing the reactor dependencies, run the JRE HTTP example from the monorepo root:
+Build and launch the shared JRE listener:
 
 [source,bash]
 ----
-mvn -q -pl :protocols-jre-example exec:exec
+mvn -pl :protocols-jre-example -am install -DskipTests
+FUSION_HTTP_SERVER_HOST=127.0.0.1 FUSION_HTTP_SERVER_PORT=0 \
+  mvn -q -pl :protocols-jre-example -Dmaven.build.cache.enabled=false compile exec:exec
 ----
+
+Append `/.well-known/agent-card.json` to the printed `Listening on` URL and fetch it from another terminal.
+The card confirms that A2A is reachable on the shared listener; stop the launcher with Ctrl+C.
 
 Launch the ACP example directly so Maven's stream pumping does not interfere with stdio EOF handling:
 
 [source,bash]
 ----
-mvn -q -pl :acp-stdio-example dependency:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-classpath.txt
-java -cp "examples/acp-stdio/target/classes:$(cat examples/acp-stdio/target/runtime-classpath.txt)" io.yupiik.fusion.framework.api.main.Launcher
+mvn -pl :acp-stdio-example -am install -DskipTests
+mvn -q -pl :acp-stdio-example -Dmaven.build.cache.enabled=false compile dependency:build-classpath \
+  -DincludeScope=runtime -Dmdep.outputFile=target/runtime-classpath.txt
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' |
+  java -cp "examples/acp-stdio/target/classes:$(cat examples/acp-stdio/target/runtime-classpath.txt)" io.yupiik.fusion.framework.api.main.Launcher
 ----
 
-The ACP example demonstrates framing and initialize dispatch only, not a complete agent implementing session operations.
-Use the same Launcher entry point with the relevant runtime classpath when embedding or packaging outside Maven.
+Expect one JSON-RPC response on stdout with `id: 1` and `result.protocolVersion: 1`, then process exit on EOF.
+The example handles `initialize`, not agent session operations.
 
 == HTTP ownership
 
@@ -50,8 +60,7 @@ The configuration keys `fusion.http-server.host` and `fusion.http-server.port` s
 Configure positive durations with `requestTimeout(Duration)` and `streamTimeout(Duration)` before issuing requests.
 The stream budget also bounds body consumption after response headers; it is not an unlimited subscription or an idle-only timeout.
 Cancelling an A2A stream, an MCP stream-opening future, or an MCP next-message future releases its underlying HTTP exchange.
-LLM clients use `ProviderSpec.timeout()` (two minutes by default) for response establishment and again for streaming body consumption, including error bodies and Codex recovery requests.
-Increase that provider timeout for generations expected to last longer; the streaming body budget is a maximum lifetime, not an idle timeout.
+For LLM request and stream deadlines, see xref:../llm-client/llm-client-api.adoc#_resilience[LLM client resilience].
 The caller owns the supplied HTTP client and should set its connect timeout explicitly, for example `HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build()`.
 Codex OAuth, agent-identity and usage clients also default to a two-minute request budget, configurable with `requestTimeout(Duration)`.
 A timed-out single-use OAuth code exchange is not automatically retried.

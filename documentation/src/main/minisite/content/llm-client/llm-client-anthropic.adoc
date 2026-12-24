@@ -13,12 +13,12 @@ It includes prompt caching and maps text, reasoning and tool calls to the neutra
 
 Add the provider dependency:
 
-[source,xml]
+[source,xml,subs="verbatim,attributes"]
 ----
 <dependency>
   <groupId>io.yupiik.ai</groupId>
   <artifactId>llm-client-anthropic</artifactId>
-  <version>1.0.0-SNAPSHOT</version>
+  <version>{projectVersion}</version>
 </dependency>
 ----
 

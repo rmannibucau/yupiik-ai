@@ -4,13 +4,17 @@
 :minisite-nav-next-label: Testing
 :minisite-nav-next-link: testing.html
 
-The `demo` module is a runnable agent whose only purpose is to show one of each: the declarative path, the imperative one,
-and the card customization.
+The runnable agent in `examples/a2a-server` shows annotated skills, a streaming executor and card customization.
+Use Java 25 and Maven 3.9.9 or newer in the Maven 3 series.
+From the monorepo root, install the example's reactor dependencies, then start the server:
 
 [source,bash]
 ----
-mvn package -pl :a2a-server-example exec:exec
+mvn -pl :a2a-server-example -am install -DskipTests
+mvn -pl :a2a-server-example -Dmaven.build.cache.enabled=false compile exec:exec
 ----
+
+Leave it running on port 8080 while you try the calls below in another terminal, then stop it with Ctrl+C.
 
 [options="header",cols="1,3"]
 |===
@@ -47,6 +51,7 @@ curl -X POST http://localhost:8080/a2a -H 'content-type: application/json' -H 'a
     "metadata": {"skillId": "demo/greet", "arguments": {"name": "fusion"}}}}}'
 ----
 
+The greeting call should return a completed task with a `greeting` artifact containing `hello fusion!`.
 `demo/report` returns a `Report` record, which comes back as a structured artifact - typed JSON, not a string.
 `demo/chat` returns a `Message`, so the caller gets a direct answer and *no task is created at all*.
 

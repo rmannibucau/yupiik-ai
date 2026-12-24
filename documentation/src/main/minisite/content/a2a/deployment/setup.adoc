@@ -44,7 +44,8 @@ come with the dependency.
 WARNING: the Maven compiler plugin needs `<proc>full</proc>` for the processor to run, which is what the Fusion
 documentation recommends anyway.
 
-== A complete agent
+[#_a_complete_agent]
+== Register and check a skill
 
 [source,java]
 ----
@@ -55,16 +56,15 @@ public class WeatherSkills {
     @A2AExamples("What is the weather in Paris for the next 3 days?")
     @A2AOutputModes("application/json")
     @JsonRpc(value = "weather/forecast", documentation = "Gives the forecast of a city for the next days.")
-    public Forecast forecast(
-            @JsonRpcParam(required = true, documentation = "The city to forecast.") final String city,
-            @JsonRpcParam(documentation = "How many days, 3 by default.") final Integer days) {
-        return service.forecast(city, days == null ? 3 : days);
+    public Artifact forecast(
+            @JsonRpcParam(required = true, documentation = "The city to forecast.") final String city) {
+        return Artifact.data("forecast", Map.of("city", city, "summary", "sunny"));
     }
 }
 ----
 
-That is the whole agent: the identifier, name and description come from the method, the rest of the card from the
-annotations - see xref:../a2a/skills.adoc[Skills].
+This stub skill returns a fixed forecast so you can test the integration without a weather service.
+See xref:../a2a/skills.adoc[Skills] for discovery and return type rules.
 
 [source,properties]
 ----
@@ -79,8 +79,8 @@ Run it with the Fusion launcher, like any Fusion application:
 
 [source,bash]
 ----
-java -Djava.util.logging.manager=io.yupiik.logging.jul.YupiikLogManager \
-     -cp 'target/classes:target/dependency/*' \
+mvn compile dependency:copy-dependencies -DincludeScope=runtime
+java -Dfusion.launcher.useHook=true -cp 'target/classes:target/dependency/*' \
      io.yupiik.fusion.framework.api.main.Launcher
 ----
 
@@ -93,17 +93,14 @@ curl -X POST http://localhost:8080/a2a -H 'content-type: application/json' -H 'a
   "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
   "params": {"message": {
     "messageId": "m-1", "role": "ROLE_USER", "parts": [{"text": "forecast"}],
-    "metadata": {"arguments": {"city": "Paris"}}}}}'
+    "metadata": {"skillId": "weather/forecast", "arguments": {"city": "Paris"}}}}}'
 ----
+
+The card should list `weather/forecast`, and the call should return a completed task with a `forecast` artifact.
 
 == Running the demo
 
-[source,bash]
-----
-mvn package -pl :a2a-server-example exec:exec
-----
-
-It exposes three skills and a streaming executor - see xref:../internals/demo.adoc[Demo].
+Follow the xref:../internals/demo.adoc[demo walkthrough] to launch the repository example and try three skills and a streaming executor.
 
 == GraalVM native image
 
@@ -118,15 +115,15 @@ mvn package arthur:native-image arthur:docker -pl :a2a-server-example   # and th
 
 == Docker
 
-The `demo` module is configured for `arthur:docker`; for a JVM image, any base with a JRE 25 works - there is nothing
-specific to A2A:
+The `examples/a2a-server` module configures `arthur:docker` for the native image.
+For a JVM image, build the classes and copy runtime dependencies as above, then use a JRE 25 base:
 
 [source,dockerfile]
 ----
 FROM eclipse-temurin:25-jre
 COPY target/classes /app/classes
 COPY target/dependency /app/dependency
-ENV JAVA_TOOL_OPTIONS=-Djava.util.logging.manager=io.yupiik.logging.jul.YupiikLogManager
+ENV JAVA_TOOL_OPTIONS=-Dfusion.launcher.useHook=true
 ENV FUSION_A2A_PUBLICURL=https://weather.example.com
 EXPOSE 8080
 CMD ["java", "-cp", "/app/classes:/app/dependency/*", "io.yupiik.fusion.framework.api.main.Launcher"]

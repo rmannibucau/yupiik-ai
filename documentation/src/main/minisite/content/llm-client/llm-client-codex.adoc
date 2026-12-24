@@ -12,12 +12,12 @@ Authentication requires ChatGPT OAuth credentials, not a public OpenAI API key.
 
 Add the provider dependency:
 
-[source,xml]
+[source,xml,subs="verbatim,attributes"]
 ----
 <dependency>
   <groupId>io.yupiik.ai</groupId>
   <artifactId>llm-client-codex</artifactId>
-  <version>1.0.0-SNAPSHOT</version>
+  <version>{projectVersion}</version>
 </dependency>
 ----
 
@@ -75,4 +75,4 @@ The response contains a `models` array with fields such as `visibility`, `suppor
 
 `CodexDialect` exposes only selectable, API-backed entries supported by its advertised client version.
 It returns them as neutral `LlmModel` records.
-Reported costs are zero because access is included in the subscription plan.
+The model catalog mapping does not supply pricing, so do not use it to infer billing or subscription limits.
