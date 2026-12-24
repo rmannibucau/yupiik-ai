@@ -19,6 +19,8 @@ A working installation, a saved task, or a passing component check does not auth
 * xref:coordinator.adoc#run-states[Inspect a blocked run and recover without starting duplicate work].
 * xref:custom-tasks.adoc#_follow_a_run_without_replaying_it[Read outcomes and find reports without replaying a run].
 * xref:onboarding.adoc#_inspect_and_edit_configuration_locally[Inspect and edit configuration locally].
+* xref:configuration-fingerprints.adoc#_compatibility_and_authority[Understand why an older pin or consent can require fresh admission].
+* xref:pr-maintenance.adoc[Follow the PR maintenance reference procedure].
 
 == Execution architecture
 

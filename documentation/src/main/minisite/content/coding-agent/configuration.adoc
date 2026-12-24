@@ -69,10 +69,10 @@ flowchart TD
     D["system properties (yca.*)"] -->
     E["environment variables (YCA_*)"]
     A -. first applicable match wins .-> F["effective value"]
-    B -. first match per key wins .-> F
-    C -. first match per key wins .-> F
-    D -. first match per key wins .-> F
-    E -. first match per key wins .-> F
+    B -. first applicable match wins .-> F
+    C -. first applicable match wins .-> F
+    D -. first applicable match wins .-> F
+    E -. first applicable match wins .-> F
 ....
 
 === Project overrides and inheritance
@@ -96,7 +96,7 @@ Inheritance is single-level: `$inherit` in the global file is ignored.
 Without `$inherit`, or with `"$inherit": false`, ordinary settings use the project file alone; trusted global sandbox policy is still loaded and retained.
 
 NOTE: Many repositories ignore `.yca`; this repository ignores the root `/.yca/` directory.
-To share a project configuration, force-add it with `git add -f .yca/configuration.json` or narrow the ignore rule with `!.yca/configuration.json`.
+To share a project configuration, check that it contains no credentials or other secrets, then force-add only that file with `git add -f -- .yca/configuration.json`.
 An uncommitted local file still works, but is not shared with other clones.
 
 === Choose the global configuration

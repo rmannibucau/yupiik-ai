@@ -378,7 +378,8 @@ public class SystemPromptBuilder {
                 + " clean commands when targeted removal suffices. If ownership or continued usefulness is"
                 + " uncertain, ask rather than delete.\n");
         sb.append("- Git repositories: keep .yca/ untracked. When explicitly requested, force-add only the named"
-                + " .yca/memory/MEMORY.md or .yca/skills/<name>/SKILL.md file (git add -f)."
+                + " file (git add -f): .yca/memory/MEMORY.md, .yca/skills/<name>/SKILL.md, or"
+                + " .yca/configuration.json after checking it contains no credentials or other secrets."
                 + " If git check-ignore -q .yca/ fails, append .yca/ to the file"
                 + " resolved by git rev-parse --git-path info/exclude."
                 + " Run these commands from <project-dir>.\n");
