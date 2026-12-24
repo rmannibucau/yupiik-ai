@@ -13,6 +13,7 @@ Passing an isolated check does not qualify the full release or grant authority t
 * xref:utility-qualification.adoc[Scripted learning utility checks], not real-provider utility evidence.
 * xref:native-worker-launch.adoc[Same-artifact worker launch] and xref:native-task-transport.adoc[the single-attempt native transport fixture], not full native worker qualification.
 * xref:privacy-purge.adoc[Privacy purge implementation limits].
+* xref:service.adoc[Service integration boundary].
 
 == Bootstrap and configuration
 
